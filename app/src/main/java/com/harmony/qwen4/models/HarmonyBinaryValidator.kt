@@ -682,7 +682,21 @@ object HarmonyBinaryValidator {
                 }
             }
             ModelRole.QURAN_DB -> {
-                if (!fileName.endsWith(".q4qr", ignoreCase = true)) {
+                if (fileName.endsWith(".json", ignoreCase = true)) {
+                    if (hasValidJsonHeader(headerBytes)) {
+                        ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.QURAN_DB,
+                            magicTag = "JSON",
+                            badgeLabel = "Quran Companion Manifest JSON",
+                        )
+                    } else {
+                        ValidationResult(
+                            valid = false,
+                            errorMessage = "Invalid Quran companion JSON header in $fileName",
+                        )
+                    }
+                } else if (!fileName.endsWith(".q4qr", ignoreCase = true)) {
                     ValidationResult(
                         valid = false,
                         errorMessage = "Canonical Quran DB must use .q4qr container extension: $fileName",

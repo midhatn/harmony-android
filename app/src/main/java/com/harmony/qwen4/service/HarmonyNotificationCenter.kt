@@ -487,27 +487,57 @@ object HarmonyNotificationCenter {
     private var unlockReceiver: BroadcastReceiver? = null
     private var unlockReceiverAppCtx: Context? = null
 
-    fun ensureChannels(context: Context) {
+    internal data class ChannelCopy(
+        val groupName: String,
+        val replyName: String,
+        val replyDescription: String,
+        val approvalName: String,
+        val approvalDescription: String,
+    )
+
+    internal fun channelCopyForLocale(isArabic: Boolean): ChannelCopy = if (isArabic) {
+        ChannelCopy(
+            groupName = "هارموني والوكلاء المحليون",
+            replyName = "ردود هارموني",
+            replyDescription = "ينبّهك عند اكتمال رد الذكاء الاصطناعي المحلي أثناء وجود هارموني في الخلفية.",
+            approvalName = "موافقات أدوات هارموني",
+            approvalDescription = "يطلب موافقتك أو رفضك لإجراءات أدوات MCP أو المساعد المعلّقة في الخلفية.",
+        )
+    } else {
+        ChannelCopy(
+            groupName = "Harmony AI & Agents",
+            replyName = "Harmony Replies",
+            replyDescription = "Notifies when an on-device reply finishes while Harmony is in the background.",
+            approvalName = "Harmony Tool Approvals",
+            approvalDescription = "Prompts to approve or deny pending MCP or assistant tool actions when Harmony is in the background.",
+        )
+    }
+
+    fun ensureChannels(
+        context: Context,
+        isArabic: Boolean = Locale.getDefault().language.equals("ar", ignoreCase = true),
+    ) {
         val nm = context.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             ?: return
-        val group = NotificationChannelGroup(CHANNEL_GROUP_ID, "Harmony AI & Agents")
+        val copy = channelCopyForLocale(isArabic)
+        val group = NotificationChannelGroup(CHANNEL_GROUP_ID, copy.groupName)
         nm.createNotificationChannelGroup(group)
 
         val replyCh = NotificationChannel(
             REPLY_CHANNEL_ID,
-            "Harmony Replies",
+            copy.replyName,
             NotificationManager.IMPORTANCE_DEFAULT,
         ).apply {
-            description = "Notifies when an on-device reply finishes while Harmony is in the background."
+            description = copy.replyDescription
             this.group = CHANNEL_GROUP_ID
             lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
         val approvalCh = NotificationChannel(
             APPROVAL_CHANNEL_ID,
-            "Harmony Tool Approvals",
+            copy.approvalName,
             NotificationManager.IMPORTANCE_HIGH,
         ).apply {
-            description = "Prompts to approve or deny pending MCP or assistant tool actions when Harmony is in the background."
+            description = copy.approvalDescription
             this.group = CHANNEL_GROUP_ID
             lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
@@ -553,7 +583,7 @@ object HarmonyNotificationCenter {
     ) {
         runCatching {
             val appCtx = context.applicationContext
-            ensureChannels(appCtx)
+            ensureChannels(appCtx, isArabic = isArabic)
             val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
             val locked = HarmonyNotificationPrivacy.isKeyguardLocked(appCtx)
             val copy = HarmonyNotificationPrivacy.redactReplyForLockScreen(
@@ -636,7 +666,7 @@ object HarmonyNotificationCenter {
     ) {
         runCatching {
             val appCtx = context.applicationContext
-            ensureChannels(appCtx)
+            ensureChannels(appCtx, isArabic = ticket.isArabic)
             val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
             val locked = HarmonyNotificationPrivacy.isKeyguardLocked(appCtx)
             val copy = HarmonyNotificationPrivacy.redactApprovalForLockScreen(

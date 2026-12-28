@@ -59,6 +59,7 @@ import com.harmony.qwen4.service.HarmonyAvVideoBackend
 import com.harmony.qwen4.service.HarmonyAvVideoNative
 import com.harmony.qwen4.service.HarmonyAvVideoSession
 import com.harmony.qwen4.service.HarmonyNotificationCenter
+import com.harmony.qwen4.service.HarmonyStreamKeepAliveService
 import com.harmony.qwen4.service.KeepAliveLifecycleCoordinator
 import com.harmony.qwen4.ui.ChatMessage
 import com.harmony.qwen4.ui.HarmonyViewModel
@@ -82,6 +83,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.BufferedReader
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
 import java.io.StringReader
@@ -797,6 +799,29 @@ class V42SecChatLeaseHardeningUnitTest {
 
             val quranManifest = File(tmpDir, "hqur_v1.q4qr.manifest.json").apply { writeText("""{"verses":6236}""") }
             assertTrue(HarmonyBinaryValidator.validateFile(quranManifest, ModelRole.QURAN_DB).valid)
+            // Stream-prefix peek under ModelRole.QURAN_DB must also accept .q4qr.manifest.json and reject ELF (#209 / #3317)
+            assertTrue(
+                HarmonyBinaryValidator.validateStreamPrefix(
+                    ByteArrayInputStream("""{"verses":6236}""".toByteArray()),
+                    "hqur_v1.q4qr.manifest.json",
+                    ModelRole.QURAN_DB,
+                ).valid,
+            )
+            assertFalse(
+                HarmonyBinaryValidator.validateStreamPrefix(
+                    ByteArrayInputStream(byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte(), 2, 1)),
+                    "hqur_v1.q4qr.manifest.json",
+                    ModelRole.QURAN_DB,
+                ).valid,
+            )
+
+            // Localized Arabic notification channel labels (#208 item 9.4)
+            val arCenter = HarmonyNotificationCenter.channelCopyForLocale(isArabic = true)
+            assertTrue(arCenter.replyName.any { it in '\u0600'..'\u06FF' })
+            assertTrue(arCenter.approvalName.any { it in '\u0600'..'\u06FF' })
+            val (arStreamName, arStreamDesc) = HarmonyStreamKeepAliveService.channelCopyForLocale(isArabic = true)
+            assertTrue(arStreamName.any { it in '\u0600'..'\u06FF' })
+            assertTrue(arStreamDesc.any { it in '\u0600'..'\u06FF' })
         } finally {
             tmpDir.deleteRecursively()
         }

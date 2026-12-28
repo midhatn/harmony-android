@@ -251,14 +251,23 @@ val verifyStagedEngineSha256 = tasks.register("verifyStagedEngineSha256") {
     )
     val jniLibsDirs = variantSourceDirs.map { File(srcRootDir, "$it/jniLibs") }
     val assetsDirs = variantSourceDirs.map { File(srcRootDir, "$it/assets") }
-    val isReleaseInvocation = gradle.startParameter.taskNames.any {
-        it.contains("Release", ignoreCase = true)
+    val isReleasePackageInvocation = gradle.startParameter.taskNames.any { rawName ->
+        val taskName = rawName.substringAfterLast(':')
+        taskName.endsWith("Release", ignoreCase = true) && (
+            taskName.startsWith("assemble", ignoreCase = true) ||
+                taskName.startsWith("bundle", ignoreCase = true) ||
+                taskName.startsWith("package", ignoreCase = true) ||
+                taskName.startsWith("publish", ignoreCase = true)
+            )
     }
-    val explicitProp = project.findProperty("harmony.requireAllStagedEngineArtifacts")?.toString()?.trim()
+    val explicitProp = (
+        project.findProperty("harmony.requireAllStagedEngineArtifacts")
+            ?: project.findProperty("harmony.requireStagedEngine")
+        )?.toString()?.trim()
     val requireAllStaged = if (explicitProp != null && explicitProp.isNotEmpty()) {
         explicitProp.equals("true", ignoreCase = true)
     } else {
-        isReleaseInvocation
+        isReleasePackageInvocation
     }
 
     inputs.file(rootManifestFile).withPathSensitivity(PathSensitivity.RELATIVE)

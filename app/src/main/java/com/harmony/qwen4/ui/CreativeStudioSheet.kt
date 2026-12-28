@@ -870,6 +870,7 @@ private fun SandboxedStudioWebView(
     val hardenedHtml = remember(htmlContent, viewport) {
         StudioWebViewSandbox.hardenPreviewHtml(htmlContent, viewport)
     }
+    val isArabic = LocalLayoutDirection.current == LayoutDirection.Rtl
     val maxAutoCrashRecoveries = 1
     var renderCrashRecoveryKey by remember { mutableIntStateOf(0) }
     var autoCrashRecoveries by remember(hardenedHtml) { mutableIntStateOf(0) }
@@ -885,12 +886,20 @@ private fun SandboxedStudioWebView(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
-                    text = "Preview renderer stopped responding",
+                    text = if (isArabic) {
+                        "توقف عارض المعاينة عن الاستجابة"
+                    } else {
+                        "Preview renderer stopped responding"
+                    },
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.error,
                 )
                 Text(
-                    text = "Automatic recovery paused after repeated renderer crashes to prevent a reload loop.",
+                    text = if (isArabic) {
+                        "تم إيقاف الاستعادة التلقائية مؤقتاً بعد تعطل متكرر لمنع حلقة إعادة تحميل لا نهائية."
+                    } else {
+                        "Automatic recovery paused after repeated renderer crashes to prevent a reload loop."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -901,7 +910,7 @@ private fun SandboxedStudioWebView(
                         renderCrashRecoveryKey++
                     },
                 ) {
-                    Text("Reload preview")
+                    Text(if (isArabic) "إعادة تحميل المعاينة" else "Reload preview")
                 }
             }
         }
@@ -957,11 +966,23 @@ private fun SandboxedStudioWebView(
                             destroyStudioWebViewSafely(claimed)
                             if (autoCrashRecoveries < maxAutoCrashRecoveries) {
                                 autoCrashRecoveries++
-                                onConsoleError("Preview renderer restarted cleanly")
+                                onConsoleError(
+                                    if (isArabic) {
+                                        "تمت إعادة تشغيل عارض المعاينة بنجاح"
+                                    } else {
+                                        "Preview renderer restarted cleanly"
+                                    },
+                                )
                                 renderCrashRecoveryKey++
                             } else {
                                 renderCrashExhausted = true
-                                onConsoleError("Preview renderer crashed repeatedly — tap Reload preview")
+                                onConsoleError(
+                                    if (isArabic) {
+                                        "تعطل عارض المعاينة بشكل متكرر — اضغط إعادة تحميل المعاينة"
+                                    } else {
+                                        "Preview renderer crashed repeatedly — tap Reload preview"
+                                    },
+                                )
                             }
                             return true
                         }

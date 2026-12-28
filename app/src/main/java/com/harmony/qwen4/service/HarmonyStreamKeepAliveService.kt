@@ -265,6 +265,7 @@ class HarmonyStreamKeepAliveService : Service() {
         ) ?: ServiceGenerationFence.UNFENCED_GENERATION
         val title = intent?.getStringExtra(EXTRA_CONVERSATION_TITLE) ?: lastConversationTitle
         val isArabic = intent?.getBooleanExtra(EXTRA_IS_ARABIC, lastIsArabic) ?: lastIsArabic
+        ensureChannel(isArabic)
         val stayedActive = lifecycleCoordinator.onServiceStartCommand(
             forceStopAction = isStopAction,
             expectedGeneration = expectedGen,
@@ -353,14 +354,15 @@ class HarmonyStreamKeepAliveService : Service() {
         }
     }
 
-    private fun ensureChannel() {
+    private fun ensureChannel(isArabic: Boolean = java.util.Locale.getDefault().language.equals("ar", ignoreCase = true)) {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val (name, desc) = channelCopyForLocale(isArabic)
         val ch = NotificationChannel(
             CHANNEL_ID,
-            "Active AI Streaming",
+            name,
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
-            description = "Keeps an in-flight AI reply streaming reliably if you switch apps or lock the screen."
+            description = desc
             setShowBadge(false)
             lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
@@ -368,6 +370,13 @@ class HarmonyStreamKeepAliveService : Service() {
     }
 
     companion object {
+        internal fun channelCopyForLocale(isArabic: Boolean): Pair<String, String> = if (isArabic) {
+            "بث الذكاء الاصطناعي النشط" to
+                "يحافظ على استمرار بث رد الذكاء الاصطناعي المحلي بموثوقية عند تبديل التطبيقات أو قفل الشاشة."
+        } else {
+            "Active AI Streaming" to
+                "Keeps an in-flight AI reply streaming reliably if you switch apps or lock the screen."
+        }
         const val CHANNEL_ID = "harmony_active_stream_fgs"
         const val NOTIF_ID = 4109
         const val WAKELOCK_TIMEOUT_MS = 5L * 60L * 1000L

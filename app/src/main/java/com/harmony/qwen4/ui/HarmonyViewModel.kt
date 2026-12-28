@@ -2582,12 +2582,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val cur = _ui.value
         if (cur.onboardingAutoStartPending && cur.onboardingBundleFiles.isNotEmpty()) {
             val installedNames = files.filter { !it.isPartial }.map { it.file.name }.toSet()
+            val isAr = resolveIsArabic(cur.appLanguage)
             if (cur.onboardingBundleFiles.all { it in installedNames }) {
                 if (uiForeground.value) {
                     _ui.update {
                         it.copy(
                             onboardingAutoStartPending = false,
-                            engineStatusBanner = "Download verified! Starting local Qwen4 engine…",
+                            engineStatusBanner = if (isAr) {
+                                "تم التحقق من التنزيل! جارٍ تشغيل محرك Qwen4 المحلي…"
+                            } else {
+                                "Download verified! Starting local Qwen4 engine…"
+                            },
                         )
                     }
                     startEngine()
@@ -2595,7 +2600,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     _ui.update {
                         it.copy(
                             onboardingAutoStartPending = false,
-                            engineStatusBanner = "Download verified! Open Harmony to start the local Qwen4 engine.",
+                            engineStatusBanner = if (isAr) {
+                                "تم التحقق من التنزيل! افتح هارموني لتشغيل محرك Qwen4 المحلي."
+                            } else {
+                                "Download verified! Open Harmony to start the local Qwen4 engine."
+                            },
                         )
                     }
                 }
@@ -3919,9 +3928,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val scratchDir = File(appContext.cacheDir, "offline_audio")
             val copied = OfflineAudioOrchestrator.copySafAudioUriToTempFile(appContext, uri, scratchDir)
             if (copied == null) {
+                val isAr = resolveIsArabic(_ui.value.appLanguage)
                 _ui.update { it.copy(isTranscribingAudioNote = false) }
                 withContext(Dispatchers.Main) {
-                    onFeedback("Could not read selected audio file (max 50 MB).")
+                    onFeedback(
+                        if (isAr) {
+                            "تعذّرت قراءة الملف الصوتي المحدد (الحد الأقصى 50 ميغابايت)."
+                        } else {
+                            "Could not read selected audio file (max 50 MB)."
+                        },
+                    )
                 }
                 return@launch
             }
@@ -3975,7 +3991,15 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                 )
                             }
                         }
-                        onFeedback("Transcribed $displayName (${res.language.ifBlank { "auto" }})")
+                        val isArFeedback = resolveIsArabic(_ui.value.appLanguage)
+                        val langTag = res.language.ifBlank { if (isArFeedback) "تلقائي" else "auto" }
+                        onFeedback(
+                            if (isArFeedback) {
+                                "تم تفريغ $displayName ($langTag)"
+                            } else {
+                                "Transcribed $displayName ($langTag)"
+                            },
+                        )
                     } else {
                         val friendlyErr = formatFriendlyTranscriptionError(
                             rawError = res.error,
@@ -5641,11 +5665,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val preview = _ui.value.waraqaOcrPreview ?: return
         val imageRef = preview.sourceImageRef
         if (imageRef.isBlank()) {
+            val isAr = resolveIsArabic(_ui.value.appLanguage)
             onResult(
                 com.harmony.qwen4.ocr.WaraqaPdfExportResult(
                     ok = false,
                     rc = com.harmony.qwen4.ocr.WaraqaNativeBridge.RC_INVALID_ARGS,
-                    error = "Original scanned page image is no longer attached.",
+                    error = if (isAr) {
+                        "لم تعد صورة الصفحة الممسوحة ضوئياً مرفقة."
+                    } else {
+                        "Original scanned page image is no longer attached."
+                    },
                 ),
             )
             return
@@ -10606,7 +10635,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 disclaimerAccepted = true,
                 onboardingBundleFiles = trackedFilenames,
                 onboardingAutoStartPending = true,
-                engineStatusBanner = "Setting up Harmony (${pending.size} core files via 8-stream HTTPS)…",
+                engineStatusBanner = if (isAr) {
+                    "جارٍ إعداد هارموني (${pending.size} ملفات أساسية عبر HTTPS متعدد المسارات)…"
+                } else {
+                    "Setting up Harmony (${pending.size} core files via 8-stream HTTPS)…"
+                },
             )
         }
         val sizeLabel = HarmonyPackCatalog.formatPackGib(pendingBytes.takeIf { it > 0L } ?: bundle.sumOf { it.sizeBytes })
@@ -12618,9 +12651,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     fun clearApiKey() {
         val s = _ui.value
         if (prefs.lanEnabled || prefs.localApiServerEnabled || s.lanEnabled || s.localApiServerEnabled || isMcpBoundToLan()) {
+            val isAr = resolveIsArabic(s.appLanguage)
             _ui.update {
                 it.copy(
-                    engineStatusBanner = "Disable Local OpenAI API and LAN mode before clearing the Bearer API key.",
+                    engineStatusBanner = if (isAr) {
+                        "عطّل واجهة OpenAI API المحلية ووضع الشبكة المحلية قبل مسح مفتاح Bearer API."
+                    } else {
+                        "Disable Local OpenAI API and LAN mode before clearing the Bearer API key."
+                    },
                 )
             }
             return
@@ -13754,8 +13792,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         mimeType: String,
         onDone: (Boolean, String) -> Unit,
     ) {
+        val isAr = resolveIsArabic(_ui.value.appLanguage)
         if (!file.isFile) {
-            onDone(false, "Export file not found.")
+            onDone(false, if (isAr) "ملف التصدير غير موجود." else "Export file not found.")
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -13763,7 +13802,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val ws = _ui.value.safWorkspace
             if (!ws.isConfigured) {
                 withContext(Dispatchers.Main) {
-                    onDone(false, "Configure a Workspace Folder in API Hub first.")
+                    onDone(
+                        false,
+                        if (isAr) {
+                            "قم بتهيئة مجلد مساحة العمل في مركز API أولاً."
+                        } else {
+                            "Configure a Workspace Folder in API Hub first."
+                        },
+                    )
                 }
                 return@launch
             }
@@ -13793,8 +13839,18 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             }
             withContext(Dispatchers.Main) {
                 result.fold(
-                    onSuccess = { name -> onDone(true, "Saved $name to ${ws.displayName}") },
-                    onFailure = { err -> onDone(false, err.message ?: "Save to workspace failed") },
+                    onSuccess = { name ->
+                        onDone(
+                            true,
+                            if (isAr) "تم حفظ $name في ${ws.displayName}" else "Saved $name to ${ws.displayName}",
+                        )
+                    },
+                    onFailure = { err ->
+                        onDone(
+                            false,
+                            err.message ?: if (isAr) "فشل الحفظ إلى مساحة العمل" else "Save to workspace failed",
+                        )
+                    },
                 )
             }
         }
