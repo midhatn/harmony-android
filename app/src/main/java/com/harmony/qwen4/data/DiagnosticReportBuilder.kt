@@ -186,15 +186,137 @@ object DiagnosticReportBuilder {
         """(?<![A-Za-z0-9_])/(?:data|storage|sdcard|mnt|Users|home|private|var|tmp)/[^\s"'<>)\],;]+""",
     )
     private val WIN_PATH_RE = Regex("""(?i)\b[A-Z]:\\[^\s"'<>)\],;]+""")
+    private val MAC_ADDR_RE = Regex("""(?i)\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b""")
     private val IPV4_RE = Regex("""\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b""")
     private val IPV6_CANDIDATE_RE = Regex(
         """(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:\.\d{1,3}){0,3}(?:%[A-Za-z0-9._-]+)?(?![0-9A-Fa-f:])""",
     )
 
     /**
+     * Pure-Kotlin RFC 4291 numeric IPv6 literal parser (`#206`): NEVER triggers `getaddrinfo` /
+     * DNS lookups (zero network traffic, zero `NetworkOnMainThreadException` on Main thread).
+     * Returns the 16-byte IPv6 address or `null` if [raw] is not a strict numeric IPv6 literal.
+     */
+    internal fun parseNumericIpv6Bytes(raw: String): ByteArray? {
+        val s = raw.substringBefore('%').trim()
+        if (s.length < 2 || ':' !in s) return null
+        if (s.any { it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' && it != ':' && it != '.' }) {
+            return null
+        }
+        val doubleColonIdx = s.indexOf("::")
+        val hasCompression = doubleColonIdx >= 0
+        if (hasCompression && s.indexOf("::", doubleColonIdx + 2) >= 0) {
+            return null
+        }
+
+        val leftPart: String
+        val rightPart: String
+        if (hasCompression) {
+            leftPart = s.substring(0, doubleColonIdx)
+            rightPart = s.substring(doubleColonIdx + 2)
+        } else {
+            leftPart = s
+            rightPart = ""
+        }
+
+        if (leftPart.startsWith(":") || leftPart.endsWith(":") || rightPart.startsWith(":") || rightPart.endsWith(":")) {
+            return null
+        }
+
+        val leftTokens = if (leftPart.isEmpty()) emptyList() else leftPart.split(':')
+        val rightTokens = if (rightPart.isEmpty()) emptyList() else rightPart.split(':')
+
+        val leftHextets = mutableListOf<Int>()
+        val rightHextets = mutableListOf<Int>()
+
+        fun parseHextet(tok: String): Int? {
+            if (tok.isEmpty() || tok.length > 4) return null
+            var acc = 0
+            for (ch in tok) {
+                val d = Character.digit(ch, 16)
+                if (d < 0) return null
+                acc = (acc shl 4) or d
+            }
+            return acc
+        }
+
+        fun parseIpv4Tail(tok: String): Pair<Int, Int>? {
+            val parts = tok.split('.')
+            if (parts.size != 4) return null
+            val octets = IntArray(4)
+            for (i in 0..3) {
+                val p = parts[i]
+                if (p.isEmpty() || p.length > 3 || !p.all { it.isDigit() }) return null
+                if (p.length > 1 && p[0] == '0') return null
+                val v = p.toIntOrNull() ?: return null
+                if (v !in 0..255) return null
+                octets[i] = v
+            }
+            val hi = (octets[0] shl 8) or octets[1]
+            val lo = (octets[2] shl 8) or octets[3]
+            return hi to lo
+        }
+
+        // IPv4-embedded dotted quad is only valid in the final token of the entire literal
+        for ((idx, tok) in leftTokens.withIndex()) {
+            if ('.' in tok) {
+                if (hasCompression || idx != leftTokens.lastIndex) return null
+                val (hi, lo) = parseIpv4Tail(tok) ?: return null
+                leftHextets += hi
+                leftHextets += lo
+            } else {
+                val v = parseHextet(tok) ?: return null
+                leftHextets += v
+            }
+        }
+        for ((idx, tok) in rightTokens.withIndex()) {
+            if ('.' in tok) {
+                if (idx != rightTokens.lastIndex) return null
+                val (hi, lo) = parseIpv4Tail(tok) ?: return null
+                rightHextets += hi
+                rightHextets += lo
+            } else {
+                val v = parseHextet(tok) ?: return null
+                rightHextets += v
+            }
+        }
+
+        val totalExplicit = leftHextets.size + rightHextets.size
+        val zerosToInsert = if (hasCompression) {
+            if (totalExplicit >= 8) return null
+            8 - totalExplicit
+        } else {
+            if (totalExplicit != 8) return null
+            0
+        }
+
+        val bytes = ByteArray(16)
+        var pos = 0
+        for (h in leftHextets) {
+            bytes[pos++] = ((h ushr 8) and 0xFF).toByte()
+            bytes[pos++] = (h and 0xFF).toByte()
+        }
+        pos += zerosToInsert * 2
+        for (h in rightHextets) {
+            bytes[pos++] = ((h ushr 8) and 0xFF).toByte()
+            bytes[pos++] = (h and 0xFF).toByte()
+        }
+        return bytes
+    }
+
+    internal fun isLoopbackOrAnyLocalIpv6(bytes: ByteArray): Boolean {
+        if (bytes.size != 16) return false
+        for (i in 0 until 15) {
+            if (bytes[i].toInt() != 0) return false
+        }
+        val last = bytes[15].toInt() and 0xFF
+        return last == 0 || last == 1
+    }
+
+    /**
      * Redacts API keys/tokens (including JSON-quoted fields, URL Basic Auth, query secrets, JWTs,
-     * PEM keys), `content://`/`file://` URIs, filesystem paths, and non-loopback IPv4/IPv6 addresses
-     * while preserving loopback `127.0.0.1`, `0.0.0.0`, and `::1`.
+     * PEM keys), `content://`/`file://` URIs, filesystem paths, MAC addresses, and non-loopback
+     * IPv4/IPv6 addresses while preserving loopback `127.0.0.1`, `0.0.0.0`, and `::1`.
      */
     fun redactSensitiveText(raw: String): String {
         if (raw.isEmpty()) return ""
@@ -208,6 +330,7 @@ object DiagnosticReportBuilder {
         out = URI_RE.replace(out, "[REDACTED_URI]")
         out = UNIX_PATH_RE.replace(out, "[REDACTED_PATH]")
         out = WIN_PATH_RE.replace(out, "[REDACTED_PATH]")
+        out = MAC_ADDR_RE.replace(out, "[REDACTED_MAC]")
         out = IPV6_CANDIDATE_RE.replace(out) { m ->
             val candidate = m.value
             val withoutZone = candidate.substringBefore('%')
@@ -220,8 +343,8 @@ object DiagnosticReportBuilder {
             } else if (withoutZone.count { it == ':' } < 2 || withoutZone.all { it == ':' }) {
                 candidate
             } else {
-                val parsed = runCatching { java.net.InetAddress.getByName(withoutZone) }.getOrNull()
-                if (parsed is java.net.Inet6Address && !parsed.isLoopbackAddress && !parsed.isAnyLocalAddress) {
+                val parsed = parseNumericIpv6Bytes(withoutZone)
+                if (parsed != null && !isLoopbackOrAnyLocalIpv6(parsed)) {
                     "[REDACTED_IP]"
                 } else {
                     candidate

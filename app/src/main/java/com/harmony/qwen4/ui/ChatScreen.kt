@@ -3,8 +3,11 @@ package com.harmony.qwen4.ui
 
 import android.app.Activity
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.os.PersistableBundle
 import android.os.SystemClock
 import android.speech.RecognizerIntent
 import android.view.HapticFeedbackConstants
@@ -252,10 +255,12 @@ import com.harmony.qwen4.models.ImageModelCatalog
 import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
 import com.harmony.qwen4.office.OfficeFormat
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 
@@ -548,30 +553,51 @@ fun ChatScreen(
         }
     }
 
-    val sharePlainText: (String, String) -> Unit = { title, body ->
-        runCatching {
-            val send = if (body.length > MediaCache.INLINE_SHARE_CHAR_LIMIT) {
-                val outFile = MediaCache.writeShareableExportFile(
-                    context = context,
-                    prefix = title,
-                    extension = "txt",
-                    content = body,
-                )
-                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
-                Intent(Intent.ACTION_SEND).apply {
-                    type = "text/plain"
-                    putExtra(Intent.EXTRA_SUBJECT, title)
-                    putExtra(Intent.EXTRA_STREAM, uri)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    val shareScope = rememberCoroutineScope()
+    val copyToClipboardSensitiveAware: (String, String) -> Unit = { label, text ->
+        val clip = ClipData.newPlainText(label, text).apply {
+            if (state.isIncognito && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                description.extras = PersistableBundle().apply {
+                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
                 }
-            } else {
-                Intent(Intent.ACTION_SEND).apply {
+            }
+        }
+        clipboard.nativeClipboard.setPrimaryClip(clip)
+    }
+
+    val sharePlainText: (String, String) -> Unit = { title, body ->
+        if (body.length > MediaCache.INLINE_SHARE_CHAR_LIMIT) {
+            shareScope.launch {
+                val outFile = withContext(Dispatchers.IO) {
+                    runCatching {
+                        MediaCache.writeShareableExportFile(
+                            context = context,
+                            prefix = title,
+                            extension = "txt",
+                            content = body,
+                        )
+                    }.getOrNull()
+                } ?: return@launch
+                runCatching {
+                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+                    val send = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, title)
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(Intent.createChooser(send, title))
+                }
+            }
+        } else {
+            runCatching {
+                val send = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
                     putExtra(Intent.EXTRA_SUBJECT, title)
                     putExtra(Intent.EXTRA_TEXT, body)
                 }
+                context.startActivity(Intent.createChooser(send, title))
             }
-            context.startActivity(Intent.createChooser(send, title))
         }
     }
 
@@ -990,7 +1016,7 @@ fun ChatScreen(
                                             blockArtifacts = feedItem.blockArtifacts,
                                             isStreaming = false,
                                             onCopyCode = { text ->
-                                                clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText("message", text))
+                                                copyToClipboardSensitiveAware("message", text)
                                                 onToast(if (isArabic) "تم النسخ إلى الحافظة" else "Copied to clipboard")
                                             },
                                             onPreviewArtifact = { art -> vm.openArtifact(art) },
@@ -1031,7 +1057,7 @@ fun ChatScreen(
                                             isSpeaking = state.speakingMessageId == msg.id,
                                             showPerformanceStats = state.showPerformanceStats,
                                             onCopy = { text ->
-                                                clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText("message", text))
+                                                copyToClipboardSensitiveAware("message", text)
                                                 onToast(if (isArabic) "تم النسخ إلى الحافظة" else "Copied to clipboard")
                                             },
                                             onRegenerate = { vm.regenerateFrom(msg.id) },
@@ -1841,7 +1867,7 @@ fun ChatScreen(
                 ) {
                     OutlinedButton(
                         onClick = {
-                            clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText("ocr", ocrPreview.extractedText))
+                            copyToClipboardSensitiveAware("ocr", ocrPreview.extractedText)
                             onToast(strings.waraqaOcrCopiedToast)
                         },
                     ) {
@@ -1855,13 +1881,7 @@ fun ChatScreen(
                     }
                     OutlinedButton(
                         onClick = {
-                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = "text/plain"
-                                putExtra(Intent.EXTRA_TEXT, ocrPreview.extractedText)
-                            }
-                            runCatching {
-                                context.startActivity(Intent.createChooser(sendIntent, strings.waraqaOcrResultTitle))
-                            }
+                            sharePlainText(strings.waraqaOcrResultTitle, ocrPreview.extractedText)
                         },
                     ) {
                         Icon(
@@ -2127,7 +2147,7 @@ fun ChatScreen(
                     }
                     Button(
                         onClick = {
-                            clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText("transcript", note.transcript))
+                            copyToClipboardSensitiveAware("transcript", note.transcript)
                             onToast(if (isArabic) "تم نسخ النص" else "Transcript copied")
                         },
                     ) {

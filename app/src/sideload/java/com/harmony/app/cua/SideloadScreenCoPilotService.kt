@@ -20,6 +20,8 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.harmony.qwen4.R
 import com.harmony.qwen4.service.HarmonyNotificationPrivacy
@@ -122,6 +124,7 @@ object CoPilotFramePolicy {
  */
 class SideloadScreenCoPilotService : Service() {
 
+    private val captureLock = Any()
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
@@ -244,8 +247,11 @@ class SideloadScreenCoPilotService : Service() {
         projection.registerCallback(
             object : MediaProjection.Callback() {
                 override fun onStop() {
-                    teardownCapture()
-                    stopSelf()
+                    teardownCapture(fromProjectionCallback = true)
+                    Handler(Looper.getMainLooper()).post {
+                        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                        stopSelf()
+                    }
                 }
             },
             handler,
@@ -256,18 +262,21 @@ class SideloadScreenCoPilotService : Service() {
             { r ->
                 val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
                 try {
-                    val now = System.currentTimeMillis()
-                    if (!CoPilotFramePolicy.shouldAcceptFrame(lastFrameMs.get(), now)) return@setOnImageAvailableListener
-                    lastFrameMs.set(now)
+                    val nowMono = SystemClock.elapsedRealtime()
+                    if (!CoPilotFramePolicy.shouldAcceptFrame(lastFrameMs.get(), nowMono)) return@setOnImageAvailableListener
+                    lastFrameMs.set(nowMono)
+                    val frameW = img.width
+                    val frameH = img.height
+                    if (frameW <= 0 || frameH <= 0) return@setOnImageAvailableListener
                     val plane = img.planes.firstOrNull() ?: return@setOnImageAvailableListener
                     val packed = CoPilotFramePolicy.packRgbaRowsTightly(
                         planeBuffer = plane.buffer,
-                        width = w,
-                        height = h,
+                        width = frameW,
+                        height = frameH,
                         pixelStride = plane.pixelStride,
                         rowStride = plane.rowStride,
                     ) ?: return@setOnImageAvailableListener
-                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    val bmp = Bitmap.createBitmap(frameW, frameH, Bitmap.Config.ARGB_8888)
                     try {
                         bmp.copyPixelsFromBuffer(ByteBuffer.wrap(packed))
                         val baos = ByteArrayOutputStream()
@@ -275,9 +284,9 @@ class SideloadScreenCoPilotService : Service() {
                             publishFrame(
                                 CoPilotCapturedFrame(
                                     sequence = frameSeq.incrementAndGet(),
-                                    timestampMs = now,
-                                    width = w,
-                                    height = h,
+                                    timestampMs = System.currentTimeMillis(),
+                                    width = frameW,
+                                    height = frameH,
                                     jpegBytes = baos.toByteArray(),
                                 ),
                             )
@@ -310,27 +319,43 @@ class SideloadScreenCoPilotService : Service() {
             return false
         }
 
-        mediaProjection = projection
-        imageReader = reader
-        virtualDisplay = vd
-        captureThread = thread
-        captureHandler = handler
-        activeFlag.set(true)
+        synchronized(captureLock) {
+            mediaProjection = projection
+            imageReader = reader
+            virtualDisplay = vd
+            captureThread = thread
+            captureHandler = handler
+            lastFrameMs.set(0L)
+            activeFlag.set(true)
+        }
         return true
     }
 
-    private fun teardownCapture() {
-        activeFlag.set(false)
-        runCatching { virtualDisplay?.release() }
-        virtualDisplay = null
-        runCatching { imageReader?.setOnImageAvailableListener(null, null) }
-        runCatching { imageReader?.close() }
-        imageReader = null
-        runCatching { mediaProjection?.stop() }
-        mediaProjection = null
-        runCatching { captureThread?.quitSafely() }
-        captureThread = null
-        captureHandler = null
+    private fun teardownCapture(fromProjectionCallback: Boolean = false) {
+        val vd: VirtualDisplay?
+        val reader: ImageReader?
+        val projection: MediaProjection?
+        val thread: HandlerThread?
+        synchronized(captureLock) {
+            activeFlag.set(false)
+            vd = virtualDisplay
+            virtualDisplay = null
+            reader = imageReader
+            imageReader = null
+            projection = mediaProjection
+            mediaProjection = null
+            thread = captureThread
+            captureThread = null
+            captureHandler = null
+            lastFrameMs.set(0L)
+        }
+        runCatching { vd?.release() }
+        runCatching { reader?.setOnImageAvailableListener(null, null) }
+        runCatching { reader?.close() }
+        if (!fromProjectionCallback) {
+            runCatching { projection?.stop() }
+        }
+        runCatching { thread?.quitSafely() }
         _latestFrame.value = null
     }
 

@@ -114,6 +114,28 @@ class BoundedWakeLockGracePolicy(
         const val TEARDOWN_GRACE_MS: Long = 6_000L
         const val MAX_GRACE_MS: Long = 6_000L
         const val DEFAULT_ACTIVE_TIMEOUT_MS: Long = 10L * 60L * 1000L
+
+        /**
+         * Pure JVM-testable WakeLock renewal predicate (`#200 P1-1`): re-acquires with the new
+         * timeout on BOTH `busy -> grace` entry (shortening to `<= 6 s`) AND `grace -> busy`
+         * re-entry (extending back to `10 min` so a new inference turn within 6 s never loses
+         * CPU WakeLock mid-inference!).
+         */
+        fun shouldRenewWakeLock(
+            isHeld: Boolean,
+            inGraceWindow: Boolean,
+            wasInGraceWindow: Boolean,
+            nowElapsedMs: Long,
+            lastAcquireElapsedMs: Long,
+            renewIntervalMs: Long,
+        ): Boolean {
+            val enteredGrace = inGraceWindow && !wasInGraceWindow
+            val exitedGrace = !inGraceWindow && wasInGraceWindow
+            return !isHeld ||
+                enteredGrace ||
+                exitedGrace ||
+                (nowElapsedMs - lastAcquireElapsedMs) >= renewIntervalMs
+        }
     }
 }
 
@@ -217,7 +239,10 @@ class EngineLkgSessionHook(
             }
             val kind = classifyExitReason(ev.reason)
             if (kind == EngineExitKind.STARTUP_CRASH) {
-                store.recordEngineExit(EngineExitKind.STARTUP_CRASH)
+                store.recordEngineExit(
+                    kind = EngineExitKind.STARTUP_CRASH,
+                    historicalExitWallTimestampMs = ev.timestampMs,
+                )
             }
         }
         return newestTs

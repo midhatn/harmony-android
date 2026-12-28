@@ -3,7 +3,10 @@ package com.harmony.qwen4.data
 
 import android.system.Os
 import androidx.compose.runtime.Immutable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -70,6 +73,7 @@ class OkHttpUserNotesTransport(
         .connectTimeout(750, TimeUnit.MILLISECONDS)
         .readTimeout(2_000, TimeUnit.MILLISECONDS)
         .writeTimeout(1_500, TimeUnit.MILLISECONDS)
+        .followRedirects(false)
         .followSslRedirects(false)
         .build(),
 ) : UserNotesHttpTransport {
@@ -91,17 +95,26 @@ class OkHttpUserNotesTransport(
             "PUT" -> builder.put((jsonBody ?: "{}").toRequestBody(JSON_MEDIA_TYPE))
             else -> builder.get()
         }
+        val call = client.newCall(builder.build())
+        val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
         try {
-            client.newCall(builder.build()).execute().use { resp ->
-                resp.code to resp.body?.string().orEmpty()
+            call.execute().use { resp ->
+                resp.code to HarmonyApiClient.readBoundedBodyString(resp, MAX_NOTES_BODY_BYTES).orEmpty()
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
             null
+        } finally {
+            cancelHandle.dispose()
         }
     }
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private const val MAX_NOTES_BODY_BYTES: Int = 1024 * 1024
     }
 }
 
@@ -118,22 +131,20 @@ class LocalScrubbingNotesStore(
     private var nextId: Long = 1L
     private var loaded: Boolean = false
 
-    private fun ensureLoadedLocked() {
-        if (loaded) return
-        loaded = true
-        val file = backingFile ?: return
-        if (!file.isFile || file.length() <= 0L) return
-        runCatching {
-            val raw = file.readText(Charsets.UTF_8).trim()
-            if (raw.isEmpty()) return
+    private fun parseNotesFile(target: File): Pair<List<UserNoteEntry>, Long>? {
+        if (!target.isFile || target.length() <= 0L) return null
+        return runCatching {
+            val raw = target.readText(Charsets.UTF_8).trim()
+            if (raw.isEmpty() || raw.all { it == '\u0000' }) return@runCatching null
             val root = JSONObject(raw)
-            val arr = root.optJSONArray("notes") ?: return
+            val arr = root.optJSONArray("notes") ?: return@runCatching null
             var maxId = 0L
+            val parsed = ArrayList<UserNoteEntry>(arr.length())
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val id = obj.optLong("id", 0L)
                 if (id <= 0L) continue
-                notes[id] = UserNoteEntry(
+                parsed += UserNoteEntry(
                     id = id,
                     subject = obj.optString("subject", ""),
                     body = obj.optString("body", ""),
@@ -142,23 +153,72 @@ class LocalScrubbingNotesStore(
                 )
                 if (id > maxId) maxId = id
             }
-            nextId = (maxId + 1L).coerceAtLeast(1L)
+            parsed to (maxId + 1L).coerceAtLeast(1L)
+        }.getOrNull()
+    }
+
+    private fun ensureLoadedLocked() {
+        if (loaded) return
+        loaded = true
+        val file = backingFile ?: return
+        val tmp = File(file.parentFile, "${file.name}.tmp")
+        val old = File(file.parentFile, "${file.name}.old")
+
+        // Crash-safe recovery (#208): prefer primary backingFile if valid, else recover .tmp or .old!
+        val primary = parseNotesFile(file)
+        val recovered = primary ?: parseNotesFile(tmp)?.also {
+            runCatching {
+                if (file.exists()) {
+                    scrubFileBytesOnDisk(file)
+                    file.delete()
+                }
+                if (!tmp.renameTo(file)) {
+                    file.writeBytes(tmp.readBytes())
+                    scrubFileBytesOnDisk(tmp)
+                    tmp.delete()
+                }
+                runCatching { Os.chmod(file.absolutePath, 384) }
+            }
+        } ?: parseNotesFile(old)?.also {
+            runCatching {
+                if (file.exists()) {
+                    scrubFileBytesOnDisk(file)
+                    file.delete()
+                }
+                old.renameTo(file)
+                runCatching { Os.chmod(file.absolutePath, 384) }
+            }
+        }
+
+        if (old.exists()) {
+            scrubFileBytesOnDisk(old)
+            runCatching { old.delete() }
+        }
+        if (tmp.exists() && primary != null) {
+            scrubFileBytesOnDisk(tmp)
+            runCatching { tmp.delete() }
+        }
+
+        if (recovered != null) {
+            for (entry in recovered.first) {
+                notes[entry.id] = entry
+            }
+            nextId = recovered.second
         }
     }
 
     private fun persistLocked(scrubBeforeRewrite: Boolean): Boolean {
         val file = backingFile ?: return true
         val tmp = File(file.parentFile, "${file.name}.tmp")
+        val old = File(file.parentFile, "${file.name}.old")
         return runCatching {
             file.parentFile?.mkdirs()
             if (notes.isEmpty()) {
-                if (file.exists()) {
-                    scrubFileBytesOnDisk(file)
-                    file.delete()
-                }
-                if (tmp.exists()) {
-                    scrubFileBytesOnDisk(tmp)
-                    tmp.delete()
+                for (f in listOf(file, tmp, old)) {
+                    if (f.exists()) {
+                        scrubFileBytesOnDisk(f)
+                        f.delete()
+                    }
                 }
                 return@runCatching true
             }
@@ -180,14 +240,27 @@ class LocalScrubbingNotesStore(
                 fos.fd.sync()
             }
             runCatching { Os.chmod(tmp.absolutePath, 384) } // 0600 owner rw only
-            if (scrubBeforeRewrite && file.isFile && file.length() > 0L) {
-                scrubFileBytesOnDisk(file)
+
+            // Move previous file aside BEFORE renaming tmp -> file, and scrub old bytes strictly
+            // AFTER the new file is safely published on disk (eliminates crash-loss window #208).
+            if (old.exists()) {
+                scrubFileBytesOnDisk(old)
+                old.delete()
+            }
+            val movedOldAside = if (scrubBeforeRewrite && file.isFile && file.length() > 0L) {
+                file.renameTo(old)
+            } else {
+                false
             }
             var renamed = tmp.renameTo(file)
             if (!renamed && file.exists()) {
-                scrubFileBytesOnDisk(file)
-                file.delete()
-                renamed = tmp.renameTo(file)
+                if (!movedOldAside && file.renameTo(old)) {
+                    renamed = tmp.renameTo(file)
+                } else {
+                    scrubFileBytesOnDisk(file)
+                    file.delete()
+                    renamed = tmp.renameTo(file)
+                }
             }
             if (!renamed) {
                 FileOutputStream(file).use { fos ->
@@ -197,6 +270,10 @@ class LocalScrubbingNotesStore(
                 scrubFileBytesOnDisk(tmp)
                 tmp.delete()
             }
+            if (old.exists()) {
+                scrubFileBytesOnDisk(old)
+                old.delete()
+            }
             if (tmp.exists()) {
                 scrubFileBytesOnDisk(tmp)
                 tmp.delete()
@@ -204,6 +281,15 @@ class LocalScrubbingNotesStore(
             runCatching { Os.chmod(file.absolutePath, 384) }
             true
         }.getOrDefault(false)
+    }
+
+    fun clearAll() {
+        synchronized(lock) {
+            notes.clear()
+            nextId = 1L
+            loaded = true
+            persistLocked(scrubBeforeRewrite = true)
+        }
     }
 
     fun listAll(): List<UserNoteEntry> = synchronized(lock) {
@@ -319,6 +405,44 @@ class UserNotesClient(
     private fun rootUrl(port: Int): String =
         baseUrlOverride?.trimEnd('/') ?: "http://127.0.0.1:$port"
 
+    /**
+     * Migrates any offline notes saved in [LocalScrubbingNotesStore] while `:engine` was stopped
+     * into `:engine`'s `/v1/harmony/notes` journal once `:engine` comes online, scrubbing each
+     * migrated note from the local fallback file so offline notes never vanish (`#208`).
+     */
+    suspend fun syncOfflineFallbackToEngine(
+        port: Int,
+        apiKey: String = "",
+    ): Int {
+        val pending = fallbackStore.listAll()
+        if (pending.isEmpty()) return 0
+        var synced = 0
+        for (note in pending.sortedBy { it.updatedAtMs }) {
+            val payload = JSONObject().apply {
+                put("subject", note.subject.take(MAX_SUBJECT_CHARS))
+                put("body", note.body.take(MAX_BODY_CHARS))
+                put("tags", note.tags.take(MAX_TAGS_CHARS))
+            }.toString()
+            val resp = transport.request(
+                method = "POST",
+                url = "${rootUrl(port)}/v1/harmony/notes",
+                apiKey = apiKey,
+                jsonBody = payload,
+            ) ?: break
+            if (resp.first in 200..299) {
+                fallbackStore.scrubErase(note.id)
+                synced++
+            } else {
+                break
+            }
+        }
+        return synced
+    }
+
+    fun clearLocalFallback() {
+        fallbackStore.clearAll()
+    }
+
     suspend fun listNotes(
         port: Int,
         apiKey: String = "",
@@ -330,7 +454,17 @@ class UserNotesClient(
         )
         if (resp != null) {
             if (resp.first in 200..299) {
-                val parsed = parseNotesListJson(resp.second)
+                val synced = syncOfflineFallbackToEngine(port, apiKey)
+                val finalResp = if (synced > 0) {
+                    transport.request(
+                        method = "GET",
+                        url = "${rootUrl(port)}/v1/harmony/notes",
+                        apiKey = apiKey,
+                    ) ?: resp
+                } else {
+                    resp
+                }
+                val parsed = parseNotesListJson(finalResp.second)
                 if (parsed != null) return parsed
                 return UserNotesListResult(
                     notes = emptyList(),

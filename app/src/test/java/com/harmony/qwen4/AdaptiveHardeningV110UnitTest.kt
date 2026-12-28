@@ -411,7 +411,14 @@ class AdaptiveHardeningV110UnitTest {
             imageHandler = { jobs, _, _ ->
                 // Initial render consumes 90 s of the 120 s pipeline budget
                 clock.advanceMs(90_000L)
-                jobs.map { ImageRenderSlotResult(it.slotId, success = true, savedMediaRef = "draft1.png") }
+                jobs.map {
+                    ImageRenderSlotResult(
+                        it.slotId,
+                        success = true,
+                        savedMediaRef = "draft1.png",
+                        pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A),
+                    )
+                }
             },
             llmHandler = { stage, _ ->
                 if (stage.stageId == "vit_anatomy_critic") {

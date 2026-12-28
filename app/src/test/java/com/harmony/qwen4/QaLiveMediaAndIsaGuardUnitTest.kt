@@ -388,7 +388,7 @@ class QaLiveMediaAndIsaGuardUnitTest {
 
         // End-to-end Serial Team singular vs plural source count in steps & summary
         val api = HarmonyApiClient()
-        val demo = EndpointConfig(mode = EndpointMode.DEMO_REPLAY)
+        val demo = EndpointConfig(mode = EndpointMode.LOCAL_NPU, localPort = 1)
         val oneSource = listOf(
             WebSource(
                 index = 1,

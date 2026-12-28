@@ -54,7 +54,7 @@ class And05SideloadCuaDriversUnitTest {
             adbEndpointProvider = { "127.0.0.1:43215" },
         )
         assertTrue(adbDriver.isBackendReady())
-        assertEquals(listOf("adb", "get-state"), recordedCommands.last())
+        assertEquals(listOf("adb", "-s", "127.0.0.1:43215", "get-state"), recordedCommands.last())
 
         assertTrue(adbDriver.tap(540, 1200).ok)
         assertEquals(listOf("adb", "-s", "127.0.0.1:43215", "shell", "input", "tap", "540", "1200"), recordedCommands.last())

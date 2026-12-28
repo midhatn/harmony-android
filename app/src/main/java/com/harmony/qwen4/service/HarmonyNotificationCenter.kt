@@ -277,6 +277,15 @@ class ApprovalTicketRegistry(
     private val generationSeq = AtomicLong(0L)
     private val activeTickets = LinkedHashMap<String, ApprovalNotificationTicket>()
 
+    private fun pruneExpiredLocked(nowMs: Long) {
+        val it = activeTickets.entries.iterator()
+        while (it.hasNext()) {
+            if (nowMs > it.next().value.expiresAtMs) {
+                it.remove()
+            }
+        }
+    }
+
     fun registerTicket(
         request: McpToolApprovalRequest,
         isArabic: Boolean,
@@ -300,16 +309,19 @@ class ApprovalTicketRegistry(
             onDecision = onDecision,
         )
         synchronized(lock) {
+            pruneExpiredLocked(nowMs)
             activeTickets[cleanReqId] = ticket
         }
         return ticket
     }
 
     fun peekTicket(requestId: String): ApprovalNotificationTicket? = synchronized(lock) {
+        pruneExpiredLocked(clockMs())
         activeTickets[requestId.trim()]
     }
 
     fun peekAllActiveTickets(): List<ApprovalNotificationTicket> = synchronized(lock) {
+        pruneExpiredLocked(clockMs())
         activeTickets.values.toList()
     }
 
@@ -360,11 +372,13 @@ class ApprovalTicketRegistry(
 
             if (nowMs > ticket.expiresAtMs) {
                 activeTickets.remove(cleanReqId)
+                pruneExpiredLocked(nowMs)
                 return ApprovalDispatchResult(ApprovalDispatchStatus.EXPIRED, requestId = cleanReqId)
             }
 
             // Single-use atomic consumption prevents double-tap / replay delivery.
             activeTickets.remove(cleanReqId)
+            pruneExpiredLocked(nowMs)
             ticket
         }
 
@@ -451,6 +465,9 @@ object HarmonyNotificationCenter {
 
     private const val REPLY_NOTIF_BASE_ID: Int = 7020
     private const val APPROVAL_NOTIF_BASE_ID: Int = 7400
+    private val approvalNotifIdSeq = java.util.concurrent.atomic.AtomicInteger(APPROVAL_NOTIF_BASE_ID)
+    private val approvalRequestCodeSeq = java.util.concurrent.atomic.AtomicInteger(100_000)
+    private val approvalNotifIdsByRequest = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
     private sealed class DeferredUnlockEntry {
         data class Reply(
@@ -505,8 +522,26 @@ object HarmonyNotificationCenter {
 
     fun approvalNotificationTag(requestId: String): String = "harmony_approval|${requestId.trim()}"
 
-    fun approvalNotificationId(requestId: String): Int =
-        APPROVAL_NOTIF_BASE_ID + ((requestId.hashCode() and 0x7FFF) % 300)
+    fun approvalNotificationId(requestId: String): Int {
+        val clean = requestId.trim()
+        if (clean.isEmpty()) return APPROVAL_NOTIF_BASE_ID
+        return approvalNotifIdsByRequest.computeIfAbsent(clean) {
+            // Monotonic allocation eliminates 300-bucket hash collisions under concurrent prompts (#200).
+            val next = approvalNotifIdSeq.getAndIncrement()
+            if (next > 50_000) {
+                approvalNotifIdSeq.compareAndSet(next + 1, APPROVAL_NOTIF_BASE_ID)
+            }
+            next
+        }
+    }
+
+    internal fun nextApprovalPendingIntentRequestCode(): Int {
+        val next = approvalRequestCodeSeq.getAndAdd(2)
+        if (next > 1_000_000_000) {
+            approvalRequestCodeSeq.compareAndSet(next + 2, 100_000)
+        }
+        return next
+    }
 
     fun postBackgroundReplyReady(
         context: Context,
@@ -651,17 +686,18 @@ object HarmonyNotificationCenter {
 
             if (copy.includeSensitiveActions) {
                 copy.subText?.let { builder.setSubText(it) }
+                val baseReqCode = nextApprovalPendingIntentRequestCode()
                 val approvePi = buildApprovalActionPendingIntent(
                     context = appCtx,
                     ticket = ticket,
                     decisionWire = ApprovalTicketRegistry.DECISION_APPROVE,
-                    requestCode = notifId * 2,
+                    requestCode = baseReqCode,
                 )
                 val denyPi = buildApprovalActionPendingIntent(
                     context = appCtx,
                     ticket = ticket,
                     decisionWire = ApprovalTicketRegistry.DECISION_DENY,
-                    requestCode = notifId * 2 + 1,
+                    requestCode = baseReqCode + 1,
                 )
                 val approveAction = NotificationCompat.Action.Builder(
                     0,
@@ -695,7 +731,8 @@ object HarmonyNotificationCenter {
         runCatching {
             val nm = context.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 ?: return
-            nm.cancel(approvalNotificationTag(cleanId), approvalNotificationId(cleanId))
+            val notifId = approvalNotifIdsByRequest.remove(cleanId) ?: approvalNotificationId(cleanId)
+            nm.cancel(approvalNotificationTag(cleanId), notifId)
         }
     }
 

@@ -379,7 +379,12 @@ class V41BilingualTypographyGuardUnitTest {
                 blackboard: PipelineBlackboard,
                 onSlotProgress: (Int, Int, Int, ByteArray?, Int, Int) -> Unit,
             ): List<ImageRenderSlotResult> = listOf(
-                ImageRenderSlotResult(jobs.first().slotId, success = true, savedMediaRef = "f2_bilingual.png"),
+                ImageRenderSlotResult(
+                    jobs.first().slotId,
+                    success = true,
+                    savedMediaRef = "f2_bilingual.png",
+                    pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A),
+                ),
             )
         }
 
@@ -600,7 +605,14 @@ class V41BilingualTypographyGuardUnitTest {
                 onSlotProgress: (Int, Int, Int, ByteArray?, Int, Int) -> Unit,
             ): List<ImageRenderSlotResult> {
                 capturedJob = jobs.first()
-                return listOf(ImageRenderSlotResult(jobs.first().slotId, success = true, savedMediaRef = "qalam_f2.png"))
+                return listOf(
+                    ImageRenderSlotResult(
+                        jobs.first().slotId,
+                        success = true,
+                        savedMediaRef = "qalam_f2.png",
+                        pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A),
+                    ),
+                )
             }
         }
         val stages = ImageOrchestrator.buildImageStudioPipeline(
@@ -696,7 +708,12 @@ class V41BilingualTypographyGuardUnitTest {
                 blackboard: PipelineBlackboard,
                 onSlotProgress: (Int, Int, Int, ByteArray?, Int, Int) -> Unit,
             ): List<ImageRenderSlotResult> = listOf(
-                ImageRenderSlotResult(jobs.first().slotId, success = true, savedMediaRef = "bakery_768.png"),
+                ImageRenderSlotResult(
+                    jobs.first().slotId,
+                    success = true,
+                    savedMediaRef = "bakery_768.png",
+                    pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A),
+                ),
             )
         }
         val stages = ImageOrchestrator.buildImageStudioPipeline(
@@ -889,7 +906,14 @@ class V41BilingualTypographyGuardUnitTest {
                 onSlotProgress: (Int, Int, Int, ByteArray?, Int, Int) -> Unit,
             ): List<ImageRenderSlotResult> {
                 capturedF2Prompt = jobs.first().prompt
-                return listOf(ImageRenderSlotResult(jobs.first().slotId, success = true, savedMediaRef = "figma_guard.png"))
+                return listOf(
+                    ImageRenderSlotResult(
+                        jobs.first().slotId,
+                        success = true,
+                        savedMediaRef = "figma_guard.png",
+                        pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A),
+                    ),
+                )
             }
         }
         val stages = ImageOrchestrator.buildImageStudioPipeline(

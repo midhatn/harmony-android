@@ -602,7 +602,7 @@ object SerialAgentRunner {
 
         // Step 1: Isolated Planner sub-step (1 active NPU worker)
         // Explicitly tell the model Harmony executes the queries externally so it never outputs a web-access refusal (#50).
-        val rawPlan = runCatching {
+        val rawPlan = try {
             val planMsgs = listOf(
                 WireChatMessage(
                     role = "system",
@@ -611,7 +611,11 @@ object SerialAgentRunner {
                 WireChatMessage(role = "user", content = userPrompt.trim()),
             )
             collectCompletionText(api, endpoint, model, planMsgs, maxTokens = 160)
-        }.getOrDefault("")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            ""
+        }
         val subQueries = parseSubQueriesFromPlan(rawPlan, fallbackPrompt = userPrompt, maxQueries = 3)
         steps[0] = steps[0].copy(
             title = formatPlannedQueriesTitle(subQueries.size),
@@ -757,18 +761,58 @@ object SerialAgentRunner {
         steps += AgentStep("critic", "Critic · Verifying & polishing", "", AgentStepStatus.PENDING)
         onStepsUpdate(steps.toList(), emptyList())
 
+        if (endpoint.mode == EndpointMode.DEMO_REPLAY) {
+            val setupMsg = "No local model loaded — Guided Preview mode"
+            for (i in steps.indices) {
+                steps[i] = when (steps[i].id) {
+                    "ground" -> steps[i].copy(
+                        title = "Skipped web search (no model loaded)",
+                        status = AgentStepStatus.FAILED,
+                    )
+                    "planner" -> steps[i].copy(
+                        title = setupMsg,
+                        detail = "Download Core AI or connect a Custom HTTPS endpoint to run Agent Team",
+                        status = AgentStepStatus.FAILED,
+                    )
+                    "builder" -> steps[i].copy(
+                        title = "Skipped Builder (no model loaded)",
+                        status = AgentStepStatus.FAILED,
+                    )
+                    else -> steps[i].copy(
+                        title = "Guided setup ready",
+                        status = AgentStepStatus.DONE,
+                    )
+                }
+            }
+            onStepsUpdate(steps.toList(), emptyList())
+            val wire = listOf(WireChatMessage(role = "user", content = userPrompt.trim()))
+            return PreparedAgentTurn(
+                wireMessages = wire,
+                sources = emptyList(),
+                finalSteps = steps.toList(),
+                summaryLabel = setupMsg,
+                activeProvider = "",
+                providerNotice = setupMsg,
+            )
+        }
+
         var groundingSources: List<WebSource> = emptyList()
         var activeProvider = ""
         var providerNotice = ""
 
         if (webSearchAllowed) {
             val query = userPrompt.replace(Regex("\\s+"), " ").trim().take(160)
-            val outcome = runCatching { searchExecutor(query, 5, 2) }
-                .getOrElse { HybridSearchOutcome(emptyList(), WebResearchEngine.PROVIDER_DUCKDUCKGO) }
+            val outcome = try {
+                searchExecutor(query, 5, 2)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                HybridSearchOutcome(emptyList(), WebResearchEngine.PROVIDER_DUCKDUCKGO)
+            }
             val rawGrounded = outcome.sources
             // If sources lack rich extracted text (e.g. DuckDuckGo/SearXNG snippets), read top 2 pages cleanly
             groundingSources = if (rawGrounded.isNotEmpty() && rawGrounded.any { it.extractedText.length < 220 }) {
-                runCatching {
+                try {
                     WebResearchEngine.fetchPagesParallel(
                         sources = rawGrounded,
                         maxPages = 2,
@@ -778,7 +822,11 @@ object SerialAgentRunner {
                         allowTavilyExtractFallback = searchProvider != WebSearchProvider.DUCKDUCKGO && tavilyApiKey.isNotBlank(),
                         jsMarkdownReaderEnabled = jsMarkdownReaderEnabled,
                     )
-                }.getOrDefault(rawGrounded)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    rawGrounded
+                }
             } else {
                 rawGrounded
             }
@@ -866,7 +914,13 @@ object SerialAgentRunner {
         if (webSearchAllowed && groundingSources.size < 2 && tavilySearchDepth.equals("advanced", ignoreCase = true)) {
             val verifyQuery = parseSubQueriesFromPlan(plan, fallbackPrompt = userPrompt, maxQueries = 1).firstOrNull().orEmpty()
             if (verifyQuery.isNotBlank()) {
-                val verifyOutcome = runCatching { searchExecutor(verifyQuery, 3, 2) }.getOrNull()
+                val verifyOutcome = try {
+                    searchExecutor(verifyQuery, 3, 2)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
                 if (verifyOutcome != null && verifyOutcome.sources.isNotEmpty()) {
                     val combined = WebResearchEngine.deduplicateSources(groundingSources + verifyOutcome.sources, maxResults = 6)
                     val existingUrls = groundingSources.map { it.url.lowercase() }.toSet()
@@ -1271,9 +1325,13 @@ object SerialAgentRunner {
                 val hadRenderedSlots = bb.renderedSlots.isNotEmpty()
                 val attachedCount = (bb.extras["artifactVitAttachmentCount"] as? Int) ?: 0
                 val critique = ImageOrchestrator.parseVitCritiqueJson(out)
-                // Fail closed (#98/#116): if rendered slots could not be attached or ViT didn't explicitly return safety_ok=true, drop all generated images
-                if (hadRenderedSlots && (attachedCount == 0 || critique == null || !critique.safetyOk)) {
+                // Fail closed (#98/#116/#209): EVERY rendered slot must be attached AND ViT must explicitly return safety_ok=true.
+                val safetyPassed = !hadRenderedSlots ||
+                    (attachedCount >= bb.renderedSlots.size && critique != null && critique.safetyOk)
+                bb.extras["artifactVitSafetyPassed"] = safetyPassed
+                if (!safetyPassed) {
                     bb.renderedSlots.clear()
+                    bb.plannedImageSlots.clear()
                     bb.generatedImageRefs.clear()
                 }
                 StageDirective.Continue
@@ -1285,11 +1343,16 @@ object SerialAgentRunner {
             stepTitleAr = "جاري تضمين الصور في صفحة HTML قابلة للمشاركة…",
             suspendEngineIfLowMemMb = 0L,
             execute = { bb, sink ->
+                val safetyPassed = bb.extras["artifactVitSafetyPassed"] == true
                 val slotMap = linkedMapOf<String, ByteArray>()
-                for (slot in bb.plannedImageSlots) {
-                    val bytes = resolveSlotBytes(bb, slot.slotId)
-                    if (bytes != null && bytes.isNotEmpty()) {
-                        slotMap[slot.slotId] = bytes
+                if (safetyPassed) {
+                    val approvedSlotIds = bb.renderedSlots.keys.toSet()
+                    for (slot in bb.plannedImageSlots) {
+                        if (slot.slotId !in approvedSlotIds) continue
+                        val bytes = resolveSlotBytes(bb, slot.slotId)
+                        if (bytes != null && bytes.isNotEmpty()) {
+                            slotMap[slot.slotId] = bytes
+                        }
                     }
                 }
                 val bound = HtmlArtifactImageBinder.inlineSlots(bb.draftedHtml, slotMap)

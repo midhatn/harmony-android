@@ -138,6 +138,7 @@ object SideloadCuaController {
     private const val NORM1000_MAX: Int = 1000
 
     private val lock = Any()
+    private var stepGeneration: Long = 0L
     private val auditLog = CopyOnWriteArrayList<SideloadCuaAuditEntry>()
     private val drivers = createDefaultDrivers()
     val virtualDisplayHost: SideloadVirtualDisplayHost = SideloadVirtualDisplayHost()
@@ -260,6 +261,7 @@ object SideloadCuaController {
                 cur.pearlCursor.copy(visible = false, phase = PearlCursorPhase.HIDDEN)
             }
             if (!enabled && cur.pearlCursor.phase == PearlCursorPhase.ACTING) {
+                stepGeneration++
                 pendingCancel = takeActiveCancelTargetsLocked()
             }
             _uiState.value = cur.copy(
@@ -285,6 +287,7 @@ object SideloadCuaController {
             val cur = _uiState.value
             val canEnable = enabled && consentGranted && cur.developerOptionsEnabled
             if (!canEnable && cur.pearlCursor.phase == PearlCursorPhase.ACTING) {
+                stepGeneration++
                 pendingCancel = takeActiveCancelTargetsLocked()
             }
             val nextPhase = when {
@@ -323,6 +326,7 @@ object SideloadCuaController {
             val cur = _uiState.value
             if (cur.selectedBackend == backend) return
             if (cur.pearlCursor.phase == PearlCursorPhase.ACTING) {
+                stepGeneration++
                 pendingCancel = takeActiveCancelTargetsLocked()
             }
             appendAuditLocked(backend, "select_backend", "selected:${backend.wire}")
@@ -358,6 +362,7 @@ object SideloadCuaController {
         val cy = normY.coerceIn(0, NORM1000_MAX)
         val selectedBackend: SideloadCuaBackend
         val driver: SideloadCuaExecutionDriver?
+        val myStepGen: Long
         synchronized(lock) {
             val cur = _uiState.value
             if (!cur.developerOptionsEnabled || !cur.userConsentGranted || !cur.enabledByUser) {
@@ -367,39 +372,12 @@ object SideloadCuaController {
             }
             selectedBackend = cur.selectedBackend
             driver = drivers[selectedBackend]
+            myStepGen = ++stepGeneration
             activeStepCancelCallback = onCancelRequested
-        }
-
-        // Execute potentially blocking driver probe & dispatch OUTSIDE lock so Main-thread kill switch is instant.
-        if (driver != null) {
-            val ready = runCatching { driver.isBackendReady() }.getOrDefault(false)
-            if (!ready) {
-                synchronized(lock) {
-                    activeStepCancelCallback = null
-                    appendAuditLocked(selectedBackend, safeSummary, "driver_not_ready")
-                    _uiState.value = _uiState.value.copy(recentAuditLog = auditLog.toList())
-                }
-                return false
-            }
-            val dispatched = runCatching { driver.dispatchAction(safeSummary, cx, cy) }.getOrDefault(false)
-            if (!dispatched) {
-                synchronized(lock) {
-                    activeStepCancelCallback = null
-                    appendAuditLocked(selectedBackend, safeSummary, "driver_rejected")
-                    _uiState.value = _uiState.value.copy(recentAuditLog = auditLog.toList())
-                }
-                return false
-            }
-        }
-
-        synchronized(lock) {
-            val cur = _uiState.value
-            if (!cur.developerOptionsEnabled || !cur.userConsentGranted || !cur.enabledByUser) {
-                activeStepCancelCallback = null
-                return false
-            }
-            appendAuditLocked(selectedBackend, safeSummary, "started")
-            val nextCursor = PearlCursorOverlayState(
+            // Transition immediately to ACTING before releasing lock so a physical user touch
+            // arriving during blocking driver.isBackendReady() / dispatchAction() immediately
+            // trips onHardwareTouchSignal() and invokes cancelImmediate() + onCancelRequested.
+            val activeCursor = PearlCursorOverlayState(
                 visible = true,
                 phase = PearlCursorPhase.ACTING,
                 normX = cx,
@@ -410,10 +388,69 @@ object SideloadCuaController {
             )
             _uiState.value = cur.copy(
                 lastKillSwitchReason = "",
-                pearlCursor = nextCursor,
+                pearlCursor = activeCursor,
                 recentAuditLog = auditLog.toList(),
             )
-            syncPearlOverlayLocked(nextCursor)
+            syncPearlOverlayLocked(activeCursor)
+        }
+
+        // Execute potentially blocking driver probe & dispatch OUTSIDE lock so Main-thread kill switch is instant.
+        if (driver != null) {
+            val ready = runCatching { driver.isBackendReady() }.getOrDefault(false)
+            if (!ready) {
+                synchronized(lock) {
+                    if (stepGeneration != myStepGen) return false
+                    activeStepCancelCallback = null
+                    val cur = _uiState.value
+                    val revertedCursor = cur.pearlCursor.copy(
+                        visible = cur.enabledByUser,
+                        phase = if (cur.enabledByUser) PearlCursorPhase.IDLE_READY else PearlCursorPhase.HIDDEN,
+                    )
+                    appendAuditLocked(selectedBackend, safeSummary, "driver_not_ready")
+                    _uiState.value = cur.copy(
+                        pearlCursor = revertedCursor,
+                        recentAuditLog = auditLog.toList(),
+                    )
+                    syncPearlOverlayLocked(revertedCursor)
+                }
+                return false
+            }
+            val dispatched = runCatching { driver.dispatchAction(safeSummary, cx, cy) }.getOrDefault(false)
+            if (!dispatched) {
+                synchronized(lock) {
+                    if (stepGeneration != myStepGen) return false
+                    activeStepCancelCallback = null
+                    val cur = _uiState.value
+                    val revertedCursor = cur.pearlCursor.copy(
+                        visible = cur.enabledByUser,
+                        phase = if (cur.enabledByUser) PearlCursorPhase.IDLE_READY else PearlCursorPhase.HIDDEN,
+                    )
+                    appendAuditLocked(selectedBackend, safeSummary, "driver_rejected")
+                    _uiState.value = cur.copy(
+                        pearlCursor = revertedCursor,
+                        recentAuditLog = auditLog.toList(),
+                    )
+                    syncPearlOverlayLocked(revertedCursor)
+                }
+                return false
+            }
+        }
+
+        synchronized(lock) {
+            val cur = _uiState.value
+            // Never overwrite PAUSED_USER_TAKEOVER / ABORTED if kill switch or abort fired mid-step!
+            if (stepGeneration != myStepGen ||
+                !cur.developerOptionsEnabled ||
+                !cur.userConsentGranted ||
+                !cur.enabledByUser ||
+                cur.pearlCursor.phase != PearlCursorPhase.ACTING
+            ) {
+                return false
+            }
+            appendAuditLocked(selectedBackend, safeSummary, "started")
+            _uiState.value = cur.copy(
+                recentAuditLog = auditLog.toList(),
+            )
             return true
         }
     }
@@ -421,6 +458,7 @@ object SideloadCuaController {
     fun completeAutonomousStep(outcome: String = "completed") {
         synchronized(lock) {
             val cur = _uiState.value
+            stepGeneration++
             activeStepCancelCallback = null
             if (cur.pearlCursor.phase == PearlCursorPhase.ACTING) {
                 appendAuditLocked(cur.selectedBackend, cur.pearlCursor.statusLabelEn.ifBlank { "cua_step" }, outcome)
@@ -464,6 +502,7 @@ object SideloadCuaController {
         synchronized(lock) {
             val cur = _uiState.value
             if (cur.pearlCursor.phase != PearlCursorPhase.ACTING) return false
+            stepGeneration++
             cancelTargets = takeActiveCancelTargetsLocked()
             val reason = "HARDWARE_TOUCH_KILL_SWITCH(deviceId=$deviceId)"
             appendAuditLocked(cur.selectedBackend, "hardware_user_touch", reason)
@@ -525,6 +564,7 @@ object SideloadCuaController {
         val ctxForStop: Context?
         synchronized(lock) {
             val cur = _uiState.value
+            stepGeneration++
             cancelTargets = takeActiveCancelTargetsLocked()
             ctxForStop = appContextRef
             virtualDisplayHost.release()
@@ -567,6 +607,7 @@ object SideloadCuaController {
 
     fun resetForTesting() {
         synchronized(lock) {
+            stepGeneration++
             activeStepCancelCallback = null
             devOptionsProbeOverride = null
             displaySizeOverrideForTesting = null

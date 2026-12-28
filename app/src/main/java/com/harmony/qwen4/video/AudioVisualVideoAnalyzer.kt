@@ -641,11 +641,12 @@ object AudioVisualVideoAnalyzer {
         context: Context,
         uri: Uri,
         audioModelsDir: File = AudioModelCatalog.audioModelsDir(context),
-        scratchDir: File = context.cacheDir,
+        scratchDir: File = File(context.cacheDir, com.harmony.qwen4.data.MediaCache.AV_TMP_DIR),
         config: AvVideoAnalysisConfig = AvVideoAnalysisConfig(),
         backend: HarmonyAvVideoBackend = NativeHarmonyAvVideoBackend,
         speechTranscriber: (suspend (FloatArray, Int) -> String?)? = null,
         fallbackToStreamingSpeechOnWavFailure: Boolean = true,
+        isIncognito: Boolean = false,
     ): AvVideoAnalysisResult? = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
         suspend fun runStreamingSpeechFallback(): AvVideoAnalysisResult? {
@@ -666,6 +667,12 @@ object AudioVisualVideoAnalyzer {
                 totalDurationMs = fallback.totalAudioDurationMs,
                 truncatedByDurationCap = fallback.truncatedByDurationCap,
             )
+        }
+
+        // In Incognito mode, strictly prefer zero-disk memory-only streaming audio extraction so
+        // unencrypted raw PCM WAVs are never written to flash (#200 P1-5).
+        if (isIncognito) {
+            return@withContext runStreamingSpeechFallback()
         }
 
         val packStatus = AudioModelCatalog.inspectInstalledAvVideoPack(audioModelsDir)
@@ -775,6 +782,48 @@ object AudioVisualVideoAnalyzer {
         null
     }
 
+    private const val MAX_BURST_BUFFER_BYTES: Long = 32L * 1024L * 1024L
+
+    /**
+     * Pure JVM-testable bounded burst dimension planner (`#200 P1-4`): clamps OEM-returned 4K/8K
+     * bitmap dimensions to `[requestTargetW, requestTargetH]` and [HarmonyAvVideoNative.MAX_BURST_DIM],
+     * computing total RGB byte allocation strictly in 64-bit `Long` and downscaling proportionally
+     * so `outW * outH * 3 * nFrames <= maxBufferBytes` (never OOMs or overflows 32-bit `Int`).
+     */
+    internal fun computeBoundedBurstDimensions(
+        rawWidth: Int,
+        rawHeight: Int,
+        targetWidth: Int,
+        targetHeight: Int,
+        nFrames: Int,
+        maxBufferBytes: Long = MAX_BURST_BUFFER_BYTES,
+    ): Pair<Int, Int>? {
+        if (rawWidth <= 0 || rawHeight <= 0 || nFrames <= 0) return null
+        val maxW = targetWidth.coerceIn(1, HarmonyAvVideoNative.MAX_BURST_DIM)
+        val maxH = targetHeight.coerceIn(1, HarmonyAvVideoNative.MAX_BURST_DIM)
+        var w = rawWidth.coerceAtLeast(1)
+        var h = rawHeight.coerceAtLeast(1)
+        if (w > maxW || h > maxH) {
+            val scale = minOf(maxW.toDouble() / w.toDouble(), maxH.toDouble() / h.toDouble())
+            w = (w * scale).toInt().coerceIn(1, maxW)
+            h = (h * scale).toInt().coerceIn(1, maxH)
+        }
+        val frameCountL = nFrames.toLong().coerceAtLeast(1L)
+        val maxTotalBytes = maxBufferBytes.coerceIn(3L, Int.MAX_VALUE.toLong())
+        val totalBytes = w.toLong() * h.toLong() * 3L * frameCountL
+        if (totalBytes > maxTotalBytes) {
+            val scale = kotlin.math.sqrt(maxTotalBytes.toDouble() / totalBytes.toDouble())
+            w = (w * scale).toInt().coerceAtLeast(1)
+            h = (h * scale).toInt().coerceAtLeast(1)
+            while (w.toLong() * h.toLong() * 3L * frameCountL > maxTotalBytes && (w > 1 || h > 1)) {
+                if (w >= h && w > 1) w-- else if (h > 1) h--
+            }
+        }
+        val finalBytes = w.toLong() * h.toLong() * 3L * frameCountL
+        if (finalBytes <= 0L || finalBytes > maxTotalBytes || finalBytes > Int.MAX_VALUE.toLong()) return null
+        return w to h
+    }
+
     private fun createRetrieverBurstExtractor(
         configureRetriever: MediaMetadataRetriever.() -> Unit,
     ): AvVideoBurstFrameExtractor = AvVideoBurstFrameExtractor { request ->
@@ -785,6 +834,8 @@ object AudioVisualVideoAnalyzer {
                 val nFrames = request.frameCount.coerceIn(1, 60)
                 val stepUs = (1_000_000L / request.targetFps.coerceIn(1, 60).toLong()).coerceAtLeast(16_667L)
                 val startUs = request.startMs.coerceAtLeast(0L) * 1_000L
+                val safeTargetW = request.targetWidth.coerceIn(1, HarmonyAvVideoNative.MAX_BURST_DIM)
+                val safeTargetH = request.targetHeight.coerceIn(1, HarmonyAvVideoNative.MAX_BURST_DIM)
 
                 var outW = 0
                 var outH = 0
@@ -799,27 +850,38 @@ object AudioVisualVideoAnalyzer {
                         retriever.getScaledFrameAtTime(
                             tsUs,
                             MediaMetadataRetriever.OPTION_CLOSEST,
-                            request.targetWidth,
-                            request.targetHeight,
+                            safeTargetW,
+                            safeTargetH,
                         )
                     }.getOrNull() ?: runCatching {
                         retriever.getScaledFrameAtTime(
                             tsUs,
                             MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                            request.targetWidth,
-                            request.targetHeight,
+                            safeTargetW,
+                            safeTargetH,
                         )
                     }.getOrNull() ?: continue
 
                     var normalized: Bitmap? = null
                     try {
                         val targetBmp = if (outW == 0) {
-                            outW = bmp.width.coerceAtLeast(1)
-                            outH = bmp.height.coerceAtLeast(1)
-                            val frameBytes = outW * outH * 3
-                            framesBytes = ByteArray(frameBytes * nFrames)
+                            val bounded = computeBoundedBurstDimensions(
+                                rawWidth = bmp.width,
+                                rawHeight = bmp.height,
+                                targetWidth = safeTargetW,
+                                targetHeight = safeTargetH,
+                                nFrames = nFrames,
+                            ) ?: continue
+                            outW = bounded.first
+                            outH = bounded.second
+                            val totalBytesLong = outW.toLong() * outH.toLong() * 3L * nFrames.toLong()
+                            framesBytes = ByteArray(totalBytesLong.toInt())
                             pixelScratch = IntArray(outW * outH)
-                            bmp
+                            if (bmp.width == outW && bmp.height == outH) {
+                                bmp
+                            } else {
+                                Bitmap.createScaledBitmap(bmp, outW, outH, true).also { normalized = it }
+                            }
                         } else if (bmp.width == outW && bmp.height == outH) {
                             bmp
                         } else {

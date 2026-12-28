@@ -98,7 +98,7 @@ object HarmonyBinaryValidator {
     // q4_rm_header_t: quant_profile[64] starts at byte offset 656 + 128 = 784
     private const val RM_QUANT_PROFILE_OFFSET = 784
     private const val RM_QUANT_PROFILE_LEN = 64
-    private const val HEADER_PEEK_BYTES = 896
+    internal const val HEADER_PEEK_BYTES = 896
     const val MAX_JSON_MANIFEST_BYTES: Long = 4L * 1024L * 1024L
     const val MAX_LARGE_TOKENIZER_JSON_BYTES: Long = 32L * 1024L * 1024L
 
@@ -118,8 +118,12 @@ object HarmonyBinaryValidator {
      * - Large BPE tokenizer JSONs (`> 4 MiB` up to `32 MiB`, e.g. `mllm_tokenizer.json` at `12.2 MB`)
      *   validate matching `{...}` / `[...]` boundary framing in O(1) memory without risking OOM.
      */
-    fun validateJsonManifestFile(file: File, expectedRole: ModelRole): ValidationResult {
-        val fileName = file.name
+    fun validateJsonManifestFile(
+        file: File,
+        expectedRole: ModelRole,
+        logicalFileName: String = file.name,
+    ): ValidationResult {
+        val fileName = logicalFileName.ifBlank { file.name }
         if (isBlockedEngineFilename(fileName)) return blockedEngineResult()
         if (!file.isFile || !file.canRead() || file.length() <= 0L) {
             return ValidationResult(
@@ -250,7 +254,7 @@ object HarmonyBinaryValidator {
 
     fun validateQ4ImgFile(file: File, requireCommercialLicense: Boolean): ValidationResult {
         if (isBlockedEngineFilename(file.name)) return blockedEngineResult()
-        if (!file.isFile || !file.canRead() || file.length() < 368L) {
+        if (!file.isFile || !file.canRead() || file.length() < Q4IMG_HEADER_BYTES.toLong()) {
             return ValidationResult(
                 valid = false,
                 errorMessage = "Image pack file is missing, unreadable, or truncated: ${file.name}",
@@ -375,7 +379,10 @@ object HarmonyBinaryValidator {
             )
         }
         if (file.name.endsWith(".json", ignoreCase = true) &&
-            (expectedRole == ModelRole.OVERLAY || expectedRole == ModelRole.IMAGE_PACK || expectedRole == ModelRole.AUDIO_PACK)
+            (expectedRole == ModelRole.OVERLAY ||
+                expectedRole == ModelRole.IMAGE_PACK ||
+                expectedRole == ModelRole.AUDIO_PACK ||
+                expectedRole == ModelRole.QURAN_DB)
         ) {
             return validateJsonManifestFile(file, expectedRole)
         }

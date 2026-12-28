@@ -631,6 +631,7 @@ class HarmonyAvVideoSession private constructor(
     private var activeCalls: Int = 0
     private var closing: Boolean = false
     private var closed: Boolean = false
+    private var closeCompleted: Boolean = false
 
     val isOpen: Boolean
         get() = lock.withLock { !closing && !closed && handle > 0L }
@@ -702,7 +703,20 @@ class HarmonyAvVideoSession private constructor(
     override fun close() {
         var interrupted = false
         val toClose: Long = lock.withLock {
-            if (closed || closing) return
+            if (closeCompleted) return
+            if (closing) {
+                while (!closeCompleted) {
+                    try {
+                        drainCond.await()
+                    } catch (_: InterruptedException) {
+                        interrupted = true
+                    }
+                }
+                if (interrupted) {
+                    Thread.currentThread().interrupt()
+                }
+                return
+            }
             closing = true
             while (activeCalls > 0) {
                 try {
@@ -716,11 +730,18 @@ class HarmonyAvVideoSession private constructor(
             closed = true
             h
         }
-        if (interrupted) {
-            Thread.currentThread().interrupt()
-        }
-        if (toClose > 0L) {
-            runCatching { backend.close(toClose) }
+        try {
+            if (toClose > 0L) {
+                runCatching { backend.close(toClose) }
+            }
+        } finally {
+            lock.withLock {
+                closeCompleted = true
+                drainCond.signalAll()
+            }
+            if (interrupted) {
+                Thread.currentThread().interrupt()
+            }
         }
     }
 

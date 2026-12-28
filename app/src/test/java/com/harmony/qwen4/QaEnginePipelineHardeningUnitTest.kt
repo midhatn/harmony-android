@@ -321,7 +321,12 @@ class QaEnginePipelineHardeningUnitTest {
                 ): List<ImageRenderSlotResult> {
                     imageCalls.incrementAndGet()
                     return jobs.map { j ->
-                        ImageRenderSlotResult(slotId = j.slotId, success = true, savedMediaRef = "${j.slotId}.png")
+                        ImageRenderSlotResult(
+                            slotId = j.slotId,
+                            success = true,
+                            savedMediaRef = "${j.slotId}.png",
+                            pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A),
+                        )
                     }
                 }
             }

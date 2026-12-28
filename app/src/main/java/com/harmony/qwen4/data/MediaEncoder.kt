@@ -465,9 +465,10 @@ object MediaEncoder {
         audioTranscriber: (suspend (FloatArray, Int) -> String?)? = null,
         enableAudioVisualAnalysis: Boolean = true,
         audioVisualAnalyzer: AudioVisualVideoAnalyzer = AudioVisualVideoAnalyzer,
+        isIncognito: Boolean = false,
     ): String? = withContext(Dispatchers.IO) {
         resolveVideoAudioTimeline(
-            enableAudioVisualAnalysis = enableAudioVisualAnalysis,
+            enableAudioVisualAnalysis = enableAudioVisualAnalysis && !isIncognito,
             isNativeAvReady = { audioVisualAnalyzer.isNativePipelineReady(audioModelsDir) },
             hasSpeechTranscriber = audioTranscriber != null,
             runAudioVisualAnalysis = {
@@ -477,6 +478,7 @@ object MediaEncoder {
                     audioModelsDir = audioModelsDir,
                     speechTranscriber = audioTranscriber,
                     fallbackToStreamingSpeechOnWavFailure = false,
+                    isIncognito = isIncognito,
                 )?.formattedBlock
             },
             runStreamingSpeechFallback = {
@@ -499,6 +501,7 @@ object MediaEncoder {
         enableAudioVisualAnalysis: Boolean = true,
         audioModelsDir: File = AudioModelCatalog.audioModelsDir(context),
         audioVisualAnalyzer: AudioVisualVideoAnalyzer = AudioVisualVideoAnalyzer,
+        isIncognito: Boolean = false,
     ): Result<MediaAttachment> =
         withContext(Dispatchers.IO) {
             val retriever = MediaMetadataRetriever()
@@ -581,15 +584,20 @@ object MediaEncoder {
                         }
                     }
                     if (bmp != null) {
-                        consecutiveMisses = 0
-                        val fp = computeBitmapFingerprint(bmp)
-                        seenFingerprints += fp
-                        val scaled = scaleBitmap(bmp, safeMaxDim)
-                        uris += bitmapToJpegDataUri(scaled, quality = jpegQuality)
-                        fingerprints += fp
-                        extractedTimestampsMs += ((timeUs.coerceAtLeast(0L) + 500L) / 1_000L)
-                        if (scaled !== bmp) scaled.recycle()
-                        bmp.recycle()
+                        var scaled: Bitmap? = null
+                        try {
+                            consecutiveMisses = 0
+                            val fp = computeBitmapFingerprint(bmp)
+                            seenFingerprints += fp
+                            scaled = scaleBitmap(bmp, safeMaxDim)
+                            uris += bitmapToJpegDataUri(scaled, quality = jpegQuality)
+                            fingerprints += fp
+                            extractedTimestampsMs += ((timeUs.coerceAtLeast(0L) + 500L) / 1_000L)
+                        } finally {
+                            val s = scaled
+                            if (s != null && s !== bmp && !s.isRecycled) s.recycle()
+                            if (!bmp.isRecycled) bmp.recycle()
+                        }
                     } else {
                         consecutiveMisses++
                         if ((uris.isEmpty() && consecutiveMisses >= 3) || consecutiveMisses >= 4) {
@@ -613,6 +621,7 @@ object MediaEncoder {
                         audioTranscriber = audioTranscriber,
                         enableAudioVisualAnalysis = enableAudioVisualAnalysis,
                         audioVisualAnalyzer = audioVisualAnalyzer,
+                        isIncognito = isIncognito,
                     )
                 } else {
                     null

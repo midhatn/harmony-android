@@ -1019,41 +1019,57 @@ class ChatHistoryStore(context: Context) :
     fun listConversations(searchQuery: String = ""): List<ConversationSummary> {
         val db = readableDatabase
         val q = searchQuery.trim()
-        val cursor: Cursor = if (q.isEmpty()) {
+        if (q.isEmpty()) {
+            val out = mutableListOf<ConversationSummary>()
             db.rawQuery(
                 "SELECT $CONV_COLUMNS FROM conversations ORDER BY pinned DESC, updated_at DESC LIMIT 200",
                 null,
-            )
-        } else {
-            val ftsQuery = sanitizeFtsQuery(q)
-            val like = "%$q%"
-            if (ftsReady && ftsQuery.isNotEmpty()) {
-                runCatching {
-                    val ftsSubquery = if (messagesFtsExternal) {
-                        "SELECT DISTINCT m.conv_id FROM messages_fts f JOIN messages m ON m.rowid = f.docid WHERE messages_fts MATCH ? AND m.redacted = 0"
-                    } else {
-                        "SELECT DISTINCT conv_id FROM messages_fts WHERE messages_fts MATCH ?"
-                    }
-                    db.rawQuery(
-                        """
-                        SELECT $CONV_COLUMNS
-                        FROM conversations c
-                        WHERE c.title LIKE ?
-                           OR c.id IN ($ftsSubquery)
-                        ORDER BY c.pinned DESC, c.updated_at DESC
-                        LIMIT 200
-                        """.trimIndent(),
-                        arrayOf(like, ftsQuery),
-                    )
-                }.getOrElse {
-                    queryConversationsWithLike(db, like)
+            ).use { c ->
+                while (c.moveToNext()) {
+                    out += readConversationRow(c)
                 }
-            } else {
-                queryConversationsWithLike(db, like)
+            }
+            return out
+        }
+
+        val ftsQuery = sanitizeFtsQuery(q)
+        val like = "%$q%"
+        if (ftsReady && ftsQuery.isNotEmpty()) {
+            val ftsRows = runCatching {
+                val ftsSubquery = if (messagesFtsExternal) {
+                    "SELECT DISTINCT m.conv_id FROM messages_fts f JOIN messages m ON m.rowid = f.docid WHERE messages_fts MATCH ? AND m.redacted = 0"
+                } else {
+                    "SELECT DISTINCT conv_id FROM messages_fts WHERE messages_fts MATCH ?"
+                }
+                val rows = mutableListOf<ConversationSummary>()
+                db.rawQuery(
+                    """
+                    SELECT $CONV_COLUMNS
+                    FROM conversations c
+                    WHERE c.title LIKE ?
+                       OR c.id IN ($ftsSubquery)
+                    ORDER BY c.pinned DESC, c.updated_at DESC
+                    LIMIT 200
+                    """.trimIndent(),
+                    arrayOf(like, ftsQuery),
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        rows += readConversationRow(c)
+                    }
+                }
+                rows
+            }.onFailure {
+                // Android SQLite executes FTS MATCH lazily on first moveToNext(); disable broken FTS
+                // and fall back cleanly to LIKE search (#200).
+                ftsReady = false
+            }.getOrNull()
+            if (ftsRows != null) {
+                return ftsRows
             }
         }
+
         val out = mutableListOf<ConversationSummary>()
-        cursor.use { c ->
+        queryConversationsWithLike(db, like).use { c ->
             while (c.moveToNext()) {
                 out += readConversationRow(c)
             }

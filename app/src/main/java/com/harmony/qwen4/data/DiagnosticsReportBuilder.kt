@@ -118,8 +118,8 @@ object DiagnosticsReportBuilder {
             } else if (withoutZone.count { it == ':' } < 2 || withoutZone.all { it == ':' }) {
                 candidate
             } else {
-                val parsed = runCatching { java.net.InetAddress.getByName(withoutZone) }.getOrNull()
-                if (parsed is java.net.Inet6Address) "[REDACTED_IP]" else candidate
+                val parsed = DiagnosticReportBuilder.parseNumericIpv6Bytes(withoutZone)
+                if (parsed != null) "[REDACTED_IP]" else candidate
             }
         }
         out = ANY_IPV4_RE.replace(out) { m ->

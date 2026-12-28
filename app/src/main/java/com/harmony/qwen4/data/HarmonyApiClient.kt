@@ -26,6 +26,7 @@ import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStreamReader
 import java.util.Locale
@@ -199,6 +200,7 @@ class HarmonyApiClient {
         sharedBaseOkHttpClient.newBuilder()
             .connectTimeout(500, TimeUnit.MILLISECONDS)
             .readTimeout(1500, TimeUnit.MILLISECONDS)
+            .followRedirects(false)
             .followSslRedirects(false)
             .build()
     }
@@ -208,6 +210,7 @@ class HarmonyApiClient {
             .connectTimeout(500, TimeUnit.MILLISECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .writeTimeout(5, TimeUnit.SECONDS)
+            .followRedirects(false)
             .followSslRedirects(false)
             .build()
     }
@@ -217,8 +220,26 @@ class HarmonyApiClient {
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.SECONDS) // Long-running SSE generation stream
             .writeTimeout(30, TimeUnit.SECONDS)
+            .followRedirects(false)
             .followSslRedirects(false)
             .build()
+    }
+
+    private suspend inline fun <T> executeShortCancellable(
+        req: Request,
+        block: (Response) -> T,
+    ): T {
+        val call = shortClient.newCall(req)
+        val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
+            if (cause != null) {
+                call.cancel()
+            }
+        }
+        return try {
+            call.execute().use(block)
+        } finally {
+            cancelHandle.dispose()
+        }
     }
 
     suspend fun fetchHealth(port: Int, apiKey: String = ""): EngineTelemetry? = withContext(Dispatchers.IO) {
@@ -228,11 +249,13 @@ class HarmonyApiClient {
                 .applyAuth(apiKey)
                 .get()
                 .build()
-            shortClient.newCall(req).execute().use { resp ->
+            executeShortCancellable(req) { resp ->
                 if (!resp.isSuccessful) return@withContext null
-                val body = resp.body?.string() ?: return@withContext null
+                val body = readBoundedBodyString(resp, MAX_CONTROL_BODY_BYTES) ?: return@withContext null
                 EngineTelemetry.fromJson(body, fallbackPort = port)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Throwable) {
             null
         }
@@ -245,11 +268,13 @@ class HarmonyApiClient {
                 .applyAuth(apiKey)
                 .get()
                 .build()
-            shortClient.newCall(req).execute().use { resp ->
+            executeShortCancellable(req) { resp ->
                 if (!resp.isSuccessful) return@withContext null
-                val body = resp.body?.string() ?: return@withContext null
+                val body = readBoundedBodyString(resp, MAX_CONTROL_BODY_BYTES) ?: return@withContext null
                 EngineTelemetry.fromJson(body, fallbackPort = port)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Throwable) {
             null
         }
@@ -262,7 +287,9 @@ class HarmonyApiClient {
                 .applyAuth(apiKey)
                 .post("{}".toRequestBody(JSON_MEDIA_TYPE))
                 .build()
-            shortClient.newCall(req).execute().use { it.isSuccessful }
+            executeShortCancellable(req) { it.isSuccessful }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Throwable) {
             false
         }
@@ -290,10 +317,12 @@ class HarmonyApiClient {
                 .applyAuth(apiKey)
                 .post(body.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
-            shortClient.newCall(req).execute().use { resp ->
+            executeShortCancellable(req) { resp ->
                 if (!resp.isSuccessful) return@withContext ElasticShrinkResult(ok = false, action = "trim:$safeLevel")
-                parseElasticShrinkJson(resp.body?.string().orEmpty(), fallbackAction = "trim:$safeLevel")
+                parseElasticShrinkJson(readBoundedBodyString(resp, MAX_CONTROL_BODY_BYTES).orEmpty(), fallbackAction = "trim:$safeLevel")
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Throwable) {
             ElasticShrinkResult(ok = false, action = "trim:$safeLevel")
         }
@@ -316,10 +345,12 @@ class HarmonyApiClient {
                 .applyAuth(apiKey)
                 .post("""{"action":"shrink"}""".toRequestBody(JSON_MEDIA_TYPE))
                 .build()
-            shortClient.newCall(req).execute().use { resp ->
+            executeShortCancellable(req) { resp ->
                 if (!resp.isSuccessful) return@withContext ElasticShrinkResult(ok = false, action = "shrink")
-                parseElasticShrinkJson(resp.body?.string().orEmpty(), fallbackAction = "shrink")
+                parseElasticShrinkJson(readBoundedBodyString(resp, MAX_CONTROL_BODY_BYTES).orEmpty(), fallbackAction = "shrink")
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Throwable) {
             ElasticShrinkResult(ok = false, action = "shrink")
         }
@@ -341,10 +372,12 @@ class HarmonyApiClient {
                 .applyAuth(apiKey)
                 .post("""{"action":"reclaim"}""".toRequestBody(JSON_MEDIA_TYPE))
                 .build()
-            shortClient.newCall(req).execute().use { resp ->
+            executeShortCancellable(req) { resp ->
                 if (!resp.isSuccessful) return@withContext ElasticShrinkResult(ok = false, action = "reclaim")
-                parseElasticShrinkJson(resp.body?.string().orEmpty(), fallbackAction = "reclaim")
+                parseElasticShrinkJson(readBoundedBodyString(resp, MAX_CONTROL_BODY_BYTES).orEmpty(), fallbackAction = "reclaim")
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Throwable) {
             ElasticShrinkResult(ok = false, action = "reclaim")
         }
@@ -401,7 +434,7 @@ class HarmonyApiClient {
 
                     override fun onResponse(call: Call, response: Response) {
                         val parsed = response.use { resp ->
-                            val rawBody = runCatching { resp.body?.string() }.getOrNull()
+                            val rawBody = runCatching { readBoundedBodyString(resp, MAX_CONTROL_BODY_BYTES) }.getOrNull()
                             parsePrewarmResponse(
                                 httpCode = resp.code,
                                 rawBody = rawBody,
@@ -493,7 +526,7 @@ class HarmonyApiClient {
             try {
                 call.execute().use { resp ->
                     if (!resp.isSuccessful) {
-                        val errBody = resp.body?.string()?.take(300).orEmpty()
+                        val errBody = readBoundedBodyString(resp, MAX_ERROR_BODY_BYTES).orEmpty().take(300)
                         val cls = classifyHttpErrorResponse(
                             httpCode = resp.code,
                             dispatchHeader = resp.header(HEADER_HARMONY_DISPATCH),
@@ -618,8 +651,57 @@ class HarmonyApiClient {
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
+        const val MAX_CONTROL_BODY_BYTES = 256 * 1024
+        const val MAX_ERROR_BODY_BYTES = 4 * 1024
+        const val MAX_SSE_LINE_CHARS = 512 * 1024
+
         const val VIDEO_MIN_TOKENS = 384
         const val VIDEO_MAX_TOKENS = 1536
+
+        internal fun readBoundedBodyString(resp: Response, maxBytes: Int): String? {
+            val body = resp.body ?: return null
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(4096)
+            var total = 0
+            body.byteStream().use { ins ->
+                while (total < maxBytes) {
+                    val toRead = minOf(buf.size, maxBytes - total)
+                    val n = ins.read(buf, 0, toRead)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                    total += n
+                }
+            }
+            return out.toString(Charsets.UTF_8.name())
+        }
+
+        internal fun readBoundedLine(
+            reader: BufferedReader,
+            maxChars: Int = MAX_SSE_LINE_CHARS,
+        ): String? {
+            val sb = StringBuilder()
+            var ch = reader.read()
+            if (ch == -1) return null
+            while (ch != -1) {
+                if (ch == '\n'.code) {
+                    break
+                }
+                if (ch == '\r'.code) {
+                    reader.mark(1)
+                    val next = reader.read()
+                    if (next != '\n'.code && next != -1) {
+                        reader.reset()
+                    }
+                    break
+                }
+                if (sb.length >= maxChars) {
+                    throw IOException("SSE line exceeded maximum allowed length ($maxChars chars)")
+                }
+                sb.append(ch.toChar())
+                ch = reader.read()
+            }
+            return sb.toString()
+        }
 
         /**
          * Scales per-image [VisionPreset.maxTokens] across temporal frame pairs (`ceil(frames / 2)`)
@@ -951,27 +1033,32 @@ class HarmonyApiClient {
         }
 
         /**
-         * Honest SSE stream reader (`[P1-2]`): emits [ChatStreamEvent.Done] ONLY when the server
-         * explicitly terminated the stream with `data: [DONE]` or a valid `finish_reason`.
-         * Premature EOF / TCP RST emits an interrupted [ChatStreamEvent.Error] instead of silently
-         * persisting a truncated reply as finished.
+         * Honest SSE stream reader (`[P1-2]` / `#209`): parses each bounded SSE line in a single
+         * pass, surfaces mid-stream SSE `"error"` events immediately instead of persisting partial
+         * replies as completed, and emits [ChatStreamEvent.Done] ONLY when the server explicitly
+         * terminated the stream with `data: [DONE]` or a valid `finish_reason`.
          */
         internal suspend fun readSseStream(
             reader: BufferedReader,
             port: Int,
             onEventObserved: () -> Unit = {},
+            maxLineChars: Int = MAX_SSE_LINE_CHARS,
             emitEvent: suspend (ChatStreamEvent) -> Unit,
         ) {
             var sawDoneMarker = false
             var sawFinishReason = false
             var sawAnyChunk = false
             while (true) {
-                val line = reader.readLine() ?: break
-                if (hasFinishReason(line)) {
+                val line = readBoundedLine(reader, maxLineChars) ?: break
+                val (events, lineHasFinishReason) = parseSseLineWithMeta(line, port)
+                if (lineHasFinishReason) {
                     sawFinishReason = true
                 }
-                val events = parseSseLine(line, port)
                 for (ev in events) {
+                    if (ev is ChatStreamEvent.Error) {
+                        emitEvent(ev.copy(interrupted = sawAnyChunk || ev.interrupted))
+                        return
+                    }
                     if (ev is ChatStreamEvent.Done) {
                         sawDoneMarker = true
                         emitEvent(ev)
@@ -1003,23 +1090,61 @@ class HarmonyApiClient {
             }
         }
 
-        fun parseSseLine(rawLine: String, port: Int = 8080): List<ChatStreamEvent> {
+        fun parseSseLine(rawLine: String, port: Int = 8080): List<ChatStreamEvent> =
+            parseSseLineWithMeta(rawLine, port).first
+
+        internal fun parseSseLineWithMeta(
+            rawLine: String,
+            port: Int = 8080,
+        ): Pair<List<ChatStreamEvent>, Boolean> {
             val line = rawLine.trim()
-            if (!line.startsWith("data:")) return emptyList()
+            if (!line.startsWith("data:")) return emptyList<ChatStreamEvent>() to false
             val payload = line.removePrefix("data:").trim()
-            if (payload.isEmpty()) return emptyList()
-            if (payload == "[DONE]") return listOf(ChatStreamEvent.Done)
+            if (payload.isEmpty()) return emptyList<ChatStreamEvent>() to false
+            if (payload == "[DONE]") return listOf(ChatStreamEvent.Done) to false
 
             val events = mutableListOf<ChatStreamEvent>()
+            var lineHasFinishReason = false
             val obj = try {
                 JSONObject(payload)
             } catch (_: Throwable) {
-                return emptyList()
+                return emptyList<ChatStreamEvent>() to false
+            }
+
+            if (obj.has("error") && !obj.isNull("error")) {
+                val errObj = obj.optJSONObject("error")
+                val errMsg = when {
+                    errObj != null -> {
+                        val m = errObj.optNonNullString("message").trim()
+                        val code = errObj.optNonNullString("code").trim()
+                        when {
+                            m.isNotEmpty() && code.isNotEmpty() -> "$m ($code)"
+                            m.isNotEmpty() -> m
+                            code.isNotEmpty() -> code
+                            else -> "Stream error"
+                        }
+                    }
+                    else -> obj.optNonNullString("error").trim().ifBlank { "Stream error" }
+                }
+                val errCode = errObj?.optInt("http_code", 0) ?: 0
+                events += ChatStreamEvent.Error(
+                    message = errMsg.take(400),
+                    httpCode = errCode,
+                    dispatched = true,
+                    engineEpoch = 0L,
+                    safeResourceWaiting = false,
+                    interrupted = true,
+                )
+                return events to false
             }
 
             val choices = obj.optJSONArray("choices")
             if (choices != null && choices.length() > 0) {
-                val delta = choices.optJSONObject(0)?.optJSONObject("delta")
+                val choice0 = choices.optJSONObject(0)
+                if (choice0 != null && choice0.optNonNullString("finish_reason").trim().isNotEmpty()) {
+                    lineHasFinishReason = true
+                }
+                val delta = choice0?.optJSONObject("delta")
                 if (delta != null) {
                     val reasoning = delta.optNonNullString("reasoning_content")
                     if (reasoning.isNotEmpty()) {
@@ -1061,7 +1186,7 @@ class HarmonyApiClient {
                 )
             }
 
-            return events
+            return events to lineHasFinishReason
         }
     }
 }

@@ -97,6 +97,7 @@ class HarmonyEngineService : Service() {
     private val stopping = AtomicBoolean(false)
     private val nativeStopDispatched = AtomicBoolean(false)
     private val q4pcMaintenanceInFlight = AtomicBoolean(false)
+    private val lifecycleLock = Any()
     private val generationFence = ServiceGenerationFence()
     private val wakeLockGracePolicy = BoundedWakeLockGracePolicy(
         graceWindowMs = TEARDOWN_WAKELOCK_GRACE_MS,
@@ -228,15 +229,6 @@ class HarmonyEngineService : Service() {
                     EXTRA_EXPECTED_GENERATION,
                     ServiceGenerationFence.UNFENCED_GENERATION,
                 )
-                if (!generationFence.shouldHonorStop(expectedGen)) {
-                    runCatching {
-                        android.util.Log.i(
-                            "HarmonyEngineService",
-                            "Ignoring stale ACTION_STOP (expectedGen=$expectedGen, currentGen=${generationFence.currentGeneration()})",
-                        )
-                    }
-                    return START_NOT_STICKY
-                }
                 stopEngineAndSelf(expectedGeneration = expectedGen)
                 return START_NOT_STICKY
             }
@@ -272,28 +264,30 @@ class HarmonyEngineService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START, null -> {
-                stopping.set(false)
-                nativeStopDispatched.set(false)
-                pendingLocalApiRebindAfterHandoff = false
-                wakeLockGracePolicy.reset()
-                generationFence.nextGeneration()
                 val cfg = StartConfig.fromIntent(intent, this)
-                lastStartConfig = cfg
-                activePort = cfg.port
-                activeLocalApiEnabled = cfg.localApiServerEnabled
-                activeBindHost = cfg.bindHost
-                activeApiKey = cfg.apiKey
-                activeModelLabel = File(cfg.modelPath).name.ifBlank { "Qwen4-35B-A3B" }
-                keepLoaded = cfg.keepEngineLoaded
-                apiHubKeepAwake = intent?.getBooleanExtra(EXTRA_API_HUB_KEEP_AWAKE, false) ?: false
-                lastError = ""
+                synchronized(lifecycleLock) {
+                    stopping.set(false)
+                    nativeStopDispatched.set(false)
+                    pendingLocalApiRebindAfterHandoff = false
+                    wakeLockGracePolicy.reset()
+                    generationFence.nextGeneration()
+                    lastStartConfig = cfg
+                    activePort = cfg.port
+                    activeLocalApiEnabled = cfg.localApiServerEnabled
+                    activeBindHost = cfg.bindHost
+                    activeApiKey = cfg.apiKey
+                    activeModelLabel = File(cfg.modelPath).name.ifBlank { "Qwen4-35B-A3B" }
+                    keepLoaded = cfg.keepEngineLoaded
+                    apiHubKeepAwake = intent?.getBooleanExtra(EXTRA_API_HUB_KEEP_AWAKE, false) ?: false
+                    lastError = ""
 
-                enterForeground(
-                    title = "Harmony Engine Starting…",
-                    text = "1/4 Preparing NPU runtime • ${cfg.bindHost}:${cfg.port}/v1",
-                    progress = AgentNotificationProgress(currentStep = 1, totalSteps = 4, stageLabel = "Preparing NPU runtime"),
-                )
-                launchEngine(cfg)
+                    enterForeground(
+                        title = "Harmony Engine Starting…",
+                        text = "1/4 Preparing NPU runtime • ${cfg.bindHost}:${cfg.port}/v1",
+                        progress = AgentNotificationProgress(currentStep = 1, totalSteps = 4, stageLabel = "Preparing NPU runtime"),
+                    )
+                    launchEngine(cfg)
+                }
             }
         }
         return START_NOT_STICKY
@@ -816,10 +810,14 @@ class HarmonyEngineService : Service() {
                     setReferenceCounted(false)
                 }
             }
-            val enteredGrace = graceDecision.inGraceWindow && !lastWakeLockInGrace
-            val needsRenew = wakeLock?.isHeld != true ||
-                enteredGrace ||
-                (nowElapsed - lastWakeLockAcquireElapsedMs) >= WAKELOCK_RENEW_INTERVAL_MS
+            val needsRenew = BoundedWakeLockGracePolicy.shouldRenewWakeLock(
+                isHeld = wakeLock?.isHeld == true,
+                inGraceWindow = graceDecision.inGraceWindow,
+                wasInGraceWindow = lastWakeLockInGrace,
+                nowElapsedMs = nowElapsed,
+                lastAcquireElapsedMs = lastWakeLockAcquireElapsedMs,
+                renewIntervalMs = WAKELOCK_RENEW_INTERVAL_MS,
+            )
             if (needsRenew) {
                 wakeLock?.acquire(graceDecision.acquireTimeoutMs)
                 lastWakeLockAcquireElapsedMs = nowElapsed
@@ -1398,26 +1396,39 @@ class HarmonyEngineService : Service() {
     private fun stopEngineAndSelf(
         expectedGeneration: Long = ServiceGenerationFence.UNFENCED_GENERATION,
     ) {
-        if (!generationFence.shouldHonorStop(expectedGeneration)) return
-        stopping.set(true)
-        pendingLocalApiRebindAfterHandoff = false
-        apiHubKeepAwake = false
-        monitorJob?.cancel()
-        startJob?.cancel()
-        if (lkgHookLazy.isInitialized()) {
-            lkgHook.finishActiveBoot(EngineExitKind.HEALTHY_STOP)
+        val expectedGen = expectedGeneration
+        val shouldDispatchNativeStop: Boolean
+        synchronized(lifecycleLock) {
+            if (!generationFence.shouldHonorStop(expectedGen)) {
+                runCatching {
+                    android.util.Log.i(
+                        "HarmonyEngineService",
+                        "Ignoring stale stopEngineAndSelf (expectedGen=$expectedGen, currentGen=${generationFence.currentGeneration()})",
+                    )
+                }
+                return
+            }
+            stopping.set(true)
+            pendingLocalApiRebindAfterHandoff = false
+            apiHubKeepAwake = false
+            monitorJob?.cancel()
+            startJob?.cancel()
+            shouldDispatchNativeStop = !attachedExternal
+            attachedExternal = false
+            if (lkgHookLazy.isInitialized()) {
+                lkgHook.finishActiveBoot(EngineExitKind.HEALTHY_STOP)
+            }
+            releaseWakeLock()
+            releaseWifiLock()
+            recordProcessBreadcrumb("phase=STOPPED")
+            broadcastState(running = false, error = lastError)
+            requestTileRefresh()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
         }
-        releaseWakeLock()
-        releaseWifiLock()
-        if (!attachedExternal) {
+        if (shouldDispatchNativeStop) {
             dispatchNativeStopAsync()
         }
-        attachedExternal = false
-        recordProcessBreadcrumb("phase=STOPPED")
-        broadcastState(running = false, error = lastError)
-        requestTileRefresh()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
     }
 
     override fun onDestroy() {

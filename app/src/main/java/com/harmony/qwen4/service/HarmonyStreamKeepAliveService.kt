@@ -123,11 +123,48 @@ class KeepAliveLifecycleCoordinator {
     }
 
     /**
+     * Generation-fenced variant of [release] (`#200`): atomically captures the active generation
+     * under [lock] and dispatches a generation-tagged `ACTION_STOP` instead of unfenced
+     * `stopService()`, preventing a concurrent `acquire()` + `startForegroundService()` from
+     * being killed before `startForeground()` runs.
+     */
+    fun releaseFenced(dispatchStopForGeneration: (expectedGeneration: Long) -> Unit) {
+        val stopGen: Long? = synchronized(lock) {
+            if (activeRefCount > 0) activeRefCount--
+            if (activeRefCount == 0 && foregroundPromoted && !startDispatched) {
+                generationFence.currentGeneration()
+            } else {
+                null
+            }
+        }
+        if (stopGen != null) {
+            runCatching { dispatchStopForGeneration(stopGen) }
+        }
+    }
+
+    /**
+     * Generation-fenced variant of [releaseAll] (`#200`).
+     */
+    fun releaseAllFenced(dispatchStopForGeneration: (expectedGeneration: Long) -> Unit) {
+        val stopGen: Long? = synchronized(lock) {
+            activeRefCount = 0
+            if (foregroundPromoted && !startDispatched) {
+                generationFence.currentGeneration()
+            } else {
+                null
+            }
+        }
+        if (stopGen != null) {
+            runCatching { dispatchStopForGeneration(stopGen) }
+        }
+    }
+
+    /**
      * Handles `Service.onStartCommand()`: promotes foreground FIRST when needed to satisfy AMS
-     * `fgRequired`, then immediately invokes [stopAndRemoveSelf] if a generation-matched
-     * [forceStopAction] is requested or no active stream remains (`activeRefCount == 0`).
-     * A stale `ACTION_STOP` whose [expectedGeneration] belongs to an older generation is ignored
-     * so it NEVER kills a newly started active stream. Returns `true` iff the service stays active.
+     * `fgRequired`, then atomically evaluates generation-fence + `activeRefCount` under [lock]
+     * before invoking [stopAndRemoveSelf]. A stale `ACTION_STOP` whose [expectedGeneration]
+     * belongs to an older generation is ignored so it NEVER kills a newly started active stream.
+     * Returns `true` iff the service stays active.
      */
     fun onServiceStartCommand(
         forceStopAction: Boolean,
@@ -135,7 +172,6 @@ class KeepAliveLifecycleCoordinator {
         promoteForeground: () -> Boolean,
         stopAndRemoveSelf: () -> Unit,
     ): Boolean {
-        val effectiveForceStop = forceStopAction && generationFence.shouldHonorStop(expectedGeneration)
         val needsPromote = synchronized(lock) {
             startDispatched || !foregroundPromoted
         }
@@ -145,6 +181,7 @@ class KeepAliveLifecycleCoordinator {
             true
         }
         val shouldTearDown = synchronized(lock) {
+            val effectiveForceStop = forceStopAction && generationFence.shouldHonorStop(expectedGeneration)
             if (promotedOk && !effectiveForceStop && activeRefCount > 0) {
                 foregroundPromoted = true
                 startDispatched = false
@@ -248,7 +285,7 @@ class HarmonyStreamKeepAliveService : Service() {
                 ) {
                     releaseWakeLock()
                     runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-                    stopSelf(startId)
+                    stopSelfResult(startId)
                 }
             },
         )
@@ -397,15 +434,15 @@ class HarmonyStreamKeepAliveService : Service() {
 
         fun release(context: Context) {
             val appCtx = context.applicationContext
-            lifecycleCoordinator.release {
-                appCtx.stopService(Intent(appCtx, HarmonyStreamKeepAliveService::class.java))
+            lifecycleCoordinator.releaseFenced { stopGen ->
+                appCtx.startService(buildStopIntent(appCtx, expectedGeneration = stopGen))
             }
         }
 
         fun releaseAll(context: Context) {
             val appCtx = context.applicationContext
-            lifecycleCoordinator.releaseAll {
-                appCtx.stopService(Intent(appCtx, HarmonyStreamKeepAliveService::class.java))
+            lifecycleCoordinator.releaseAllFenced { stopGen ->
+                appCtx.startService(buildStopIntent(appCtx, expectedGeneration = stopGen))
             }
         }
 

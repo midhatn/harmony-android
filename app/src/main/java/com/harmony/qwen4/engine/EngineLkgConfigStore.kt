@@ -257,6 +257,7 @@ class EngineLkgConfigStore(
     val crashStrikeLimit: Int = DEFAULT_CRASH_STRIKE_LIMIT,
     val healthyUptimeMs: Long = DEFAULT_HEALTHY_UPTIME_MS,
     private val isPinnedModelAvailable: (String) -> Boolean = { path -> path.isNotBlank() },
+    private val wallClockMs: () -> Long = { System.currentTimeMillis() },
 ) {
     private val lock = Any()
     private val stateFile = File(storageDir, STATE_FILENAME)
@@ -269,6 +270,12 @@ class EngineLkgConfigStore(
     private var pinnedLkg: EngineLkgConfigSnapshot? = null
     private var lastPinnedAtMs: Long = 0L
     private var lastFallbackReason: String = ""
+
+    // Persisted cross-process boot metadata so Process 2 reconciling a historical crash of Process 1
+    // knows whether Process 1 already reached healthy uptime (> 2 min) instead of computing uptime=0 (#200).
+    private var lastBootStartedAtMs: Long = Long.MIN_VALUE
+    private var lastBootStartedWallMs: Long = Long.MIN_VALUE
+    private var lastBootMarkedHealthy: Boolean = false
 
     // In-flight boot session state (captures the EXACT config that booted, immune to later UI edits)
     private var activeBootStartedAtMs: Long = Long.MIN_VALUE
@@ -309,6 +316,9 @@ class EngineLkgConfigStore(
         activeBootCandidate = EngineLkgConfigSnapshot.fromStartConfig(effectiveConfig)
         activeBootWasFallback = usedFallback
         activeBootPromotedHealthy = false
+        lastBootStartedAtMs = nowMs
+        lastBootStartedWallMs = wallClockMs()
+        lastBootMarkedHealthy = false
         persistLocked()
 
         LkgLaunchResolution(
@@ -363,30 +373,46 @@ class EngineLkgConfigStore(
             lastFallbackReason = ""
         }
         activeBootPromotedHealthy = true
+        lastBootMarkedHealthy = true
         persistLocked()
         return true
     }
 
     /**
-     * Records how the current boot session terminated.
+     * Records how the current (or previous process's historical) boot session terminated.
      *
      * - [EngineExitKind.STARTUP_CRASH] before [healthyUptimeMs] increments `consecutiveStartupCrashes`
      *   (or immediately re-trips [crashStrikeLimit] if the run was under post-recovery probation).
+     * - Late crashes after persisted [lastBootMarkedHealthy] or `>= healthyUptimeMs` uptime are NOT
+     *   misclassified as startup crashes during Process-2 historical exit reconciliation (`#200`).
      * - [EngineExitKind.LMKD_OR_EXTERNAL_KILL] never increments config crash strikes.
      * - [EngineExitKind.HEALTHY_STOP] promotes healthy reset if uptime already met [healthyUptimeMs].
      */
-    fun recordEngineExit(kind: EngineExitKind): LkgStoreState = synchronized(lock) {
+    fun recordEngineExit(
+        kind: EngineExitKind,
+        historicalExitWallTimestampMs: Long = Long.MIN_VALUE,
+    ): LkgStoreState = synchronized(lock) {
         ensureLoadedLocked()
         val nowMs = clockMs()
-        val uptimeMs = if (activeBootStartedAtMs != Long.MIN_VALUE && nowMs >= activeBootStartedAtMs) {
-            nowMs - activeBootStartedAtMs
-        } else {
-            0L
+        val isCrossProcessReconcile = activeBootStartedAtMs == Long.MIN_VALUE
+        val wasMarkedHealthy = if (isCrossProcessReconcile) lastBootMarkedHealthy else activeBootPromotedHealthy
+        val uptimeMs = when {
+            !isCrossProcessReconcile && nowMs >= activeBootStartedAtMs -> nowMs - activeBootStartedAtMs
+            isCrossProcessReconcile &&
+                historicalExitWallTimestampMs != Long.MIN_VALUE &&
+                lastBootStartedWallMs != Long.MIN_VALUE &&
+                historicalExitWallTimestampMs >= lastBootStartedWallMs ->
+                historicalExitWallTimestampMs - lastBootStartedWallMs
+            isCrossProcessReconcile &&
+                lastBootStartedAtMs != Long.MIN_VALUE &&
+                nowMs >= lastBootStartedAtMs ->
+                nowMs - lastBootStartedAtMs
+            else -> 0L
         }
 
         when (kind) {
             EngineExitKind.STARTUP_CRASH -> {
-                if (!activeBootPromotedHealthy && uptimeMs < healthyUptimeMs) {
+                if (!wasMarkedHealthy && uptimeMs < healthyUptimeMs) {
                     consecutiveStartupCrashes = if (probationActive && !activeBootWasFallback) {
                         maxOf(consecutiveStartupCrashes + 1, crashStrikeLimit)
                     } else {
@@ -411,6 +437,9 @@ class EngineLkgConfigStore(
         activeBootCandidate = null
         activeBootWasFallback = false
         activeBootPromotedHealthy = false
+        lastBootStartedAtMs = Long.MIN_VALUE
+        lastBootStartedWallMs = Long.MIN_VALUE
+        lastBootMarkedHealthy = false
         persistLocked()
         snapshotStateLocked()
     }
@@ -437,6 +466,9 @@ class EngineLkgConfigStore(
         activeBootCandidate = null
         activeBootWasFallback = false
         activeBootPromotedHealthy = false
+        lastBootStartedAtMs = Long.MIN_VALUE
+        lastBootStartedWallMs = Long.MIN_VALUE
+        lastBootMarkedHealthy = false
         runCatching { stateFile.delete() }
         runCatching { tempFile.delete() }
     }
@@ -463,6 +495,9 @@ class EngineLkgConfigStore(
             lastPinnedAtMs = json.optLong("lastPinnedAtMs", 0L).coerceAtLeast(0L)
             lastFallbackReason = json.optString("lastFallbackReason", "")
             pinnedLkg = EngineLkgConfigSnapshot.fromJson(json.optJSONObject("pinnedLkg"))
+            lastBootStartedAtMs = json.optLong("lastBootStartedAtMs", Long.MIN_VALUE)
+            lastBootStartedWallMs = json.optLong("lastBootStartedWallMs", Long.MIN_VALUE)
+            lastBootMarkedHealthy = json.optBoolean("lastBootMarkedHealthy", false)
         }.onFailure {
             // Corrupt JSON fails closed to clean defaults without crashing startup.
             consecutiveStartupCrashes = 0
@@ -471,6 +506,9 @@ class EngineLkgConfigStore(
             pinnedLkg = null
             lastPinnedAtMs = 0L
             lastFallbackReason = ""
+            lastBootStartedAtMs = Long.MIN_VALUE
+            lastBootStartedWallMs = Long.MIN_VALUE
+            lastBootMarkedHealthy = false
         }
     }
 
@@ -484,6 +522,9 @@ class EngineLkgConfigStore(
                 put("probationActive", probationActive)
                 put("lastPinnedAtMs", lastPinnedAtMs)
                 put("lastFallbackReason", lastFallbackReason)
+                put("lastBootStartedAtMs", lastBootStartedAtMs)
+                put("lastBootStartedWallMs", lastBootStartedWallMs)
+                put("lastBootMarkedHealthy", lastBootMarkedHealthy)
                 pinnedLkg?.let { put("pinnedLkg", it.toJson()) }
             }
             tempFile.writeText(obj.toString(), Charsets.UTF_8)

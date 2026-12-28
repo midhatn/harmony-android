@@ -69,6 +69,7 @@ class LocalLscFusedSearch(
     private val logFile: File,
 ) {
     private val lock = Any()
+    private var loaded: Boolean = false
     private val records = mutableListOf<LscRecord>()
     private val docTermFreqs = mutableListOf<Map<String, Int>>()
     private val docTrigrams = mutableListOf<Set<String>>()
@@ -76,49 +77,76 @@ class LocalLscFusedSearch(
     private var totalTokenCount: Long = 0L
 
     val recordCount: Int
-        get() = synchronized(lock) { records.size }
+        get() = synchronized(lock) {
+            ensureLoadedLocked()
+            records.size
+        }
 
     fun loadOrRecover(): LscLoadStats = synchronized(lock) {
+        loadOrRecoverLocked()
+    }
+
+    private fun ensureLoadedLocked() {
+        if (!loaded) {
+            loadOrRecoverLocked()
+        }
+    }
+
+    private fun readFully(input: java.io.InputStream, buf: ByteArray, length: Int): Boolean {
+        var off = 0
+        while (off < length) {
+            val n = input.read(buf, off, length - off)
+            if (n <= 0) return false
+            off += n
+        }
+        return true
+    }
+
+    private fun loadOrRecoverLocked(): LscLoadStats {
         clearInMemoryLocked()
+        loaded = true
         if (!logFile.isFile || logFile.length() == 0L) {
-            return@synchronized LscLoadStats(validRecords = 0, truncatedCorruptBytes = 0L)
+            return LscLoadStats(validRecords = 0, truncatedCorruptBytes = 0L)
         }
-        val raw = runCatching { logFile.readBytes() }.getOrElse {
-            return@synchronized LscLoadStats(validRecords = 0, truncatedCorruptBytes = 0L)
-        }
-        var offset = 0
-        var lastValidOffset = 0
-        while (offset + FRAME_HEADER_BYTES <= raw.size) {
-            if (raw[offset] != MAGIC_BYTES[0] ||
-                raw[offset + 1] != MAGIC_BYTES[1] ||
-                raw[offset + 2] != MAGIC_BYTES[2] ||
-                raw[offset + 3] != MAGIC_BYTES[3]
-            ) {
-                break
+        val fileLen = logFile.length()
+        var lastValidOffset = 0L
+        val headerBuf = ByteArray(FRAME_HEADER_BYTES)
+        runCatching {
+            java.io.BufferedInputStream(java.io.FileInputStream(logFile), 32_768).use { bis ->
+                while (lastValidOffset + FRAME_HEADER_BYTES <= fileLen) {
+                    if (!readFully(bis, headerBuf, FRAME_HEADER_BYTES)) break
+                    if (headerBuf[0] != MAGIC_BYTES[0] ||
+                        headerBuf[1] != MAGIC_BYTES[1] ||
+                        headerBuf[2] != MAGIC_BYTES[2] ||
+                        headerBuf[3] != MAGIC_BYTES[3]
+                    ) {
+                        break
+                    }
+                    val headerBb = ByteBuffer.wrap(headerBuf, 4, 8).order(ByteOrder.LITTLE_ENDIAN)
+                    val payloadLen = headerBb.int
+                    val expectedCrc = headerBb.int.toLong() and 0xFFFFFFFFL
+                    if (payloadLen <= 0 || payloadLen > MAX_RECORD_PAYLOAD_BYTES) break
+                    if (lastValidOffset + FRAME_HEADER_BYTES + payloadLen.toLong() > fileLen) break
+
+                    val payloadBuf = ByteArray(payloadLen)
+                    if (!readFully(bis, payloadBuf, payloadLen)) break
+
+                    val actualCrc = computeCrc32(payloadBuf, 0, payloadLen)
+                    if (actualCrc != expectedCrc) break
+
+                    val jsonStr = String(payloadBuf, 0, payloadLen, Charsets.UTF_8)
+                    val rec = parseRecordJson(jsonStr) ?: break
+                    indexRecordLocked(rec)
+                    lastValidOffset += FRAME_HEADER_BYTES.toLong() + payloadLen.toLong()
+                }
             }
-            val headerBb = ByteBuffer.wrap(raw, offset + 4, 8).order(ByteOrder.LITTLE_ENDIAN)
-            val payloadLen = headerBb.int
-            val expectedCrc = headerBb.int.toLong() and 0xFFFFFFFFL
-            if (payloadLen <= 0 || payloadLen > MAX_RECORD_PAYLOAD_BYTES) break
-            val payloadStart = offset + FRAME_HEADER_BYTES
-            val payloadEnd = payloadStart + payloadLen
-            if (payloadEnd > raw.size) break
-
-            val actualCrc = computeCrc32(raw, payloadStart, payloadLen)
-            if (actualCrc != expectedCrc) break
-
-            val jsonStr = String(raw, payloadStart, payloadLen, Charsets.UTF_8)
-            val rec = parseRecordJson(jsonStr) ?: break
-            indexRecordLocked(rec)
-            offset = payloadEnd
-            lastValidOffset = payloadEnd
         }
 
-        val corruptTailBytes = (raw.size - lastValidOffset).toLong().coerceAtLeast(0L)
+        val corruptTailBytes = (fileLen - lastValidOffset).coerceAtLeast(0L)
         if (corruptTailBytes > 0L) {
             runCatching {
                 RandomAccessFile(logFile, "rw").use { raf ->
-                    raf.setLength(lastValidOffset.toLong())
+                    raf.setLength(lastValidOffset)
                     raf.fd.sync()
                 }
             }
@@ -126,7 +154,7 @@ class LocalLscFusedSearch(
         if (records.size > MAX_RETAINED_RECORDS) {
             compactToRetentionLimitLocked()
         }
-        LscLoadStats(
+        return LscLoadStats(
             validRecords = records.size,
             truncatedCorruptBytes = corruptTailBytes,
         )
@@ -142,6 +170,7 @@ class LocalLscFusedSearch(
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return false
         return synchronized(lock) {
+            ensureLoadedLocked()
             val rec = LscRecord(
                 id = id.ifBlank { "lsc_${timestampMs}_${records.size}" },
                 source = source,
@@ -174,6 +203,7 @@ class LocalLscFusedSearch(
         val target = conversationId.trim()
         if (target.isEmpty()) return 0
         return synchronized(lock) {
+            ensureLoadedLocked()
             val before = records.size
             val kept = records.filterNot { it.conversationId == target }
             val removed = before - kept.size
@@ -195,6 +225,7 @@ class LocalLscFusedSearch(
         val target = conversationId.trim()
         if (target.isEmpty()) return 0
         return synchronized(lock) {
+            ensureLoadedLocked()
             val before = records.size
             val kept = records.filterNot { it.conversationId == target && it.timestampMs >= minTimestampMs }
             val removed = before - kept.size
@@ -211,6 +242,7 @@ class LocalLscFusedSearch(
     fun deleteByIds(recordIds: Set<String>): Int {
         if (recordIds.isEmpty()) return 0
         return synchronized(lock) {
+            ensureLoadedLocked()
             val before = records.size
             val kept = records.filterNot { it.id in recordIds }
             val removed = before - kept.size
@@ -237,6 +269,7 @@ class LocalLscFusedSearch(
         if (queryTokens.isEmpty() && queryTrigrams.isEmpty()) return emptyList()
 
         return synchronized(lock) {
+            ensureLoadedLocked()
             val nDocs = records.size
             if (nDocs == 0) return@synchronized emptyList()
             val avgDocLen = (totalTokenCount.toDouble() / nDocs.toDouble()).coerceAtLeast(1.0)
@@ -301,6 +334,7 @@ class LocalLscFusedSearch(
     fun wipeAll() {
         synchronized(lock) {
             clearInMemoryLocked()
+            loaded = true
             runCatching { if (logFile.exists()) logFile.delete() }
         }
     }
@@ -330,10 +364,12 @@ class LocalLscFusedSearch(
                 fos.fd.sync()
             }
             if (!tmpFile.renameTo(logFile)) {
-                // Windows/cross-FS fallback: overwrite directly and sync
-                FileOutputStream(logFile, false).use { fos ->
-                    fos.write(tmpFile.readBytes())
-                    fos.fd.sync()
+                // Windows/cross-FS fallback: stream-copy in 32 KiB chunks instead of readBytes() (#208)
+                java.io.FileInputStream(tmpFile).use { fis ->
+                    FileOutputStream(logFile, false).use { fos ->
+                        fis.copyTo(fos, bufferSize = 32_768)
+                        fos.fd.sync()
+                    }
                 }
             }
         } catch (_: Throwable) {
