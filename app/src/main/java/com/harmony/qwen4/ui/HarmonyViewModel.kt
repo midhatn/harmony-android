@@ -1891,7 +1891,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         // Decouple cold-start filesystem sweeps from secret hydration so awaitDeferredStartupHydration()
         // never stalls on directory traversal (#156 [PR152-2]).
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { MediaCache.clearExportCache(appContext) }
+            runCatching { clearStudioExportCache(appContext.cacheDir) }
             runCatching { MediaCache.clearIncognitoImageCache(appContext) }
             runCatching { HarmonyEngineService.clearOrphanedSuspendState(appContext.cacheDir) }
         }
@@ -5634,7 +5634,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         if (_ui.value.isIncognito) {
             incognitoDocIndex.clearAllDocumentChunks()
             viewModelScope.launch(Dispatchers.IO) {
-                runCatching { MediaCache.clearExportCache(appContext) }
+                runCatching { clearStudioExportCache(appContext.cacheDir) }
             }
         }
         val prevId = _ui.value.activeConversationId
@@ -13738,6 +13738,18 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         private val ATTACHMENT_UNIX_PATH_RE = Regex("/(?:data|storage|mnt|proc|vendor|system|cache|sdcard|tmp)/\\S+")
         private val ATTACHMENT_PACKAGE_ID_RE = Regex("\\b(?:com|org|net|io|android)\\.[a-zA-Z0-9_]+(?:\\.[a-zA-Z0-9_]+)+\\b")
         private val ATTACHMENT_UID_PID_RE = Regex("(?i)\\b(?:uid|pid)\\s*=?:?\\s*\\d+\\b")
+
+        /**
+         * Sweeps ONLY Creative Studio temporary exports (`<cacheDir>/exports/studio`) on cold
+         * startup or Incognito exit without touching saved normal-chat Office documents in
+         * `<cacheDir>/exports/office` (#204).
+         */
+        internal fun clearStudioExportCache(cacheDir: File) {
+            val studioDir = File(cacheDir, "exports/studio")
+            if (studioDir.exists()) {
+                studioDir.deleteRecursively()
+            }
+        }
         private val ATTACHMENT_DANGLING_TAIL_RE = Regex("(?i)(?:\\s+(?:to|from|for|of|at|on|in|by|with))?\\s*[:;,\\-]*$")
 
         internal fun isAttachmentAccessError(

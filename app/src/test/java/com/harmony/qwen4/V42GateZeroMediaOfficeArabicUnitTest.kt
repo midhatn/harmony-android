@@ -357,6 +357,32 @@ class V42GateZeroMediaOfficeArabicUnitTest {
         val ms2 = (System.nanoTime() - t1) / 1_000_000L
         assertTrue("Closed-then-unclosed <b> ReDoS must stay linear (< 1000 ms), took ${ms2}ms", ms2 < 1_000L)
         assertEquals("**ok** tail", md2)
+
+        // Repeated unclosed <h1> before a trailing </h2> must also stay strictly O(N) via exhaustedCloseTags!
+        val mixedHeadingAttack = "<h1>".repeat(50_000) + "<h2>ok</h2>"
+        val t2 = System.nanoTime()
+        val md3 = HtmlToMarkdown.convert(mixedHeadingAttack)
+        val ms3 = (System.nanoTime() - t2) / 1_000_000L
+        assertTrue("Mixed unclosed <h1> + trailing </h2> must stay linear (< 1000 ms), took ${ms3}ms", ms3 < 1_000L)
+        assertTrue("Trailing closed <h2> must still convert cleanly: $md3", md3.contains("## ok"))
+    }
+
+    @Test
+    fun issue204_clearStudioExportCachePurgesOrphanStudioFilesWithoutDeletingSavedOfficeArtifacts() {
+        val fakeCacheDir = tempFolder.newFolder("cache_dir_204")
+        val officeDir = File(fakeCacheDir, "exports/office").apply { mkdirs() }
+        val studioDir = File(fakeCacheDir, "exports/studio").apply { mkdirs() }
+        val savedOfficeDoc = File(officeDir, "saved.docx").apply { writeBytes("PK\u0003\u0004saved".toByteArray()) }
+        val orphanPptx = File(studioDir, "orphan.pptx").apply { writeBytes("orphan".toByteArray()) }
+        val orphanZip = File(studioDir, "orphan.zip").apply { writeBytes("orphan".toByteArray()) }
+
+        HarmonyViewModel.clearStudioExportCache(fakeCacheDir)
+
+        assertFalse("Crash-orphan Studio .pptx must be purged", orphanPptx.exists())
+        assertFalse("Crash-orphan Studio .zip must be purged", orphanZip.exists())
+        assertFalse("Studio export directory must be removed", studioDir.exists())
+        assertTrue("Normal saved chat Office document MUST survive studio cleanup", savedOfficeDoc.isFile)
+        assertEquals("PK\u0003\u0004saved", savedOfficeDoc.readText())
     }
 
     // =========================================================================

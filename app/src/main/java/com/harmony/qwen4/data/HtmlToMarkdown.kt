@@ -54,6 +54,7 @@ object HtmlToMarkdown {
 
         val sb = StringBuilder(input.length)
         val len = input.length
+        val exhaustedCloseTags = if (requireMatchingTagName) HashSet<String>() else null
         var pos = 0
         while (pos < len) {
             if (pos > maxClosePos) {
@@ -76,12 +77,23 @@ object HtmlToMarkdown {
                 sb.append(input, pos, len)
                 break
             }
+            if (exhaustedCloseTags != null && matchedTag in exhaustedCloseTags) {
+                sb.append(input, pos, openEnd + 1)
+                pos = openEnd + 1
+                continue
+            }
             val openAttrs = input.substring(lt + 1 + matchedTag.length, openEnd)
             val expectedCloses = if (requireMatchingTagName) setOf(matchedTag) else closeTagNames
             val closeSpan = findNextCloseTag(lower, openEnd + 1, expectedCloses)
             if (closeSpan == null) {
-                if (requireMatchingTagName) {
-                    // Other tags in tagNames may still close later; copy this unclosed open tag and advance
+                if (exhaustedCloseTags != null) {
+                    // Remember that no </matchedTag> exists anywhere in the suffix so subsequent
+                    // repeated unclosed <matchedTag> tags skip in O(1) instead of rescanning to EOF.
+                    exhaustedCloseTags += matchedTag
+                    if (exhaustedCloseTags.size >= tagNames.size) {
+                        sb.append(input, pos, len)
+                        break
+                    }
                     sb.append(input, pos, openEnd + 1)
                     pos = openEnd + 1
                     continue
