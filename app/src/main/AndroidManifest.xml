@@ -177,6 +177,12 @@
                 android:value="User-initiated on-device LLM inference and local image generation engine (Hexagon NPU and ARM64 CPU) serving a local loopback OpenAI-compatible API for Harmony chat and local developer tools" />
         </service>
 
+        <!-- Clean-room MobiInfer#766 HTP/CDSP lifecycle guard: graceful DMA-BUF teardown on swipe-away, 60 s background idle, and API 29+ THERMAL_STATUS_CRITICAL (0 extra permissions) -->
+        <service
+            android:name=".engine.HtpLifecycleGuardService"
+            android:exported="false"
+            android:stopWithTask="false" />
+
         <!-- Ephemeral :image process bound exclusively by :engine under Single-Accelerator Lease (0 extra permissions) -->
         <service
             android:name=".service.HarmonyImageService"

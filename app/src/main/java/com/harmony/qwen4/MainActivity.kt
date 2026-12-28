@@ -31,6 +31,7 @@ import com.harmony.qwen4.data.IncomingIntentParser
 import com.harmony.qwen4.data.ParsedIncomingEntry
 import com.harmony.qwen4.data.StartupStageTimeline
 import com.harmony.qwen4.data.ThemeMode
+import com.harmony.qwen4.engine.HtpLifecycleGuardService
 import com.harmony.qwen4.ui.HarmonyApp
 import com.harmony.qwen4.ui.HarmonyTheme
 import com.harmony.qwen4.ui.HarmonyViewModel
@@ -94,6 +95,10 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         vm.setUiForeground(true)
+        HtpLifecycleGuardService.notifyUiForeground(
+            context = this,
+            sessionActive = vm.ui.value.telemetry.running,
+        )
     }
 
     override fun onResume() {
@@ -113,6 +118,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         vm.setUiForeground(false)
+        val snap = vm.ui.value
+        HtpLifecycleGuardService.notifyUiBackground(
+            context = this,
+            sessionActive = snap.telemetry.running,
+            inferenceBusy = snap.isGenerating || snap.telemetry.busy,
+            keepLoaded = snap.keepEngineLoaded,
+            headlessApiPersistence = snap.apiHubKeepAwake,
+        )
         super.onStop()
     }
 

@@ -128,6 +128,9 @@ class HarmonyEngineService : Service() {
     private var thermalListener: PowerManager.OnThermalStatusChangedListener? = null
 
     @Volatile
+    private var activeNpuLeaseToken: NpuLeaseToken? = null
+
+    @Volatile
     private var activePort: Int = HarmonyPreferences.DEFAULT_PORT
 
     @Volatile
@@ -603,10 +606,22 @@ class HarmonyEngineService : Service() {
         }
 
         currentCoroutineContext().ensureActive()
+        // Acquire single-owner NDGuard NPU lease when Hexagon DSP backend is active (fail-closed if critical thermal).
+        if (dspDir.isNotEmpty()) {
+            val leaseRes = NdGuardNpuLease.shared.tryAcquire(
+                tenant = NpuTenant.LLM_ENGINE,
+                allowSameTenantReacquire = true,
+            )
+            if (leaseRes.granted) {
+                activeNpuLeaseToken = leaseRes.token
+            }
+        }
         recordProcessBreadcrumb("phase=RUNNING;budget=${preflight.recommendedRamBudgetMb};arch=${skel.selectedArch ?: "cpu"}")
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
         if (pm != null) {
-            HarmonyNative.safeSetThermalStatus(pm.currentThermalStatus)
+            val initialThermal = pm.currentThermalStatus
+            HarmonyNative.safeSetThermalStatus(initialThermal)
+            NdGuardNpuLease.shared.onThermalStatusChanged(initialThermal)
         }
 
         broadcastState(running = true, attached = false, loadStage = "4/4 Ready")
@@ -866,9 +881,21 @@ class HarmonyEngineService : Service() {
     }
 
     private fun registerThermalListener() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
         val listener = PowerManager.OnThermalStatusChangedListener { status ->
             HarmonyNative.safeSetThermalStatus(status)
+            val snap = NdGuardNpuLease.shared.onThermalStatusChanged(status)
+            // MobiInfer#766 + NDGuard: pre-emptive CDSP teardown on API 29+ THERMAL_STATUS_CRITICAL+
+            if ((HtpLifecycleGuardController.shouldPreemptUnloadForThermalStatus(status) || snap.shouldPreemptUnload) &&
+                !attachedExternal &&
+                !stopping.get()
+            ) {
+                recordProcessBreadcrumb("phase=THERMAL_CRITICAL_UNLOAD;s=$status")
+                lastError = "Critical thermal status ($status): pre-emptively unloaded Hexagon NPU to protect device."
+                cancelActiveImageHandoff()
+                stopEngineAndSelf()
+            }
         }
         thermalListener = listener
         try {
@@ -1418,6 +1445,9 @@ class HarmonyEngineService : Service() {
             if (lkgHookLazy.isInitialized()) {
                 lkgHook.finishActiveBoot(EngineExitKind.HEALTHY_STOP)
             }
+            NdGuardNpuLease.shared.release(activeNpuLeaseToken)
+            NdGuardNpuLease.shared.releaseIfOwnedBy(NpuTenant.LLM_ENGINE)
+            activeNpuLeaseToken = null
             releaseWakeLock()
             releaseWifiLock()
             recordProcessBreadcrumb("phase=STOPPED")
@@ -1431,6 +1461,18 @@ class HarmonyEngineService : Service() {
         }
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // MobiInfer#766 defense-in-depth inside :engine: execute graceful CDSP teardown
+        // (htp_iface_stop -> fastrpc_munmap -> rpcmem_free via safeStopServer) before Android
+        // SIGKILL on swipe-away from Recents, unless explicit headless API hub keep-awake is active.
+        if (!apiHubKeepAwake && !attachedExternal && !stopping.get()) {
+            recordProcessBreadcrumb("phase=TASK_REMOVED_TEARDOWN")
+            cancelActiveImageHandoff()
+            stopEngineAndSelf()
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         stopping.set(true)
         pendingLocalApiRebindAfterHandoff = false
@@ -1441,6 +1483,9 @@ class HarmonyEngineService : Service() {
         if (lkgHookLazy.isInitialized()) {
             lkgHook.finishActiveBoot(EngineExitKind.LMKD_OR_EXTERNAL_KILL)
         }
+        NdGuardNpuLease.shared.release(activeNpuLeaseToken)
+        NdGuardNpuLease.shared.releaseIfOwnedBy(NpuTenant.LLM_ENGINE)
+        activeNpuLeaseToken = null
         releaseWakeLock()
         releaseWifiLock()
         unregisterThermalListener()

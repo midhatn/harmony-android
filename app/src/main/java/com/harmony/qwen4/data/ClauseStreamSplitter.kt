@@ -146,10 +146,8 @@ class ClauseStreamSplitter(
         }
         var remaining = cleaned
         while (remaining.length > hardClauseMaxChars) {
-            var cut = remaining.lastIndexOf(' ', startIndex = hardClauseMaxChars)
-            if (cut < hardClauseMaxChars / 2) {
-                cut = hardClauseMaxChars
-            }
+            val cut = MultilingualSentenceSplitter.findPreferredChunkCut(remaining, hardClauseMaxChars)
+                .coerceIn(1, remaining.length)
             val head = sanitizeExpressionTags(remaining.substring(0, cut).trim())
             if (hasSpokenText(head)) {
                 out += head
@@ -270,19 +268,36 @@ class ClauseStreamSplitter(
             if (ch == '\n') {
                 return i + 1
             }
-            // Hard English & Arabic clause terminators: '.', '!', '?', '؟', '؛', '،'
-            val isSentenceEnd = ch == '.' || ch == '!' || ch == '?' || ch == '\u061F'
+            // Hard Latin, Arabic (`؟`), Urdu (`۔`), Hindi/Bengali (`।`/`॥`), and CJK sentence terminators
+            val isSentenceEnd = MultilingualSentenceSplitter.isHardSentenceTerminator(ch)
             val isArabicClauseEnd = ch == '\u060C' || ch == '\u061B'
             if (isSentenceEnd) {
-                // Avoid splitting decimal numbers like "3.14" or "v3.0"
-                val prevIsDigit = i > 0 && sb[i - 1].isDigit()
-                val nextIsDigit = i + 1 < len && sb[i + 1].isDigit()
-                if (ch == '.' && prevIsDigit && nextIsDigit) continue
-                // Never split on ellipsis `... ` inside unfenced `صدر ... عجز` classical poetry couplets
-                if (ch == '.' && ((i > 0 && sb[i - 1] == '.') || (i + 1 < len && sb[i + 1] == '.'))) continue
+                // Avoid splitting decimal numbers ("3.14"), ellipsis ("..."), or short abbreviations ("डॉ.", "د.", "Dr.")
+                if (ch == '.' && MultilingualSentenceSplitter.isLikelyAbbreviationPeriod(sb, i)) continue
+                // Avoid splitting between consecutive Devanagari double dandas (`।।`)
+                if ((ch == MultilingualSentenceSplitter.DEVANAGARI_DANDA ||
+                        ch == MultilingualSentenceSplitter.DEVANAGARI_DOUBLE_DANDA) &&
+                    i + 1 < len &&
+                    (sb[i + 1] == MultilingualSentenceSplitter.DEVANAGARI_DANDA ||
+                        sb[i + 1] == MultilingualSentenceSplitter.DEVANAGARI_DOUBLE_DANDA)
+                ) continue
                 // Never split mid-bayt before a 3+ space classical hemistich gap (`صدر؟   عجز`)
                 if (i + 3 < len && sb[i + 1] == ' ' && sb[i + 2] == ' ' && sb[i + 3] == ' ') continue
-                if (i + 1 < len && (sb[i + 1].isWhitespace() || sb[i + 1] == '"' || sb[i + 1] == '”' || sb[i + 1] == '»')) {
+                val isNonLatinScriptEnd = ch == MultilingualSentenceSplitter.ARABIC_QUESTION_MARK ||
+                    ch == MultilingualSentenceSplitter.URDU_FULL_STOP ||
+                    ch == MultilingualSentenceSplitter.DEVANAGARI_DANDA ||
+                    ch == MultilingualSentenceSplitter.DEVANAGARI_DOUBLE_DANDA ||
+                    ch == MultilingualSentenceSplitter.CJK_FULL_STOP ||
+                    ch == MultilingualSentenceSplitter.FULLWIDTH_EXCLAMATION ||
+                    ch == MultilingualSentenceSplitter.FULLWIDTH_QUESTION
+                if (i + 1 < len && (
+                        sb[i + 1].isWhitespace() ||
+                            sb[i + 1] == '"' ||
+                            sb[i + 1] == '”' ||
+                            sb[i + 1] == '»' ||
+                            (isNonLatinScriptEnd && sb[i + 1] != '\u061F' && sb[i + 1] != '!' && sb[i + 1] != '?')
+                        )
+                ) {
                     return i + 1
                 }
             }
@@ -424,7 +439,7 @@ class ClauseStreamSplitter(
                 val cleanAjuz = MULTI_SPACE_RE.replace(MD_INLINE_STYLE_RE.replace(poetryMatch.couplet.ajuz, ""), " ").trim()
                 if (cleanSadr.isNotEmpty() && cleanAjuz.isNotEmpty()) {
                     val tailEnd = cleanAjuz.lastOrNull()
-                    val ended = if (tailEnd == '.' || tailEnd == '!' || tailEnd == '?' || tailEnd == '\u061F') cleanAjuz else "$cleanAjuz."
+                    val ended = if (tailEnd != null && MultilingualSentenceSplitter.isHardSentenceTerminator(tailEnd)) cleanAjuz else "$cleanAjuz."
                     return "$cleanSadr\u060C $ended"
                 }
             }

@@ -145,9 +145,9 @@ class SentenceSpeechQueue(
                 return i + 1
             }
             if (inPoetryFence) continue
-            if ((ch == '.' || ch == '!' || ch == '?' || ch == '\u061F') && i + 1 < len && sb[i + 1].isWhitespace()) {
-                // Never split on ellipsis `... ` inside unfenced `صدر ... عجز` poetry couplets
-                if (ch == '.' && ((i > 0 && sb[i - 1] == '.') || (i + 1 < len && sb[i + 1] == '.'))) {
+            if (MultilingualSentenceSplitter.isHardSentenceTerminator(ch) && i + 1 < len && sb[i + 1].isWhitespace()) {
+                // Never split on ellipsis `... `, decimals `3.14`, or short abbreviations (`डॉ.`, `د.`, `Dr.`)
+                if (ch == '.' && MultilingualSentenceSplitter.isLikelyAbbreviationPeriod(sb, i)) {
                     continue
                 }
                 // Never split mid-bayt right before a 3+ space classical hemistich gap (`صدر؟   عجز`)
@@ -483,40 +483,7 @@ class OfflineTtsController(
             val clean = text.trim()
             if (clean.isEmpty()) return emptyList()
             val limit = maxChunkLen.coerceAtLeast(100)
-            if (clean.length <= limit) return listOf(clean)
-            val out = mutableListOf<String>()
-            var pos = 0
-            while (pos < clean.length) {
-                val end = (pos + limit).coerceAtMost(clean.length)
-                if (end == clean.length) {
-                    val tail = clean.substring(pos).trim()
-                    if (tail.isNotEmpty()) out += tail
-                    break
-                }
-                var split = -1
-                for (i in end downTo (pos + limit / 2)) {
-                    val ch = clean[i - 1]
-                    if ((ch == '.' || ch == '!' || ch == '?' || ch == '\u061F' || ch == '\n') &&
-                        (i >= clean.length || clean[i].isWhitespace())
-                    ) {
-                        split = i
-                        break
-                    }
-                }
-                if (split < 0) {
-                    for (i in end downTo (pos + limit / 2)) {
-                        if (clean[i - 1].isWhitespace()) {
-                            split = i
-                            break
-                        }
-                    }
-                }
-                if (split <= pos) split = end
-                val piece = clean.substring(pos, split).trim()
-                if (piece.isNotEmpty()) out += piece
-                pos = split
-            }
-            return out
+            return MultilingualSentenceSplitter.splitLongTextAtSentenceEnds(clean, limit)
         }
 
         private fun stripEmojisAndPictographs(input: String): String {
@@ -689,7 +656,7 @@ class OfflineTtsController(
 
         private fun endsWithTerminalPunctuation(text: String): Boolean {
             val last = text.lastOrNull() ?: return false
-            return last == '.' || last == '!' || last == '?' || last == '\u061F'
+            return MultilingualSentenceSplitter.isHardSentenceTerminator(last)
         }
 
         private fun cleanProseSegmentForSpeech(prose: String): String {
