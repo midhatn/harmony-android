@@ -624,5 +624,48 @@ class V41AndroidAlignmentUnitTest {
         // (e) PR #193 P2-1 source guard: StartConfig.fromIntent skips resolveTrunkSidecarPaths when both extras are supplied
         val svcSrc = resolveAppFile("src/main/java/com/harmony/qwen4/engine/HarmonyEngineService.kt").readText()
         assertTrue(svcSrc.contains("if (!hasPermExtra || !hasProfileExtra)"))
+
+        // (f) Onboarding guard: resolveOnboardingBundle ALWAYS picks locked v4.1 2.02 bpw trunk even if legacy V7-FITQ2 appears first as recommended
+        val legacyFirstCatalog = listOf(
+            com.harmony.qwen4.models.ModelArtifact(
+                id = "trunk_v8_fitq2",
+                name = "Legacy V7 FITQ2",
+                filename = ModelCatalog.V7_TRUNK_FILENAME,
+                role = ModelRole.TRUNK,
+                sizeBytes = ModelCatalog.V7_TRUNK_SIZE_BYTES,
+                sha256 = ModelCatalog.V7_TRUNK_SHA256,
+                description = "Legacy v4.0.0 V7 trunk",
+                required = true,
+                recommended = true,
+                remoteRelativePath = ModelCatalog.V7_TRUNK_RELPATH,
+            ),
+            com.harmony.qwen4.models.ModelArtifact(
+                id = "dflash2_v7_bilingual",
+                name = "Legacy V7 DFlash2",
+                filename = ModelCatalog.V7_DFLASH2_FILENAME,
+                role = ModelRole.DFLASH2,
+                sizeBytes = ModelCatalog.V7_DFLASH2_SIZE_BYTES,
+                sha256 = ModelCatalog.V7_DFLASH2_SHA256,
+                description = "Legacy v4.0.0 DFlash2",
+                required = true,
+                recommended = true,
+                remoteRelativePath = ModelCatalog.V7_DFLASH2_RELPATH,
+            ),
+        ) + ModelCatalog.defaultArtifacts
+        val bundle = ModelCatalog.resolveOnboardingBundle(
+            catalog = legacyFirstCatalog,
+            engramChoice = com.harmony.qwen4.models.EngramChoice.Q4_FAST,
+            includeImagePack = true,
+        )
+        assertEquals(
+            "resolveOnboardingBundle must prioritize locked v4.1 2.02 bpw trunk over legacy V7-FITQ2",
+            ModelCatalog.V8_TRUNK_FILENAME,
+            bundle.firstOrNull { it.role == ModelRole.TRUNK }?.filename,
+        )
+        assertEquals(
+            "resolveOnboardingBundle must pair locked v4.1 OceanZ GU64 drafter with v4.1 2.02 bpw trunk",
+            ModelCatalog.V8_DFLASH2_FILENAME,
+            bundle.firstOrNull { it.role == ModelRole.DFLASH2 }?.filename,
+        )
     }
 }

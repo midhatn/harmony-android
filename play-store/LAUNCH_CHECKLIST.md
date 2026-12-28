@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# Google Play Store Launch Checklist & First-Time Personal Account Walkthrough (`v3.0.1`)
+# Google Play Store Launch Checklist & First-Time Personal Account Walkthrough (`v4.1.0`)
 
-Complete step-by-step guide for publishing **`com.harmony.qwen4` (`v3.0.1`, `versionCode = 17`)** from a newly verified **personal Google Play Developer account** through **Closed Testing (`12 testers x 14 consecutive days`)** to **Production**.
+Complete step-by-step guide for publishing **`com.harmony.qwen4` (`v4.1.0`, `versionCode = 20`)** from a newly verified **personal Google Play Developer account** through **Closed Testing (`12 testers x 14 consecutive days`, live on Google Play Closed Testing via `https://groups.google.com/g/harmony-closed-testers`)** to **Production**.
 
 ---
 
@@ -48,27 +48,27 @@ Complete every section **before** sending your Closed Testing release for review
 - [ ] **Advertising ID:** Select **No** (zero ad or tracking SDKs).
 - [ ] **Foreground Service Permissions (`specialUse`):** Paste the exact justification from `play-store/FGS_SPECIAL_USE_DECLARATION.md` and attach the 45–60s continuous screen recording showing **API Hub -> Start Local Engine -> Ongoing Notification -> 1-tap Stop**.
 - [ ] **AI-Generated Content Declaration:** Confirm on-device `ContentSafetyFilter`, first-launch disclosure, per-message & per-image Flag & Hide (`FlagOutputDialog`), local-only open-weight downloads, and Privacy Policy link (see `play-store/GENERATIVE_AI_COMPLIANCE.md`).
-- [ ] **Device Catalog Targeting (`RAM >= 12 GB`):** Under **Test and release -> Reach and devices -> Device catalog**, exclude `<= 8 GB` / `<= 10 GB` RAM devices (`< 10,000 MiB` / `~10,486 MB` kernel-reported RAM — not `< 12,288 MB`, so real `12 GB` flagships reporting `~10.5–11.8 GiB` stay eligible) per `play-store/DEVICE_CATALOG_TARGETING.md`.
+- [ ] **Device Catalog Targeting (`RAM >= 8 GB`):** Under **Test and release -> Reach and devices -> Device catalog**, exclude `<= 6 GB` RAM devices (`<= 6,144 MB` kernel-reported RAM — so real `8 GB`, `12 GB`, and `16 GB+` phones remain eligible) per `play-store/DEVICE_CATALOG_TARGETING.md`.
 
 ### Step D — Complete Main Store Listing (EN + AR) & Visual Assets
-- [ ] **English (`en-US`) & Arabic (`ar`) Copy:** Paste Title, Short Description, Full Description, and What's New (`v3.0.1`) verbatim from `play-store/STORE_LISTING.md`.
+- [ ] **English (`en-US`) & Arabic (`ar`) Copy:** Paste Title, Short Description, Full Description, and What's New (`v4.1.0`) verbatim from `play-store/STORE_LISTING.md`.
 - [ ] **App Icon:** `512 x 512 px` 32-bit PNG (max 1 MB).
 - [ ] **Feature Graphic:** `1024 x 500 px` PNG or JPEG (max 15 MB).
 - [ ] **Phone Screenshots (minimum 2 required by Play; recommended 6–8, 16:9 or 9:16, min 320 px, max 3840 px):**
-  1. Clean Chat home screen ("Snap & Ask" + starter grid + Harmony V6-B badge)
+  1. Clean Chat home screen ("Snap & Ask" + starter grid + Harmony V8 badge)
   2. Streaming reply with collapsible "Thought for Xs" & crisp Markdown
-  3. Harmony Image Studio generating/editing an image 100% locally on-device (`Ming-Image-0.2-Design`)
+  3. Harmony Image Studio generating/editing an image 100% locally on-device (`FLUX.2-klein-4B` universal `4.35 GiB` `ET_N/2`)
   4. Dedicated API Hub & `@me` 11-tool local MCP server showing USB Loopback / opt-in 128-bit token LAN + offline QR code + agent presets
   5. Sandboxed Offline Live Web Preview running an interactive HTML app (`connect-src 'none'`)
-  6. Snap & Ask photo preview / Day-One Waraqa Arabic OCR & searchable PDF export + 1-tap quick prompts
-  7. Harmony Live full-screen offline voice orb with live captions (`Cohere Transcribe 2.0 Nano` Apache-2.0 `280.6 MiB` + `Audar-TTS-V1-Flash + NeuCodec` `Q8_0` AudarAI Open License v1.0 / Apache-2.0 `752.4 MiB` with 6 built-in synthetic voices, `0 MB` RAM when closed)
-  8. Settings showing bilingual EN/AR support, Privacy, Permissions & Legal controls
+  6. Snap & Ask photo preview / Day-One Waraqa Arabic OCR & Nuqta-0.8B Uthmani Mushaf OCR + 1-tap quick prompts
+  7. Harmony Live full-screen offline voice orb with live captions (`Cohere Transcribe 2.0 2B` + `Supertonic-3` `44.1 kHz` + `Smart Turn v3.2` + `14.39 MiB` AV Video Pack, `0 MB` RAM when closed)
+  8. Settings showing the 5-Item Consumer Settings, bilingual EN/AR RTL support, and Privacy, Permissions & Legal controls
 
 ### Step E — Upload `app-play-release.aab` to **Closed Testing** (NOT Internal Testing!)
 > **CRITICAL FOR PERSONAL ACCOUNTS:** Google Play's mandatory tester countdown ONLY counts **Closed Testing** (NOT Internal Testing!). Do not confuse the two tracks.
 1. Go to **Test and release -> Testing -> Closed testing** -> click **Manage track** on the default **Alpha / Closed testing** track (or create a closed track).
 2. Under **Countries / regions**, select the countries where your testers live (or all supported countries).
-3. Under **Releases -> Create new release**, upload `app-play-release.aab` (`v3.0.1`, `versionCode = 17`), paste the `v3.0.1` What's New notes (EN + AR), click **Next -> Save -> Send changes for review**.
+3. Under **Releases -> Create new release**, upload `app-play-release.aab` (`v4.1.0`, `versionCode = 20`), paste the `v4.1.0` What's New notes (EN + AR), click **Next -> Save -> Send changes for review**.
 4. Wait for Google Play review of the Closed Testing release (typically 1–3 days for a first-time personal account).
 
 ### Step F — Complete the Exact **12 Testers x 14 Consecutive Days** Rule
@@ -77,15 +77,15 @@ Complete every section **before** sending your Closed Testing release for review
 3. Have every tester:
    - Click the opt-in link while signed into their Google account and click **"Become a tester"**,
    - Download & install Harmony from Google Play,
-   - Actually open the app, try **Interactive Demo** (or local 35B / Image Studio / Voice / API Hub on `>= 12 GB` Snapdragon flagships), and share real feedback.
-4. Keep at least **12 opted-in testers** continuously opted in for **14 consecutive calendar days** (the 14-day clock starts **only after** the 12th tester opts in and the closed release is live). Monitor **Android Vitals** and **Pre-Launch Report** during the 14 days and ship a minor update (`versionCode = 17`) if testers report any polish issue — shipping updates does **not** reset the 14-day timer!
+   - Actually open the app, try **Interactive Demo** (or local 35B / Image Studio / Voice / API Hub on `>= 8 GB` Snapdragon flagships), and share real feedback.
+4. Keep at least **12 opted-in testers** continuously opted in for **14 consecutive calendar days** (the 14-day clock starts **only after** the 12th tester opts in and the closed release is live). Monitor **Android Vitals** and **Pre-Launch Report** during the 14 days and ship a minor update if testers report any polish issue — shipping updates does **not** reset the 14-day timer!
 
 ### Step G — Apply for **Production Access**
 1. After Play Console shows **14 days elapsed with >= 12 opted-in testers**, click **Apply for production** on the Dashboard.
 2. Answer Play Console's three short Production Access questions honestly and concretely:
-   - **About your closed test:** Explain how you recruited 15–20 real Android testers (including both `>= 12 GB` Snapdragon flagship owners and `< 12 GB` demo-mode testers) via your Google Group and tested across 14+ days.
-   - **About your app:** Summarize Harmony's privacy-first on-device LLM (`Harmony V6-B`), local Image Studio, Full-Duplex Voice, Waraqa Arabic OCR, Dedicated API Hub + `@me` MCP server, and clear target audience (privacy-conscious Android flagship users & local AI developers).
-   - **About your production readiness:** Cite specific tester feedback acted on, `0` crashes/ANRs in Android Vitals & Pre-Launch Report, verified `16 KB` page alignment, and clean hardware compatibility gating on `< 12 GB` devices.
+   - **About your closed test:** Explain how you recruited 15–20 real Android testers (including both `>= 8 GB` Snapdragon flagship owners and `< 8 GB` demo-mode testers) via your Google Group (`https://groups.google.com/g/harmony-closed-testers`) and tested across 14+ days.
+   - **About your app:** Summarize Harmony's privacy-first on-device LLM (`Harmony V8` `2.02 bpw`), local `FLUX.2-klein-4B` Image Studio, Full-Duplex Voice + Audio-Visual Video Pack, Waraqa & Nuqta Arabic OCR, Dedicated API Hub + `@me` MCP server, and clear target audience (privacy-conscious Android flagship users & local AI developers).
+   - **About your production readiness:** Cite specific tester feedback acted on, `0` crashes/ANRs in Android Vitals & Pre-Launch Report, verified `16 KB` page alignment, and clean hardware compatibility gating on `<= 6 GB` devices.
 3. Once Production Access is approved (typically 2–7 days), promote your verified Closed Testing bundle to **Production** (recommend a staged rollout: `20% -> 50% -> 100%`).
 
 ---

@@ -39,10 +39,11 @@ GPL, LGPL, AGPL, or proprietary tracking/ad/analytics SDKs.
    - License:  Apache License, Version 2.0 (repo & tooling; individual upstream
                checkpoints retain their respective Apache-2.0, MIT, BSD-2-Clause,
                CC BY 3.0, and BigScience Open RAIL-M 1.0 terms listed below)
-   - Role:     Single official v4.0.0 Hugging Face catalog (`manifest.json` &
+   - Role:     Single official v4.1.0 Hugging Face catalog (`manifest.json` &
                `manifests/SHA256SUMS.json`) for the 3-Option download packs:
-               (1) Harmony V8 Core (`core/`), (2) Voice Pack (`voice/`), and
-               (3) Image Generation Pack (`image/`).
+               (1) Harmony V8 Core (`core/`, `20.58 GiB`, universal `2.02 bpw`),
+               (2) Voice + AV Video Pack (`voice/`, `1.31 GiB`), and
+               (3) Image Generation Pack (`image/`, `4.35 GiB`, universal `ET_N/2`).
 
 3. Harmony Desktop / Server MCP Companion (midhatn/harmony_mcp)
    - Source:   https://github.com/midhatn/harmony_mcp
@@ -60,17 +61,27 @@ GPL, LGPL, AGPL, or proprietary tracking/ad/analytics SDKs.
 
 4. Upstream Open-Weight LLM, Drafter & Vision Checkpoints (Option 1 — Harmony V8 Core)
    - Qwen/Qwen4-35B-A3B (Qwen Team, Alibaba Cloud — Apache License, Version 2.0)
-     * Role: Core V7-FITQ2 V2-clustered MoE LLM trunk (`core/Qwen4-35B-A3B-Harmony-V7-FITQ2.q4rm`,
-       `12,034,375,680 B`, SHA-256 `e351a264c5ef62a5200eac6c219f6b3b0a6af8b7f9c2356b833967b6c210bf49`),
+     * Role: Locked v4.1.0 universal 8/12/16 GB `2.02 bpw s_row-180` FITQ 2.0 MoE LLM trunk
+       (`core/Qwen4-35B-A3B-Harmony-V41-2.02bpw-srow180.q4rm`, `9,683,927,040 B`,
+       SHA-256 `b47cce1a99540b466700001396a8f04a9cad02eecd5c49ecd2a8454003d5c764`),
+       paired `.q4ep` (`core/expert_perm_bpw20_srow180.q4ep`, `81,984 B`),
+       `.q4p` (`core/expert_freq_bpw20_srow180.q4p`, `123,136 B`),
+       canonical BF16-derived 2-bit FWHT-128 LM-head sidecar
+       (`core/lm_head_2bit_fwht128_v41_bpw225_canonical.q4sc`, `127,636,480 B` + `.json`;
+       shortlist design inspired by `abdelkareemkobo/hexengine`, MIT License),
+       ACE GSP prior (`core/q4ac_v7_gsp.bin`, `20,736 B`),
        Engram (`core/engram_page4k_q4.q4e2`, `10,570,530,816 B`), 27L Vision encoder
        (`core/qwen4_vision_q8.q4v`, `480,382,976 B`), tokenizer (`core/tokenizer.q4t`,
        `6,074,368 B`), warmseed (`core/ple_warmseed_226k.bin`, `906,816 B`), and Uthmani-safe
        FR-Spec vocabulary permutation (`core/frspec_vocab_perm_65536.q4vp`, `1,986,624 B`,
        SHA-256 `a2369e7830c09116c8481cee3cb9bcc7e81cb34dfddb4d71569a2beaeaf8e338`).
-   - RadixArk/Qwen4-35B-A3B-Dflash2 (RadixArk — Apache License, Version 2.0)
-     * Role: Bilingual EN+AR DFlash2 speculative drafter
-       (`core/dflash2_harmony_v7_bilingual.q4d`, `275,714,048 B`,
-       SHA-256 `434cad627a1bc3cea7744b45b09c3ce25ab0f8c630d734ce8747c54f5ae79e7b`).
+       Local backwards compatibility retained for already-installed v4.0.0
+       `Qwen4-35B-A3B-Harmony-V7-FITQ2.q4rm` (`12,034,375,680 B`).
+   - OceanZ/Qwen4-35B-A3B-DFlash2 & RadixArk/Qwen4-35B-A3B-Dflash2 (OceanZ / RadixArk — Apache License, Version 2.0)
+     * Role: Locked v4.1.0 OceanZ GU64 DFlash2 speculative drafter
+       (`core/oceanz_dflash2_v41_gu64.q4d`, `275,714,048 B`,
+       SHA-256 `a783a778cdd03400963f01e26417c84f2876486be606f7f33406d4d1820e0a30`),
+       plus local compatibility for v4.0.0 `dflash2_harmony_v7_bilingual.q4d`.
    - Qwen/Qwen3.5-0.8B (optional BYOM Tier-0 Reflex router — Apache License, Version 2.0)
    - Shisuiki v2 (`R2-Lean-445M`) (optional BYOM `DFly2` `Q4DY` drafter — Apache License, Version 2.0)
    - FITQ (Morrowmake/fitq — Apache-2.0 / CC-BY-4.0)
@@ -78,14 +89,19 @@ GPL, LGPL, AGPL, or proprietary tracking/ad/analytics SDKs.
 5. Upstream Open-Weight Image Generation Checkpoints (Option 3 — Image Generation Pack)
    - FLUX.2-klein-4B (Black Forest Labs — Apache License, Version 2.0)
      * Source: https://huggingface.co/black-forest-labs/FLUX.2-klein-4B
-     * Role: Official 1-click Image Generation Pack (`image/flux2_klein_4b_dit_photo_mixed_svd.q4img`,
-       `2,892,984,320 B`, + `image/vae_flux2_bf16.q4img`, `168,734,720 B`, + `.q4img.json`
-       companion manifests) running locally on >= 8 GB RAM Android devices (Path-A-strict).
+     * Role: Official 1-click v4.1.0 Universal `8 GB / 16 GB` `4.35 GiB` Image Generation Pack
+       (`image/flux2_klein_4b_dit_v8_universal_8gb_etn2.q4img`, `2,553,364,480 B`,
+       SHA-256 `483d1c908137ade70a25aaccca96604f067dec2a319cbfed6d3d7b43604e861c`, +
+       `image/vae_flux2_v8_bf16.q4img`, `168,734,720 B`,
+       SHA-256 `4fe8b27cd8fb22c2411c915328603986ccff8ea72697c9de4afc0c75d2e092d5`) running
+       locally on >= 8 GB RAM Android devices (Path-A-strict). Local compatibility retained for
+       v4.0.0 `flux2_klein_4b_dit_photo_mixed_svd.q4img` and `vae_flux2_bf16.q4img`.
    - Qwen/Qwen3-4B (Qwen Team, Alibaba Cloud — Apache License, Version 2.0)
      * Source: https://huggingface.co/Qwen/Qwen3-4B
-     * Role: Paired 27-layer text encoder (`image/qwen3_4b_te27_q_max_w8.q4img`,
-       `3,588,771,840 B`, + `.q4img.json` + `image/flux2_qwen3_tokenizer.json`,
-       `11,422,654 B`) for FLUX.2-klein-4B.
+     * Role: Paired 27-layer `W4_G64 CV2 ET_N/2 Q8_G64`-embed text encoder
+       (`image/qwen3_4b_te27_v8_w4g64_cv2_etn2_q8emb.q4img`, `1,935,294,464 B`,
+       SHA-256 `8a6022e9f4e4a3551f9c9eaa9c1ee3d4daee34a8b5fd8f5620c083f59c1ca764`, +
+       `image/flux2_qwen3_tokenizer.json`, `11,422,654 B`) for FLUX.2-klein-4B.
    - Legacy / Optional BYOM Image Container Compatibility (not downloaded from MidhatN/Harmony-v4):
      * Ming-Image-0.2-Design & Ming-Image-0.2-Design-Layer (inclusionAI — MIT License)
      * FireRed-Image-Edit-1.1 (FireRedTeam — Apache License, Version 2.0)
@@ -143,10 +159,11 @@ GPL, LGPL, AGPL, or proprietary tracking/ad/analytics SDKs.
                  supporting 15-line vertical strip-tiling (`height > 1.35 * width`),
                  preserving full Uthmani Harakat, Dagger Alif (`U+0670`), Alif Wasla
                  (`U+0671`), and Hafs Waqf marks (`U+06D6..U+06DC`) via `libharmony_ocr_engine.so`.
-   - Waraqa v1 & Waraqa Turath H=96 (Day-One bundled + optional BYOM)
-     * Copyright 2026 iEasyBooks / Waraqa Contributors
+   - Waraqa v1 & Waraqa Turath H=96 (Day-One bundled + optional on-demand Pro pack)
+     * Copyright 2026 iEasyBooks / Manny8777 / Waraqa Contributors
      * License:  Apache License, Version 2.0
      * Source:   https://huggingface.co/ieasybooks-org/waraqa
+                 https://huggingface.co/Manny8777/waraqa-turath-h96
      * Upstream notices:
        - Derived from and adapted for Arabic from Ketab OCR
          (https://github.com/iw4p/ketab-ocr), Apache License, Version 2.0
@@ -209,6 +226,15 @@ GPL, LGPL, AGPL, or proprietary tracking/ad/analytics SDKs.
        COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING,
        BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
        PURPOSE ARE DISCLAIMED.
+   - Pure-C11 Audio-Visual Video Understanding Pack (bundled inside Option 2 Voice Pack, `14.39 MiB`)
+     * CED-Tiny (`mispeech/ced-tiny`, Copyright Heinrich Dinkel / RicherMans — Apache License, Version 2.0):
+       `voice/ced_tiny_q8.q4aud` (`6,072,064 B`, SHA-256 `e65b8793796edec474e334efb5bb1f17d4914b0cce96efa8e11c497bab59302a`)
+     * 3D-Speaker CAM++ (`speech_campplus_sv_en_voxceleb_16k`, ModelScope — Apache License, Version 2.0):
+       `voice/campp_voxceleb_q8.q4aud` (`8,001,344 B`, SHA-256 `4e84ab9ac0a4a5acb0c2d406448fc993253325118bdb1f3a7947fea4c028cc5d`)
+     * OpenCV Zoo YuNet (`face_detection_yunet_2023mar.onnx`, OpenCV — MIT License):
+       `voice/yunet_q8.q4aud` (`85,376 B`, SHA-256 `525bff803fb28a8db79f1cd91ae15538286ed39c66ef34e6447bb2406f5f769e`)
+     * LR-ASD (`Junhua-Liao/LR-ASD`, pretrain_AVA — MIT License):
+       `voice/lrasd_q8.q4aud` (`934,656 B`, SHA-256 `4ca04a4be659a91ec94b618db142a1e00661365fd8e27c8607e441938a50f7a3`)
    - Legacy Local/BYOM Audio Compatibility (not downloaded from MidhatN/Harmony-v4):
      * Audar-TTS-V1-Flash (`audarai/Audar-TTS-V1-Flash`)
        - License:  AudarAI Open License v1.0

@@ -1015,7 +1015,10 @@ object ModelCatalog {
             }
         }
 
-        val trunk = catalog.firstOrNull { it.role == ModelRole.TRUNK && it.recommended }
+        val trunk = catalog.firstOrNull {
+            it.role == ModelRole.TRUNK && it.recommended && it.filename.equals(V8_TRUNK_FILENAME, ignoreCase = true)
+        }
+            ?: catalog.firstOrNull { it.role == ModelRole.TRUNK && it.recommended }
             ?: catalog.firstOrNull { it.role == ModelRole.TRUNK }
         val tok = catalog.firstOrNull { it.role == ModelRole.TOKENIZER }
         addUnique(trunk)
