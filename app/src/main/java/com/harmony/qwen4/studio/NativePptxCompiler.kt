@@ -126,8 +126,9 @@ object NativePptxCompiler {
             when (item) {
                 is CompiledImageItem -> {
                     val rid = registerImage(item.assetPath) ?: continue
-                    if (!item.shape.isNullOrBlank()) {
-                        shapeXmlList += buildShapePicFillXml(sid, item.role, item.boxIn, rid, item.rectRadiusIn, item.shape, item.rotationDeg)
+                    val safeShape = SlideSceneDom.normalizeShapePreset(item.shape)
+                    if (safeShape != null) {
+                        shapeXmlList += buildShapePicFillXml(sid, item.role, item.boxIn, rid, item.rectRadiusIn, safeShape, item.rotationDeg)
                         imageFilledShapes++
                     } else {
                         shapeXmlList += buildPicXml(sid, item.role, item.boxIn, rid, item.rotationDeg)

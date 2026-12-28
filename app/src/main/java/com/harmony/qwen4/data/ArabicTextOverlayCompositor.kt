@@ -82,11 +82,46 @@ data class SignQuad(
 ) {
     fun toFloatArray(): FloatArray = floatArrayOf(x0, y0, x1, y1, x2, y2, x3, y3)
 
-    fun area(): Float {
-        // Shoelace formula
+    /**
+     * Signed shoelace area in screen coordinates (`+y` down): positive for clockwise (`TL->TR->BR->BL`),
+     * negative for counter-clockwise winding.
+     */
+    fun signedArea(): Float {
         val s1 = x0 * y1 + x1 * y2 + x2 * y3 + x3 * y0
         val s2 = y0 * x1 + y1 * x2 + y2 * x3 + y3 * x0
-        return abs(s1 - s2) * 0.5f
+        return (s1 - s2) * 0.5f
+    }
+
+    fun area(): Float = abs(signedArea())
+
+    /**
+     * Ensures clockwise (`TL -> TR -> BR -> BL`) winding in screen coordinates (`+y` down) so
+     * `Matrix.setPolyToPoly` never horizontally mirrors Arabic typography on CCW quads (#201).
+     */
+    fun normalizedClockwise(): SignQuad {
+        if (signedArea() >= 0f) return this
+        // Reverse winding to clockwise, then rotate so the top-left vertex (min x + y) is index 0
+        val xs = floatArrayOf(x0, x3, x2, x1)
+        val ys = floatArrayOf(y0, y3, y2, y1)
+        var tlIdx = 0
+        var bestSum = xs[0] + ys[0]
+        for (i in 1 until 4) {
+            val sum = xs[i] + ys[i]
+            if (sum < bestSum) {
+                bestSum = sum
+                tlIdx = i
+            }
+        }
+        return SignQuad(
+            x0 = xs[tlIdx],
+            y0 = ys[tlIdx],
+            x1 = xs[(tlIdx + 1) % 4],
+            y1 = ys[(tlIdx + 1) % 4],
+            x2 = xs[(tlIdx + 2) % 4],
+            y2 = ys[(tlIdx + 2) % 4],
+            x3 = xs[(tlIdx + 3) % 4],
+            y3 = ys[(tlIdx + 3) % 4],
+        )
     }
 
     fun minEdgeLength(): Float {
@@ -232,7 +267,7 @@ object ArabicTextOverlayCompositor {
         val imgArea = imageWidth.toFloat() * imageHeight.toFloat()
         val areaFrac = px.area() / imgArea
         if (areaFrac < MIN_SIGN_QUAD_AREA_FRACTION || areaFrac > MAX_SIGN_QUAD_AREA_FRACTION) return null
-        return px
+        return px.normalizedClockwise()
     }
 
     private fun linearizeSrgbChannel(channelByte: Int): Float {
@@ -379,14 +414,17 @@ object ArabicTextOverlayCompositor {
     fun containsArabicScript(text: String): Boolean = ARABIC_CHAR_RE.containsMatchIn(text)
 
     /**
-     * Wraps [arabicText] in Unicode Right-to-Left Isolate (`RLI` + text + `PDI`) so Android's
-     * BiDi + HarfBuzz shaper keeps Arabic word order intact even when numbers or English appear.
+     * Wraps each line of [arabicText] in Unicode Right-to-Left Isolate (`RLI` + line + `PDI`) so
+     * Android's BiDi + HarfBuzz shaper keeps Arabic word order intact while preserving explicit
+     * multi-line `\n` breaks (#201).
      */
     fun wrapRtlIsolate(arabicText: String): String {
-        val cleaned = arabicText.trim().replace(Regex("\\s+"), " ")
-        if (cleaned.isEmpty()) return ""
-        val stripped = cleaned.trim(RLI, PDI)
-        return "$RLI$stripped$PDI"
+        val normalizedNewlines = arabicText.replace("\r\n", "\n").replace('\r', '\n')
+        val lines = normalizedNewlines.split('\n')
+            .map { line -> line.trim().replace(Regex("[ \\t]+"), " ").trim(RLI, PDI) }
+            .filter { it.isNotEmpty() }
+        if (lines.isEmpty()) return ""
+        return lines.joinToString("\n") { line -> "$RLI$line$PDI" }
     }
 
     /**

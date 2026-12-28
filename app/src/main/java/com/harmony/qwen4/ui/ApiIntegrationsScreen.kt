@@ -593,7 +593,8 @@ fun DeveloperOptionsScreen(
     }
 
     val copyWithToast: (String, String) -> Unit = { label, text ->
-        clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+        // Mark copied API keys, Bearer tokens, Hermes/Python/curl snippets as sensitive on API 33+ (#204).
+        clipboard.nativeClipboard.setPrimaryClip(createSensitiveClipData(label, text, sensitive = true))
         onToast(strings.copiedItemToast(label))
     }
     val safWorkspaceSavedToast = stringResource(R.string.saf_workspace_saved_toast)
@@ -966,7 +967,7 @@ fun DeveloperOptionsScreen(
                                                     putExtra(Intent.EXTRA_TEXT, export.markdown)
                                                 }
                                             }
-                                            context.startActivity(Intent.createChooser(send, "Export Current Chat"))
+                                            context.startActivity(Intent.createChooser(send, strings.exportCurrentChat))
                                         }
                                     }
                                 },
@@ -3076,7 +3077,7 @@ fun DeveloperOptionsScreen(
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text(
-                                text = "Engine Accelerators (Waves 12–15)",
+                                text = strings.devEngineAcceleratorsTitle,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier.semantics { heading() },
@@ -3092,22 +3093,22 @@ fun DeveloperOptionsScreen(
                                         role = Role.Switch,
                                         onValueChange = { enabled ->
                                             vm.setDraftAdaptiveEnabled(enabled)
-                                            onToast("Adaptive Speculative Depth (K=4/6/8) ${if (enabled) "enabled" else "disabled"}")
+                                            onToast(strings.devToggleStateToast(strings.devAdaptiveSpecTitle, enabled))
                                         },
                                     ),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "Adaptive Speculative Depth (K=4/6/8)",
+                                        text = strings.devAdaptiveSpecTitle,
                                         style = MaterialTheme.typography.bodySmall,
                                         fontWeight = FontWeight.SemiBold,
                                     )
                                     Text(
                                         text = if (state.telemetry.hasAdaptiveStats) {
-                                            "EMA-adaptive DFlash2 depth · ${state.telemetry.formatAdaptiveCompact()}"
+                                            strings.devAdaptiveSpecStatsSubtitle(state.telemetry.formatAdaptiveCompact())
                                         } else {
-                                            "Dynamically tunes DFlash2 draft depth K ∈ {4,6,8} from live acceptance EMA (default: Off)."
+                                            strings.devAdaptiveSpecSubtitle
                                         },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -3129,22 +3130,22 @@ fun DeveloperOptionsScreen(
                                         role = Role.Switch,
                                         onValueChange = { enabled ->
                                             vm.setDraftTreeEnabled(enabled)
-                                            onToast("Spine-Tree Speculation (K=8 Forks) ${if (enabled) "enabled" else "disabled"}")
+                                            onToast(strings.devToggleStateToast(strings.devSpineTreeTitle, enabled))
                                         },
                                     ),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "Spine-Tree Speculation (K=8 Forks)",
+                                        text = strings.devSpineTreeTitle,
                                         style = MaterialTheme.typography.bodySmall,
                                         fontWeight = FontWeight.SemiBold,
                                     )
                                     Text(
                                         text = if (state.telemetry.hasTreeStats) {
-                                            "1–2 confidence-adaptive forks (+0 B DDR) · ${state.telemetry.formatTreeCompact()}"
+                                            strings.devSpineTreeStatsSubtitle(state.telemetry.formatTreeCompact())
                                         } else {
-                                            "Confidence-adaptive 1–2 fork K=8 spine tree (+0 B DDR); auto-falls back to linear K (default: On)."
+                                            strings.devSpineTreeSubtitle
                                         },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -3180,7 +3181,7 @@ fun DeveloperOptionsScreen(
                                         role = Role.Switch,
                                         onValueChange = { enabled ->
                                             vm.setV8ReflexFastpathEnabled(enabled)
-                                            onToast("${strings.devV8ReflexFastpathTitle}: ${if (enabled) "ON" else "OFF"}")
+                                            onToast(strings.devToggleStateToast(strings.devV8ReflexFastpathTitle, enabled))
                                         },
                                     ),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -3211,7 +3212,7 @@ fun DeveloperOptionsScreen(
                                         role = Role.Switch,
                                         onValueChange = { enabled ->
                                             vm.setV8AutoEffortEnabled(enabled)
-                                            onToast("${strings.devV8AutoEffortTitle}: ${if (enabled) "ON" else "OFF"}")
+                                            onToast(strings.devToggleStateToast(strings.devV8AutoEffortTitle, enabled))
                                         },
                                     ),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -3242,7 +3243,7 @@ fun DeveloperOptionsScreen(
                                         role = Role.Switch,
                                         onValueChange = { enabled ->
                                             vm.setV8NoiseGateEnabled(enabled)
-                                            onToast("${strings.devV8NoiseGateTitle}: ${if (enabled) "ON" else "OFF"}")
+                                            onToast(strings.devToggleStateToast(strings.devV8NoiseGateTitle, enabled))
                                         },
                                     ),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -3273,7 +3274,7 @@ fun DeveloperOptionsScreen(
                                         role = Role.Switch,
                                         onValueChange = { enabled ->
                                             vm.setV8NotesDbEnabled(enabled)
-                                            onToast("${strings.devV8NotesDbTitle}: ${if (enabled) "ON" else "OFF"}")
+                                            onToast(strings.devToggleStateToast(strings.devV8NotesDbTitle, enabled))
                                         },
                                     ),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -3508,19 +3509,19 @@ fun DeveloperOptionsScreen(
                                         role = Role.Switch,
                                         onValueChange = { enabled ->
                                             vm.setTypingPrewarmEnabled(enabled)
-                                            onToast("Typing Pre-Warm (0 B flash wear) ${if (enabled) "enabled" else "disabled"}")
+                                            onToast(strings.devToggleStateToast(strings.devTypingPrewarmTitle, enabled))
                                         },
                                     ),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "Typing Pre-Warm (RAM-Only)",
+                                        text = strings.devTypingPrewarmTitle,
                                         style = MaterialTheme.typography.bodySmall,
                                         fontWeight = FontWeight.SemiBold,
                                     )
                                     Text(
-                                        text = "0 B flash wear · Prefills idle drafts after 350 ms (>=24 chars) into L1 RAM LRU; cancels immediately on Send.",
+                                        text = strings.devTypingPrewarmSubtitle,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -3542,19 +3543,19 @@ fun DeveloperOptionsScreen(
                                             role = Role.Switch,
                                             onValueChange = { enabled ->
                                                 vm.setStateCacheEnabled(enabled)
-                                                onToast("Instant Session Resume (.q4state) ${if (enabled) "enabled" else "disabled"}")
+                                                onToast(strings.devToggleStateToast(strings.devStateCacheTitle, enabled))
                                             },
                                         ),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = "Instant Session Resume (.q4state Cache)",
+                                            text = strings.devStateCacheTitle,
                                             style = MaterialTheme.typography.bodySmall,
                                             fontWeight = FontWeight.SemiBold,
                                         )
                                         Text(
-                                            text = "Enabled by default (>= 4 GiB free storage); disable for 0 B disk writes (restart engine to apply).",
+                                            text = strings.devStateCacheSubtitle,
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
@@ -3571,13 +3572,11 @@ fun DeveloperOptionsScreen(
                                 ) {
                                     Text(
                                         text = if (totalSessionFiles > 0) {
-                                            String.format(
-                                                Locale.US,
-                                                "Session cache: %d file(s) (%d .q4state, %d .q4pc · %.1f MiB)",
-                                                totalSessionFiles,
-                                                state.stateCacheSummary.fileCount,
-                                                state.prefixCacheSummary.fileCount,
-                                                totalSessionMb,
+                                            strings.devSessionCacheSummary(
+                                                totalFiles = totalSessionFiles,
+                                                stateCount = state.stateCacheSummary.fileCount,
+                                                prefixCount = state.prefixCacheSummary.fileCount,
+                                                totalMb = totalSessionMb,
                                             )
                                         } else {
                                             strings.devSessionCacheEmpty

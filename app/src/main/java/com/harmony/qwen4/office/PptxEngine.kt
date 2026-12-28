@@ -474,18 +474,23 @@ object PptxEngine {
         var slideModified = false
         val slideDoc = OfficePackageSecurity.parseXmlDomSafe(target.bytes)
         val textShapes = collectTextShapeElements(slideDoc)
+        val spTextShapes = textShapes.filter { it.namespaceURI == P_NS && it.localName == "sp" }
         val fallbackTxShapes by lazy { collectAllTxBodyShapeElements(slideDoc) }
 
         if (shapeIndex != null && text != null) {
-            val spEl = textShapes.getOrNull(shapeIndex - 1)
+            val targetEl = textShapes.getOrNull(shapeIndex - 1)
                 ?: throw IllegalArgumentException("Shape index $shapeIndex out of range (1..${textShapes.size})")
             val lines = text.replace("\r\n", "\n").replace('\r', '\n').split('\n')
-            replaceShapeParagraphs(slideDoc, spEl, lines, isBullet = false, rtl = rtl)
+            if (targetEl.namespaceURI == A_NS && targetEl.localName == "tbl") {
+                replaceTableText(slideDoc, targetEl, lines, rtl = rtl)
+            } else {
+                replaceShapeParagraphs(slideDoc, targetEl, lines, isBullet = false, rtl = rtl)
+            }
             slideModified = true
         } else {
-            val resolvedTitleShape = textShapes.firstOrNull() ?: fallbackTxShapes.firstOrNull()
+            val resolvedTitleShape = spTextShapes.firstOrNull() ?: fallbackTxShapes.firstOrNull()
             fun resolveBodyShape(): Element? {
-                textShapes.getOrNull(1)?.let { return it }
+                spTextShapes.getOrNull(1)?.let { return it }
                 val allTx = fallbackTxShapes
                 val titleIdx = if (resolvedTitleShape != null) allTx.indexOfFirst { it === resolvedTitleShape } else -1
                 if (titleIdx >= 0) {
@@ -510,7 +515,7 @@ object PptxEngine {
                     if (spTree != null) {
                         val effectiveRtl = rtl ?: bullets.any { OfficePackageSecurity.containsArabicScript(it) }
                         val bodyFragment = buildBodyShapeXml(
-                            shapeId = fallbackTxShapes.size.coerceAtLeast(textShapes.size) + 10,
+                            shapeId = allocateNextShapeId(slideDoc),
                             lines = bullets,
                             isBullets = true,
                             colorHex = "334155",
@@ -707,33 +712,111 @@ object PptxEngine {
         val pNodes = doc.getElementsByTagNameNS(A_NS, "p")
         for (i in 0 until pNodes.length) {
             val pEl = pNodes.item(i) as? Element ?: continue
-            val fullText = extractDrawingParagraphText(pEl)
-            val cnt = countOccurrences(fullText, find, ignoreCase = !caseSensitive)
-            if (cnt > 0) {
-                total += cnt
-                val updated = fullText.replace(find, replace, ignoreCase = !caseSensitive)
-                val firstRPr = directChildElements(pEl, A_NS, "r").firstOrNull()
-                    ?.let { firstDirectChild(it, A_NS, "rPr")?.cloneNode(true) }
-                val toRemove = mutableListOf<Node>()
-                var child = pEl.firstChild
-                while (child != null) {
-                    if (child is Element && !(child.namespaceURI == A_NS && child.localName in setOf("pPr", "endParaRPr"))) {
-                        toRemove += child
-                    }
-                    child = child.nextSibling
-                }
-                for (n in toRemove) pEl.removeChild(n)
-
-                val rEl = doc.createElementNS(A_NS, "a:r")
-                if (firstRPr != null) rEl.appendChild(firstRPr)
-                val tEl = doc.createElementNS(A_NS, "a:t")
-                tEl.appendChild(doc.createTextNode(OfficePackageSecurity.stripIllegalXmlChars(updated)))
-                rEl.appendChild(tEl)
-                val endPara = firstDirectChild(pEl, A_NS, "endParaRPr")
-                if (endPara != null) pEl.insertBefore(rEl, endPara) else pEl.appendChild(rEl)
+            val children = mutableListOf<Element>()
+            var c = pEl.firstChild
+            while (c != null) {
+                if (c is Element) children += c
+                c = c.nextSibling
             }
+            // Partition contiguous <a:r>/<a:br> segments split at <a:fld> and other non-run nodes so
+            // slide-number/date fields are preserved verbatim and newlines emit proper <a:br/> elements.
+            val segNodes = mutableListOf<Element>()
+            fun flushSeg() {
+                if (segNodes.isEmpty()) return
+                val sb = StringBuilder()
+                for (el in segNodes) {
+                    when (el.localName) {
+                        "r" -> firstDirectChild(el, A_NS, "t")?.textContent?.let { sb.append(it) }
+                        "br" -> sb.append('\n')
+                    }
+                }
+                val segText = sb.toString()
+                val cnt = countOccurrences(segText, find, ignoreCase = !caseSensitive)
+                if (cnt > 0) {
+                    total += cnt
+                    val updated = OfficePackageSecurity.stripIllegalXmlChars(
+                        segText.replace(find, replace, ignoreCase = !caseSensitive),
+                    ).replace("\r\n", "\n").replace('\r', '\n')
+                    val firstRPr = segNodes.firstNotNullOfOrNull {
+                        if (it.localName == "r") firstDirectChild(it, A_NS, "rPr")?.cloneNode(true) else null
+                    }
+                    val anchor = segNodes.first()
+                    val lines = updated.split('\n')
+                    lines.forEachIndexed { lineIdx, line ->
+                        if (lineIdx > 0) {
+                            val brEl = doc.createElementNS(A_NS, "a:br")
+                            if (firstRPr != null) brEl.appendChild(firstRPr.cloneNode(true))
+                            pEl.insertBefore(brEl, anchor)
+                        }
+                        val rEl = doc.createElementNS(A_NS, "a:r")
+                        if (firstRPr != null) rEl.appendChild(firstRPr.cloneNode(true))
+                        val tEl = doc.createElementNS(A_NS, "a:t")
+                        tEl.appendChild(doc.createTextNode(line))
+                        rEl.appendChild(tEl)
+                        pEl.insertBefore(rEl, anchor)
+                    }
+                    for (oldNode in segNodes) {
+                        if (oldNode.parentNode === pEl) pEl.removeChild(oldNode)
+                    }
+                }
+                segNodes.clear()
+            }
+
+            for (child in children) {
+                if (child.namespaceURI == A_NS && (child.localName == "r" || child.localName == "br")) {
+                    segNodes += child
+                } else {
+                    flushSeg()
+                }
+            }
+            flushSeg()
         }
         return total
+    }
+
+    private fun allocateNextShapeId(slideDoc: Document): Int {
+        var maxId = 1
+        val nodes = slideDoc.getElementsByTagNameNS(P_NS, "cNvPr")
+        for (i in 0 until nodes.length) {
+            val id = (nodes.item(i) as? Element)?.getAttribute("id")?.toIntOrNull() ?: continue
+            if (id > maxId) maxId = id
+        }
+        return maxId + 1
+    }
+
+    private fun replaceTableText(
+        doc: Document,
+        tblEl: Element,
+        rowLines: List<String>,
+        rtl: Boolean?,
+    ) {
+        val trs = directChildElements(tblEl, A_NS, "tr")
+        for ((rIdx, tr) in trs.withIndex()) {
+            val line = rowLines.getOrNull(rIdx) ?: break
+            val cellTexts = line.split('|').map { it.trim() }
+            val tcs = directChildElements(tr, A_NS, "tc")
+            for ((cIdx, tc) in tcs.withIndex()) {
+                val cellText = cellTexts.getOrNull(cIdx) ?: continue
+                val txBody = firstDirectChild(tc, A_NS, "txBody") ?: continue
+                val existingRPr = directChildElements(txBody, A_NS, "p").firstOrNull()
+                    ?.let { directChildElements(it, A_NS, "r").firstOrNull() }
+                    ?.let { firstDirectChild(it, A_NS, "rPr")?.cloneNode(true) }
+                for (p in directChildElements(txBody, A_NS, "p")) txBody.removeChild(p)
+                val lineRtl = rtl ?: OfficePackageSecurity.containsArabicScript(cellText)
+                val pEl = doc.createElementNS(A_NS, "a:p")
+                val pPr = doc.createElementNS(A_NS, "a:pPr")
+                pPr.setAttribute("algn", if (lineRtl) "r" else "l")
+                if (lineRtl) pPr.setAttribute("rtl", "1")
+                pEl.appendChild(pPr)
+                val rEl = doc.createElementNS(A_NS, "a:r")
+                if (existingRPr != null) rEl.appendChild(existingRPr.cloneNode(true))
+                val tEl = doc.createElementNS(A_NS, "a:t")
+                tEl.appendChild(doc.createTextNode(OfficePackageSecurity.stripIllegalXmlChars(cellText)))
+                rEl.appendChild(tEl)
+                pEl.appendChild(rEl)
+                txBody.appendChild(pEl)
+            }
+        }
     }
 
     private fun replaceShapeParagraphs(
@@ -802,9 +885,14 @@ object PptxEngine {
             entries[notesMasterPath] = (OfficePackageSecurity.XML_DECL + NOTES_MASTER_XML).toByteArray(Charsets.UTF_8)
             val themePart = entries.keys.firstOrNull {
                 it.startsWith("ppt/theme/", ignoreCase = true) && it.endsWith(".xml", ignoreCase = true)
-            } ?: "ppt/theme/theme1.xml"
+            }
+            val notesMasterRels = if (themePart != null) {
+                listOf(Triple("rId1", REL_TYPE_THEME, "../theme/${themePart.substringAfterLast('/')}"))
+            } else {
+                emptyList()
+            }
             entries["ppt/notesMasters/_rels/notesMaster1.xml.rels"] = OfficePackageSecurity.relsXml(
-                listOf(Triple("rId1", REL_TYPE_THEME, "../theme/${themePart.substringAfterLast('/')}")),
+                notesMasterRels,
             ).toByteArray(Charsets.UTF_8)
             ensureContentTypeOverride(entries, "/$notesMasterPath", "${CT_PRES_PREFIX}notesMaster+xml")
             val nmRid = allocateNextRelId(presRelsDoc)
@@ -979,9 +1067,9 @@ object PptxEngine {
     }
 
     /**
-     * Collects text-bearing `<p:sp>` elements strictly aligned 1-to-1 with [extractSlideShapes]
-     * (skipping empty `<p:txBody>` shapes so `updateSlide(shapeIndex = ...)` targets the exact
-     * shape reported by `readSlide` / `inspect`).
+     * Collects text-bearing `<p:sp>` and `<a:tbl>` elements strictly aligned 1-to-1 with
+     * [extractSlideShapes] (skipping empty shapes/tables so `updateSlide(shapeIndex = ...)`
+     * targets the exact shape or table reported by `readSlide` / `inspect`).
      */
     private fun collectTextShapeElements(doc: Document): List<Element> {
         val out = ArrayList<Element>()
@@ -993,6 +1081,19 @@ object PptxEngine {
                 .any { extractDrawingParagraphText(it).isNotEmpty() }
             if (hasText) {
                 out += sp
+            }
+        }
+        val tblNodes = doc.getElementsByTagNameNS(A_NS, "tbl")
+        for (i in 0 until tblNodes.length) {
+            val tbl = tblNodes.item(i) as? Element ?: continue
+            val hasText = directChildElements(tbl, A_NS, "tr").any { tr ->
+                directChildElements(tr, A_NS, "tc").any { tc ->
+                    val ps = tc.getElementsByTagNameNS(A_NS, "p")
+                    (0 until ps.length).any { extractDrawingParagraphText(ps.item(it) as Element).trim().isNotEmpty() }
+                }
+            }
+            if (hasText) {
+                out += tbl
             }
         }
         return out

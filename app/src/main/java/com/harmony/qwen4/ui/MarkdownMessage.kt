@@ -993,26 +993,37 @@ fun MarkdownMessageBody(
     }
     val incrementalParser = remember { IncrementalMarkdownParser() }
     val committed = split.committedMarkdown
+    val cachedNow = remember(committed) { MarkdownParser.getCachedOrNull(committed) }
     val deferParse = !isStreaming &&
         committed.length >= MarkdownBlockWindowing.LARGE_MESSAGE_ASYNC_PARSE_CHARS &&
-        MarkdownParser.getCachedOrNull(committed) == null
-    val asyncParsedBlocks by produceState<List<MdBlock>?>(
-        initialValue = if (deferParse) null else MarkdownParser.getCachedOrNull(committed),
+        cachedNow == null
+    // Key produced blocks to the exact `committed` string so slot reuse / edit / post-stream
+    // Quran canonicalization NEVER renders stale parsed blocks from an earlier message (#204).
+    val asyncParsedPair by produceState<Pair<String, List<MdBlock>>?>(
+        initialValue = cachedNow?.let { committed to it },
         key1 = committed,
         key2 = isStreaming,
     ) {
-        if (!isStreaming && value == null) {
-            value = withContext(Dispatchers.Default) {
-                MarkdownParser.parseCached(committed)
+        if (!isStreaming) {
+            val hit = MarkdownParser.getCachedOrNull(committed)
+            if (hit != null) {
+                value = committed to hit
+            } else if (value?.first != committed) {
+                value = null
+                val parsed = withContext(Dispatchers.Default) {
+                    MarkdownParser.parseCached(committed)
+                }
+                value = committed to parsed
             }
         }
     }
-    val blocks: List<MdBlock>? = remember(committed, isStreaming, asyncParsedBlocks) {
+    val matchedAsyncBlocks = asyncParsedPair?.takeIf { it.first == committed }?.second
+    val blocks: List<MdBlock>? = remember(committed, isStreaming, cachedNow, matchedAsyncBlocks) {
         if (isStreaming) {
             incrementalParser.parseIncremental(committed)
         } else {
             incrementalParser.reset()
-            asyncParsedBlocks ?: if (!deferParse) MarkdownParser.parseCached(committed) else null
+            cachedNow ?: matchedAsyncBlocks ?: if (!deferParse) MarkdownParser.parseCached(committed) else null
         }
     }
     if (blocks == null) {

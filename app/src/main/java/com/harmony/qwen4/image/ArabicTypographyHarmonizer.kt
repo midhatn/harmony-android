@@ -23,6 +23,7 @@ import com.harmony.qwen4.data.ArabicTextOverlayCompositor
 import com.harmony.qwen4.data.PngProvenanceWriter
 import com.harmony.qwen4.data.SignQuad
 import com.harmony.qwen4.ocr.WaraqaOcrService
+import kotlinx.coroutines.CancellationException
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.text.Normalizer
@@ -364,7 +365,8 @@ object ArabicTypographyHarmonizer {
     ): SignQuad {
         val w = width.coerceAtLeast(32)
         val h = height.coerceAtLeast(32)
-        if (pixels.size < w * h) {
+        val pixelCountLong = w.toLong() * h.toLong()
+        if (pixelCountLong <= 0L || pixelCountLong > MAX_HARMONIZE_PIXELS || pixels.size.toLong() < pixelCountLong) {
             return defaultPresetQuad(w, h, preset)
         }
 
@@ -526,7 +528,8 @@ object ArabicTypographyHarmonizer {
     ): SurfaceLightingModel {
         val w = width.coerceAtLeast(1)
         val h = height.coerceAtLeast(1)
-        if (pixels.size < w * h) {
+        val pixelCountLong = w.toLong() * h.toLong()
+        if (pixelCountLong <= 0L || pixelCountLong > MAX_HARMONIZE_PIXELS || pixels.size.toLong() < pixelCountLong) {
             return SurfaceLightingModel(
                 topArgb = 0xFF0A4D8C.toInt(),
                 bottomArgb = 0xFF083B6B.toInt(),
@@ -740,25 +743,49 @@ object ArabicTypographyHarmonizer {
         return stripped.replace(Regex("\\s+"), " ").trim()
     }
 
-    private fun isArabicLetterOrAsciiDigit(ch: Char): Boolean =
+    private fun isArabicLetterChar(ch: Char): Boolean =
         ch in '\u0600'..'\u06FF' ||
             ch in '\u0750'..'\u077F' ||
-            ch in '\u08A0'..'\u08FF' ||
-            ch in '0'..'9'
+            ch in '\u0870'..'\u08FF' ||
+            ch in '\uFB50'..'\uFDFF' ||
+            ch in '\uFE70'..'\uFEFF'
 
-    private fun containsBoundedArabicMatch(obsNorm: String, expNorm: String): Boolean {
-        if (expNorm.isEmpty()) return true
+    private fun isWordBoundaryBlockingChar(ch: Char): Boolean =
+        Character.isLetterOrDigit(ch) || isArabicLetterChar(ch)
+
+    private fun findBoundedArabicMatchRange(obsNorm: String, expNorm: String): IntRange? {
+        if (expNorm.isEmpty()) return 0 until 0
         var start = 0
         while (start <= obsNorm.length - expNorm.length) {
             val idx = obsNorm.indexOf(expNorm, start)
-            if (idx < 0) return false
-            val leftOk = idx == 0 || !isArabicLetterOrAsciiDigit(obsNorm[idx - 1])
+            if (idx < 0) return null
+            val leftOk = idx == 0 || !isWordBoundaryBlockingChar(obsNorm[idx - 1])
             val end = idx + expNorm.length
-            val rightOk = end == obsNorm.length || !isArabicLetterOrAsciiDigit(obsNorm[end])
-            if (leftOk && rightOk) return true
+            val rightOk = end == obsNorm.length || !isWordBoundaryBlockingChar(obsNorm[end])
+            if (leftOk && rightOk) return idx until end
             start = idx + 1
         }
+        return null
+    }
+
+    private fun containsBoundedArabicMatch(obsNorm: String, expNorm: String): Boolean =
+        findBoundedArabicMatchRange(obsNorm, expNorm) != null
+
+    private fun hasExtraArabicLettersOutsideRange(obsNorm: String, matchRange: IntRange): Boolean {
+        for (i in obsNorm.indices) {
+            if (i in matchRange) continue
+            if (isArabicLetterChar(obsNorm[i])) return true
+        }
         return false
+    }
+
+    private fun isAcceptableArabicContainedMatch(obsNorm: String, expNorm: String): Boolean {
+        val range = findBoundedArabicMatchRange(obsNorm, expNorm) ?: return false
+        if (hasExtraArabicLettersOutsideRange(obsNorm, range)) return false
+        // Cap extra surrounding non-Arabic characters (e.g., an English subtitle) so giant hallucinated
+        // text can never silently pass with CER == 0f (#201).
+        val maxAllowedLen = expNorm.length * 2 + 24
+        return obsNorm.length <= maxAllowedLen
     }
 
     private fun levenshteinDistance(a: String, b: String): Int {
@@ -789,21 +816,26 @@ object ArabicTypographyHarmonizer {
      * Exact Levenshtein Character Error Rate (`0.0f` = exact match, `> 0.0f` = any letter/dot/digit altered).
      *
      * Allows bounded substring containment when full-page OCR reads an English subtitle alongside
-     * exact Arabic, while strictly rejecting stray attached letters/digits or missing dots (e.g.
-     * `ممرح ٣٥ الرياض` / `محرج ٣٥ الرياض` vs `مخرج ٣٥ الرياض`).
+     * exact Arabic, while strictly rejecting stray attached letters/digits (including Latin / Arabic
+     * Presentation Forms), extra hallucinated Arabic words, or unbounded surrounding garbage (#201).
      */
     fun computeNormalizedArabicCer(expected: String, observed: String): Float {
         val exp = normalizeArabicForOcrComparison(expected)
         val obs = normalizeArabicForOcrComparison(observed)
         if (exp.isEmpty()) return 0f
         if (obs.isEmpty()) return 1f
-        if (exp == obs || containsBoundedArabicMatch(obs, exp)) return 0f
+        if (exp == obs) return 0f
+        val fullRange = findBoundedArabicMatchRange(obs, exp)
+        if (fullRange != null && isAcceptableArabicContainedMatch(obs, exp)) return 0f
 
+        val extraArabicInFull = fullRange == null || hasExtraArabicLettersOutsideRange(obs, fullRange)
         var minDist = levenshteinDistance(exp, obs)
         for (line in observed.split('\n', '\r')) {
             val lineNorm = normalizeArabicForOcrComparison(line)
             if (lineNorm.isEmpty()) continue
-            if (lineNorm == exp || containsBoundedArabicMatch(lineNorm, exp)) return 0f
+            if (!extraArabicInFull && (lineNorm == exp || isAcceptableArabicContainedMatch(lineNorm, exp))) {
+                return 0f
+            }
             val d = levenshteinDistance(exp, lineNorm)
             if (d < minDist) minDist = d
         }
@@ -826,18 +858,27 @@ object ArabicTypographyHarmonizer {
     }
 
     /**
-     * Exact case-insensitive Latin/digit Character Error Rate (`0.0f` = exact bounded token-sequence
-     * match, `> 0.0f` = any inserted, dropped, substituted, or split letter/digit such as
-     * `Arabic Coffiee`, `Exit 35 Riyalh`, `EID MBARAK 2026`, or `EIID IUBARAK 2026`).
+     * Exact case-insensitive Latin/digit Character Error Rate (`0.0f` = exact match or exact
+     * line match with zero hallucinated extra surrounding words, `> 0.0f` = any inserted, dropped,
+     * substituted, or extra hallucinated word/letter/digit) (#201).
      */
     fun computeNormalizedEnglishCer(expectedEnglish: String, observed: String): Float {
         val exp = normalizeEnglishForOcrComparison(expectedEnglish)
         val obs = normalizeEnglishForOcrComparison(observed)
         if (exp.isEmpty()) return 0f
         if (obs.isEmpty()) return 1f
-        if (exp == obs || " $obs ".contains(" $exp ")) return 0f
+        if (exp == obs) return 0f
 
         var minDist = levenshteinDistance(exp, obs)
+        for (line in observed.split('\n', '\r')) {
+            val lineEn = normalizeEnglishForOcrComparison(line)
+            if (lineEn.isEmpty()) continue
+            if (lineEn == exp && obs.length <= exp.length * 2 + 24) {
+                return 0f
+            }
+            val d = levenshteinDistance(exp, lineEn)
+            if (d < minDist) minDist = d
+        }
         val expTokens = exp.split(' ')
         val obsTokens = obs.split(' ')
         val minWin = max(1, expTokens.size - 1)
@@ -850,16 +891,75 @@ object ArabicTypographyHarmonizer {
                 if (d < minDist) minDist = d
             }
         }
-        return (minDist.toFloat() / exp.length.toFloat()).coerceIn(0.0001f, 1f)
+        // If exp appeared as an exact token slice inside obs alongside hallucinated extra words,
+        // ensure CER stays strictly > 0f based on the extra characters rather than 0f!
+        val effectiveDist = if (minDist == 0 && obs != exp) {
+            abs(obs.length - exp.length).coerceAtLeast(1)
+        } else {
+            minDist
+        }
+        return (effectiveDist.toFloat() / exp.length.toFloat()).coerceIn(0.0001f, 1f)
+    }
+
+    /**
+     * Removes the matched Arabic span (including any ASCII/Eastern digits embedded in the Arabic
+     * line) from [observed] before checking English subtitles so numeric English tokens like
+     * `"2026"` or `"35"` can NEVER match digits inside the Arabic headline when the English
+     * subtitle was dropped (#201).
+     */
+    private fun stripMatchedArabicSpanFromObserved(observed: String, expectedArabic: String): String {
+        val expArNorm = normalizeArabicForOcrComparison(expectedArabic)
+        if (expArNorm.isEmpty() || observed.isBlank()) return observed
+        val lines = observed.split('\n', '\r')
+        var consumed = false
+        val kept = ArrayList<String>(lines.size)
+        for (line in lines) {
+            if (!consumed) {
+                val lineNorm = normalizeArabicForOcrComparison(line)
+                val matchRange = findBoundedArabicMatchRange(lineNorm, expArNorm)
+                if (matchRange != null) {
+                    consumed = true
+                    val remainder = (lineNorm.substring(0, matchRange.first) + " " + lineNorm.substring(matchRange.last + 1)).trim()
+                    if (remainder.isNotEmpty()) kept += remainder
+                    continue
+                }
+            }
+            kept += line
+        }
+        if (consumed) return kept.joinToString("\n")
+        val fullNorm = normalizeArabicForOcrComparison(observed)
+        val fullRange = findBoundedArabicMatchRange(fullNorm, expArNorm)
+        if (fullRange != null) {
+            return (fullNorm.substring(0, fullRange.first) + " " + fullNorm.substring(fullRange.last + 1)).trim()
+        }
+        return observed
+    }
+
+    private fun consumeBoundedTokenSpan(tokens: MutableList<String>, targetTokens: List<String>): Boolean {
+        if (targetTokens.isEmpty() || targetTokens.size > tokens.size) return false
+        for (start in 0..(tokens.size - targetTokens.size)) {
+            var allEq = true
+            for (k in targetTokens.indices) {
+                if (tokens[start + k] != targetTokens[k]) {
+                    allEq = false
+                    break
+                }
+            }
+            if (allEq) {
+                for (k in 0 until targetTokens.size) {
+                    tokens.removeAt(start)
+                }
+                return true
+            }
+        }
+        return false
     }
 
     /**
      * Pure-JVM bilingual `Waraqa` OCR `CER == 0%` verifier checking BOTH [expectedArabic] (exact
      * Arabic letters, dots, and Eastern/Western digits) AND every non-empty entry in
-     * [expectedEnglishTexts] (case-insensitive exact ASCII letter/digit match).
-     *
-     * Rejects whenever EITHER Arabic OR any English subtitle drifts by even 1 character so
-     * deterministic 2D HarfBuzz repair renders exact bilingual lettering cleanly.
+     * [expectedEnglishTexts] against non-overlapping post-Arabic spans (case-insensitive exact
+     * ASCII letter/digit match, rejecting hallucinated extra words or Arabic-digit cross-matches).
      */
     fun verifyBilingualF2Text(
         expectedArabic: String,
@@ -887,13 +987,36 @@ object ArabicTypographyHarmonizer {
             .map { it.trim() }
             .filter { normalizeEnglishForOcrComparison(it).isNotEmpty() }
         val expectedEnNorm = expectedEnClean.map { normalizeEnglishForOcrComparison(it) }
-        val obsEnNorm = normalizeEnglishForOcrComparison(ocrObservedText)
+        val englishSearchObserved = if (expArNorm.isNotEmpty()) {
+            stripMatchedArabicSpanFromObserved(ocrObservedText, expectedArabic)
+        } else {
+            ocrObservedText
+        }
+        val obsEnNorm = normalizeEnglishForOcrComparison(englishSearchObserved)
+        val remainingEnTokens = obsEnNorm.split(' ').filter { it.isNotEmpty() }.toMutableList()
         var worstEnCer = 0f
         val failedEn = mutableListOf<String>()
         for (en in expectedEnClean) {
-            val enCer = computeNormalizedEnglishCer(en, ocrObservedText)
+            val expToks = normalizeEnglishForOcrComparison(en).split(' ').filter { it.isNotEmpty() }
+            val exactConsumed = consumeBoundedTokenSpan(remainingEnTokens, expToks)
+            val enCer = if (exactConsumed) {
+                0f
+            } else {
+                val raw = computeNormalizedEnglishCer(en, englishSearchObserved)
+                if (raw == 0f) 0.05f else raw
+            }
             if (enCer > worstEnCer) worstEnCer = enCer
             if (enCer > threshold) failedEn += en
+        }
+        // Reject hallucinated extra English words left unconsumed outside all expected subtitles (#201)
+        if (expectedEnClean.isNotEmpty() && failedEn.isEmpty() && remainingEnTokens.isNotEmpty()) {
+            val totalExpEnLen = expectedEnNorm.sumOf { it.length }.coerceAtLeast(1)
+            val extraLen = remainingEnTokens.joinToString(" ").length
+            val extraCer = (extraLen.toFloat() / totalExpEnLen.toFloat()).coerceIn(0.0001f, 1f)
+            if (extraCer > worstEnCer) worstEnCer = extraCer
+            if (extraCer > threshold) {
+                failedEn += expectedEnClean.first()
+            }
         }
         val enOk = failedEn.isEmpty()
 
@@ -1350,9 +1473,10 @@ object ArabicTypographyHarmonizer {
                     }
                 }
                 val lineMult = if (usingTashkeelTypeface) calligraphySpec.lineHeightMultiplier else 1.18f
-                var fontSize = layout.arabicFontSizePx
-                val baseEnglishSize = layout.englishFontSizePx
+                var fontSize = if (layout.arabicFontSizePx.isFinite()) layout.arabicFontSizePx.coerceIn(18f, 220f) else 24f
+                val baseEnglishSize = if (layout.englishFontSizePx.isFinite()) layout.englishFontSizePx else 16f
                 var staticLayout: StaticLayout
+                var shrinkIter = 0
                 while (true) {
                     textPaint.textSize = fontSize
                     staticLayout = StaticLayout.Builder.obtain(
@@ -1378,12 +1502,14 @@ object ArabicTypographyHarmonizer {
                     } else {
                         0f
                     }
+                    val subLines = if (layout.englishSubtitle.isNotEmpty()) layout.englishSubtitle.count { it == '\n' } + 1 else 0
                     val subH = if (layout.englishSubtitle.isNotEmpty()) {
-                        curDividerGap + curSubSize * 1.25f
+                        curDividerGap + curSubSize * 1.25f * subLines
                     } else {
                         0f
                     }
-                    if (staticLayout.height + subH <= availH || fontSize <= 18f) break
+                    shrinkIter++
+                    if (staticLayout.height + subH <= availH || fontSize <= 18f || shrinkIter >= MAX_LAYOUT_SHRINK_ITERS) break
                     fontSize *= 0.88f
                 }
 
@@ -1398,8 +1524,9 @@ object ArabicTypographyHarmonizer {
                 } else {
                     0f
                 }
+                val subLinesCount = if (layout.englishSubtitle.isNotEmpty()) layout.englishSubtitle.count { it == '\n' } + 1 else 0
                 val subBlockH = if (layout.englishSubtitle.isNotEmpty()) {
-                    dividerGap + subFontSize * 1.25f
+                    dividerGap + subFontSize * 1.25f * subLinesCount
                 } else {
                     0f
                 }
@@ -1434,19 +1561,33 @@ object ArabicTypographyHarmonizer {
                         typeface = subtitleBoldTypeface
                         fontVariationSettings = "'wght' 740"
                         letterSpacing = layout.englishLetterSpacingEm
-                        textAlign = Paint.Align.CENTER
                     }
-                    while (subPaint.measureText(layout.englishSubtitle) > availW && subPaint.textSize > 14f) {
+                    val maxSubLineWidth = {
+                        layout.englishSubtitle.split('\n').maxOfOrNull { subPaint.measureText(it) } ?: 0f
+                    }
+                    var subIter = 0
+                    while (maxSubLineWidth() > availW && subPaint.textSize > 14f && subIter < MAX_LAYOUT_SHRINK_ITERS) {
                         subPaint.textSize *= 0.92f
+                        subIter++
                     }
-                    val subTop = dividerY + dividerGap * 0.48f
-                    val subBaseline = subTop - subPaint.ascent()
-                    canvas.drawText(
+                    val subLayout = StaticLayout.Builder.obtain(
                         layout.englishSubtitle,
-                        borderRect.centerX(),
-                        subBaseline.coerceAtMost(borderRect.bottom - padY * 0.4f),
+                        0,
+                        layout.englishSubtitle.length,
                         subPaint,
+                        availW,
                     )
+                        .setAlignment(Layout.Alignment.ALIGN_CENTER)
+                        .setTextDirection(TextDirectionHeuristics.LTR)
+                        .setIncludePad(false)
+                        .setLineSpacing(0f, 1.15f)
+                        .build()
+                    val subTop = (dividerY + dividerGap * 0.48f)
+                        .coerceAtMost((borderRect.bottom - padY * 0.4f - subLayout.height).coerceAtLeast(dividerY))
+                    canvas.save()
+                    canvas.translate(startX, subTop)
+                    subLayout.draw(canvas)
+                    canvas.restore()
                 }
             }
 
@@ -1495,7 +1636,7 @@ object ArabicTypographyHarmonizer {
             )
         }
         if (!WaraqaOcrService.isAvailable(context)) return null
-        val bmp = BitmapFactory.decodeFile(pngFile.absolutePath)
+        val bmp = decodeBitmapFileBounded(pngFile)
             ?: return verifyBilingualF2Text(
                 expectedArabic = expectedArabic,
                 expectedEnglishTexts = effectiveEnglish,
@@ -1504,6 +1645,8 @@ object ArabicTypographyHarmonizer {
             )
         val recognized = try {
             WaraqaOcrService.recognizeBitmap(context, bmp, autoOrient = false).text
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
             ""
         } finally {
@@ -1571,7 +1714,7 @@ object ArabicTypographyHarmonizer {
                 expectedEnglishTexts = effectiveEnglish,
             )
         }
-        val bmp = BitmapFactory.decodeByteArray(relightPngBytes, 0, relightPngBytes.size)
+        val bmp = decodeBitmapBytesBounded(relightPngBytes)
             ?: return evaluateOcrRelightGuard(
                 expectedArabic = expectedArabic,
                 ocrObservedText = "",
@@ -1582,6 +1725,8 @@ object ArabicTypographyHarmonizer {
             )
         val recognized = try {
             WaraqaOcrService.recognizeBitmap(context, bmp, autoOrient = false).text
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
             ""
         } finally {
@@ -1621,16 +1766,20 @@ object ArabicTypographyHarmonizer {
 
         val w = outBmp.width
         val h = outBmp.height
-        val srcPixels = IntArray(w * h)
+        val totalPixelsLong = w.toLong() * h.toLong()
+        if (w <= 0 || h <= 0 || totalPixelsLong <= 0L || totalPixelsLong > MAX_HARMONIZE_PIXELS) {
+            return outBmp
+        }
+        val srcPixels = IntArray(totalPixelsLong.toInt())
         outBmp.getPixels(srcPixels, 0, w, 0, 0, w, h)
 
         val baseQuad = ArabicTextOverlayCompositor.validateConvexSignQuad(options.customQuadNorm, w, h)
             ?: detectDominantPlanarQuad(srcPixels, w, h, options.preset)
-        val targetQuad = if (options.offsetNormX != 0f || options.offsetNormY != 0f) {
+        val targetQuad = (if (options.offsetNormX != 0f || options.offsetNormY != 0f) {
             shiftQuadByOffset(baseQuad, options.offsetNormX, options.offsetNormY, w, h)
         } else {
             clampQuadToBounds(baseQuad, w, h)
-        }
+        }).normalizedClockwise()
 
         val lighting = sampleSurfaceLightingModel(srcPixels, w, h, targetQuad)
         if (options.inpaintBeforeComposite) {
@@ -1696,9 +1845,12 @@ object ArabicTypographyHarmonizer {
             }
 
             val lineMult = if (usingTashkeelTypeface) calligraphySpec.lineHeightMultiplier else 1.16f
-            val userScale = options.scaleFactor.coerceIn(0.65f, 1.35f)
-            var fontSize = (availH * 0.62f * userScale).coerceIn(18f, 220f)
+            val safeScale = if (options.scaleFactor.isFinite()) options.scaleFactor else 1.0f
+            val userScale = safeScale.coerceIn(0.65f, 1.35f)
+            var fontSize = (availH * 0.62f * userScale).let { if (it.isFinite()) it else 24f }.coerceIn(18f, 220f)
             var layout: StaticLayout
+            val subLineCount = if (effectiveSubtitleEn.isNotBlank()) effectiveSubtitleEn.count { it == '\n' } + 1 else 0
+            var shrinkIter = 0
             while (true) {
                 textPaint.textSize = fontSize
                 layout = StaticLayout.Builder.obtain(
@@ -1713,12 +1865,13 @@ object ArabicTypographyHarmonizer {
                     .setIncludePad(true)
                     .setLineSpacing(0f, lineMult)
                     .build()
-                val subExtra = if (effectiveSubtitleEn.isNotBlank()) fontSize * 0.86f else 0f
-                if (layout.height + subExtra <= availH || fontSize <= 18f) break
+                val subExtra = if (effectiveSubtitleEn.isNotBlank()) fontSize * 0.86f * subLineCount else 0f
+                shrinkIter++
+                if (layout.height + subExtra <= availH || fontSize <= 18f || shrinkIter >= MAX_LAYOUT_SHRINK_ITERS) break
                 fontSize *= 0.87f
             }
 
-            val subExtraH = if (effectiveSubtitleEn.isNotBlank()) fontSize * 0.86f else 0f
+            val subExtraH = if (effectiveSubtitleEn.isNotBlank()) fontSize * 0.86f * subLineCount else 0f
             val startY = ((plateH - (layout.height + subExtraH)) * 0.5f).coerceAtLeast(padY.toFloat())
             plateCanvas.save()
             plateCanvas.translate(padX.toFloat(), startY)
@@ -1738,22 +1891,37 @@ object ArabicTypographyHarmonizer {
                     typeface = subtitleBoldTypeface
                     fontVariationSettings = "'wght' 740"
                     letterSpacing = subLetterSpacing
-                    textAlign = Paint.Align.CENTER
                 }
-                while (subPaint.measureText(effectiveSubtitleEn) > availW && subPaint.textSize > 14f) {
+                val maxSubLineWidth = {
+                    effectiveSubtitleEn.split('\n').maxOfOrNull { subPaint.measureText(it) } ?: 0f
+                }
+                var subIter = 0
+                while (maxSubLineWidth() > availW && subPaint.textSize > 14f && subIter < MAX_LAYOUT_SHRINK_ITERS) {
                     subPaint.textSize *= 0.92f
+                    subIter++
                 }
-                val dotClearance = max(MIN_ARABIC_DOT_CLEARANCE_BOTTOM_PX, fontSize * 0.28f)
-                val subBaseline = startY + layout.height + dotClearance - subPaint.ascent()
-                plateCanvas.drawText(
+                val subLayout = StaticLayout.Builder.obtain(
                     effectiveSubtitleEn,
-                    plateW * 0.5f,
-                    subBaseline.coerceAtMost(plateH - padY * 0.4f),
+                    0,
+                    effectiveSubtitleEn.length,
                     subPaint,
+                    availW,
                 )
+                    .setAlignment(Layout.Alignment.ALIGN_CENTER)
+                    .setTextDirection(TextDirectionHeuristics.LTR)
+                    .setIncludePad(false)
+                    .setLineSpacing(0f, 1.15f)
+                    .build()
+                val dotClearance = max(MIN_ARABIC_DOT_CLEARANCE_BOTTOM_PX, fontSize * 0.28f)
+                val subTop = (startY + layout.height + dotClearance)
+                    .coerceAtMost((plateH - padY * 0.4f - subLayout.height).coerceAtLeast(startY + layout.height))
+                plateCanvas.save()
+                plateCanvas.translate(padX.toFloat(), subTop)
+                subLayout.draw(plateCanvas)
+                plateCanvas.restore()
             }
 
-            // 2. Apply 4-point perspective homography onto exact sign quad with optical filtering
+            // 2. Apply 4-point perspective homography onto exact CW sign quad with optical filtering
             val srcPts = floatArrayOf(0f, 0f, plateW.toFloat(), 0f, plateW.toFloat(), plateH.toFloat(), 0f, plateH.toFloat())
             val dstPts = targetQuad.toFloatArray()
             val homography = Matrix()
@@ -1764,7 +1932,7 @@ object ArabicTypographyHarmonizer {
                 warpCanvas.drawBitmap(plateBmp, homography, warpPaint)
 
                 // 3. Per-pixel surface lighting gradient, color temperature & texture harmonization
-                val warpedPixels = IntArray(w * h)
+                val warpedPixels = IntArray(totalPixelsLong.toInt())
                 warpedBmp.getPixels(warpedPixels, 0, w, 0, 0, w, h)
                 val qMinX = min(min(targetQuad.x0, targetQuad.x1), min(targetQuad.x2, targetQuad.x3)).toInt().coerceIn(0, w - 1)
                 val qMaxX = max(max(targetQuad.x0, targetQuad.x1), max(targetQuad.x2, targetQuad.x3)).toInt().coerceIn(qMinX, w - 1)
@@ -1815,7 +1983,7 @@ object ArabicTypographyHarmonizer {
         modelLabel: String = "Ming-Image-0.2-Design",
     ): Boolean {
         if (!pngFile.isFile || options.arabicText.isBlank()) return false
-        val src = BitmapFactory.decodeFile(pngFile.absolutePath) ?: return false
+        val src = decodeBitmapFileBounded(pngFile) ?: return false
         val harmonized = try {
             harmonizeBitmap(context, src, options)
         } finally {
@@ -1847,21 +2015,78 @@ object ArabicTypographyHarmonizer {
         }
     }
 
+    private const val MAX_HARMONIZE_PIXELS: Long = 16_777_216L // 16 MP hard pixel cap (prevents Int32 overflow & OOM)
+    private const val MAX_LAYOUT_SHRINK_ITERS: Int = 32
+
+    private fun computeBoundedInSampleSize(width: Int, height: Int, maxPixels: Long = MAX_HARMONIZE_PIXELS): Int {
+        if (width <= 0 || height <= 0) return 1
+        var sample = 1
+        while (sample < 64) {
+            val sw = (width / sample).coerceAtLeast(1).toLong()
+            val sh = (height / sample).coerceAtLeast(1).toLong()
+            if (sw * sh <= maxPixels) break
+            sample *= 2
+        }
+        return sample
+    }
+
+    private fun decodeBitmapFileBounded(file: File): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = computeBoundedInSampleSize(bounds.outWidth, bounds.outHeight)
+        }
+        return BitmapFactory.decodeFile(file.absolutePath, opts)
+    }
+
+    private fun decodeBitmapBytesBounded(bytes: ByteArray): Bitmap? {
+        if (bytes.isEmpty()) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = computeBoundedInSampleSize(bounds.outWidth, bounds.outHeight)
+        }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    }
+
     /**
-     * Erases garbled diffusion lettering inside [quad] using bilinearly interpolated perimeter
-     * lighting colors before HarfBuzz fallback compositing (`#74` F=2 fallback clean-plate).
+     * Exact 4-edge point-in-convex-quad test (independent of winding order) so tilted/perspective
+     * clean-plate inpainting never erases background pixels outside the sign quad (#201).
      */
-    private fun inpaintQuadCleanPlate(
+    internal fun isPointInConvexQuad(px: Float, py: Float, quad: SignQuad): Boolean {
+        val q = quad.normalizedClockwise()
+        val xs = floatArrayOf(q.x0, q.x1, q.x2, q.x3)
+        val ys = floatArrayOf(q.y0, q.y1, q.y2, q.y3)
+        for (i in 0 until 4) {
+            val next = (i + 1) % 4
+            val ex = xs[next] - xs[i]
+            val ey = ys[next] - ys[i]
+            val cross = ex * (py - ys[i]) - ey * (px - xs[i])
+            if (cross < -1e-3f) return false
+        }
+        return true
+    }
+
+    /**
+     * Erases garbled diffusion lettering strictly inside convex [quad] (never outside tilted edges)
+     * using bilinearly interpolated perimeter lighting colors before HarfBuzz fallback compositing.
+     */
+    internal fun inpaintQuadCleanPlate(
         pixels: IntArray,
         width: Int,
         height: Int,
         quad: SignQuad,
         lighting: SurfaceLightingModel,
     ) {
-        val qMinX = min(min(quad.x0, quad.x1), min(quad.x2, quad.x3)).toInt().coerceIn(0, width - 1)
-        val qMaxX = max(max(quad.x0, quad.x1), max(quad.x2, quad.x3)).toInt().coerceIn(qMinX, width - 1)
-        val qMinY = min(min(quad.y0, quad.y1), min(quad.y2, quad.y3)).toInt().coerceIn(0, height - 1)
-        val qMaxY = max(max(quad.y0, quad.y1), max(quad.y2, quad.y3)).toInt().coerceIn(qMinY, height - 1)
+        val totalPixelsLong = width.toLong() * height.toLong()
+        if (width <= 0 || height <= 0 || totalPixelsLong <= 0L || pixels.size.toLong() < totalPixelsLong) return
+        val cwQuad = quad.normalizedClockwise()
+        val qMinX = min(min(cwQuad.x0, cwQuad.x1), min(cwQuad.x2, cwQuad.x3)).toInt().coerceIn(0, width - 1)
+        val qMaxX = max(max(cwQuad.x0, cwQuad.x1), max(cwQuad.x2, cwQuad.x3)).toInt().coerceIn(qMinX, width - 1)
+        val qMinY = min(min(cwQuad.y0, cwQuad.y1), min(cwQuad.y2, cwQuad.y3)).toInt().coerceIn(0, height - 1)
+        val qMaxY = max(max(cwQuad.y0, cwQuad.y1), max(cwQuad.y2, cwQuad.y3)).toInt().coerceIn(qMinY, height - 1)
         val spanX = max(1, qMaxX - qMinX).toFloat()
         val spanY = max(1, qMaxY - qMinY).toFloat()
         for (y in qMinY..qMaxY) {
@@ -1871,6 +2096,7 @@ object ArabicTypographyHarmonizer {
             for (x in qMinX..qMaxX) {
                 val origA = (pixels[rowOff + x] ushr 24) and 0xFF
                 if (origA == 0) continue
+                if (!isPointInConvexQuad(x + 0.5f, y + 0.5f, cwQuad)) continue
                 val u = (x - qMinX) / spanX
                 val hCol = ArabicTextOverlayCompositor.lerpArgb(lighting.leftArgb, lighting.rightArgb, u)
                 val fillRgb = ArabicTextOverlayCompositor.lerpArgb(vCol, hCol, 0.5f) and 0x00FFFFFF

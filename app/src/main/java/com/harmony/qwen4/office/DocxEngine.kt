@@ -639,9 +639,12 @@ object DocxEngine {
         return result
     }
 
+    private val TEMPLATE_PLACEHOLDER_RE = Regex("\\{\\{([^{}]+)\\}\\}")
+
     /**
      * OfficeCLI-inspired template merge: clones [templateFile] to [outFile] and replaces all
-     * `{{key}}` placeholders across paragraphs and table cells atomically.
+     * `{{key}}` placeholders across paragraphs and table cells atomically in a single pass
+     * (preventing second-order re-interpolation and exponential `2^N` expansion).
      */
     fun mergeTemplate(
         templateFile: File,
@@ -654,19 +657,38 @@ object DocxEngine {
         val doc = OfficePackageSecurity.parseXmlDomSafe(docEntry.value)
         val body = findBody(doc)
 
-        var totalMatched = 0
-        var totalReplaced = 0
-        val affected = LinkedHashSet<String>()
+        val normalizedVars = HashMap<String, String>(variables.size * 2)
         for ((k, v) in variables) {
-            val token = "{{${k.trim()}}}"
-            val res = applySearchReplaceInDom(doc, body, token, v, caseSensitive = true, pathScope = "/")
-            totalMatched += res.matchedCount
-            totalReplaced += res.replacedCount
-            affected.addAll(res.affectedPaths)
+            val cleanKey = k.trim()
+            if (cleanKey.isNotEmpty()) {
+                normalizedVars[cleanKey] = v
+            }
+        }
+        val result = if (normalizedVars.isEmpty()) {
+            DocxSearchReplaceResult(0, 0, emptyList())
+        } else {
+            applyTransformInDom(doc, body, pathScope = "/") { seg ->
+                if (!seg.contains("{{")) {
+                    0 to seg
+                } else {
+                    var count = 0
+                    val updated = TEMPLATE_PLACEHOLDER_RE.replace(seg) { m ->
+                        val key = m.groupValues[1].trim()
+                        val replacement = normalizedVars[key]
+                        if (replacement != null) {
+                            count++
+                            replacement
+                        } else {
+                            m.value
+                        }
+                    }
+                    count to updated
+                }
+            }
         }
         entries[docEntry.key] = OfficePackageSecurity.serializeXmlDom(doc)
         OfficePackageSecurity.writeZipAtomically(outFile, entries)
-        return DocxSearchReplaceResult(totalMatched, totalReplaced, affected.toList())
+        return result
     }
 
     // ---- Internal DOM & XML Builders ----
@@ -678,6 +700,19 @@ object DocxEngine {
         replace: String,
         caseSensitive: Boolean,
         pathScope: String,
+    ): DocxSearchReplaceResult {
+        val ignoreCase = !caseSensitive
+        return applyTransformInDom(doc, body, pathScope) { seg ->
+            val cnt = countOccurrences(seg, find, ignoreCase)
+            if (cnt > 0) cnt to seg.replace(find, replace, ignoreCase = ignoreCase) else 0 to seg
+        }
+    }
+
+    private fun applyTransformInDom(
+        doc: Document,
+        body: Element,
+        pathScope: String,
+        transform: (String) -> Pair<Int, String>,
     ): DocxSearchReplaceResult {
         val cleanScope = pathScope.trim().ifBlank { "/" }
         val targetPairs = mutableListOf<Pair<String, Element>>()
@@ -728,12 +763,10 @@ object DocxEngine {
         var matched = 0
         val affected = LinkedHashSet<String>()
         for ((pPath, pEl) in targetPairs) {
-            val paraMatched = searchReplaceInContainer(
+            val paraMatched = transformInContainer(
                 doc = doc,
                 container = pEl,
-                find = find,
-                replace = replace,
-                ignoreCase = !caseSensitive,
+                transform = transform,
             )
             if (paraMatched > 0) {
                 matched += paraMatched
@@ -759,15 +792,13 @@ object DocxEngine {
     /**
      * Partitions [container]'s direct element children into contiguous plain-text `<w:r>` segments
      * split at every non-text / preserved node (`<w:hyperlink>`, bookmarks, runs containing
-     * `<w:drawing>`/`<w:pict>`/`<w:object>`/fields, etc.) so search/replace never reorders text
-     * across media/hyperlinks and never matches phantom strings spanning intervening elements.
+     * `<w:drawing>`/`<w:pict>`/`<w:object>`/fields, etc.) so search/replace and template merge never
+     * reorder text across media/hyperlinks and never match phantom strings spanning intervening elements.
      */
-    private fun searchReplaceInContainer(
+    private fun transformInContainer(
         doc: Document,
         container: Element,
-        find: String,
-        replace: String,
-        ignoreCase: Boolean,
+        transform: (String) -> Pair<Int, String>,
     ): Int {
         var totalMatched = 0
         val children = mutableListOf<Element>()
@@ -781,10 +812,9 @@ object DocxEngine {
         fun flushPlainRuns() {
             if (currentPlainRuns.isEmpty()) return
             val segText = extractRunsText(currentPlainRuns)
-            val segCount = countOccurrences(segText, find, ignoreCase)
+            val (segCount, updated) = transform(segText)
             if (segCount > 0) {
                 totalMatched += segCount
-                val updated = segText.replace(find, replace, ignoreCase = ignoreCase)
                 replacePlainRunSegmentPreservingStyle(doc, container, currentPlainRuns, updated)
             }
             currentPlainRuns.clear()
@@ -797,9 +827,9 @@ object DocxEngine {
             } else {
                 flushPlainRuns()
                 if (isWordEl && child.localName == "r") {
-                    totalMatched += searchReplaceInPreservedRun(doc, child, find, replace, ignoreCase)
+                    totalMatched += transformInPreservedRun(doc, child, transform)
                 } else if (isWordEl && child.localName == "hyperlink") {
-                    totalMatched += searchReplaceInContainer(doc, child, find, replace, ignoreCase)
+                    totalMatched += transformInContainer(doc, child, transform)
                 }
             }
         }
@@ -865,12 +895,10 @@ object DocxEngine {
      * containing embedded media/fields (`<w:drawing>`, `<w:pict>`, `<w:object>`, etc.) in place
      * without disturbing non-text children or matching across them.
      */
-    private fun searchReplaceInPreservedRun(
+    private fun transformInPreservedRun(
         doc: Document,
         runEl: Element,
-        find: String,
-        replace: String,
-        ignoreCase: Boolean,
+        transform: (String) -> Pair<Int, String>,
     ): Int {
         var totalMatched = 0
         val children = mutableListOf<Element>()
@@ -892,10 +920,9 @@ object DocxEngine {
                 }
             }
             val segText = sb.toString()
-            val segCount = countOccurrences(segText, find, ignoreCase)
+            val (segCount, updated) = transform(segText)
             if (segCount > 0) {
                 totalMatched += segCount
-                val updated = segText.replace(find, replace, ignoreCase = ignoreCase)
                 val anchor = currentTextNodes.first()
                 insertLinesBefore(doc, runEl, anchor, updated)
                 for (oldEl in currentTextNodes) {
@@ -944,9 +971,12 @@ object DocxEngine {
             pEl.insertBefore(pPr, pEl.firstChild)
         }
         if (pPr != null && style != null) {
-            val existingStyle = firstDirectChild(pPr, W_NS, "pStyle")
-            val styleEl = existingStyle ?: doc.createElementNS(W_NS, "w:pStyle").also { pPr.insertBefore(it, pPr.firstChild) }
-            styleEl.setAttributeNS(W_NS, "w:val", style)
+            val cleanStyle = OfficePackageSecurity.stripIllegalXmlChars(style).trim()
+            if (cleanStyle.isNotEmpty()) {
+                val existingStyle = firstDirectChild(pPr, W_NS, "pStyle")
+                val styleEl = existingStyle ?: doc.createElementNS(W_NS, "w:pStyle").also { pPr.insertBefore(it, pPr.firstChild) }
+                styleEl.setAttributeNS(W_NS, "w:val", cleanStyle)
+            }
         }
         if (pPr != null && effectiveRtl) {
             if (firstDirectChild(pPr, W_NS, "bidi") == null) {
@@ -1029,10 +1059,11 @@ object DocxEngine {
         val effectiveRtl = spec.rtl ?: OfficePackageSecurity.containsArabicScript(spec.text)
         val pEl = doc.createElementNS(W_NS, "w:p")
 
+        val cleanEffectiveStyle = OfficePackageSecurity.stripIllegalXmlChars(effectiveStyle).trim().ifEmpty { "Normal" }
         val pPr = doc.createElementNS(W_NS, "w:pPr")
-        if (effectiveStyle != "Normal") {
+        if (cleanEffectiveStyle != "Normal") {
             val ps = doc.createElementNS(W_NS, "w:pStyle")
-            ps.setAttributeNS(W_NS, "w:val", effectiveStyle)
+            ps.setAttributeNS(W_NS, "w:val", cleanEffectiveStyle)
             pPr.appendChild(ps)
         }
         if (effectiveRtl) {

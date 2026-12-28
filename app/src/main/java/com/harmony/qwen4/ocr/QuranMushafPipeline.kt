@@ -7,6 +7,7 @@ import com.harmony.qwen4.data.WireChatMessage
 import com.harmony.qwen4.quran.QuranMetadataCatalog
 import com.harmony.qwen4.quran.QuranTajweedByteSpan
 import com.harmony.qwen4.quran.QuranTajweedRenderer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -1043,6 +1044,8 @@ object QuranMushafPipeline {
         numThreads: Int = WaraqaOcrSessionManager.DEFAULT_NUM_THREADS,
         maxTokens: Int = WaraqaNativeBridge.DEFAULT_VLOCR_MAX_TOKENS,
         maxStrips: Int = WaraqaNativeBridge.DEFAULT_VLOCR_MAX_STRIPS,
+        sessionManager: WaraqaOcrSessionManager? = null,
+        expectedSha256: String = "",
     ): QuranMushafPipelineResult {
         if (vlocrModelPath.isBlank()) {
             return QuranMushafPipelineResult(triggered = false, skipReason = "vlocr_model_missing")
@@ -1059,24 +1062,57 @@ object QuranMushafPipeline {
             return QuranMushafPipelineResult(triggered = false, skipReason = "invalid_rgba_buffer")
         }
 
-        val handle = runCatching {
-            backend.vlocrOpen(vlocrModelPath, numThreads.coerceIn(1, 8), false)
-        }.getOrDefault(0L)
-        if (handle <= 0L) {
-            return QuranMushafPipelineResult(triggered = false, skipReason = "vlocr_open_failed")
-        }
-
         val forceTile = hasQuranPromptIntent(userPrompt)
         val useTiled = forceTile || WaraqaNativeBridge.shouldAutoTileMushaf(width, height)
-        val pageRes = try {
-            val rawJson = if (useTiled) {
-                backend.vlocrRecognizeTiledRgba(handle, rgbaBytes, width, height, maxTokens, maxStrips)
-            } else {
-                backend.vlocrRecognizeRgba(handle, rgbaBytes, width, height, maxTokens)
+        // Route Stage 1 through WaraqaOcrService / WaraqaOcrSessionManager so pinned SHA-256 pack
+        // verification, single warm ~1.01 GiB native handle reuse, and hardware lease hooks are
+        // strictly enforced, while hard-locking SACRED_QURAN_UTHMANI_VERBATIM (#204, Track 4.2-1B).
+        val pageRes = when {
+            sessionManager != null -> sessionManager.recognizeAutoFormatRgba(
+                modelPath = vlocrModelPath,
+                rgbaBytes = rgbaBytes,
+                width = width,
+                height = height,
+                maxTokens = maxTokens,
+                maxStrips = maxStrips,
+                forceTile = forceTile,
+                expectedSha256 = expectedSha256,
+                scriptPolicy = OcrScriptPolicy.SACRED_QURAN_UTHMANI_VERBATIM,
+            )
+            backend === NativeWaraqaOcrBackend -> WaraqaOcrService.recognizeVlocrRgba(
+                vlocrModelPath = vlocrModelPath,
+                rgbaBytes = rgbaBytes,
+                width = width,
+                height = height,
+                forceTile = forceTile,
+                maxTokens = maxTokens,
+                maxStrips = maxStrips,
+                expectedSha256 = expectedSha256,
+                scriptPolicy = OcrScriptPolicy.SACRED_QURAN_UTHMANI_VERBATIM,
+                leaseReason = "quran_mushaf_vlocr",
+            )
+            else -> {
+                val scopedSession = WaraqaOcrSessionManager(
+                    backend = backend,
+                    numThreads = numThreads.coerceIn(1, 8),
+                    vlocrIdleTtlMs = 0L,
+                )
+                try {
+                    scopedSession.recognizeAutoFormatRgba(
+                        modelPath = vlocrModelPath,
+                        rgbaBytes = rgbaBytes,
+                        width = width,
+                        height = height,
+                        maxTokens = maxTokens,
+                        maxStrips = maxStrips,
+                        forceTile = forceTile,
+                        expectedSha256 = expectedSha256,
+                        scriptPolicy = OcrScriptPolicy.SACRED_QURAN_UTHMANI_VERBATIM,
+                    )
+                } finally {
+                    runCatching { scopedSession.close() }
+                }
             }
-            WaraqaNativeBridge.parseRecognitionJson(rawJson)
-        } finally {
-            runCatching { backend.vlocrClose(handle) }
         }
 
         if (!pageRes.isSuccess || pageRes.text.isBlank()) {
@@ -1113,18 +1149,20 @@ object QuranMushafPipeline {
         var verifyHeaderBlock = ""
 
         if (verifyClient != null) {
-            val verifyRes = runCatching {
+            val verifyRes = try {
                 verifyClient.verifyText(
                     text = rawOcrText,
                     port = enginePort,
                     apiKey = engineApiKey,
                 )
-            }.getOrElse {
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
                 QuranVerifyResult(
                     status = QuranVerifyStatus.UNAVAILABLE,
                     endpointAvailable = false,
                     dbLoaded = false,
-                    error = it.message ?: it.javaClass.simpleName,
+                    error = t.message ?: t.javaClass.simpleName,
                 )
             }
             verifyStatus = verifyRes.status
@@ -1161,18 +1199,20 @@ object QuranMushafPipeline {
         }
 
         // ---- Stage 2: Deterministic 18-Rule Tajweed + Waqf Analysis on Effective Text ----
-        val tajweedRes = runCatching {
+        val tajweedRes = try {
             tajweedClient.annotateUthmani(
                 uthmaniText = effectiveUthmaniText,
                 port = enginePort,
                 apiKey = engineApiKey,
                 maxBytes = DEFAULT_TAJWEED_MAX_BYTES,
             )
-        }.getOrElse {
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
             QuranTajweedAnnotationResult(
                 ok = false,
                 endpointAvailable = false,
-                error = it.message ?: it.javaClass.simpleName,
+                error = t.message ?: t.javaClass.simpleName,
             )
         }
 

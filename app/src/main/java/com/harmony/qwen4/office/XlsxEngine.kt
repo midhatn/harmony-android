@@ -65,6 +65,9 @@ object XlsxEngine {
     const val SS_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
     const val MAX_EXCEL_ROW: Int = 1_048_576
     const val MAX_EXCEL_COL: Int = 16_383 // Column XFD (0-based)
+    const val MAX_FORMULA_LENGTH: Int = 512
+    const val MAX_FORMULA_ARGS: Int = 64
+    const val MAX_FORMULA_CELL_VISITS: Int = 250_000
     const val MAX_READ_RANGE_COLS: Int = 128
     const val MAX_READ_RANGE_CELLS: Int = 50_000
     const val MAX_READ_OUTPUT_CHARS: Int = 24_000
@@ -90,34 +93,52 @@ object XlsxEngine {
         "VLOOKUP", "INDEX", "MATCH",
     )
     private val DANGEROUS_DDE_RE = Regex("(?i)\\b(?:cmd|powershell|mshta|wscript|cscript|regsvr32|rundll32|msexcel|dde|exec|system|shell|hyperlink|webservice|importxml|importhtml|importdata|importfeed|importrange|filterxml|rtd|call|register)\\b")
+    private val EXTERNAL_URL_SCHEME_RE = Regex("(?i)\\b(?:https?|ftp|file|smb|ldap|data|javascript|vbscript)\\s*:")
 
     /**
      * Checks whether a formula body (without leading `=`) is strictly safe for OOXML `<f>` emission:
-     * blocks DDE pipes (`|`), external command/network functions (`CMD`, `HYPERLINK`, `WEBSERVICE`,
-     * `IMPORT*`, `RTD`, `CALL`, etc.), and any function outside [SAFE_FORMULA_FUNCTIONS].
+     * blocks DDE pipes (`|`), external workbook / UNC / HTTP references (`[`, `]`, `\\`, `//`, URL schemes,
+     * single-quoted path/bracket references), external command/network functions (`CMD`, `HYPERLINK`,
+     * `WEBSERVICE`, `IMPORT*`, `RTD`, `CALL`, etc.), and any function outside [SAFE_FORMULA_FUNCTIONS].
      */
     fun isSafeFormulaExpression(formulaBody: String): Boolean {
         val body = formulaBody.trim()
-        if (body.isEmpty() || body.length > 512) return false
+        if (body.isEmpty() || body.length > MAX_FORMULA_LENGTH) return false
         // Strip double-quoted string literals so Arabic/English string labels inside =IF(...) are allowed
         val outsideQuotes = StringBuilder(body.length)
-        var inQuote = false
+        var inDoubleQuote = false
+        var inSingleQuote = false
         var i = 0
         while (i < body.length) {
             val ch = body[i]
-            if (ch == '"') {
-                if (inQuote && i + 1 < body.length && body[i + 1] == '"') {
+            if (!inSingleQuote && ch == '"') {
+                if (inDoubleQuote && i + 1 < body.length && body[i + 1] == '"') {
                     i += 2
                     continue
                 }
-                inQuote = !inQuote
-            } else if (!inQuote) {
-                outsideQuotes.append(ch)
+                inDoubleQuote = !inDoubleQuote
+            } else if (!inDoubleQuote) {
+                if (ch == '\'') {
+                    if (inSingleQuote && i + 1 < body.length && body[i + 1] == '\'') {
+                        outsideQuotes.append("''")
+                        i += 2
+                        continue
+                    }
+                    inSingleQuote = !inSingleQuote
+                    outsideQuotes.append(ch)
+                } else {
+                    if (inSingleQuote && (ch == '[' || ch == ']' || ch == '\\' || ch == '/' || ch == ':' || ch == '|')) {
+                        return false
+                    }
+                    outsideQuotes.append(ch)
+                }
             }
             i++
         }
         val unquoted = outsideQuotes.toString()
-        if (unquoted.contains('|')) return false
+        if (unquoted.contains('|') || unquoted.contains('[') || unquoted.contains(']')) return false
+        if (unquoted.contains("\\\\") || unquoted.contains("//")) return false
+        if (EXTERNAL_URL_SCHEME_RE.containsMatchIn(unquoted)) return false
         if (DANGEROUS_DDE_RE.containsMatchIn(unquoted)) return false
         for (m in ANY_FUNC_NAME_RE.findAll(unquoted)) {
             val fn = m.groupValues[1].uppercase(Locale.ROOT)
@@ -565,15 +586,17 @@ object XlsxEngine {
         val maxRowInSheet = parsed.grid.keys.maxOrNull() ?: 0
         val maxColInSheet = parsed.grid.values.flatMap { it.keys }.maxOrNull() ?: -1
 
-        val startRow = parsedRange?.startRow ?: (parsed.grid.keys.minOrNull() ?: 1)
-        val startCol = parsedRange?.startCol ?: 0
-        val rawEndCol = parsedRange?.endCol ?: maxColInSheet.coerceAtLeast(startCol)
-        val endCol = minOf(rawEndCol, startCol + safeMaxCols - 1)
+        val startRow = (parsedRange?.startRow ?: (parsed.grid.keys.minOrNull() ?: 1)).coerceIn(1, MAX_EXCEL_ROW)
+        val startCol = (parsedRange?.startCol ?: 0).coerceIn(0, MAX_EXCEL_COL)
+        val rawEndCol = (parsedRange?.endCol ?: maxColInSheet.coerceAtLeast(startCol)).coerceIn(0, MAX_EXCEL_COL)
+        val endCol = minOf(rawEndCol.toLong(), startCol.toLong() + safeMaxCols.toLong() - 1L)
+            .coerceIn(0L, MAX_EXCEL_COL.toLong()).toInt()
         val colSpan = (endCol - startCol + 1).coerceAtLeast(1)
         val maxRowsByCellBudget = (MAX_READ_RANGE_CELLS / colSpan).coerceAtLeast(1)
         val effectiveMaxRows = minOf(safeMaxRows, maxRowsByCellBudget)
-        val rawEndRow = parsedRange?.endRow ?: maxRowInSheet
-        val plannedEndRow = minOf(rawEndRow, startRow + effectiveMaxRows - 1)
+        val rawEndRow = (parsedRange?.endRow ?: maxRowInSheet).coerceIn(0, MAX_EXCEL_ROW)
+        val plannedEndRow = minOf(rawEndRow.toLong(), startRow.toLong() + effectiveMaxRows.toLong() - 1L)
+            .coerceIn(0L, MAX_EXCEL_ROW.toLong()).toInt()
 
         val rowsMatrix = ArrayList<List<String>>()
         val cellsArr = if (requestedFormat == FORMAT_CELLS || requestedFormat == FORMAT_FULL) JSONArray() else null
@@ -640,8 +663,9 @@ object XlsxEngine {
             if (truncated) put("truncated", true)
             put("has_more", hasMoreRows)
             if (hasMoreRows) {
-                val nextStart = effectiveEndRow + 1
-                val nextEnd = minOf(rawEndRow, nextStart + effectiveMaxRows - 1)
+                val nextStart = (effectiveEndRow.toLong() + 1L).coerceAtMost(MAX_EXCEL_ROW.toLong()).toInt()
+                val nextEnd = minOf(rawEndRow.toLong(), nextStart.toLong() + effectiveMaxRows.toLong() - 1L)
+                    .coerceAtMost(MAX_EXCEL_ROW.toLong()).toInt()
                 put("next_range", "${indexToColumnLetters(startCol)}$nextStart:${indexToColumnLetters(endCol)}$nextEnd")
             }
             when (requestedFormat) {
@@ -779,13 +803,23 @@ object XlsxEngine {
         val targetSheet = selectSheet(sheets, sheetSelector)
         val parsed = parseWorksheetGrid(targetSheet.bytes, sharedStrings)
 
-        val startRow = (parsed.grid.keys.maxOrNull() ?: 0) + 1
+        val maxExistingRow = parsed.grid.keys.maxOrNull()?.toLong() ?: 0L
+        val startRowLong = maxExistingRow + 1L
+        val endRowLong = startRowLong + rows.size.toLong() - 1L
+        if (startRowLong > MAX_EXCEL_ROW.toLong() || endRowLong > MAX_EXCEL_ROW.toLong()) {
+            throw IllegalArgumentException(
+                "Cannot append ${rows.size} row(s) starting at row $startRowLong: exceeds Excel maximum row $MAX_EXCEL_ROW",
+            )
+        }
+        val startRow = startRowLong.toInt()
         rows.forEachIndexed { offset, rowVals ->
             val r = startRow + offset
             val rowMap = parsed.grid.getOrPut(r) { TreeMap() }
             rowVals.forEachIndexed { c, rawVal ->
-                val rec = classifyCellInput(r, c, rawVal, styleIndex = null, allowFormulas = allowFormulas)
-                if (rec != null) rowMap[c] = rec
+                if (c in 0..MAX_EXCEL_COL) {
+                    val rec = classifyCellInput(r, c, rawVal, styleIndex = null, allowFormulas = allowFormulas)
+                    if (rec != null) rowMap[c] = rec
+                }
             }
         }
         evaluateAllFormulasInGrid(parsed.grid)
@@ -977,13 +1011,18 @@ object XlsxEngine {
     // ---- Internal Formula Evaluator (lightweight OfficeCLI-style calc on write) ----
 
     internal fun evaluateAllFormulasInGrid(grid: TreeMap<Int, TreeMap<Int, XlsxCellRecord>>) {
+        val visitBudget = intArrayOf(MAX_FORMULA_CELL_VISITS)
         // Fixed-point evaluation (up to 8 passes) handles multi-hop formula chains cleanly
         for (pass in 0 until 8) {
+            if (visitBudget[0] <= 0) break
             var anyChanged = false
             for ((_, rowMap) in grid) {
+                if (visitBudget[0] <= 0) break
                 for ((c, cell) in rowMap.entries.toList()) {
+                    if (visitBudget[0] <= 0) break
                     val f = cell.formula?.trim() ?: continue
-                    val nextVal = evaluateFormulaValue(f, grid, depth = 0)
+                    if (f.length > MAX_FORMULA_LENGTH) continue
+                    val nextVal = evaluateFormulaValue(f, grid, depth = 0, visitBudget = visitBudget)
                     if (nextVal != null && nextVal != cell.value) {
                         rowMap[c] = cell.copy(value = nextVal)
                         anyChanged = true
@@ -1087,20 +1126,22 @@ object XlsxEngine {
         condExpr: String,
         grid: TreeMap<Int, TreeMap<Int, XlsxCellRecord>>,
         depth: Int,
+        visitBudget: IntArray,
     ): Boolean? {
-        if (depth > 8) return null
+        if (depth > 8 || visitBudget[0] <= 0) return null
         val clean = condExpr.trim()
-        if (clean.isEmpty()) return null
+        if (clean.isEmpty() || clean.length > MAX_FORMULA_LENGTH) return null
 
         // Handle AND(...), OR(...), NOT(...)
         FUNC_CALL_RE.matchEntire(clean)?.let { m ->
             val fn = m.groupValues[1].uppercase(Locale.ROOT)
             val args = splitTopLevelFormulaArgs(m.groupValues[2])
+            if (args.size > MAX_FORMULA_ARGS) return null
             when (fn) {
                 "AND" -> {
                     if (args.isEmpty()) return null
                     for (a in args) {
-                        val r = evaluateCondition(a, grid, depth + 1) ?: return null
+                        val r = evaluateCondition(a, grid, depth + 1, visitBudget) ?: return null
                         if (!r) return false
                     }
                     return true
@@ -1108,22 +1149,22 @@ object XlsxEngine {
                 "OR" -> {
                     if (args.isEmpty()) return null
                     for (a in args) {
-                        val r = evaluateCondition(a, grid, depth + 1) ?: return null
+                        val r = evaluateCondition(a, grid, depth + 1, visitBudget) ?: return null
                         if (r) return true
                     }
                     return false
                 }
                 "NOT" -> {
                     if (args.size != 1) return null
-                    val r = evaluateCondition(args[0], grid, depth + 1) ?: return null
+                    val r = evaluateCondition(args[0], grid, depth + 1, visitBudget) ?: return null
                     return !r
                 }
             }
         }
 
         findTopLevelComparison(clean)?.let { (leftRaw, op, rightRaw) ->
-            val leftVal = evaluateFormulaValue(leftRaw, grid, depth + 1) ?: return null
-            val rightVal = evaluateFormulaValue(rightRaw, grid, depth + 1) ?: return null
+            val leftVal = evaluateFormulaValue(leftRaw, grid, depth + 1, visitBudget) ?: return null
+            val rightVal = evaluateFormulaValue(rightRaw, grid, depth + 1, visitBudget) ?: return null
             val leftNum = leftVal.toDoubleOrNull()
             val rightNum = rightVal.toDoubleOrNull()
             val cmp = if (leftNum != null && rightNum != null) {
@@ -1142,7 +1183,7 @@ object XlsxEngine {
             }
         }
 
-        val evaluated = evaluateFormulaValue(clean, grid, depth + 1) ?: return null
+        val evaluated = evaluateFormulaValue(clean, grid, depth + 1, visitBudget) ?: return null
         return when {
             evaluated.equals("TRUE", ignoreCase = true) -> true
             evaluated.equals("FALSE", ignoreCase = true) -> false
@@ -1154,10 +1195,11 @@ object XlsxEngine {
         expr: String,
         grid: TreeMap<Int, TreeMap<Int, XlsxCellRecord>>,
         depth: Int = 0,
+        visitBudget: IntArray = intArrayOf(MAX_FORMULA_CELL_VISITS),
     ): String? {
-        if (depth > 8) return null
+        if (depth > 8 || visitBudget[0] <= 0) return null
         val clean = expr.trim().removePrefix("=").trim()
-        if (clean.isEmpty()) return null
+        if (clean.isEmpty() || clean.length > MAX_FORMULA_LENGTH) return null
 
         unquoteStringLiteral(clean)?.let { return it }
         if (clean.equals("TRUE", ignoreCase = true)) return "TRUE"
@@ -1169,31 +1211,31 @@ object XlsxEngine {
             if (fn == "IF") {
                 val args = splitTopLevelFormulaArgs(rawArgs)
                 if (args.size !in 2..3) return null
-                val cond = evaluateCondition(args[0], grid, depth + 1) ?: return null
+                val cond = evaluateCondition(args[0], grid, depth + 1, visitBudget) ?: return null
                 return if (cond) {
-                    evaluateFormulaValue(args[1], grid, depth + 1)
+                    evaluateFormulaValue(args[1], grid, depth + 1, visitBudget)
                 } else if (args.size == 3) {
-                    evaluateFormulaValue(args[2], grid, depth + 1)
+                    evaluateFormulaValue(args[2], grid, depth + 1, visitBudget)
                 } else {
                     "FALSE"
                 }
             }
             if (fn == "AND" || fn == "OR" || fn == "NOT") {
-                val res = evaluateCondition(clean, grid, depth + 1) ?: return null
+                val res = evaluateCondition(clean, grid, depth + 1, visitBudget) ?: return null
                 return if (res) "TRUE" else "FALSE"
             }
             if (fn == "ABS") {
                 val args = splitTopLevelFormulaArgs(rawArgs)
                 if (args.size != 1) return null
-                val v = evaluateFormulaValue(args[0], grid, depth + 1)?.toDoubleOrNull() ?: return null
+                val v = evaluateFormulaValue(args[0], grid, depth + 1, visitBudget)?.toDoubleOrNull() ?: return null
                 return formatNumber(abs(v))
             }
             if (fn == "ROUND") {
                 val args = splitTopLevelFormulaArgs(rawArgs)
                 if (args.size !in 1..2) return null
-                val v = evaluateFormulaValue(args[0], grid, depth + 1)?.toDoubleOrNull() ?: return null
+                val v = evaluateFormulaValue(args[0], grid, depth + 1, visitBudget)?.toDoubleOrNull() ?: return null
                 val digits = if (args.size == 2) {
-                    evaluateFormulaValue(args[1], grid, depth + 1)?.toDoubleOrNull()?.toInt()?.coerceIn(-6, 10) ?: 0
+                    evaluateFormulaValue(args[1], grid, depth + 1, visitBudget)?.toDoubleOrNull()?.toInt()?.coerceIn(-6, 10) ?: 0
                 } else {
                     0
                 }
@@ -1203,43 +1245,60 @@ object XlsxEngine {
             if (fn == "SQRT") {
                 val args = splitTopLevelFormulaArgs(rawArgs)
                 if (args.size != 1) return null
-                val v = evaluateFormulaValue(args[0], grid, depth + 1)?.toDoubleOrNull() ?: return null
+                val v = evaluateFormulaValue(args[0], grid, depth + 1, visitBudget)?.toDoubleOrNull() ?: return null
                 return if (v < 0.0) null else formatNumber(sqrt(v))
             }
             if (fn == "FLOOR" || fn == "CEILING") {
                 val args = splitTopLevelFormulaArgs(rawArgs)
                 if (args.size != 1) return null
-                val v = evaluateFormulaValue(args[0], grid, depth + 1)?.toDoubleOrNull() ?: return null
+                val v = evaluateFormulaValue(args[0], grid, depth + 1, visitBudget)?.toDoubleOrNull() ?: return null
                 return formatNumber(if (fn == "FLOOR") floor(v) else ceil(v))
             }
 
             val args = splitTopLevelFormulaArgs(rawArgs).filter { it.isNotEmpty() }
-            val numbers = mutableListOf<Double>()
+            if (args.size > MAX_FORMULA_ARGS) return null
+            var sum = 0.0
+            var minVal = Double.POSITIVE_INFINITY
+            var maxVal = Double.NEGATIVE_INFINITY
+            var product = 1.0
+            var numCount = 0
             var nonEmptyCount = 0
+            fun accumulateNumber(d: Double) {
+                sum += d
+                if (d < minVal) minVal = d
+                if (d > maxVal) maxVal = d
+                product *= d
+                numCount++
+            }
             for (arg in args) {
+                if (visitBudget[0] <= 0) return null
                 val range = parseRangeOnly(arg)
                 if (range != null) {
-                    // Sparse TreeMap.subMap iteration evaluates 17B-cell ranges (e.g. B1:XFD1048576) in O(populated_cells)
+                    // Sparse TreeMap.subMap iteration evaluates 17B-cell ranges in O(populated_cells) with O(1) memory & visit budget
                     for ((_, rowMap) in grid.subMap(range.startRow, true, range.endRow, true)) {
                         for ((_, cell) in rowMap.subMap(range.startCol, true, range.endCol, true)) {
+                            visitBudget[0] -= 1
+                            if (visitBudget[0] < 0) return null
                             if (cell.value.isNotEmpty()) nonEmptyCount++
-                            cell.value.toDoubleOrNull()?.let { numbers += it }
+                            cell.value.toDoubleOrNull()?.let { accumulateNumber(it) }
                         }
                     }
                 } else {
-                    val vStr = evaluateFormulaValue(arg, grid, depth + 1)
+                    visitBudget[0] -= 1
+                    if (visitBudget[0] < 0) return null
+                    val vStr = evaluateFormulaValue(arg, grid, depth + 1, visitBudget)
                     if (!vStr.isNullOrEmpty()) nonEmptyCount++
-                    vStr?.toDoubleOrNull()?.let { numbers += it }
+                    vStr?.toDoubleOrNull()?.let { accumulateNumber(it) }
                 }
             }
             val agg = when (fn) {
-                "SUM" -> numbers.sum()
-                "AVERAGE", "AVG" -> if (numbers.isEmpty()) 0.0 else numbers.sum() / numbers.size.toDouble()
-                "MIN" -> numbers.minOrNull() ?: 0.0
-                "MAX" -> numbers.maxOrNull() ?: 0.0
-                "COUNT" -> numbers.size.toDouble()
+                "SUM" -> sum
+                "AVERAGE", "AVG" -> if (numCount == 0) 0.0 else sum / numCount.toDouble()
+                "MIN" -> if (numCount == 0) 0.0 else minVal
+                "MAX" -> if (numCount == 0) 0.0 else maxVal
+                "COUNT" -> numCount.toDouble()
                 "COUNTA" -> nonEmptyCount.toDouble()
-                "PRODUCT" -> if (numbers.isEmpty()) 0.0 else numbers.fold(1.0) { acc, d -> acc * d }
+                "PRODUCT" -> if (numCount == 0) 0.0 else product
                 else -> null
             }
             if (agg != null) return formatNumber(agg)
@@ -1248,11 +1307,13 @@ object XlsxEngine {
 
         // Standalone comparison formula (e.g. B1>5 -> TRUE/FALSE)
         findTopLevelComparison(clean)?.let {
-            val boolRes = evaluateCondition(clean, grid, depth + 1) ?: return null
+            val boolRes = evaluateCondition(clean, grid, depth + 1, visitBudget) ?: return null
             return if (boolRes) "TRUE" else "FALSE"
         }
 
         BINARY_EXPR_RE.matchEntire(clean)?.let { m ->
+            visitBudget[0] -= 1
+            if (visitBudget[0] < 0) return null
             val left = resolveOperandNumber(m.groupValues[1], grid) ?: return null
             val op = m.groupValues[2]
             val right = resolveOperandNumber(m.groupValues[3], grid) ?: return null
@@ -1268,6 +1329,8 @@ object XlsxEngine {
 
         clean.toDoubleOrNull()?.let { return formatNumber(it) }
         parseCellRef(clean)?.let { (r, c) ->
+            visitBudget[0] -= 1
+            if (visitBudget[0] < 0) return null
             return grid[r]?.get(c)?.value
         }
         return null
@@ -1565,7 +1628,12 @@ object XlsxEngine {
                         }
                         "row" -> {
                             rowCounter++
-                            curRowAttr = attributes?.getValue("r")?.toIntOrNull() ?: rowCounter
+                            val rawRowAttr = attributes?.getValue("r")?.toIntOrNull()
+                            curRowAttr = when {
+                                rawRowAttr != null -> if (rawRowAttr in 1..MAX_EXCEL_ROW) rawRowAttr else -1
+                                rowCounter in 1..MAX_EXCEL_ROW -> rowCounter
+                                else -> -1
+                            }
                             nextCol = 0
                         }
                         "c" -> {
@@ -1574,7 +1642,7 @@ object XlsxEngine {
                             val parsedRef = if (refAttr.isNotEmpty()) parseCellRef(refAttr) else null
                             curRowNum = parsedRef?.first ?: curRowAttr
                             curColIdx = parsedRef?.second ?: nextCol
-                            nextCol = curColIdx + 1
+                            nextCol = if (curColIdx in 0..MAX_EXCEL_COL) curColIdx + 1 else MAX_EXCEL_COL + 1
                             curTAttr = attributes?.getValue("t").orEmpty()
                             curSAttr = attributes?.getValue("s")?.toIntOrNull()
                             hasFormulaTag = false
@@ -1629,7 +1697,10 @@ object XlsxEngine {
                                 else -> "" to "empty"
                             }
 
-                            if (cellType != "empty" || !formulaText.isNullOrEmpty()) {
+                            if ((cellType != "empty" || !formulaText.isNullOrEmpty()) &&
+                                curRowNum in 1..MAX_EXCEL_ROW &&
+                                curColIdx in 0..MAX_EXCEL_COL
+                            ) {
                                 grid.getOrPut(curRowNum) { TreeMap() }[curColIdx] = XlsxCellRecord(
                                     row = curRowNum,
                                     col = curColIdx,

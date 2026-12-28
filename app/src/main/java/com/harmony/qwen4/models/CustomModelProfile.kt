@@ -113,28 +113,38 @@ data class CustomModelProfile(
          *
          * Returns `Pair(errorMessageOrNull, sanitizedFilename)`.
          */
-        fun validateCustomDownloadUrl(rawUrl: String, expectedRole: ModelRole): Pair<String?, String> {
+        fun validateCustomDownloadUrl(
+            rawUrl: String,
+            expectedRole: ModelRole,
+            isArabic: Boolean = false,
+        ): Pair<String?, String> {
             val trimmed = rawUrl.trim()
             if (trimmed.isBlank()) {
-                return "Enter a direct HTTPS download URL." to ""
+                return (if (isArabic) "أدخل رابط تنزيل HTTPS مباشر." else "Enter a direct HTTPS download URL.") to ""
             }
             val uri = try {
                 URI(trimmed)
             } catch (_: Throwable) {
-                return "Malformed URL." to ""
+                return (if (isArabic) "رابط غير صالح." else "Malformed URL.") to ""
             }
             val scheme = uri.scheme?.lowercase().orEmpty()
             val host = uri.host?.lowercase().orEmpty()
             if (host.isBlank()) {
-                return "URL must include a valid hostname." to ""
+                return (if (isArabic) "يجب أن يتضمن الرابط اسم مضيف صالحاً." else "URL must include a valid hostname.") to ""
             }
             val isLoopback = host == "127.0.0.1" || host == "localhost"
             if (scheme != "https" && !(scheme == "http" && isLoopback)) {
-                return "Only HTTPS URLs (or local loopback http://127.0.0.1) are permitted." to ""
+                return (
+                    if (isArabic) {
+                        "يُسمح فقط بروابط HTTPS (أو العنوان المحلي http://127.0.0.1)."
+                    } else {
+                        "Only HTTPS URLs (or local loopback http://127.0.0.1) are permitted."
+                    }
+                    ) to ""
             }
             val rawPath = uri.path.orEmpty()
             if (rawPath.contains("..")) {
-                return "Invalid URL path." to ""
+                return (if (isArabic) "مسار الرابط غير صالح." else "Invalid URL path.") to ""
             }
             val candidateName = rawPath.substringAfterLast('/').trim()
             if (candidateName.isNotBlank() && HarmonyBinaryValidator.isBlockedEngineFilename(candidateName)) {
