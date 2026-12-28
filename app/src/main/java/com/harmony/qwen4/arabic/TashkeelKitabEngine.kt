@@ -21,6 +21,9 @@ import java.io.InputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -318,6 +321,9 @@ object TashkeelKitabEngine {
     private const val TAG_HEAD: Int = 0x68656164 // "head"
     private const val OPENTYPE_HEAD_CHECKSUM_MAGIC: Long = 0xB1B0AFBAL
 
+    private val SHA256_HEX_RE = Regex("^[0-9a-f]{64}$")
+    private val CLASS_QURAN_CANONICAL_RE = Regex("(?i)\\bclass\\s*=\\s*[\"'][^\"']*\\bquran-canonical\\b[^\"']*[\"']")
+
     private val SACRED_QURAN_MARKERS = listOf(
         "<quran_verification>",
         "<quran_tajweed_analysis>",
@@ -461,6 +467,7 @@ object TashkeelKitabEngine {
         for (marker in SACRED_QURAN_MARKERS) {
             if (raw.contains(marker, ignoreCase = true)) return true
         }
+        if (CLASS_QURAN_CANONICAL_RE.containsMatchIn(raw)) return true
         return false
     }
 
@@ -605,7 +612,17 @@ object TashkeelKitabEngine {
         }
         val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
         val normalizedExpected = expectedSha256.trim().lowercase(Locale.ROOT)
-        if (normalizedExpected.isNotEmpty() && actualHex != normalizedExpected) {
+        if (!SHA256_HEX_RE.matches(normalizedExpected)) {
+            return TashkeelFontVerificationResult(
+                valid = false,
+                format = format,
+                file = file,
+                sizeBytes = actualSize,
+                actualSha256 = actualHex,
+                errorReason = "Expected SHA-256 digest is missing or malformed for ${file.name}",
+            )
+        }
+        if (actualHex != normalizedExpected) {
             return TashkeelFontVerificationResult(
                 valid = false,
                 format = format,
@@ -726,7 +743,7 @@ object TashkeelKitabEngine {
                 sizeBytes = totalWritten,
                 errorReason = "Unsupported or non-font header (expected TrueType .ttf or WOFF2 .woff2)",
             )
-            val targetSha = expectedSha256 ?: resolvedFormat.expectedSha256
+            val targetSha = expectedSha256?.takeIf { it.isNotBlank() } ?: resolvedFormat.expectedSha256
             val targetSize = expectedSizeBytes ?: resolvedFormat.expectedSizeBytes
 
             val verification = verifyFontFile(
@@ -740,12 +757,9 @@ object TashkeelKitabEngine {
             }
 
             val dest = File(fontsDir, resolvedFormat.filename)
-            if (dest.exists()) dest.delete()
-            if (!tempFile.renameTo(dest)) {
-                tempFile.copyTo(dest, overwrite = true)
-                tempFile.delete()
-            }
+            atomicReplaceFile(tempFile, dest)
             clearVerificationCache()
+            TashkeelKitabPreDiacritizer.clearCaches()
             return verification.copy(file = dest)
         } catch (t: Throwable) {
             return TashkeelFontVerificationResult(
@@ -1017,8 +1031,7 @@ object TashkeelKitabEngine {
             if (!patchCpalDefaultPaletteInPlace(tmpFile, targetPalette.index, overrideHexColor = normalizedOverride)) {
                 sourceTtf
             } else {
-                if (targetFile.exists()) targetFile.delete()
-                if (tmpFile.renameTo(targetFile)) targetFile else sourceTtf
+                if (runCatching { atomicReplaceFile(tmpFile, targetFile) }.isSuccess) targetFile else sourceTtf
             }
         } catch (_: Throwable) {
             sourceTtf
@@ -1026,6 +1039,24 @@ object TashkeelKitabEngine {
             if (tmpFile.exists()) {
                 runCatching { tmpFile.delete() }
             }
+        }
+    }
+
+    private fun atomicReplaceFile(src: File, dst: File) {
+        dst.parentFile?.mkdirs()
+        try {
+            Files.move(
+                src.toPath(),
+                dst.toPath(),
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(
+                src.toPath(),
+                dst.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+            )
         }
     }
 
@@ -1167,6 +1198,12 @@ object TashkeelKitabEngine {
             }
             code, pre, kbd, samp {
               font-family: ui-monospace, monospace;
+            }
+            .quran-canonical, .quran-canonical *,
+            [data-harmony-quran="true"], [data-harmony-quran="true"] * {
+              font-family: system-ui, -apple-system, sans-serif;
+              font-palette: normal;
+              font-feature-settings: normal;
             }
             </style>
         """.trimIndent()

@@ -2,6 +2,9 @@
 package com.harmony.qwen4.ui
 
 import android.content.ClipData
+import android.content.ClipDescription
+import android.os.Build
+import android.os.PersistableBundle
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -154,14 +157,6 @@ fun ApiHubScreen(
     val rawPresetSnippet = remember(selectedPreset, endpoint) {
         ApiHubConfig.buildPresetSnippet(selectedPreset, endpoint)
     }
-    val copyablePresetSnippet = remember(rawPresetSnippet, selectedPreset, endpoint.bearerToken) {
-        formatApiHubPresetSnippet(
-            rawSnippet = rawPresetSnippet,
-            preset = selectedPreset,
-            bearerToken = endpoint.bearerToken,
-            revealToken = true,
-        )
-    }
     val displayPresetSnippet = remember(rawPresetSnippet, selectedPreset, endpoint.bearerToken, revealToken) {
         formatApiHubPresetSnippet(
             rawSnippet = rawPresetSnippet,
@@ -170,6 +165,9 @@ fun ApiHubScreen(
             revealToken = revealToken,
         )
     }
+    // Respect the user's revealToken toggle when copying snippets so masked secrets are never
+    // silently copied onto the clipboard unmasked (#204).
+    val copyablePresetSnippet = displayPresetSnippet
     val pairingPayload = remember(endpoint) {
         unescapeJsonSlashes(ApiHubConfig.buildPairingPayloadJson(endpoint))
     }
@@ -182,8 +180,8 @@ fun ApiHubScreen(
     }
     val qrPayloadTooLarge = endpoint.lanReady && qrMatrix == null
 
-    val copyWithFeedback: (String, String) -> Unit = { label, text ->
-        clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+    val copyWithFeedback: (String, String, Boolean) -> Unit = { label, text, sensitive ->
+        clipboard.nativeClipboard.setPrimaryClip(createSensitiveClipData(label, text, sensitive = sensitive))
         onToast(context.getString(R.string.api_hub_copied_toast, label))
     }
 
@@ -247,7 +245,7 @@ fun ApiHubScreen(
                 },
                 onStop = { vm.stopEngine() },
                 onCopyBaseUrl = {
-                    copyWithFeedback(context.getString(R.string.api_hub_base_url_label), endpoint.baseUrl)
+                    copyWithFeedback(context.getString(R.string.api_hub_base_url_label), endpoint.baseUrl, false)
                 },
             )
 
@@ -283,12 +281,14 @@ fun ApiHubScreen(
                                 copyWithFeedback(
                                     context.getString(R.string.api_hub_adb_forward_label),
                                     endpoint.adbForwardCommand,
+                                    false,
                                 )
                             },
                             onCopyToken = {
                                 copyWithFeedback(
                                     context.getString(R.string.api_hub_token_label),
                                     endpoint.bearerToken,
+                                    true,
                                 )
                             },
                         )
@@ -299,15 +299,15 @@ fun ApiHubScreen(
                         ApiHubLocalMcpCard(
                             running = state.mcpLocalServerRunning,
                             endpoint = endpoint,
-                            mcpPort = state.mcpLocalServerPort,
+                            mcpPort = endpoint.mcpPort,
                             onToggleRunning = { next ->
                                 vm.setMcpLocalServerRunning(next) { _, msg -> onToast(msg) }
                             },
                             onCopyEndpoint = { url ->
-                                copyWithFeedback(context.getString(R.string.api_hub_mcp_endpoint_label), url)
+                                copyWithFeedback(context.getString(R.string.api_hub_mcp_endpoint_label), url, false)
                             },
                             onCopyConfig = { json ->
-                                copyWithFeedback(context.getString(R.string.api_hub_mcp_copy_config), json)
+                                copyWithFeedback(context.getString(R.string.api_hub_mcp_copy_config), json, true)
                             },
                         )
                     }
@@ -323,6 +323,7 @@ fun ApiHubScreen(
                                 copyWithFeedback(
                                     context.getString(R.string.api_hub_qr_copy_payload),
                                     pairingPayload,
+                                    true,
                                 )
                             },
                         )
@@ -330,7 +331,7 @@ fun ApiHubScreen(
                             selectedPreset = selectedPreset,
                             snippet = displayPresetSnippet,
                             onSelectPreset = { selectedPresetId = it.id },
-                            onCopySnippet = { label -> copyWithFeedback(label, copyablePresetSnippet) },
+                            onCopySnippet = { label -> copyWithFeedback(label, copyablePresetSnippet, true) },
                         )
                     }
                 }
@@ -357,12 +358,14 @@ fun ApiHubScreen(
                         copyWithFeedback(
                             context.getString(R.string.api_hub_adb_forward_label),
                             endpoint.adbForwardCommand,
+                            false,
                         )
                     },
                     onCopyToken = {
                         copyWithFeedback(
                             context.getString(R.string.api_hub_token_label),
                             endpoint.bearerToken,
+                            true,
                         )
                     },
                 )
@@ -373,15 +376,15 @@ fun ApiHubScreen(
                 ApiHubLocalMcpCard(
                     running = state.mcpLocalServerRunning,
                     endpoint = endpoint,
-                    mcpPort = state.mcpLocalServerPort,
+                    mcpPort = endpoint.mcpPort,
                     onToggleRunning = { next ->
                         vm.setMcpLocalServerRunning(next) { _, msg -> onToast(msg) }
                     },
                     onCopyEndpoint = { url ->
-                        copyWithFeedback(context.getString(R.string.api_hub_mcp_endpoint_label), url)
+                        copyWithFeedback(context.getString(R.string.api_hub_mcp_endpoint_label), url, false)
                     },
                     onCopyConfig = { json ->
-                        copyWithFeedback(context.getString(R.string.api_hub_mcp_copy_config), json)
+                        copyWithFeedback(context.getString(R.string.api_hub_mcp_copy_config), json, true)
                     },
                 )
                 ApiHubQrPairingCard(
@@ -392,6 +395,7 @@ fun ApiHubScreen(
                         copyWithFeedback(
                             context.getString(R.string.api_hub_qr_copy_payload),
                             pairingPayload,
+                            true,
                         )
                     },
                 )
@@ -399,7 +403,7 @@ fun ApiHubScreen(
                     selectedPreset = selectedPreset,
                     snippet = displayPresetSnippet,
                     onSelectPreset = { selectedPresetId = it.id },
-                    onCopySnippet = { label -> copyWithFeedback(label, copyablePresetSnippet) },
+                    onCopySnippet = { label -> copyWithFeedback(label, copyablePresetSnippet, true) },
                 )
             }
 
@@ -1281,6 +1285,20 @@ internal fun computeBearerTokenEntropyBits(token: String): Int {
     val isBase64Url = payload.length == 43 && payload.all { it.isLetterOrDigit() || it == '-' || it == '_' }
     if (isBase64Url) return 256
     return 128
+}
+
+internal fun createSensitiveClipData(
+    label: String,
+    text: String,
+    sensitive: Boolean = true,
+): ClipData {
+    val clip = ClipData.newPlainText(label, text)
+    if (sensitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        clip.description.extras = PersistableBundle().apply {
+            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+        }
+    }
+    return clip
 }
 
 internal fun formatBearerTokenBitLengthLabel(baseLabel: String, token: String): String {

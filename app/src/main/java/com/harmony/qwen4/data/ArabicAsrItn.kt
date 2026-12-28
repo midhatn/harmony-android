@@ -96,8 +96,12 @@ object ArabicAsrItn {
     }
 
     private const val PUNCT_CHARS: String = ".,!?\u061F\u060C\u061B:;\"'()[]{}\u00AB\u00BB\u2026"
+    private const val MAX_EMAIL_CHARS: Int = 254
+    private const val MAX_EMAIL_PIECES: Int = 64
+    private const val MAX_MATCH_DIGITS: Int = 24
     private val NON_WS_RE = Regex("\\S+")
     private val LITERAL_DIGITS_RE = Regex("^\\+?\\d+(?:-\\d+)*$")
+    private val EMAIL_TLD_RE = Regex("^[a-z]{2,6}$")
     private val EMAIL_RE = Regex(
         "^[a-z0-9]([a-z0-9._%+-]*[a-z0-9])?@[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9-]+)*\\.[a-z]{2,6}$",
     )
@@ -700,9 +704,12 @@ object ArabicAsrItn {
                 post = post,
             )
             if (t.key !in KNOWN_KEYS && t.key.startsWith("و") && t.key.substring(1) in KNOWN_KEYS) {
-                t.key = t.key.substring(1)
-                t.start += 1
-                t.conj = true
+                val wawOffset = findConjWawAdvance(t.core)
+                if (wawOffset > 0 && t.start + wawOffset < t.end) {
+                    t.key = t.key.substring(1)
+                    t.start += wawOffset
+                    t.conj = true
+                }
             } else if (t.key in KNOWN_KEYS && toks.isNotEmpty() &&
                 toks.last().key == "و" && toks.last().post.isEmpty()
             ) {
@@ -712,6 +719,20 @@ object ArabicAsrItn {
             toks.add(t)
         }
         return toks
+    }
+
+    /**
+     * Computes exact character advance in [core] past the leading conjunction `'و'` and any
+     * immediately following Arabic diacritics/tatweel (skipping any leading tatweel/diacritics
+     * before `'و'`), preventing `t.start += 1` from slicing through `"ـوخمسة"` or `"وَخَمْسَة"` (#201).
+     */
+    private fun findConjWawAdvance(core: String): Int {
+        var idx = 0
+        while (idx < core.length && isDiacriticOrTatweel(core[idx])) idx++
+        if (idx >= core.length || core[idx] != 'و') return 0
+        idx++ // advance past 'و'
+        while (idx < core.length && isDiacriticOrTatweel(core[idx])) idx++
+        return idx
     }
 
     private fun place(v: Long): Long {
@@ -974,7 +995,8 @@ object ArabicAsrItn {
         val parts = ArrayList<String>(12)
         var single = true
         var literal = false
-        while (j < toks.size) {
+        var totalDigits = 0
+        while (j < toks.size && totalDigits <= MAX_MATCH_DIGITS) {
             val t = toks[j]
             if (parts.isNotEmpty() && (t.conj || toks[j - 1].post.trim('\u060C', ',', '-').isNotEmpty())) {
                 break
@@ -984,7 +1006,9 @@ object ArabicAsrItn {
                 val nxt = if (j + 1 < toks.size) toks[j + 1] else null
                 val en = if (nxt != null) EN_DIGITS[nxt.key] else null
                 if (en != null && !nxt!!.conj) {
-                    parts.add(en.repeat(repeatCount))
+                    val rep = en.repeat(repeatCount)
+                    parts.add(rep)
+                    totalDigits += rep.length
                     j += 2
                     continue
                 }
@@ -992,13 +1016,16 @@ object ArabicAsrItn {
                 if (r == null || r.digits.length != 1 || nxt!!.conj) {
                     break
                 }
-                parts.add(r.digits.repeat(repeatCount))
+                val rep = r.digits.repeat(repeatCount)
+                parts.add(rep)
+                totalDigits += rep.length
                 j = r.end
                 continue
             }
             val en = EN_DIGITS[t.key]
             if (en != null) {
                 parts.add(en)
+                totalDigits += en.length
                 j++
                 continue
             }
@@ -1009,9 +1036,10 @@ object ArabicAsrItn {
                 single = false
             }
             parts.add(r.digits)
+            totalDigits += r.digits.length
             j = r.end
         }
-        if (parts.isEmpty()) return null
+        if (parts.isEmpty() || totalDigits > MAX_MATCH_DIGITS) return null
         val d = parts.joinToString("")
         if (parts.size > 1 || plus || literal) {
             val phone = formatE164(d, plus || toks[i].plus, country)
@@ -1429,18 +1457,25 @@ object ArabicAsrItn {
         var j = i
         var at = false
         var prevWord = false
-        while (j < toks.size && !(pieces.isNotEmpty() && toks[j - 1].post.isNotEmpty())) {
+        var totalChars = 0
+        while (j < toks.size &&
+            pieces.size < MAX_EMAIL_PIECES &&
+            !(pieces.isNotEmpty() && toks[j - 1].post.isNotEmpty())
+        ) {
             val p = parseEmailPiece(toks, j) ?: break
             if (!at && p.isWord && prevWord) return null
+            if (totalChars + p.text.length > MAX_EMAIL_CHARS) break
             at = at || p.text == "@"
             prevWord = p.isWord
             pieces.add(p.text)
             ends.add(p.end)
+            totalChars += p.text.length
             j = p.end
         }
+        if (!at) return null
         for (k in pieces.size downTo 3) {
-            if (pieces[k - 2] != ".") continue
-            val candidate = buildString {
+            if (pieces[k - 2] != "." || !EMAIL_TLD_RE.matches(pieces[k - 1])) continue
+            val candidate = buildString(totalChars) {
                 for (idx in 0 until k) append(pieces[idx])
             }
             if (EMAIL_RE.matches(candidate)) {

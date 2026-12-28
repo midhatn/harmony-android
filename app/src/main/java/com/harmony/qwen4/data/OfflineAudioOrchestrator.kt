@@ -1246,7 +1246,10 @@ class OfflineAudioOrchestrator(
         }
         val finalWavBytes = wavBytes
         val parsed = finalWavBytes?.let { parsePcm16Wav(it) }
-        requestedPlaybackSpeed.set(clampedSpeed)
+        // Native neural TTS backends (Audar WSOLA, Supertonic-3 duration predictor, SILMA) already
+        // time-scale synthesized PCM by `clampedSpeed`; play at unity 1.0f on AudioTrack so speech
+        // rate is never squared (`speed^2`) and PERFORMANCE_MODE_LOW_LATENCY stays active (#204).
+        requestedPlaybackSpeed.set(resolveNeuralAudioTrackPlaybackSpeed(clampedSpeed))
         val played = try {
             if (finalWavBytes != null && parsed != null) {
                 runCatching { pcmPlayer(parsed, finalWavBytes) }.getOrDefault(false)
@@ -1352,6 +1355,17 @@ class OfflineAudioOrchestrator(
     companion object {
         const val MAX_AUDIO_IMPORT_BYTES: Long = 50L * 1024L * 1024L
         const val DEFAULT_QUIESCE_TIMEOUT_MS: Long = 2_000L
+        const val TRANSCODE_MAX_WALL_MS: Long = 60_000L
+        const val TRANSCODE_MAX_IDLE_POLLS: Int = 200
+        const val TRANSCODE_MAX_POST_EOS_IDLE_POLLS: Int = 50
+
+        /**
+         * Neural TTS backends already time-scale synthesized PCM by the requested speech rate, so
+         * `AudioTrack` playback MUST stay at unity `1.0f` (preventing `speed^2` double-scaling and
+         * keeping `PERFORMANCE_MODE_LOW_LATENCY` enabled).
+         */
+        fun resolveNeuralAudioTrackPlaybackSpeed(@Suppress("UNUSED_PARAMETER") synthesizedSpeed: Float): Float =
+            HarmonyPreferences.DEFAULT_TTS_SPEECH_RATE
 
         private val globalPackCacheEpoch = AtomicLong(0L)
 
@@ -1446,7 +1460,11 @@ class OfflineAudioOrchestrator(
                 } else {
                     1
                 }
-                var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
+                var pcmEncoding = if (trackFormat.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                    trackFormat.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                } else {
+                    AudioFormat.ENCODING_PCM_16BIT
+                }
 
                 codec = MediaCodec.createDecoderByType(mime).apply {
                     configure(trackFormat, null, null, 0)
@@ -1455,19 +1473,27 @@ class OfflineAudioOrchestrator(
 
                 val maxDecodedBytes = MAX_AUDIO_IMPORT_BYTES * 4L
                 var totalPcmBytes = 0L
-                val outChannels = if (channels > 2) 1 else channels
+                // Always downmix to mono (matching native ASR) so mid-stream channel count updates
+                // from INFO_OUTPUT_FORMAT_CHANGED can never mismatch the WAV header or underflow (#204).
+                val outChannels = 1
+                var unsupportedEncoding = false
                 BufferedOutputStream(FileOutputStream(outWav), 32 * 1024).use { bos ->
                     // Reserve 44-byte RIFF/WAVE header (backfilled cleanly after decoding completes)
                     bos.write(ByteArray(44))
                     val info = MediaCodec.BufferInfo()
                     var inputDone = false
                     var outputDone = false
+                    var idlePolls = 0
+                    val deadlineNs = System.nanoTime() + TRANSCODE_MAX_WALL_MS * 1_000_000L
                     while (!outputDone) {
+                        if (System.nanoTime() >= deadlineNs) break
+                        var madeProgress = false
                         if (!inputDone) {
                             val inIdx = codec.dequeueInputBuffer(10_000L)
                             if (inIdx >= 0) {
                                 val inBuf = codec.getInputBuffer(inIdx)
                                 if (inBuf != null) {
+                                    madeProgress = true
                                     val sampleSize = extractor.readSampleData(inBuf, 0)
                                     if (sampleSize < 0) {
                                         codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
@@ -1483,6 +1509,7 @@ class OfflineAudioOrchestrator(
                         val outIdx = codec.dequeueOutputBuffer(info, 10_000L)
                         when {
                             outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                madeProgress = true
                                 val outFmt = codec.outputFormat
                                 if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                                     sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8_000, 96_000)
@@ -1495,28 +1522,54 @@ class OfflineAudioOrchestrator(
                                 }
                             }
                             outIdx >= 0 -> {
-                                val outBuf = codec.getOutputBuffer(outIdx)
-                                if (outBuf != null && info.size > 0) {
-                                    outBuf.position(info.offset)
-                                    outBuf.limit(info.offset + info.size)
-                                    val pcm16 = convertDecodedBufferToPcm16(outBuf, info.size, pcmEncoding, channels, outChannels)
-                                    if (totalPcmBytes + pcm16.size > maxDecodedBytes) {
-                                        codec.releaseOutputBuffer(outIdx, false)
+                                madeProgress = true
+                                var raw: ByteArray? = null
+                                val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                                try {
+                                    val outBuf = codec.getOutputBuffer(outIdx)
+                                    if (outBuf != null && info.size > 0) {
+                                        val safeLimit = (info.offset + info.size).coerceIn(0, outBuf.capacity())
+                                        val safePos = info.offset.coerceIn(0, safeLimit)
+                                        outBuf.limit(safeLimit)
+                                        outBuf.position(safePos)
+                                        val readable = safeLimit - safePos
+                                        if (readable > 0) {
+                                            raw = ByteArray(readable).also { outBuf.get(it) }
+                                        }
+                                    }
+                                } finally {
+                                    codec.releaseOutputBuffer(outIdx, false)
+                                }
+                                if (raw != null) {
+                                    val pcm16 = convertDecodedPcmBytesToMonoPcm16(raw, pcmEncoding, channels)
+                                    if (pcm16 == null) {
+                                        unsupportedEncoding = true
                                         break
                                     }
-                                    bos.write(pcm16)
-                                    totalPcmBytes += pcm16.size
+                                    if (totalPcmBytes + pcm16.size > maxDecodedBytes) {
+                                        break
+                                    }
+                                    if (pcm16.isNotEmpty()) {
+                                        bos.write(pcm16)
+                                        totalPcmBytes += pcm16.size
+                                    }
                                 }
-                                codec.releaseOutputBuffer(outIdx, false)
-                                if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                if (isEos) {
                                     outputDone = true
                                 }
                             }
                         }
+                        if (madeProgress) {
+                            idlePolls = 0
+                        } else {
+                            idlePolls++
+                            val maxIdle = if (inputDone) TRANSCODE_MAX_POST_EOS_IDLE_POLLS else TRANSCODE_MAX_IDLE_POLLS
+                            if (idlePolls >= maxIdle) break
+                        }
                     }
                     bos.flush()
                 }
-                if (totalPcmBytes <= 0L) {
+                if (unsupportedEncoding || totalPcmBytes <= 0L) {
                     runCatching { outWav.delete() }
                     return null
                 }
@@ -1532,47 +1585,106 @@ class OfflineAudioOrchestrator(
             }
         }
 
-        private fun convertDecodedBufferToPcm16(
-            buf: ByteBuffer,
-            byteCount: Int,
+        /**
+         * Pure-JVM converter taking raw decoded `MediaCodec` PCM bytes in `PCM_8BIT`, `PCM_16BIT`,
+         * `PCM_24BIT_PACKED`, `PCM_32BIT`, or `PCM_FLOAT` (`1..8` channels) and downmixing cleanly
+         * to mono signed 16-bit LE PCM. Returns `null` on unsupported/unknown encodings.
+         */
+        internal fun convertDecodedPcmBytesToMonoPcm16(
+            raw: ByteArray,
             pcmEncoding: Int,
             inChannels: Int,
-            outChannels: Int,
-        ): ByteArray {
-            val raw = ByteArray(byteCount)
-            buf.get(raw)
-            if (pcmEncoding == AudioFormat.ENCODING_PCM_16BIT && inChannels == outChannels) {
-                return raw
-            }
-            val le = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
-            if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
-                val sampleCount = byteCount / 4
-                val frameCount = sampleCount / inChannels.coerceAtLeast(1)
-                val out = ByteBuffer.allocate(frameCount * outChannels * 2).order(ByteOrder.LITTLE_ENDIAN)
-                for (f in 0 until frameCount) {
-                    if (outChannels == 1 && inChannels > 1) {
-                        var sum = 0f
-                        for (c in 0 until inChannels) sum += le.float
-                        val v = ((sum / inChannels).coerceIn(-1f, 1f) * 32767f).toInt().toShort()
-                        out.putShort(v)
+        ): ByteArray? {
+            val ch = inChannels.coerceIn(1, 8)
+            if (raw.isEmpty()) return ByteArray(0)
+            return when (pcmEncoding) {
+                AudioFormat.ENCODING_PCM_16BIT -> {
+                    if (ch == 1) {
+                        val validBytes = (raw.size / 2) * 2
+                        if (validBytes == raw.size) raw else raw.copyOf(validBytes)
                     } else {
-                        for (c in 0 until outChannels) {
-                            val v = (le.float.coerceIn(-1f, 1f) * 32767f).toInt().toShort()
-                            out.putShort(v)
+                        val frameCount = (raw.size / 2) / ch
+                        if (frameCount <= 0) return ByteArray(0)
+                        val le = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+                        val out = ByteBuffer.allocate(frameCount * 2).order(ByteOrder.LITTLE_ENDIAN)
+                        for (f in 0 until frameCount) {
+                            var sum = 0L
+                            for (c in 0 until ch) sum += le.short.toLong()
+                            out.putShort((sum / ch.toLong()).coerceIn(-32768L, 32767L).toShort())
                         }
+                        out.array()
                     }
                 }
-                return out.array()
+                AudioFormat.ENCODING_PCM_8BIT -> {
+                    val frameCount = raw.size / ch
+                    if (frameCount <= 0) return ByteArray(0)
+                    val out = ByteBuffer.allocate(frameCount * 2).order(ByteOrder.LITTLE_ENDIAN)
+                    var idx = 0
+                    for (f in 0 until frameCount) {
+                        var sum = 0L
+                        for (c in 0 until ch) {
+                            val u8 = raw[idx++].toInt() and 0xFF
+                            sum += ((u8 - 128) shl 8).toLong()
+                        }
+                        out.putShort((sum / ch.toLong()).coerceIn(-32768L, 32767L).toShort())
+                    }
+                    out.array()
+                }
+                AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
+                    val frameBytes = ch * 3
+                    val frameCount = raw.size / frameBytes
+                    if (frameCount <= 0) return ByteArray(0)
+                    val out = ByteBuffer.allocate(frameCount * 2).order(ByteOrder.LITTLE_ENDIAN)
+                    var idx = 0
+                    for (f in 0 until frameCount) {
+                        var sum = 0L
+                        for (c in 0 until ch) {
+                            val b0 = raw[idx].toInt() and 0xFF
+                            val b1 = raw[idx + 1].toInt() and 0xFF
+                            val b2 = raw[idx + 2].toInt() // sign-extended MSB
+                            idx += 3
+                            val s24 = (b2 shl 16) or (b1 shl 8) or b0
+                            sum += s24.toLong()
+                        }
+                        val mono16 = ((sum / ch.toLong()) shr 8).coerceIn(-32768L, 32767L).toShort()
+                        out.putShort(mono16)
+                    }
+                    out.array()
+                }
+                AudioFormat.ENCODING_PCM_32BIT -> {
+                    val frameBytes = ch * 4
+                    val frameCount = raw.size / frameBytes
+                    if (frameCount <= 0) return ByteArray(0)
+                    val le = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+                    val out = ByteBuffer.allocate(frameCount * 2).order(ByteOrder.LITTLE_ENDIAN)
+                    for (f in 0 until frameCount) {
+                        var sum = 0L
+                        for (c in 0 until ch) sum += le.int.toLong()
+                        val mono16 = ((sum / ch.toLong()) shr 16).coerceIn(-32768L, 32767L).toShort()
+                        out.putShort(mono16)
+                    }
+                    out.array()
+                }
+                AudioFormat.ENCODING_PCM_FLOAT -> {
+                    val frameBytes = ch * 4
+                    val frameCount = raw.size / frameBytes
+                    if (frameCount <= 0) return ByteArray(0)
+                    val le = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+                    val out = ByteBuffer.allocate(frameCount * 2).order(ByteOrder.LITTLE_ENDIAN)
+                    for (f in 0 until frameCount) {
+                        var sum = 0.0
+                        for (c in 0 until ch) {
+                            val v = le.float
+                            if (v.isFinite()) sum += v.toDouble()
+                        }
+                        val mono = (sum / ch.toDouble()).coerceIn(-1.0, 1.0)
+                        val s16 = (mono * 32767.0).toInt().coerceIn(-32768, 32767).toShort()
+                        out.putShort(s16)
+                    }
+                    out.array()
+                }
+                else -> null
             }
-            // PCM16 downmix >2 channels -> mono
-            val frameCount = (byteCount / 2) / inChannels.coerceAtLeast(1)
-            val out = ByteBuffer.allocate(frameCount * 2).order(ByteOrder.LITTLE_ENDIAN)
-            for (f in 0 until frameCount) {
-                var sum = 0L
-                for (c in 0 until inChannels) sum += le.short.toLong()
-                out.putShort((sum / inChannels.coerceAtLeast(1)).coerceIn(-32768L, 32767L).toShort())
-            }
-            return out.array()
         }
 
         private fun writePcm16WavHeaderInPlace(wavFile: File, sampleRate: Int, channels: Int, dataBytes: Int) {

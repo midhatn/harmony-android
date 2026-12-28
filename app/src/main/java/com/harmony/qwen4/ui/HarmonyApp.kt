@@ -881,7 +881,7 @@ fun FirstTimeModelSetupContent(
                     val speedMb = aggSpeedBps / (1024.0 * 1024.0)
                     Text(
                         text = if (strings.isArabic) {
-                            "${strings.packCoreTitle} · \u2066${coreProgress.percent}% · ${String.format(Locale.US, "%.1f MB/s", speedMb)} · ${formatOnboardingEta(aggEtaSec, isArabic = true)}\u2069"
+                            "${strings.packCoreTitle} · ${isolateLtr("${coreProgress.percent}%")} · ${isolateLtr(String.format(Locale.US, "%.1f MB/s", speedMb))} · ${formatOnboardingEta(aggEtaSec, isArabic = true)}"
                         } else {
                             String.format(
                                 Locale.US,

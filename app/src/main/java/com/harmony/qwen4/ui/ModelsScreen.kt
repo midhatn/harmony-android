@@ -1204,7 +1204,7 @@ internal fun friendlyArtifactTitle(artifact: ModelArtifact, isArabic: Boolean = 
             fn.contains("dfly2") -> if (isArabic) "مسرّع الاستجابة · \u2066DFly2 Primary (32K–128K)\u2069" else "Speed Booster · DFly2 Primary (32K–128K)"
             fn.contains("hmx") || fn.contains("fitq_t4") -> if (isArabic) "مسرّع الاستجابة · \u2066DFlash2 HMX\u2069" else "Speed Booster · DFlash2 HMX"
             artifact.generation == ModelGeneration.V8 -> if (isArabic) "مسرّع الاستجابة · \u2066DFlash2 V8\u2069" else "Speed Booster · DFlash2 V8 (EN+AR)"
-            artifact.generation == ModelGeneration.V7 -> if (isArabic) "مسرّع الاستجابة · \u2066DFlash2 V7 (عربي+إنجليزي)\u2069" else "Speed Booster · DFlash2 V7 (EN+AR)"
+            artifact.generation == ModelGeneration.V7 -> if (isArabic) "مسرّع الاستجابة · \u2066DFlash2 V7\u2069 (عربي+إنجليزي)" else "Speed Booster · DFlash2 V7 (EN+AR)"
             artifact.generation == ModelGeneration.V6B -> if (isArabic) "مسرّع الاستجابة · \u2066DFlash2 Swift\u2069" else "Speed Booster · DFlash2 Swift"
             artifact.generation == ModelGeneration.V5A -> if (isArabic) "مسرّع الاستجابة · \u2066DFlash2 (V5-A)\u2069" else "Speed Booster · DFlash2 (V5-A)"
             artifact.generation == ModelGeneration.V4 -> if (isArabic) "مسرّع الاستجابة · \u2066DFlash2 (V4)\u2069" else "Speed Booster · DFlash2 (V4)"
@@ -1241,10 +1241,12 @@ internal fun formatDownloadEta(etaSeconds: Long, isArabic: Boolean = false): Str
     val minutes = totalMinutes % 60L
     val seconds = etaSeconds % 60L
     if (isArabic) {
+        // Keep Arabic unit letters (س / د / ث) outside Unicode LRI so UAX #9 BiDi never scrambles
+        // "7س 40د" into "س 40د7" on Android (#210).
         return when {
-            hours > 0L -> "متبقي ${isolateLtr("${hours}س ${minutes}د")}"
-            totalMinutes > 0L -> "متبقي ${isolateLtr("${totalMinutes}د ${seconds}ث")}"
-            else -> "متبقي ${isolateLtr("${seconds}ث")}"
+            hours > 0L -> "متبقي $hours س $minutes د"
+            totalMinutes > 0L -> "متبقي $totalMinutes د $seconds ث"
+            else -> "متبقي $seconds ث"
         }
     }
     return when {
@@ -1285,13 +1287,13 @@ private fun CustomModelsSectionCard(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Custom Model (BYOM)",
+                        text = strings.byomCardTitle,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.semantics { heading() },
                     )
                     Text(
-                        text = "Bring your own repacked .q4rm / .q4e / .q4d / .q4sc",
+                        text = strings.byomCardSubtitle,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1656,7 +1658,7 @@ private fun LoadCustomModelDialog(
                         }.onFailure { err ->
                             trunkValidation = HarmonyBinaryValidator.ValidationResult(
                                 valid = false,
-                                errorMessage = err.message ?: "Invalid URL",
+                                errorMessage = strings.localizeByomUrlValidationError(err.message),
                             )
                         }
                     },
@@ -1714,7 +1716,7 @@ private fun LoadCustomModelDialog(
                             }.onFailure { err ->
                                 engramValidation = HarmonyBinaryValidator.ValidationResult(
                                     valid = false,
-                                    errorMessage = err.message ?: "Invalid URL",
+                                    errorMessage = strings.localizeByomUrlValidationError(err.message),
                                 )
                             }
                         },
@@ -1852,7 +1854,7 @@ private fun LoadCustomModelDialog(
                         useOfficialTokenizer = useOfficialTokenizer,
                         drafterPath = drafterPath.trim(),
                         overlayPath = overlayPath.trim(),
-                        trunkBadge = recheckTrunk.badgeLabel.ifBlank { "Q4RM Trunk" },
+                        trunkBadge = recheckTrunk.badgeLabel.ifBlank { strings.byomDefaultTrunkBadge },
                         engramBadge = engramValidation?.badgeLabel.orEmpty(),
                     )
                     vm.saveCustomProfile(profile, activate = true)

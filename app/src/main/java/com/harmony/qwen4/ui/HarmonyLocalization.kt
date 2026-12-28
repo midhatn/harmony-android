@@ -357,21 +357,24 @@ data class ImageGenStrings(
         isArabic: Boolean,
         status: NetworkStatus,
         totalSizeLabel: String,
-    ): String = when (status) {
-        NetworkStatus.WIFI_UNMETERED -> if (isArabic) {
-            "سيتم تحميل $totalSizeLabel · متصل بشبكة Wi-Fi (موصى به)"
-        } else {
-            "Downloads $totalSizeLabel · Wi-Fi connected (recommended)"
-        }
-        NetworkStatus.CELLULAR_OR_METERED -> if (isArabic) {
-            "سيتم تحميل $totalSizeLabel — لست متصلاً بـ Wi-Fi. يُنصح بالاتصال بشبكة Wi-Fi لتجنب استهلاك بيانات الجوال."
-        } else {
-            "Downloads $totalSizeLabel — You are not on Wi-Fi. Connect to Wi-Fi to avoid mobile data charges."
-        }
-        NetworkStatus.OFFLINE -> if (isArabic) {
-            "لا يوجد اتصال بالإنترنت — اتصل بشبكة Wi-Fi لتحميل ذكاء هارموني ($totalSizeLabel)."
-        } else {
-            "No internet connection — connect to Wi-Fi to download Harmony AI ($totalSizeLabel)."
+    ): String {
+        val safeSize = if (isArabic) isolateLtr(totalSizeLabel) else totalSizeLabel
+        return when (status) {
+            NetworkStatus.WIFI_UNMETERED -> if (isArabic) {
+                "سيتم تحميل $safeSize · متصل بشبكة Wi-Fi (موصى به)"
+            } else {
+                "Downloads $totalSizeLabel · Wi-Fi connected (recommended)"
+            }
+            NetworkStatus.CELLULAR_OR_METERED -> if (isArabic) {
+                "سيتم تحميل $safeSize — لست متصلاً بـ Wi-Fi. يُنصح بالاتصال بشبكة Wi-Fi لتجنب استهلاك بيانات الجوال."
+            } else {
+                "Downloads $totalSizeLabel — You are not on Wi-Fi. Connect to Wi-Fi to avoid mobile data charges."
+            }
+            NetworkStatus.OFFLINE -> if (isArabic) {
+                "لا يوجد اتصال بالإنترنت — اتصل بشبكة Wi-Fi لتحميل ذكاء هارموني ($safeSize)."
+            } else {
+                "No internet connection — connect to Wi-Fi to download Harmony AI ($totalSizeLabel)."
+            }
         }
     }
 
@@ -2376,10 +2379,11 @@ fun AppStrings.formatDownloadEtaLabel(etaSeconds: Long): String {
     val m = (etaSeconds % 3600L) / 60L
     val s = etaSeconds % 60L
     return if (isArabic) {
+        // Keep Arabic letters (س / د / ث) outside Unicode LRI to prevent Android BiDi scrambling (#210).
         when {
-            h > 0L -> "متبقي ${isolateLtr("${h}س ${m}د")}"
-            m > 0L -> "متبقي ${isolateLtr("${m}د ${s}ث")}"
-            else -> "متبقي ${isolateLtr("${s}ث")}"
+            h > 0L -> "متبقي $h س $m د"
+            m > 0L -> "متبقي $m د $s ث"
+            else -> "متبقي $s ث"
         }
     } else {
         when {
@@ -3273,3 +3277,132 @@ val AppStrings.streamingNewOutputDesc: String get() = if (isArabic) "التمر�
 val AppStrings.turnProcessReasoningSection: String get() = if (isArabic) "التفكير" else "Thinking"
 val AppStrings.turnProcessStepsSection: String get() = if (isArabic) "الخطوات" else "Steps"
 val AppStrings.turnProcessToolsSection: String get() = if (isArabic) "الأدوات" else "Tools"
+
+// =============================================================================
+// v4.2 Gate-Zero BYOM, Engine Accelerators & Creative Studio Bilingual Parity (#201, #204)
+// =============================================================================
+val AppStrings.byomCardTitle: String get() = if (isArabic) "نموذج مخصص (\u2066BYOM\u2069)" else "Custom Model (BYOM)"
+val AppStrings.byomCardSubtitle: String get() = if (isArabic) {
+    "أحضر حزمك المُعاد تعبئتها \u2066.q4rm / .q4e / .q4d / .q4sc\u2069"
+} else {
+    "Bring your own repacked .q4rm / .q4e / .q4d / .q4sc"
+}
+val AppStrings.byomInvalidUrlError: String get() = if (isArabic) "رابط غير صالح" else "Invalid URL"
+val AppStrings.byomDefaultTrunkBadge: String get() = if (isArabic) "جذع \u2066Q4RM\u2069" else "Q4RM Trunk"
+
+fun AppStrings.localizeByomUrlValidationError(rawError: String?): String {
+    val msg = rawError?.trim().orEmpty()
+    if (msg.isEmpty()) return byomInvalidUrlError
+    if (!isArabic) return msg
+    return when {
+        msg.contains("Enter a direct HTTPS", ignoreCase = true) -> "أدخل رابط تنزيل HTTPS مباشر."
+        msg.contains("Malformed URL", ignoreCase = true) -> "رابط غير صالح."
+        msg.contains("valid hostname", ignoreCase = true) -> "يجب أن يتضمن الرابط اسم مضيف صالحاً."
+        msg.contains("Only HTTPS URLs", ignoreCase = true) -> "يُسمح فقط بروابط HTTPS (أو العنوان المحلي http://127.0.0.1)."
+        msg.contains("Invalid URL path", ignoreCase = true) -> "مسار الرابط غير صالح."
+        else -> msg
+    }
+}
+
+val AppStrings.devEngineAcceleratorsTitle: String get() = if (isArabic) {
+    "مسرّعات المحرك (الأمواج \u206612–15\u2069)"
+} else {
+    "Engine Accelerators (Waves 12–15)"
+}
+val AppStrings.devAdaptiveSpecTitle: String get() = if (isArabic) {
+    "عمق التخميني المتكيّف (\u2066K=4/6/8\u2069)"
+} else {
+    "Adaptive Speculative Depth (K=4/6/8)"
+}
+val AppStrings.devAdaptiveSpecSubtitle: String get() = if (isArabic) {
+    "يضبط عمق مسوّدة \u2066DFlash2\u2069 تلقائياً ضمن \u2066{4,6,8}\u2069 حسب متوسط القبول الفوري (الافتراضي: إيقاف)."
+} else {
+    "Dynamically tunes DFlash2 draft depth K ∈ {4,6,8} from live acceptance EMA (default: Off)."
+}
+fun AppStrings.devAdaptiveSpecStatsSubtitle(compactStats: String): String = if (isArabic) {
+    "عمق \u2066DFlash2\u2069 متكيّف · ${isolateLtr(compactStats)}"
+} else {
+    "EMA-adaptive DFlash2 depth · $compactStats"
+}
+val AppStrings.devSpineTreeTitle: String get() = if (isArabic) {
+    "التخمين الشجري العمودي (تفرّعات \u2066K=8\u2069)"
+} else {
+    "Spine-Tree Speculation (K=8 Forks)"
+}
+val AppStrings.devSpineTreeSubtitle: String get() = if (isArabic) {
+    "شجرة تخمين بـ 1–2 تفرّع حسب الثقة (\u2066+0 B DDR\u2069)؛ تعود تلقائياً للتخمين الخطي (الافتراضي: تشغيل)."
+} else {
+    "Confidence-adaptive 1–2 fork K=8 spine tree (+0 B DDR); auto-falls back to linear K (default: On)."
+}
+fun AppStrings.devSpineTreeStatsSubtitle(compactStats: String): String = if (isArabic) {
+    "1–2 تفرّع متكيّف (\u2066+0 B DDR\u2069) · ${isolateLtr(compactStats)}"
+} else {
+    "1–2 confidence-adaptive forks (+0 B DDR) · $compactStats"
+}
+val AppStrings.devTypingPrewarmTitle: String get() = if (isArabic) {
+    "التسخين المسبق أثناء الكتابة (ذاكرة RAM فقط)"
+} else {
+    "Typing Pre-Warm (RAM-Only)"
+}
+val AppStrings.devTypingPrewarmSubtitle: String get() = if (isArabic) {
+    "\u20660 B\u2069 كتابة على التخزين · يجهّز المسودات بعد \u2066350 ms\u2069 (24 حرفاً فأكثر) في ذاكرة \u2066RAM\u2069 ويلغى فوراً عند الإرسال."
+} else {
+    "0 B flash wear · Prefills idle drafts after 350 ms (>=24 chars) into L1 RAM LRU; cancels immediately on Send."
+}
+val AppStrings.devStateCacheTitle: String get() = if (isArabic) {
+    "استئناف الجلسة الفوري (كاش \u2066.q4state\u2069)"
+} else {
+    "Instant Session Resume (.q4state Cache)"
+}
+val AppStrings.devStateCacheSubtitle: String get() = if (isArabic) {
+    "مفعّل افتراضياً عند توفر \u2066>= 4 GiB\u2069؛ عطّله لمنع الكتابة على التخزين (أعد تشغيل المحرك للتطبيق)."
+} else {
+    "Enabled by default (>= 4 GiB free storage); disable for 0 B disk writes (restart engine to apply)."
+}
+fun AppStrings.devSessionCacheSummary(
+    totalFiles: Int,
+    stateCount: Int,
+    prefixCount: Int,
+    totalMb: Double,
+): String = if (isArabic) {
+    val sizeStr = String.format(Locale.US, "%.1f MiB", totalMb)
+    "ذاكرة الجلسات: $totalFiles ملف (${isolateLtr("$stateCount .q4state")}, ${isolateLtr("$prefixCount .q4pc")} · ${isolateLtr(sizeStr)})"
+} else {
+    String.format(
+        Locale.US,
+        "Session cache: %d file(s) (%d .q4state, %d .q4pc · %.1f MiB)",
+        totalFiles,
+        stateCount,
+        prefixCount,
+        totalMb,
+    )
+}
+fun AppStrings.devToggleStateToast(featureName: String, enabled: Boolean): String = if (isArabic) {
+    "$featureName: ${if (enabled) "مفعّل" else "متوقف"}"
+} else {
+    "$featureName: ${if (enabled) "ON" else "OFF"}"
+}
+val AppStrings.studioSlideStatusReconstructing: String get() = if (isArabic) {
+    "جارٍ إعادة بناء الخلفية النظيفة وملف \u2066.pptx\u2069 القابل للتعديل…"
+} else {
+    "Reconstructing clean background & editable .pptx…"
+}
+val AppStrings.studioSlideDecodeError: String get() = if (isArabic) {
+    "تعذّرت قراءة صورة الشريحة المختارة."
+} else {
+    "Unable to decode selected slide image."
+}
+val AppStrings.studioSlideCompileFailed: String get() = if (isArabic) {
+    "فشل تحويل الشريحة إلى عرض تقديمي."
+} else {
+    "Slide compilation failed"
+}
+fun AppStrings.studioSlideReadySummary(
+    textBoxes: Int,
+    nativeShapes: Int,
+    croppedAssets: Int,
+): String = if (isArabic) {
+    "ملف \u2066.pptx\u2069 القابل للتعديل جاهز • $textBoxes مربعات نص، $nativeShapes أشكال، $croppedAssets أصول مقصوصة"
+} else {
+    "Editable .pptx ready • $textBoxes text boxes, $nativeShapes shapes, $croppedAssets cropped assets"
+}

@@ -213,6 +213,23 @@ object SlideSceneDom {
     private val HEX6_RE = Regex("^[0-9A-Fa-f]{6}$")
     private val SUPPORTED_SHAPES = setOf("rect", "roundRect", "ellipse", "triangle")
 
+    /**
+     * Normalizes an LLM-emitted shape preset name against OOXML `ST_ShapeType` [SUPPORTED_SHAPES],
+     * mapping common aliases (`"circle"` -> `"ellipse"`, `"rounded"`/`"pill"` -> `"roundRect"`) and
+     * returning `null` for unsupported names so invalid `<a:prstGeom>` values are never emitted.
+     */
+    fun normalizeShapePreset(raw: String?): String? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (trimmed in SUPPORTED_SHAPES) return trimmed
+        return when (trimmed.lowercase(Locale.ROOT)) {
+            "rect", "rectangle", "square", "box" -> "rect"
+            "roundrect", "round_rect", "round-rect", "rounded", "roundedrect", "rounded_rect", "rounded-rect", "pill", "capsule" -> "roundRect"
+            "ellipse", "circle", "oval" -> "ellipse"
+            "triangle" -> "triangle"
+            else -> null
+        }
+    }
+
     fun inchesToEmu(inches: Double): Long = round(inches * EMU_PER_INCH).toLong()
 
     fun normalizeHex(raw: String?, default: String = "000000"): String {
@@ -342,7 +359,7 @@ object SlideSceneDom {
             "image" -> {
                 val bbox = parseBbox(obj.optJSONArray("bbox"), "node $id.bbox")
                 val asset = obj.optString("asset", "").trim()
-                val shape = obj.optString("shape", "").trim().takeIf { it.isNotEmpty() }
+                val shape = normalizeShapePreset(obj.optString("shape", ""))
                 val radiusIn = styleObj?.optDouble("radius_in", 0.10)?.takeIf { it.isFinite() } ?: 0.10
                 SlideImageNode(
                     id = id,
@@ -358,7 +375,7 @@ object SlideSceneDom {
             "shape" -> {
                 val bbox = parseBbox(obj.optJSONArray("bbox"), "node $id.bbox")
                 val shapeName = obj.optString("shape", "rect").trim().ifEmpty { "rect" }
-                val normalizedShape = if (shapeName in SUPPORTED_SHAPES) shapeName else "rect"
+                val normalizedShape = normalizeShapePreset(shapeName) ?: "rect"
                 val fillRaw = styleObj?.optString("fill", "")?.trim()?.takeIf { it.isNotEmpty() }
                 val borderRaw = styleObj?.optString("border", "")?.trim()?.takeIf { it.isNotEmpty() }
                 val style = SlideShapeStyle(

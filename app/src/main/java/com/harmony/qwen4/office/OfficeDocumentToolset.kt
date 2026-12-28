@@ -10,7 +10,11 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.Locale
+import java.util.UUID
 
 data class OfficeTouchedFile(
     val file: File,
@@ -40,10 +44,33 @@ class OfficeDocumentToolset(
     fun listWorkspaceFiles(): List<File> {
         val dir = workspaceDirProvider()
         if (!dir.isDirectory) return emptyList()
-        return dir.listFiles()
-            ?.filter { it.isFile && OfficeFormat.fromFileName(it.name) != null && !it.name.startsWith(".") }
-            ?.sortedByDescending { it.lastModified() }
-            .orEmpty()
+        val rootCanonical = runCatching { dir.canonicalPath }.getOrNull() ?: return emptyList()
+        val rootPrefix = if (rootCanonical.endsWith(File.separator)) rootCanonical else "$rootCanonical${File.separator}"
+        val collected = ArrayList<File>()
+        fun walk(current: File, depth: Int) {
+            if (depth > MAX_WORKSPACE_LIST_DEPTH) return
+            val children = current.listFiles() ?: return
+            for (child in children) {
+                if (child.name.startsWith(".")) continue
+                val childCanonical = runCatching { child.canonicalPath }.getOrNull() ?: continue
+                if (!childCanonical.startsWith(rootPrefix)) continue
+                if (child.isDirectory) {
+                    if (depth < MAX_WORKSPACE_LIST_DEPTH) walk(child, depth + 1)
+                } else if (child.isFile && OfficeFormat.fromFileName(child.name) != null) {
+                    collected += child
+                }
+            }
+        }
+        walk(dir, depth = 0)
+        return collected.sortedByDescending { it.lastModified() }
+    }
+
+    private fun workspaceRelativePath(file: File): String {
+        val dir = workspaceDirProvider()
+        return runCatching {
+            val rel = file.canonicalFile.relativeTo(dir.canonicalFile).invariantSeparatorsPath
+            rel.ifBlank { file.name }
+        }.getOrDefault(file.name)
     }
 
     /**
@@ -178,7 +205,7 @@ class OfficeDocumentToolset(
      * creation, inspection, reading, and editing.
      */
     fun buildQwenToolSystemPrompt(): String {
-        val workspaceFiles = listWorkspaceFiles().map { it.name }
+        val workspaceFiles = listWorkspaceFiles().map { workspaceRelativePath(it) }
         val schemas = buildOpenAiToolsJson()
         return buildString {
             appendLine("# Built-in Offline Office Document Tools (Word .docx / Excel .xlsx / PowerPoint .pptx)")
@@ -262,7 +289,7 @@ class OfficeDocumentToolset(
             val fmt = OfficeFormat.fromFileName(f.name) ?: continue
             arr.put(
                 JSONObject()
-                    .put("file", f.name)
+                    .put("file", workspaceRelativePath(f))
                     .put("format", fmt.extension)
                     .put("mime_type", fmt.mimeType)
                     .put("size_bytes", f.length()),
@@ -351,55 +378,80 @@ class OfficeDocumentToolset(
         return res.put("ok", true)
     }
 
+    private fun moveAtomically(src: File, dst: File) {
+        dst.parentFile?.mkdirs()
+        try {
+            Files.move(
+                src.toPath(),
+                dst.toPath(),
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(
+                src.toPath(),
+                dst.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+        }
+    }
+
     private fun execCreate(args: JSONObject): JSONObject {
         val rawFile = args.optString("file", "").trim()
         val (file, fmt) = resolveWorkspaceFile(rawFile)
         val rtl = if (args.has("rtl") && !args.isNull("rtl")) args.optBoolean("rtl") else null
         val title = args.optString("title", "")
 
-        val bytesWritten = when (fmt) {
-            OfficeFormat.DOCX -> {
-                val paras = parseDocxParagraphSpecs(args.optJSONArray("paragraphs"))
-                val tables = parseDocxTableSpecs(args.optJSONArray("tables"))
-                DocxEngine.create(
-                    outFile = file,
-                    title = title,
-                    paragraphs = paras,
-                    tables = tables,
-                    rtl = rtl,
-                )
+        file.parentFile?.mkdirs()
+        val tmpFile = File(file.parentFile, ".harmony-create-${UUID.randomUUID()}.${fmt.extension}")
+        val bytesWritten = try {
+            val written = when (fmt) {
+                OfficeFormat.DOCX -> {
+                    val paras = parseDocxParagraphSpecs(args.optJSONArray("paragraphs"))
+                    val tables = parseDocxTableSpecs(args.optJSONArray("tables"))
+                    DocxEngine.create(
+                        outFile = tmpFile,
+                        title = title,
+                        paragraphs = paras,
+                        tables = tables,
+                        rtl = rtl,
+                    )
+                }
+                OfficeFormat.XLSX -> {
+                    val sheets = parseXlsxSheetInputs(args)
+                    XlsxEngine.create(
+                        outFile = tmpFile,
+                        sheets = sheets,
+                        rtl = rtl,
+                    )
+                }
+                OfficeFormat.PPTX -> {
+                    val slides = parsePptxSlideInputs(args.optJSONArray("slides"))
+                    val bg = args.optString("background", "FFFFFF").ifBlank { "FFFFFF" }
+                    PptxEngine.create(
+                        outFile = tmpFile,
+                        title = title,
+                        slides = slides,
+                        backgroundHex = bg,
+                        rtl = rtl,
+                    )
+                }
             }
-            OfficeFormat.XLSX -> {
-                val sheets = parseXlsxSheetInputs(args)
-                XlsxEngine.create(
-                    outFile = file,
-                    sheets = sheets,
-                    rtl = rtl,
-                )
-            }
-            OfficeFormat.PPTX -> {
-                val slides = parsePptxSlideInputs(args.optJSONArray("slides"))
-                val bg = args.optString("background", "FFFFFF").ifBlank { "FFFFFF" }
-                PptxEngine.create(
-                    outFile = file,
-                    title = title,
-                    slides = slides,
-                    backgroundHex = bg,
-                    rtl = rtl,
-                )
-            }
-        }
 
-        val validation = OfficePackageSecurity.validateFile(file)
-        if (!validation.ok) {
-            runCatching { file.delete() }
-            throw IllegalStateException("Generated ${fmt.label} failed structural validation: ${validation.errors.joinToString("; ")}")
+            val validation = OfficePackageSecurity.validateFile(tmpFile)
+            if (!validation.ok) {
+                throw IllegalStateException("Generated ${fmt.label} failed structural validation: ${validation.errors.joinToString("; ")}")
+            }
+            moveAtomically(tmpFile, file)
+            written
+        } finally {
+            runCatching { if (tmpFile.exists()) tmpFile.delete() }
         }
         onFileTouched?.invoke(OfficeTouchedFile(file = file, format = fmt, operation = "create", sizeBytes = bytesWritten))
 
         return JSONObject()
             .put("ok", true)
-            .put("file", file.name)
+            .put("file", workspaceRelativePath(file))
             .put("format", fmt.extension)
             .put("mime_type", fmt.mimeType)
             .put("size_bytes", bytesWritten)
@@ -416,22 +468,72 @@ class OfficeDocumentToolset(
             return execAtomicBatch(file, fmt, args.optJSONArray("operations") ?: JSONArray())
         }
 
-        val res = applySingleEditOp(file, fmt, op, args)
-        val touchedFile = if (op == "merge_template") {
+        if (op == "merge_template") {
             val outName = args.optString("output_file", "").trim()
-            resolveWorkspaceFile(outName).first
-        } else {
-            file
+            val (outFile, outFmt) = resolveWorkspaceFile(outName)
+            if (fmt != OfficeFormat.DOCX || outFmt != OfficeFormat.DOCX) {
+                throw IllegalArgumentException("merge_template requires .docx template and output_file")
+            }
+            outFile.parentFile?.mkdirs()
+            val tmpOut = File(outFile.parentFile, ".harmony-merge-${UUID.randomUUID()}.docx")
+            val res = try {
+                val varsObj = args.optJSONObject("variables") ?: JSONObject()
+                val map = LinkedHashMap<String, String>()
+                val keys = varsObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    map[k] = varsObj.opt(k)?.toString().orEmpty()
+                }
+                val mergeRes = DocxEngine.mergeTemplate(file, tmpOut, map).toJson().put("output_file", outFile.name)
+                val validation = OfficePackageSecurity.validateFile(tmpOut)
+                if (!validation.ok) {
+                    throw IllegalStateException("Merged DOCX failed structural validation: ${validation.errors.joinToString("; ")}")
+                }
+                moveAtomically(tmpOut, outFile)
+                mergeRes
+            } finally {
+                runCatching { if (tmpOut.exists()) tmpOut.delete() }
+            }
+            onFileTouched?.invoke(
+                OfficeTouchedFile(
+                    file = outFile,
+                    format = fmt,
+                    operation = op,
+                    sizeBytes = outFile.length(),
+                ),
+            )
+            return res.put("ok", true).put("op", op).put("validated", true)
+        }
+
+        if (file.length() > OfficePackageSecurity.MAX_COMPRESSED_BYTES) {
+            throw OfficeSecurityException(
+                "Office file '${file.name}' exceeds ${OfficePackageSecurity.MAX_COMPRESSED_BYTES / (1024L * 1024L)} MiB limit",
+            )
+        }
+        val snapshotBytes = file.readBytes()
+        val res = try {
+            val stepRes = applySingleEditOp(file, fmt, op, args)
+            val validation = OfficePackageSecurity.validateFile(file)
+            if (!validation.ok) {
+                OfficePackageSecurity.writeBytesAtomically(file, snapshotBytes)
+                throw IllegalStateException(
+                    "Post-edit OOXML validation failed (rolled back): ${validation.errors.joinToString("; ")}",
+                )
+            }
+            stepRes
+        } catch (t: Throwable) {
+            runCatching { OfficePackageSecurity.writeBytesAtomically(file, snapshotBytes) }
+            throw t
         }
         onFileTouched?.invoke(
             OfficeTouchedFile(
-                file = touchedFile,
+                file = file,
                 format = fmt,
                 operation = op,
-                sizeBytes = touchedFile.length(),
+                sizeBytes = file.length(),
             ),
         )
-        return res.put("ok", true).put("op", op)
+        return res.put("ok", true).put("op", op).put("validated", true)
     }
 
     /**
@@ -653,7 +755,28 @@ class OfficeDocumentToolset(
         val fileName = args.optString("file", "").trim()
         val (file, fmt) = resolveWorkspaceFile(fileName)
         if (!file.isFile) throw IllegalArgumentException("Office file '$fileName' does not exist in workspace")
-        val res = execSearchReplaceOnFile(file, fmt, args)
+        if (file.length() > OfficePackageSecurity.MAX_COMPRESSED_BYTES) {
+            throw OfficeSecurityException(
+                "Office file '${file.name}' exceeds ${OfficePackageSecurity.MAX_COMPRESSED_BYTES / (1024L * 1024L)} MiB limit",
+            )
+        }
+        val snapshotBytes = file.readBytes()
+        val res = try {
+            val srRes = execSearchReplaceOnFile(file, fmt, args)
+            if (srRes.optInt("replaced", 0) > 0) {
+                val validation = OfficePackageSecurity.validateFile(file)
+                if (!validation.ok) {
+                    OfficePackageSecurity.writeBytesAtomically(file, snapshotBytes)
+                    throw IllegalStateException(
+                        "Post-search_replace OOXML validation failed (rolled back): ${validation.errors.joinToString("; ")}",
+                    )
+                }
+            }
+            srRes
+        } catch (t: Throwable) {
+            runCatching { OfficePackageSecurity.writeBytesAtomically(file, snapshotBytes) }
+            throw t
+        }
         if (res.optInt("replaced", 0) > 0) {
             onFileTouched?.invoke(
                 OfficeTouchedFile(file = file, format = fmt, operation = "search_replace", sizeBytes = file.length()),
@@ -839,6 +962,7 @@ class OfficeDocumentToolset(
         const val LOCAL_OFFICE_SERVER_ID = "harmony_office_local"
         const val LOCAL_OFFICE_SERVER_NAME = "Harmony Office"
         const val MAX_BATCH_OPS = 64
+        const val MAX_WORKSPACE_LIST_DEPTH = 4
         const val DEFAULT_TOOL_READ_ROWS = 100
         const val MAX_TOOL_READ_ROWS = 200
 
@@ -932,7 +1056,24 @@ class OfficeDocumentToolset(
             }
 
             workspaceDir.mkdirs()
-            val target = OfficePackageSecurity.resolveSafeWorkspaceFile(workspaceDir, safeName)
+            var candidateName = safeName
+            var target = OfficePackageSecurity.resolveSafeWorkspaceFile(workspaceDir, candidateName)
+            if (target.exists()) {
+                var resolvedUnique: File? = null
+                val baseStem = rawStem.take(40).ifBlank { "document" }
+                for (suffix in 2..999) {
+                    val altName = "${baseStem}_$suffix.${fmt.extension}"
+                    val altFile = OfficePackageSecurity.resolveSafeWorkspaceFile(workspaceDir, altName)
+                    if (!altFile.exists()) {
+                        resolvedUnique = altFile
+                        break
+                    }
+                }
+                target = resolvedUnique ?: OfficePackageSecurity.resolveSafeWorkspaceFile(
+                    workspaceDir,
+                    "${rawStem.take(36).ifBlank { "document" }}_${UUID.randomUUID().toString().take(8)}.${fmt.extension}",
+                )
+            }
             OfficePackageSecurity.writeBytesAtomically(target, bytes)
             return target
         }

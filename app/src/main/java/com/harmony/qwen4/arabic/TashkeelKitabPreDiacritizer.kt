@@ -202,6 +202,8 @@ object TashkeelKitabPreDiacritizer {
     private data class ActiveRuntimeConfig(
         val mode: AutoTashkeelMode = AutoTashkeelMode.OFF,
         val verifiedTtfFile: File? = null,
+        val verifiedTtfLastModified: Long = -1L,
+        val verifiedTtfLength: Long = -1L,
         val prewarmedGlyphMap: TashkeelFontGlyphMap? = null,
         val prewarmedShaper: ArabicRunGlyphShaper? = null,
     )
@@ -214,6 +216,8 @@ object TashkeelKitabPreDiacritizer {
         val verifiedTtfFile: File,
         internal val glyphMap: TashkeelFontGlyphMap,
         internal val shaper: ArabicRunGlyphShaper,
+        internal val lastModified: Long = runCatching { verifiedTtfFile.lastModified() }.getOrDefault(-1L),
+        internal val length: Long = runCatching { verifiedTtfFile.length() }.getOrDefault(-1L),
     )
 
     private data class SfntTableSlice(
@@ -268,14 +272,15 @@ object TashkeelKitabPreDiacritizer {
             verifiedTtfFile = verifiedTtfFile,
             glyphMap = glyphMap,
             shaper = shaper,
+            lastModified = verifiedTtfFile.lastModified(),
+            length = verifiedTtfFile.length(),
         )
     }
 
     /**
-     * Updates the active runtime pre-diacritizer configuration with ZERO disk I/O (`0` `File.isFile`
-     * calls), safe to invoke directly from the Android Main thread. Preserves any already
-     * pre-warmed [PrewarmedRuntime] for the same font path when switching between `INTERNAL_SS01`
-     * and `FULL`, and drops references immediately when disabled (`OFF`).
+     * Updates the active runtime pre-diacritizer configuration with ZERO disk I/O on Main thread,
+     * keying cached pre-warmed runtime state by `(absolutePath, lastModified, length)` so replacing
+     * a font file at the same path never serves stale glyph maps or shapers (#210).
      */
     fun configureRuntime(
         mode: AutoTashkeelMode,
@@ -286,23 +291,52 @@ object TashkeelKitabPreDiacritizer {
             runtimeConfig = ActiveRuntimeConfig(
                 mode = mode,
                 verifiedTtfFile = null,
+                verifiedTtfLastModified = -1L,
+                verifiedTtfLength = -1L,
                 prewarmedGlyphMap = null,
                 prewarmedShaper = null,
             )
             return
         }
         val prev = runtimeConfig
+        val onMain = isRunningOnAndroidMainThread()
+        val fileLastModified = when {
+            prewarmed != null && prewarmed.verifiedTtfFile.absolutePath == verifiedTtfFile.absolutePath -> prewarmed.lastModified
+            !onMain -> verifiedTtfFile.lastModified()
+            prev.verifiedTtfFile?.absolutePath == verifiedTtfFile.absolutePath -> prev.verifiedTtfLastModified
+            else -> -1L
+        }
+        val fileLength = when {
+            prewarmed != null && prewarmed.verifiedTtfFile.absolutePath == verifiedTtfFile.absolutePath -> prewarmed.length
+            !onMain -> verifiedTtfFile.length()
+            prev.verifiedTtfFile?.absolutePath == verifiedTtfFile.absolutePath -> prev.verifiedTtfLength
+            else -> -1L
+        }
+        val prevMatches = prev.prewarmedGlyphMap != null &&
+            prev.prewarmedShaper != null &&
+            prev.verifiedTtfFile?.absolutePath == verifiedTtfFile.absolutePath &&
+            prev.verifiedTtfLastModified == fileLastModified &&
+            prev.verifiedTtfLength == fileLength
+        val prewarmedMatches = prewarmed != null &&
+            prewarmed.verifiedTtfFile.absolutePath == verifiedTtfFile.absolutePath &&
+            prewarmed.lastModified == fileLastModified &&
+            prewarmed.length == fileLength
         val resolvedPrewarmed = when {
-            prewarmed != null && prewarmed.verifiedTtfFile.absolutePath == verifiedTtfFile.absolutePath -> prewarmed
-            prev.prewarmedGlyphMap != null &&
-                prev.prewarmedShaper != null &&
-                prev.verifiedTtfFile?.absolutePath == verifiedTtfFile.absolutePath ->
-                PrewarmedRuntime(verifiedTtfFile, prev.prewarmedGlyphMap, prev.prewarmedShaper)
+            prewarmedMatches -> prewarmed
+            prevMatches -> PrewarmedRuntime(
+                verifiedTtfFile = verifiedTtfFile,
+                glyphMap = prev.prewarmedGlyphMap!!,
+                shaper = prev.prewarmedShaper!!,
+                lastModified = fileLastModified,
+                length = fileLength,
+            )
             else -> null
         }
         runtimeConfig = ActiveRuntimeConfig(
             mode = mode,
             verifiedTtfFile = verifiedTtfFile,
+            verifiedTtfLastModified = fileLastModified,
+            verifiedTtfLength = fileLength,
             prewarmedGlyphMap = resolvedPrewarmed?.glyphMap,
             prewarmedShaper = resolvedPrewarmed?.shaper,
         )
@@ -904,6 +938,16 @@ object TashkeelKitabPreDiacritizer {
         return ok
     }
 
+    internal fun matchesVerifiedFontCanonicalPath(
+        shapedFontFile: File?,
+        expectedVerifiedTtfFile: File,
+    ): Boolean {
+        val shaped = shapedFontFile ?: return false
+        val actualCanon = runCatching { shaped.canonicalPath }.getOrNull() ?: return false
+        val expectedCanon = runCatching { expectedVerifiedTtfFile.canonicalPath }.getOrNull() ?: return false
+        return actualCanon == expectedCanon
+    }
+
     private fun buildAndroidTextRunShaper(verifiedTtfFile: File): ArabicRunGlyphShaper? {
         val stamp = FileStamp(
             path = verifiedTtfFile.absolutePath,
@@ -935,6 +979,11 @@ object TashkeelKitabPreDiacritizer {
                 val count = positioned.glyphCount()
                 if (count <= 0) return@runCatching null
                 val primaryFont = positioned.getFont(0)
+                // Verify primaryFont is actually our verified TashkeelKitab TTF and NOT a system
+                // fallback font (e.g. NotoNaskhArabic) whose glyph IDs would corrupt harakat (#210).
+                if (!matchesVerifiedFontCanonicalPath(primaryFont.file, verifiedTtfFile)) {
+                    return@runCatching null
+                }
                 val gids = IntArray(count)
                 for (idx in 0 until count) {
                     // Fail closed if Android fell back to a different system font on any glyph

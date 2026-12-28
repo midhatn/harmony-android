@@ -278,7 +278,9 @@ class FullDuplexVoiceSession(
     fun setSpeechRate(rate: Float) {
         val clamped = HarmonyPreferences.clampSpeechRate(rate)
         speechRate = clamped
-        runCatching { playbackSink.setPlaybackSpeed(clamped) }
+        // Native neural TTS backends already time-scale synthesized PCM by `speechRate`, so keep
+        // AudioTrack at unity 1.0f to prevent `speed^2` double-scaling and preserve LOW_LATENCY (#204).
+        runCatching { playbackSink.setPlaybackSpeed(HarmonyPreferences.DEFAULT_TTS_SPEECH_RATE) }
     }
 
     fun setVoicePreset(preset: NeuralVoicePreset) {
@@ -315,7 +317,8 @@ class FullDuplexVoiceSession(
             drainPendingTtsQueueLocked()
             ensureTtsWorkerLocked()
             ensureSmartTurnWorkerLocked()
-            runCatching { playbackSink.setPlaybackSpeed(speechRate) }
+            // Native neural TTS already time-scales synthesized PCM by `speechRate`; keep AudioTrack at 1.0f (#204).
+            runCatching { playbackSink.setPlaybackSpeed(HarmonyPreferences.DEFAULT_TTS_SPEECH_RATE) }
             withVadHandle { h -> backend.vadReset(h) }
             _snapshot.value = _snapshot.value.copy(
                 state = FullDuplexState.LISTENING,
@@ -1611,7 +1614,13 @@ class AndroidFullDuplexAudioDriver(
                         playbackBusy.set(false)
                     }
                     if (activeMediaFriendlyMode && playbackQueue.isEmpty) {
-                        waitForTrackHardwareDrain(track) { !running.get() || sessionGeneration.get() != myGen || !playbackQueue.isEmpty }
+                        val drainFlushGen = flushGenerationCounter.get()
+                        waitForTrackHardwareDrain(track) {
+                            !running.get() ||
+                                sessionGeneration.get() != myGen ||
+                                !playbackQueue.isEmpty ||
+                                flushGenerationCounter.get() != drainFlushGen
+                        }
                         if (playbackQueue.isEmpty) {
                             micPausedForTts = false
                         }
@@ -1812,6 +1821,7 @@ class AndroidFullDuplexAudioDriver(
         playbackQueue.flush()
         totalFramesWritten.set(0L)
         softPaused.set(false)
+        micPausedForTts = false
         LowLatencyAudioTrackPolicy.stopForBargeInImmediate(
             track = trackRef.get(),
             resumeIfRunning = running.get(),

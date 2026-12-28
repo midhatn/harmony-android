@@ -13,41 +13,201 @@ object HtmlToMarkdown {
 
     const val DEFAULT_MAX_CHARS = 512_000
 
-    private val STRIP_BLOCKS_RE = Regex(
-        "(?is)<!--[\\s\\S]*?-->|" +
-            "<script\\b[^>]*>[\\s\\S]*?</script>|" +
-            "<style\\b[^>]*>[\\s\\S]*?</style>|" +
-            "<noscript\\b[^>]*>[\\s\\S]*?</noscript>|" +
-            "<svg\\b[^>]*>[\\s\\S]*?</svg>|" +
-            "<nav\\b[^>]*>[\\s\\S]*?</nav>|" +
-            "<header\\b[^>]*>[\\s\\S]*?</header>|" +
-            "<footer\\b[^>]*>[\\s\\S]*?</footer>|" +
-            "<aside\\b[^>]*>[\\s\\S]*?</aside>",
-    )
     private val UNCLOSED_TRAILING_BLOCK_RE = Regex(
         "(?is)(?:<!--|<script\\b[^>]*>|<style\\b[^>]*>|<noscript\\b[^>]*>|<svg\\b[^>]*>)[\\s\\S]*$",
     )
     private val TRAILING_TRUNCATED_TAG_RE = Regex("(?s)<[^<>\\n]*$")
-    private val TITLE_RE = Regex("(?is)<title\\b[^>]*>([\\s\\S]*?)</title>")
-    private val PRE_RE = Regex("(?is)<pre\\b[^>]*>([\\s\\S]*?)</pre>")
     private val CODE_CLASS_LANG_RE = Regex("(?i)class\\s*=\\s*[\"'][^\"']*(?:language-|lang-)([a-z0-9_+#.-]+)[^\"']*[\"']")
+    private val HREF_ATTR_RE = Regex("(?is)\\bhref\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))")
     private val INNERMOST_TABLE_RE = Regex("(?is)<table\\b[^>]*>((?:(?!<table\\b)[\\s\\S])*?)</table>")
-    private val TR_RE = Regex("(?is)<tr\\b[^>]*>([\\s\\S]*?)</tr>")
-    private val CELL_RE = Regex("(?is)<(t[hd])\\b[^>]*>([\\s\\S]*?)</t[hd]>")
-    private val HEADING_RE = Regex("(?is)<h([1-6])\\b[^>]*>([\\s\\S]*?)</h\\1>")
-    private val BLOCKQUOTE_RE = Regex("(?is)<blockquote\\b[^>]*>([\\s\\S]*?)</blockquote>")
     private val INNERMOST_LIST_RE = Regex("(?is)<(ol|ul)\\b[^>]*>((?:(?!<(?:ol|ul)\\b)[\\s\\S])*?)</\\1>")
-    private val LI_RE = Regex("(?is)<li\\b[^>]*>([\\s\\S]*?)</li>")
-    private val LINK_RE = Regex("(?is)<a\\b[^>]*href\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))[^>]*>([\\s\\S]*?)</a>")
-    private val INLINE_CODE_RE = Regex("(?is)<code\\b[^>]*>([\\s\\S]*?)</code>")
-    private val STRONG_RE = Regex("(?is)<(?:strong|b)\\b[^>]*>([\\s\\S]*?)</(?:strong|b)>")
-    private val EM_RE = Regex("(?is)<(?:em|i)\\b[^>]*>([\\s\\S]*?)</(?:em|i)>")
     private val BR_RE = Regex("(?i)<br\\s*/?>")
     private val HR_RE = Regex("(?i)<hr\\s*/?>")
     private val BLOCK_BREAK_RE = Regex("(?i)</?(?:p|div|section|article|main|figure|figcaption|dl|dt|dd)\\b[^>]*>")
     private val ANY_TAG_RE = Regex("(?s)<[^>]+>")
     private val MULTI_SPACE_RE = Regex("[ \\t\\x0B\\f]+")
     private val MULTI_NL_RE = Regex("\\n{3,}")
+
+    private val STRIP_BLOCK_TAGS = listOf("script", "style", "noscript", "svg", "nav", "header", "footer", "aside")
+
+    /**
+     * Linear O(N) tag-pair scanner/replacer: avoids quadratic `[\\s\\S]*?</tag>` regex backtracking
+     * when inputs contain tens of thousands of unclosed opening tags (`<b id=k>` with no `</b>`).
+     * Immediately breaks as soon as no closing tag remains in the suffix.
+     */
+    private fun replaceTagPairsLinear(
+        input: String,
+        tagNames: Set<String>,
+        closeTagNames: Set<String> = tagNames,
+        requireMatchingTagName: Boolean = false,
+        transform: (tagName: String, openAttrs: String, inner: String) -> String,
+    ): String {
+        if (input.isEmpty() || !input.contains('<')) return input
+        val lower = input.lowercase(java.util.Locale.ROOT)
+        // Fast O(N) check: ensure at least one closing tag exists before allocating output buffer
+        var maxClosePos = -1
+        for (cTag in closeTagNames) {
+            val idx = lower.lastIndexOf("</$cTag")
+            if (idx > maxClosePos) maxClosePos = idx
+        }
+        if (maxClosePos < 0) return input
+
+        val sb = StringBuilder(input.length)
+        val len = input.length
+        val exhaustedCloseTags = if (requireMatchingTagName) HashSet<String>() else null
+        var pos = 0
+        while (pos < len) {
+            if (pos > maxClosePos) {
+                sb.append(input, pos, len)
+                break
+            }
+            val lt = lower.indexOf('<', pos)
+            if (lt < 0 || lt > maxClosePos) {
+                sb.append(input, pos, len)
+                break
+            }
+            val matchedTag = matchOpenTagAt(lower, lt, tagNames)
+            if (matchedTag == null) {
+                sb.append(input, pos, lt + 1)
+                pos = lt + 1
+                continue
+            }
+            val openEnd = input.indexOf('>', lt + 1 + matchedTag.length)
+            if (openEnd < 0 || openEnd > maxClosePos) {
+                sb.append(input, pos, len)
+                break
+            }
+            if (exhaustedCloseTags != null && matchedTag in exhaustedCloseTags) {
+                sb.append(input, pos, openEnd + 1)
+                pos = openEnd + 1
+                continue
+            }
+            val openAttrs = input.substring(lt + 1 + matchedTag.length, openEnd)
+            val expectedCloses = if (requireMatchingTagName) setOf(matchedTag) else closeTagNames
+            val closeSpan = findNextCloseTag(lower, openEnd + 1, expectedCloses)
+            if (closeSpan == null) {
+                if (exhaustedCloseTags != null) {
+                    // Remember that no </matchedTag> exists anywhere in the suffix so subsequent
+                    // repeated unclosed <matchedTag> tags skip in O(1) instead of rescanning to EOF.
+                    exhaustedCloseTags += matchedTag
+                    if (exhaustedCloseTags.size >= tagNames.size) {
+                        sb.append(input, pos, len)
+                        break
+                    }
+                    sb.append(input, pos, openEnd + 1)
+                    pos = openEnd + 1
+                    continue
+                } else {
+                    // No closing tag remains anywhere in the suffix — stop immediately in O(1)!
+                    sb.append(input, pos, len)
+                    break
+                }
+            }
+            sb.append(input, pos, lt)
+            val inner = input.substring(openEnd + 1, closeSpan.first)
+            sb.append(transform(matchedTag, openAttrs, inner))
+            pos = closeSpan.second
+        }
+        return sb.toString()
+    }
+
+    private fun matchOpenTagAt(lower: String, lt: Int, tagNames: Set<String>): String? {
+        val len = lower.length
+        val start = lt + 1
+        if (start >= len) return null
+        val c0 = lower[start]
+        if (c0 !in 'a'..'z') return null
+        var end = start + 1
+        while (end < len && (lower[end] in 'a'..'z' || lower[end] in '0'..'9')) end++
+        val name = lower.substring(start, end)
+        if (name !in tagNames) return null
+        if (end >= len) return null
+        val after = lower[end]
+        return if (after == '>' || after == '/' || after.isWhitespace()) name else null
+    }
+
+    private fun findNextCloseTag(lower: String, fromIndex: Int, closeTagNames: Set<String>): Pair<Int, Int>? {
+        val len = lower.length
+        var search = fromIndex
+        while (search < len) {
+            val idx = lower.indexOf("</", search)
+            if (idx < 0) return null
+            val nameStart = idx + 2
+            var nameEnd = nameStart
+            while (nameEnd < len && (lower[nameEnd] in 'a'..'z' || lower[nameEnd] in '0'..'9')) nameEnd++
+            if (nameEnd > nameStart) {
+                val name = lower.substring(nameStart, nameEnd)
+                if (name in closeTagNames) {
+                    var gt = nameEnd
+                    while (gt < len && lower[gt].isWhitespace()) gt++
+                    if (gt < len && lower[gt] == '>') {
+                        return idx to (gt + 1)
+                    }
+                }
+            }
+            search = idx + 2
+        }
+        return null
+    }
+
+    private fun stripCommentsLinear(input: String): String {
+        if (!input.contains("<!--")) return input
+        val sb = StringBuilder(input.length)
+        var pos = 0
+        val len = input.length
+        while (pos < len) {
+            val start = input.indexOf("<!--", pos)
+            if (start < 0) {
+                sb.append(input, pos, len)
+                break
+            }
+            val end = input.indexOf("-->", start + 4)
+            if (end < 0) {
+                sb.append(input, pos, len)
+                break
+            }
+            sb.append(input, pos, start)
+            sb.append('\n')
+            pos = end + 3
+        }
+        return sb.toString()
+    }
+
+    private fun stripBlocksLinear(input: String): String {
+        var work = stripCommentsLinear(input)
+        for (tag in STRIP_BLOCK_TAGS) {
+            work = replaceTagPairsLinear(work, setOf(tag)) { _, _, _ -> "\n" }
+        }
+        return work
+    }
+
+    private fun replaceBoundedInnermost(
+        input: String,
+        closeSuffixes: List<String>,
+        pattern: Regex,
+        maxIters: Int,
+        transform: (MatchResult) -> CharSequence,
+    ): String {
+        var work = input
+        var iter = 0
+        while (iter < maxIters) {
+            val lower = work.lowercase(java.util.Locale.ROOT)
+            var lastCloseStart = -1
+            for (c in closeSuffixes) {
+                val idx = lower.lastIndexOf(c)
+                if (idx > lastCloseStart) lastCloseStart = idx
+            }
+            if (lastCloseStart < 0) break
+            val closeEnd = work.indexOf('>', lastCloseStart)
+            if (closeEnd < 0) break
+            val head = work.substring(0, closeEnd + 1)
+            if (!pattern.containsMatchIn(head)) break
+            iter++
+            val replacedHead = pattern.replace(head, transform)
+            work = replacedHead + work.substring(closeEnd + 1)
+        }
+        return work
+    }
 
     fun convert(html: String, maxChars: Int = DEFAULT_MAX_CHARS): String {
         if (html.isBlank()) return ""
@@ -56,14 +216,18 @@ object HtmlToMarkdown {
         val bounded = if (html.length > maxRawLen) html.substring(0, maxRawLen) else html
 
         // Strip scripts/styles/svgs/comments (including unclosed trailing blocks on truncation) BEFORE reading <title> (#120)
-        var work = STRIP_BLOCKS_RE.replace(bounded, "\n")
+        var work = stripBlocksLinear(bounded)
         work = UNCLOSED_TRAILING_BLOCK_RE.replace(work, "\n")
         work = TRAILING_TRUNCATED_TAG_RE.replace(work, "")
 
-        val pageTitle = TITLE_RE.find(work)?.groupValues?.get(1)
-            ?.let { collapseInline(decodeEntities(ANY_TAG_RE.replace(BR_RE.replace(it, " "), ""))) }
-            ?.takeIf { it.isNotBlank() }
-        work = TITLE_RE.replace(work, "\n")
+        var pageTitle: String? = null
+        work = replaceTagPairsLinear(work, setOf("title")) { _, _, inner ->
+            if (pageTitle == null) {
+                pageTitle = collapseInline(decodeEntities(ANY_TAG_RE.replace(BR_RE.replace(inner, " "), "")))
+                    .takeIf { it.isNotBlank() }
+            }
+            "\n"
+        }
 
         // Stash preformatted blocks, inline code, and tables so decoded `<generics>` / comparisons
         // are NEVER stripped by ANY_TAG_RE and NEVER double-decoded (#120)!
@@ -82,8 +246,7 @@ object HtmlToMarkdown {
         }
 
         // 1. Protect <pre> blocks using unique placeholders so whitespace & code stay verbatim
-        work = PRE_RE.replace(work) { m ->
-            val inner = m.groupValues[1]
+        work = replaceTagPairsLinear(work, setOf("pre")) { _, _, inner ->
             val lang = CODE_CLASS_LANG_RE.find(inner)?.groupValues?.get(1).orEmpty()
             val codeText = decodeEntities(ANY_TAG_RE.replace(inner, ""))
                 .replace("\r\n", "\n")
@@ -93,69 +256,78 @@ object HtmlToMarkdown {
         }
 
         // 1b. Protect inline <code> spans BEFORE ANY_TAG_RE and final entity decoding
-        work = INLINE_CODE_RE.replace(work) { m ->
-            val code = collapseInline(decodeEntities(ANY_TAG_RE.replace(m.groupValues[1], "")))
+        work = replaceTagPairsLinear(work, setOf("code")) { _, _, inner ->
+            val code = collapseInline(decodeEntities(ANY_TAG_RE.replace(inner, "")))
             if (code.isBlank()) "" else stashInline("`$code`")
         }
 
         // 2. Convert HTML tables innermost-first so nested tables never truncate outer tables (#120)
-        var tableIter = 0
-        while (tableIter < 32 && INNERMOST_TABLE_RE.containsMatchIn(work)) {
-            tableIter++
-            work = INNERMOST_TABLE_RE.replace(work) { m ->
-                val tableMd = convertTable(m.groupValues[1])
-                if (tableMd.isBlank()) "\n" else stashBlock(tableMd)
-            }
+        work = replaceBoundedInnermost(
+            input = work,
+            closeSuffixes = listOf("</table"),
+            pattern = INNERMOST_TABLE_RE,
+            maxIters = 32,
+        ) { m ->
+            val tableMd = convertTable(m.groupValues[1])
+            if (tableMd.isBlank()) "\n" else stashBlock(tableMd)
         }
 
         // 3. Headings h1..h6 (do NOT decode entities yet — wait until after ANY_TAG_RE!)
         var hasH1 = false
-        work = HEADING_RE.replace(work) { m ->
-            val level = m.groupValues[1].toIntOrNull()?.coerceIn(1, 6) ?: 2
+        work = replaceTagPairsLinear(
+            input = work,
+            tagNames = setOf("h1", "h2", "h3", "h4", "h5", "h6"),
+            requireMatchingTagName = true,
+        ) { tag, _, inner ->
+            val level = tag.substring(1).toIntOrNull()?.coerceIn(1, 6) ?: 2
             if (level == 1) hasH1 = true
-            val headingText = collapseInline(stripTagsOnly(m.groupValues[2]))
+            val headingText = collapseInline(stripTagsOnly(inner))
             if (headingText.isBlank()) "\n" else "\n\n${"#".repeat(level)} $headingText\n\n"
         }
 
         // 4. Ordered & unordered lists innermost-first to preserve nested list indentation (#120)
-        var listIter = 0
-        while (listIter < 32 && INNERMOST_LIST_RE.containsMatchIn(work)) {
-            listIter++
-            work = INNERMOST_LIST_RE.replace(work) { m ->
-                val isOrdered = m.groupValues[1].equals("ol", ignoreCase = true)
-                var idx = 1
-                val items = LI_RE.findAll(m.groupValues[2]).mapNotNull { li ->
-                    val rawInner = convertInlinePreservingEntities(li.groupValues[1])
-                    val nestedLines = rawInner
-                        .replace("\r\n", "\n")
-                        .replace('\r', '\n')
-                        .lines()
-                        .map { it.trimEnd() }
-                        .filter { it.isNotBlank() }
-                    if (nestedLines.isEmpty()) return@mapNotNull null
+        work = replaceBoundedInnermost(
+            input = work,
+            closeSuffixes = listOf("</ol", "</ul"),
+            pattern = INNERMOST_LIST_RE,
+            maxIters = 32,
+        ) { m ->
+            val isOrdered = m.groupValues[1].equals("ol", ignoreCase = true)
+            var idx = 1
+            val items = ArrayList<String>()
+            replaceTagPairsLinear(m.groupValues[2], setOf("li")) { _, _, liInner ->
+                val rawInner = convertInlinePreservingEntities(liInner)
+                val nestedLines = rawInner
+                    .replace("\r\n", "\n")
+                    .replace('\r', '\n')
+                    .lines()
+                    .map { it.trimEnd() }
+                    .filter { it.isNotBlank() }
+                if (nestedLines.isNotEmpty()) {
                     val head = collapseInline(stripTagsOnly(nestedLines.first()))
                     val prefix = if (isOrdered) "${idx++}. " else "- "
                     val tailLines = nestedLines.drop(1).map { line -> "  $line" }
-                    if (head.isBlank() && tailLines.isEmpty()) {
-                        null
-                    } else if (tailLines.isEmpty()) {
-                        "$prefix$head"
-                    } else {
-                        "$prefix$head\n${tailLines.joinToString("\n")}"
+                    if (!(head.isBlank() && tailLines.isEmpty())) {
+                        items += if (tailLines.isEmpty()) {
+                            "$prefix$head"
+                        } else {
+                            "$prefix$head\n${tailLines.joinToString("\n")}"
+                        }
                     }
-                }.toList()
-                if (items.isEmpty()) "\n" else "\n${items.joinToString("\n")}\n"
+                }
+                ""
             }
+            if (items.isEmpty()) "\n" else "\n${items.joinToString("\n")}\n"
         }
         // Orphan <li> tags outside <ul>/<ol>
-        work = LI_RE.replace(work) { m ->
-            val text = collapseInline(stripTagsOnly(convertInlinePreservingEntities(m.groupValues[1])))
+        work = replaceTagPairsLinear(work, setOf("li")) { _, _, inner ->
+            val text = collapseInline(stripTagsOnly(convertInlinePreservingEntities(inner)))
             if (text.isBlank()) "\n" else "\n- $text\n"
         }
 
         // 5. Blockquotes (preserve entities until single decode after ANY_TAG_RE)
-        work = BLOCKQUOTE_RE.replace(work) { m ->
-            val inner = convertInlinePreservingEntities(m.groupValues[1])
+        work = replaceTagPairsLinear(work, setOf("blockquote")) { _, _, innerRaw ->
+            val inner = convertInlinePreservingEntities(innerRaw)
             val clean = ANY_TAG_RE.replace(BR_RE.replace(inner, "\n"), "")
                 .lines()
                 .map { it.trim() }
@@ -207,37 +379,46 @@ object HtmlToMarkdown {
     }
 
     private fun convertInlinePreservingEntities(fragment: String): String {
-        var s = LINK_RE.replace(fragment) { m ->
-            val href = (m.groupValues[1].ifEmpty { m.groupValues[2].ifEmpty { m.groupValues[3] } }).trim()
-            val label = collapseInline(stripTagsOnly(m.groupValues[4]))
-            val safeHref = sanitizeHref(href)
+        var s = replaceTagPairsLinear(fragment, setOf("a")) { _, openAttrs, inner ->
+            val hrefMatch = HREF_ATTR_RE.find(openAttrs)
+            val href = if (hrefMatch != null) {
+                (hrefMatch.groupValues[1].ifEmpty { hrefMatch.groupValues[2].ifEmpty { hrefMatch.groupValues[3] } }).trim()
+            } else {
+                ""
+            }
+            val label = collapseInline(stripTagsOnly(inner))
+            val safeHref = if (href.isNotEmpty()) sanitizeHref(href) else null
             when {
                 label.isBlank() -> ""
                 safeHref != null && safeHref != label -> "[$label]($safeHref)"
                 else -> label
             }
         }
-        s = STRONG_RE.replace(s) { m ->
-            val inner = collapseInline(stripTagsOnly(m.groupValues[1]))
-            if (inner.isBlank()) "" else "**$inner**"
+        s = replaceTagPairsLinear(s, setOf("strong", "b")) { _, _, inner ->
+            val text = collapseInline(stripTagsOnly(inner))
+            if (text.isBlank()) "" else "**$text**"
         }
-        s = EM_RE.replace(s) { m ->
-            val inner = collapseInline(stripTagsOnly(m.groupValues[1]))
-            if (inner.isBlank()) "" else "*$inner*"
+        s = replaceTagPairsLinear(s, setOf("em", "i")) { _, _, inner ->
+            val text = collapseInline(stripTagsOnly(inner))
+            if (text.isBlank()) "" else "*$text*"
         }
         return s
     }
 
     private fun convertTable(tableHtml: String): String {
         val rows = ArrayList<List<String>>()
-        for (trMatch in TR_RE.findAll(tableHtml)) {
-            val cells = CELL_RE.findAll(trMatch.groupValues[1]).map { cm ->
-                collapseInline(decodeEntities(stripTagsOnly(cm.groupValues[2]))).replace("|", "\\|")
-            }.toList()
-            if (cells.isNotEmpty() && cells.any { it.isNotBlank() }) {
-                rows += cells
+        replaceTagPairsLinear(tableHtml, setOf("tr")) { _, _, trInner ->
+            if (rows.size < 500) {
+                val cells = ArrayList<String>()
+                replaceTagPairsLinear(trInner, setOf("th", "td")) { _, _, cellInner ->
+                    cells += collapseInline(decodeEntities(stripTagsOnly(cellInner))).replace("|", "\\|")
+                    ""
+                }
+                if (cells.isNotEmpty() && cells.any { it.isNotBlank() }) {
+                    rows += cells
+                }
             }
-            if (rows.size >= 500) break
+            ""
         }
         if (rows.isEmpty()) return ""
         val colCount = rows.maxOf { it.size }.coerceIn(1, 32)

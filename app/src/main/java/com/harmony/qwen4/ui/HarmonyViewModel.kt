@@ -1282,6 +1282,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private var activeLeaseJob: Job? = null
 
     @Volatile
+    private var creativeStudioJob: Job? = null
+
+    @Volatile
     private var pinnedEditImageRef: String? = null
 
     private val androidLeaseExecutor = object : HardwareLeaseExecutor {
@@ -1888,6 +1891,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         // Decouple cold-start filesystem sweeps from secret hydration so awaitDeferredStartupHydration()
         // never stalls on directory traversal (#156 [PR152-2]).
         viewModelScope.launch(Dispatchers.IO) {
+            runCatching { clearStudioExportCache(appContext.cacheDir) }
             runCatching { MediaCache.clearIncognitoImageCache(appContext) }
             runCatching { HarmonyEngineService.clearOrphanedSuspendState(appContext.cacheDir) }
         }
@@ -4405,6 +4409,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         selectConversationJob?.cancel()
         selectConversationJob = null
         pendingSelectConversationId = null
+        creativeStudioJob?.cancel()
+        creativeStudioJob = null
         cancelLoadEarlierMessages()
         ttsController.stop()
         if (_ui.value.isGenerating) abortGeneration()
@@ -4430,6 +4436,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             }
             incognitoDocIndex.clearAllDocumentChunks()
             pinnedEditImageRef = null
+            creativeStudioJob?.cancel()
+            creativeStudioJob = null
             runCatching { MediaCache.clearExportCache(appContext) }
             clearIncognitoOfficeWorkspace()
             runCatching { MediaCache.clearIncognitoImageCache(appContext) }
@@ -4470,6 +4478,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     needsActionConversationIds = emptySet(),
                     sessionAutoApprovedTools = emptyList(),
                     pendingQuotedReply = null,
+                    creativeStudio = CreativeStudioUiState(),
                 )
             }
         }
@@ -4502,6 +4511,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         selectConversationJob?.cancel()
         selectConversationJob = null
         pendingSelectConversationId = null
+        creativeStudioJob?.cancel()
+        creativeStudioJob = null
         cancelLoadEarlierMessages()
         ttsController.stop()
         if (_ui.value.isGenerating || _ui.value.generatingConversationId != null) abortGeneration()
@@ -4545,6 +4556,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 showContextWarning = false,
                 visionFreedNotice = false,
                 pendingQuotedReply = null,
+                creativeStudio = CreativeStudioUiState(),
             )
         }
     }
@@ -5613,12 +5625,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         selectConversationJob?.cancel()
         selectConversationJob = null
         pendingSelectConversationId = null
+        creativeStudioJob?.cancel()
+        creativeStudioJob = null
         cancelLoadEarlierMessages()
         ttsController.stop()
         if (_ui.value.isGenerating || _ui.value.generatingConversationId != null) abortGeneration()
         clearActiveStreamingState()
         if (_ui.value.isIncognito) {
             incognitoDocIndex.clearAllDocumentChunks()
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { clearStudioExportCache(appContext.cacheDir) }
+            }
         }
         val prevId = _ui.value.activeConversationId
         val prevDraft = _ui.value.composerText
@@ -5658,6 +5675,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 showContextWarning = false,
                 visionFreedNotice = false,
                 pendingQuotedReply = null,
+                creativeStudio = CreativeStudioUiState(),
             )
         }
     }
@@ -12686,30 +12704,36 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     // ---------------------------------------------------------------------------------------------
 
     fun runSlideToPptxFromUri(uri: Uri) {
+        val sessionEpoch = chatSessionEpoch.get()
+        val strings = stringsForLanguage(resolveIsArabic(_ui.value.appLanguage))
+        creativeStudioJob?.cancel()
         _ui.update {
             it.copy(
                 creativeStudio = it.creativeStudio.copy(
                     isBusy = true,
-                    statusText = "Reconstructing clean background & editable .pptx…",
+                    statusText = strings.studioSlideStatusReconstructing,
                     errorText = "",
                 ),
             )
         }
-        viewModelScope.launch(Dispatchers.IO) {
+        creativeStudioJob = viewModelScope.launch(Dispatchers.IO) {
             val bmp = decodeStudioBitmapFromUri(uri, maxSidePx = 1600)
             if (bmp == null) {
-                _ui.update {
-                    it.copy(
-                        creativeStudio = it.creativeStudio.copy(
-                            isBusy = false,
-                            statusText = "",
-                            errorText = "Unable to decode selected slide image.",
-                        ),
-                    )
+                if (chatSessionEpoch.get() == sessionEpoch) {
+                    _ui.update {
+                        it.copy(
+                            creativeStudio = it.creativeStudio.copy(
+                                isBusy = false,
+                                statusText = "",
+                                errorText = strings.studioSlideDecodeError,
+                            ),
+                        )
+                    }
                 }
                 return@launch
             }
             try {
+                if (chatSessionEpoch.get() != sessionEpoch) return@launch
                 val outDir = File(appContext.cacheDir, "exports/studio").apply { mkdirs() }
                 val outFile = File(outDir, "harmony_slide_${System.currentTimeMillis()}.pptx")
                 val st = _ui.value
@@ -12773,9 +12797,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     outputFile = outFile,
                     sceneJsonProvider = visionSceneProvider,
                 )
+                if (chatSessionEpoch.get() != sessionEpoch) {
+                    runCatching { if (outFile.exists()) outFile.delete() }
+                    return@launch
+                }
                 val report = result.validationReport
                 val summary = if (result.ok && report != null) {
-                    "Editable .pptx ready • ${report.totalTextBoxes} text boxes, ${report.totalNativeShapes} shapes, ${result.croppedAssetCount} cropped assets"
+                    strings.studioSlideReadySummary(
+                        textBoxes = report.totalTextBoxes,
+                        nativeShapes = report.totalNativeShapes,
+                        croppedAssets = result.croppedAssetCount,
+                    )
                 } else {
                     ""
                 }
@@ -12784,7 +12816,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         creativeStudio = it.creativeStudio.copy(
                             isBusy = false,
                             statusText = "",
-                            errorText = if (result.ok) "" else result.error.ifBlank { "Slide compilation failed" },
+                            errorText = if (result.ok) "" else result.error.ifBlank { strings.studioSlideCompileFailed },
                             pptxOutputFilePath = if (result.ok) outFile.absolutePath else "",
                             pptxSummaryText = summary,
                         ),
@@ -12797,8 +12829,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun runPictureToCodeFromUri(uri: Uri, brief: String = "") {
+        val sessionEpoch = chatSessionEpoch.get()
         val st = _ui.value
-        val isAr = st.appLanguage == AppLanguage.ARABIC
+        val isAr = resolveIsArabic(st.appLanguage)
         val qwenLive = st.endpointMode == EndpointMode.LOCAL_NPU &&
             st.telemetry.running &&
             !isApiHubPreviewDemo(st.endpointMode, st.telemetry)
@@ -12822,6 +12855,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
+        creativeStudioJob?.cancel()
         _ui.update {
             it.copy(
                 creativeStudio = it.creativeStudio.copy(
@@ -12835,25 +12869,28 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 ),
             )
         }
-        viewModelScope.launch(Dispatchers.IO) {
+        creativeStudioJob = viewModelScope.launch(Dispatchers.IO) {
             val bmp = decodeStudioBitmapFromUri(uri, maxSidePx = 1440)
             if (bmp == null) {
-                _ui.update {
-                    it.copy(
-                        creativeStudio = it.creativeStudio.copy(
-                            isBusy = false,
-                            statusText = "",
-                            errorText = if (isAr) {
-                                "تعذّرت قراءة صورة الواجهة المختارة."
-                            } else {
-                                "Unable to decode selected UI screenshot."
-                            },
-                        ),
-                    )
+                if (chatSessionEpoch.get() == sessionEpoch) {
+                    _ui.update {
+                        it.copy(
+                            creativeStudio = it.creativeStudio.copy(
+                                isBusy = false,
+                                statusText = "",
+                                errorText = if (isAr) {
+                                    "تعذّرت قراءة صورة الواجهة المختارة."
+                                } else {
+                                    "Unable to decode selected UI screenshot."
+                                },
+                            ),
+                        )
+                    }
                 }
                 return@launch
             }
             try {
+                if (chatSessionEpoch.get() != sessionEpoch) return@launch
                 val ocrText = if (WaraqaOcrService.isAvailable(appContext)) {
                     runCatching { WaraqaOcrService.recognizeBitmap(appContext, bmp, autoOrient = false).text }.getOrDefault("")
                 } else {
@@ -12869,6 +12906,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     zipPrefix = "harmony_web_ui",
                     isAr = isAr,
                     waitForEngineResume = false,
+                    sessionEpoch = sessionEpoch,
                 )
             } finally {
                 runCatching { bmp.recycle() }
@@ -12882,8 +12920,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     ) {
         val cleanBrief = brief.trim()
         if (cleanBrief.isEmpty()) return
+        val sessionEpoch = chatSessionEpoch.get()
         val st = _ui.value
-        val isAr = st.appLanguage == AppLanguage.ARABIC
+        val isAr = resolveIsArabic(st.appLanguage)
         val qwenLive = st.endpointMode == EndpointMode.LOCAL_NPU &&
             st.telemetry.running &&
             !isApiHubPreviewDemo(st.endpointMode, st.telemetry)
@@ -12907,6 +12946,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
+        creativeStudioJob?.cancel()
         _ui.update {
             it.copy(
                 creativeStudio = it.creativeStudio.copy(
@@ -12920,7 +12960,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 ),
             )
         }
-        viewModelScope.launch(Dispatchers.IO) {
+        creativeStudioJob = viewModelScope.launch(Dispatchers.IO) {
             val installedPacks = ImageModelCatalog.findAllInstalledOfficialPacks(ImageModelCatalog.imageModelsDir(appContext))
             val thermalSnap = ImageOrchestrator.readThermalAndBatterySnapshot(appContext)
             val memAvailMb = MemoryGuard.readPhysicalMemInfo(appContext).memAvailMb
@@ -12992,57 +13032,63 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 blackboard = bb,
                 onStepsUpdated = { steps ->
                     val detail = steps.lastOrNull()?.detail.orEmpty()
-                    if (detail.isNotBlank()) {
+                    if (detail.isNotBlank() && chatSessionEpoch.get() == sessionEpoch) {
                         _ui.update { cur ->
                             cur.copy(creativeStudio = cur.creativeStudio.copy(statusText = detail))
                         }
                     }
                 },
             )
+            if (chatSessionEpoch.get() != sessionEpoch) return@launch
             val mockupRef = bb.generatedImageRefs.lastOrNull()
             val mockupFile = mockupRef?.let { MediaCache.resolveFullFile(appContext, it) }
             if (!leaseRes.success || mockupFile == null || !mockupFile.isFile) {
                 val errDetail = leaseRes.errorMessage.ifBlank { bb.abortedReason }
-                _ui.update {
-                    it.copy(
-                        creativeStudio = it.creativeStudio.copy(
-                            isBusy = false,
-                            statusText = "",
-                            webProjectBundle = null,
-                            webZipOutputFilePath = "",
-                            visualFirstPromptUsed = "",
-                            errorText = if (isAr) {
-                                "فشل توليد النموذج البصري عبر FLUX.2${if (errDetail.isNotBlank()) ": $errDetail" else "."}"
-                            } else {
-                                "FLUX.2 mockup generation failed${if (errDetail.isNotBlank()) ": $errDetail" else "."}"
-                            },
-                        ),
-                    )
+                if (chatSessionEpoch.get() == sessionEpoch) {
+                    _ui.update {
+                        it.copy(
+                            creativeStudio = it.creativeStudio.copy(
+                                isBusy = false,
+                                statusText = "",
+                                webProjectBundle = null,
+                                webZipOutputFilePath = "",
+                                visualFirstPromptUsed = "",
+                                errorText = if (isAr) {
+                                    "فشل توليد النموذج البصري عبر FLUX.2${if (errDetail.isNotBlank()) ": $errDetail" else "."}"
+                                } else {
+                                    "FLUX.2 mockup generation failed${if (errDetail.isNotBlank()) ": $errDetail" else "."}"
+                                },
+                            ),
+                        )
+                    }
                 }
                 return@launch
             }
 
             val mockupBmp = runCatching { BitmapFactory.decodeFile(mockupFile.absolutePath) }.getOrNull()
             if (mockupBmp == null || mockupBmp.width < PictureToCodeEngine.MIN_REAL_CANVAS_SIDE_PX || mockupBmp.height < PictureToCodeEngine.MIN_REAL_CANVAS_SIDE_PX) {
-                _ui.update {
-                    it.copy(
-                        creativeStudio = it.creativeStudio.copy(
-                            isBusy = false,
-                            statusText = "",
-                            webProjectBundle = null,
-                            webZipOutputFilePath = "",
-                            errorText = if (isAr) {
-                                "تعذّرت قراءة صورة النموذج البصري المُولَّد من FLUX.2."
-                            } else {
-                                "Unable to decode generated FLUX.2 visual mockup."
-                            },
-                        ),
-                    )
+                if (chatSessionEpoch.get() == sessionEpoch) {
+                    _ui.update {
+                        it.copy(
+                            creativeStudio = it.creativeStudio.copy(
+                                isBusy = false,
+                                statusText = "",
+                                webProjectBundle = null,
+                                webZipOutputFilePath = "",
+                                errorText = if (isAr) {
+                                    "تعذّرت قراءة صورة النموذج البصري المُولَّد من FLUX.2."
+                                } else {
+                                    "Unable to decode generated FLUX.2 visual mockup."
+                                },
+                            ),
+                        )
+                    }
                 }
                 return@launch
             }
 
             try {
+                if (chatSessionEpoch.get() != sessionEpoch) return@launch
                 _ui.update {
                     it.copy(
                         creativeStudio = it.creativeStudio.copy(
@@ -13064,6 +13110,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     zipPrefix = "harmony_visual_web",
                     isAr = isAr,
                     waitForEngineResume = true,
+                    sessionEpoch = sessionEpoch,
                 )
             } finally {
                 runCatching { mockupBmp.recycle() }
@@ -13081,7 +13128,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         zipPrefix: String,
         isAr: Boolean,
         waitForEngineResume: Boolean,
+        sessionEpoch: Long,
     ) {
+        if (chatSessionEpoch.get() != sessionEpoch) return
         val st = _ui.value
         val effKey = effectiveLocalServiceApiKey(st)
         if (waitForEngineResume) {
@@ -13097,24 +13146,27 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 ok
             } ?: false
             if (!resumed) {
-                _ui.update {
-                    it.copy(
-                        creativeStudio = it.creativeStudio.copy(
-                            isBusy = false,
-                            statusText = "",
-                            webProjectBundle = null,
-                            webZipOutputFilePath = "",
-                            errorText = if (isAr) {
-                                "لم يستعد محرك Qwen4 المحلي عمله بعد توليد الصورة. يرجى تشغيل المحرك ثم المحاولة مجدداً."
-                            } else {
-                                "Local Qwen4 engine did not resume after mockup generation. Please start Qwen4 and try again."
-                            },
-                        ),
-                    )
+                if (chatSessionEpoch.get() == sessionEpoch) {
+                    _ui.update {
+                        it.copy(
+                            creativeStudio = it.creativeStudio.copy(
+                                isBusy = false,
+                                statusText = "",
+                                webProjectBundle = null,
+                                webZipOutputFilePath = "",
+                                errorText = if (isAr) {
+                                    "لم يستعد محرك Qwen4 المحلي عمله بعد توليد الصورة. يرجى تشغيل المحرك ثم المحاولة مجدداً."
+                                } else {
+                                    "Local Qwen4 engine did not resume after mockup generation. Please start Qwen4 and try again."
+                                },
+                            ),
+                        )
+                    }
                 }
                 return
             }
         }
+        if (chatSessionEpoch.get() != sessionEpoch) return
 
         val w = bmp.width
         val h = bmp.height
@@ -13131,14 +13183,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             null
         }
         if (encodedPng == null) {
-            _ui.update {
-                it.copy(
-                    creativeStudio = it.creativeStudio.copy(
-                        isBusy = false,
-                        statusText = "",
-                        errorText = if (isAr) "تعذّر ترميز الصورة للتحليل البصري." else "Failed to encode image for Qwen4 Vision.",
-                    ),
-                )
+            if (chatSessionEpoch.get() == sessionEpoch) {
+                _ui.update {
+                    it.copy(
+                        creativeStudio = it.creativeStudio.copy(
+                            isBusy = false,
+                            statusText = "",
+                            errorText = if (isAr) "تعذّر ترميز الصورة للتحليل البصري." else "Failed to encode image for Qwen4 Vision.",
+                        ),
+                    )
+                }
             }
             return
         }
@@ -13198,19 +13252,22 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         if (!completed || streamError != null) {
             val detail = streamError?.takeIf { it.isNotBlank() }
                 ?: if (isAr) "انتهت مهلة الاستجابة من محرك Qwen4 المحلي." else "Local Qwen4 Vision request timed out."
-            _ui.update {
-                it.copy(
-                    creativeStudio = it.creativeStudio.copy(
-                        isBusy = false,
-                        statusText = "",
-                        webProjectBundle = null,
-                        webZipOutputFilePath = "",
-                        errorText = if (isAr) "تعذّر توليد الكود عبر Qwen4: $detail" else "Live Qwen4 Vision code generation failed: $detail",
-                    ),
-                )
+            if (chatSessionEpoch.get() == sessionEpoch) {
+                _ui.update {
+                    it.copy(
+                        creativeStudio = it.creativeStudio.copy(
+                            isBusy = false,
+                            statusText = "",
+                            webProjectBundle = null,
+                            webZipOutputFilePath = "",
+                            errorText = if (isAr) "تعذّر توليد الكود عبر Qwen4: $detail" else "Live Qwen4 Vision code generation failed: $detail",
+                        ),
+                    )
+                }
             }
             return
         }
+        if (chatSessionEpoch.get() != sessionEpoch) return
 
         val parsedPayload = PictureToCodeEngine.parseLiveModelWebOutput(
             rawModelOutput = sb.toString(),
@@ -13220,20 +13277,22 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             preferRtlArabic = isRtl,
         )
         if (parsedPayload == null) {
-            _ui.update {
-                it.copy(
-                    creativeStudio = it.creativeStudio.copy(
-                        isBusy = false,
-                        statusText = "",
-                        webProjectBundle = null,
-                        webZipOutputFilePath = "",
-                        errorText = if (isAr) {
-                            "لم يُرجع محرك Qwen4 المحلي كود HTML صالحاً لهذه الصورة. حاول توضيح الوصف أو اختيار صورة أوضح."
-                        } else {
-                            "Local Qwen4 Vision did not return valid HTML/CSS/JS code for this image. Please refine your brief or try a clearer image."
-                        },
-                    ),
-                )
+            if (chatSessionEpoch.get() == sessionEpoch) {
+                _ui.update {
+                    it.copy(
+                        creativeStudio = it.creativeStudio.copy(
+                            isBusy = false,
+                            statusText = "",
+                            webProjectBundle = null,
+                            webZipOutputFilePath = "",
+                            errorText = if (isAr) {
+                                "لم يُرجع محرك Qwen4 المحلي كود HTML صالحاً لهذه الصورة. حاول توضيح الوصف أو اختيار صورة أوضح."
+                            } else {
+                                "Local Qwen4 Vision did not return valid HTML/CSS/JS code for this image. Please refine your brief or try a clearer image."
+                            },
+                        ),
+                    )
+                }
             }
             return
         }
@@ -13256,18 +13315,20 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             visualDirectionPrompt = visualDirectionPrompt,
         )
         if (!build.ok || build.bundle == null) {
-            _ui.update {
-                it.copy(
-                    creativeStudio = it.creativeStudio.copy(
-                        isBusy = false,
-                        statusText = "",
-                        webProjectBundle = null,
-                        webZipOutputFilePath = "",
-                        errorText = build.error.ifBlank {
-                            if (isAr) "فشل تجميع مشروع الويب." else "Web project compilation failed."
-                        },
-                    ),
-                )
+            if (chatSessionEpoch.get() == sessionEpoch) {
+                _ui.update {
+                    it.copy(
+                        creativeStudio = it.creativeStudio.copy(
+                            isBusy = false,
+                            statusText = "",
+                            webProjectBundle = null,
+                            webZipOutputFilePath = "",
+                            errorText = build.error.ifBlank {
+                                if (isAr) "فشل تجميع مشروع الويب." else "Web project compilation failed."
+                            },
+                        ),
+                    )
+                }
             }
             return
         }
@@ -13323,10 +13384,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             },
         )
         val finalBundle = validated.finalBundle
+        if (chatSessionEpoch.get() != sessionEpoch) return
         val finalZipBytes = WebProjectZipExporter.exportToZipBytes(finalBundle)
         val outDir = File(appContext.cacheDir, "exports/studio").apply { mkdirs() }
         val zipFile = File(outDir, "${zipPrefix}_${System.currentTimeMillis()}.zip")
+        if (chatSessionEpoch.get() != sessionEpoch) return
         zipFile.writeBytes(finalZipBytes)
+        if (chatSessionEpoch.get() != sessionEpoch) {
+            runCatching { if (zipFile.exists()) zipFile.delete() }
+            return
+        }
 
         _ui.update {
             it.copy(
@@ -13668,8 +13735,21 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 "file not found|open failed)",
         )
         private val ATTACHMENT_HEX_STATUS_RE = Regex("(?i)\\b(?:status\\s*=\\s*-?(?:0x[0-9a-f]+|\\d+)|0x[0-9a-f]{4,})\\b")
+        private val ATTACHMENT_UNIX_PATH_RE = Regex("/(?:data|storage|mnt|proc|vendor|system|cache|sdcard|tmp)/\\S+")
         private val ATTACHMENT_PACKAGE_ID_RE = Regex("\\b(?:com|org|net|io|android)\\.[a-zA-Z0-9_]+(?:\\.[a-zA-Z0-9_]+)+\\b")
         private val ATTACHMENT_UID_PID_RE = Regex("(?i)\\b(?:uid|pid)\\s*=?:?\\s*\\d+\\b")
+
+        /**
+         * Sweeps ONLY Creative Studio temporary exports (`<cacheDir>/exports/studio`) on cold
+         * startup or Incognito exit without touching saved normal-chat Office documents in
+         * `<cacheDir>/exports/office` (#204).
+         */
+        internal fun clearStudioExportCache(cacheDir: File) {
+            val studioDir = File(cacheDir, "exports/studio")
+            if (studioDir.exists()) {
+                studioDir.deleteRecursively()
+            }
+        }
         private val ATTACHMENT_DANGLING_TAIL_RE = Regex("(?i)(?:\\s+(?:to|from|for|of|at|on|in|by|with))?\\s*[:;,\\-]*$")
 
         internal fun isAttachmentAccessError(
@@ -13700,6 +13780,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             }
             val clean = rawMessage.orEmpty()
                 .replace(Regex("(?:content|file|android\\.resource)://\\S+", RegexOption.IGNORE_CASE), "")
+                .replace(ATTACHMENT_UNIX_PATH_RE, "")
                 .replace(Regex("[A-Za-z0-9_.]+(?:Exception|Error):\\s*"), "")
                 .replace(ATTACHMENT_PACKAGE_ID_RE, "")
                 .replace(ATTACHMENT_UID_PID_RE, "")

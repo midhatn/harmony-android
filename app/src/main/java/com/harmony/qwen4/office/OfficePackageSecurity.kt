@@ -128,6 +128,8 @@ object OfficePackageSecurity {
     const val MAX_COMPRESSION_RATIO: Double = 100.0
     const val RATIO_CHECK_MIN_BYTES: Long = 64L * 1024L
     const val MAX_XML_DEPTH: Int = 256
+    const val MAX_XML_ELEMENTS: Int = 500_000
+    const val MAX_XML_ATTRIBUTES: Int = 2_000_000
     // Java ZipInputStream wraps the underlying stream in a 512 B PushbackInputStream prefetch buffer.
     private const val ZIP_PREFETCH_BUFFER_BYTES: Long = 512L
 
@@ -604,10 +606,16 @@ object OfficePackageSecurity {
      * Fast linear pre-parse XML nesting-depth guard (`<= maxDepth`) that aborts pathological
      * deeply-nested XML (e.g. 12k nested elements) in `< 1 ms` BEFORE DOM/SAX allocation.
      */
-    internal fun enforceXmlNestingDepth(xmlText: String, maxDepth: Int = MAX_XML_DEPTH) {
+    internal fun enforceXmlNestingDepth(
+        xmlText: String,
+        maxDepth: Int = MAX_XML_DEPTH,
+        maxElements: Int = MAX_XML_ELEMENTS,
+        sharedElementCounter: IntArray? = null,
+    ) {
         val len = xmlText.length
         var i = 0
         var depth = 0
+        var localElements = 0
         while (i < len) {
             val lt = xmlText.indexOf('<', i)
             if (lt < 0 || lt + 1 >= len) break
@@ -649,6 +657,15 @@ object OfficePackageSecurity {
                         j++
                     }
                     if (j >= len) break
+                    localElements++
+                    val totalElements = if (sharedElementCounter != null) {
+                        sharedElementCounter[0] + localElements
+                    } else {
+                        localElements
+                    }
+                    if (totalElements > maxElements) {
+                        throw OfficeSecurityException("XML element count exceeds maximum $maxElements")
+                    }
                     var prev = j - 1
                     while (prev > lt && xmlText[prev].isWhitespace()) prev--
                     val selfClosing = prev > lt && xmlText[prev] == '/'
@@ -705,12 +722,24 @@ object OfficePackageSecurity {
      * LexicalHandler DTD blocker, external entity blocker, and [MAX_XML_DEPTH] nesting cap).
      * Ideal for large worksheets (`sheet*.xml` / `sharedStrings.xml`) without building full W3C DOMs.
      */
-    fun parseXmlSaxSafe(xmlBytes: ByteArray, handler: DefaultHandler) {
+    fun parseXmlSaxSafe(
+        xmlBytes: ByteArray,
+        handler: DefaultHandler,
+        maxElements: Int = MAX_XML_ELEMENTS,
+        sharedElementCounter: IntArray? = null,
+        maxAttributes: Int = MAX_XML_ATTRIBUTES,
+        sharedAttributeCounter: IntArray? = null,
+    ) {
         val preScan = decodeXmlBytesForSecurityScan(xmlBytes)
         if (DOCTYPE_OR_ENTITY_RE.containsMatchIn(preScan)) {
             throw OfficeSecurityException("XML contains disallowed DOCTYPE or ENTITY declaration (XXE guard)")
         }
-        enforceXmlNestingDepth(preScan, MAX_XML_DEPTH)
+        enforceXmlNestingDepth(
+            xmlText = preScan,
+            maxDepth = MAX_XML_DEPTH,
+            maxElements = maxElements,
+            sharedElementCounter = sharedElementCounter,
+        )
         val factory = SAXParserFactory.newInstance().apply {
             isNamespaceAware = true
             isValidating = false
@@ -738,6 +767,8 @@ object OfficePackageSecurity {
                 },
             )
         }
+        val elemCounter = sharedElementCounter ?: IntArray(1)
+        val attrCounter = sharedAttributeCounter ?: IntArray(1)
         val guarded = object : DefaultHandler() {
             private var depth = 0
 
@@ -749,6 +780,17 @@ object OfficePackageSecurity {
                 depth++
                 if (depth > MAX_XML_DEPTH) {
                     throw OfficeSecurityException("XML nesting depth exceeds maximum $MAX_XML_DEPTH levels")
+                }
+                elemCounter[0] += 1
+                if (elemCounter[0] > maxElements) {
+                    throw OfficeSecurityException("XML element count exceeds maximum $maxElements")
+                }
+                val attrLen = attributes?.length ?: 0
+                if (attrLen > 0) {
+                    attrCounter[0] += attrLen
+                    if (attrCounter[0] > maxAttributes) {
+                        throw OfficeSecurityException("XML attribute count exceeds maximum $maxAttributes")
+                    }
                 }
                 handler.startElement(uri, localName, qName, attributes)
             }
@@ -895,54 +937,63 @@ object OfficePackageSecurity {
             errors += "Missing required ${detectedFormat.label} main part: ${detectedFormat.mainPartPath}"
         }
 
-        val parsedDocs = LinkedHashMap<String, Document>()
+        val archiveElementCounter = IntArray(1)
+        val archiveAttributeCounter = IntArray(1)
+        val mainPartLower = detectedFormat?.mainPartPath?.lowercase(Locale.ROOT)
+        var mainPartParsed = false
+        var hasDocxBody = false
+        var hasXlsxSheet = false
+        var hasPptxSldId = false
+
         for ((name, partBytes) in entries) {
             val lower = name.lowercase(Locale.ROOT)
             if (!lower.endsWith(".xml") && !lower.endsWith(".rels")) continue
+            val isRels = lower.endsWith(".rels")
+            val isMainPart = mainPartLower != null && lower == mainPartLower
             try {
-                parsedDocs[name] = parseXmlDomSafe(partBytes)
+                parseXmlSaxSafe(
+                    xmlBytes = partBytes,
+                    handler = object : DefaultHandler() {
+                        override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
+                            val loc = localName?.takeIf { it.isNotEmpty() } ?: qName?.substringAfter(':').orEmpty()
+                            if (isRels && uri == REL_NS && loc == "Relationship" && attributes != null) {
+                                val targetMode = attributes.getValue("TargetMode").orEmpty()
+                                if (!targetMode.equals("External", ignoreCase = true)) {
+                                    val target = attributes.getValue("Target").orEmpty()
+                                    val resolved = resolveRelationshipTarget(name, target)
+                                    if (resolved.isNotEmpty() && resolved.lowercase(Locale.ROOT) !in entryKeysLower) {
+                                        errors += "Broken relationship in '$name': target '$target' (resolved '$resolved') missing"
+                                    }
+                                }
+                            }
+                            if (isMainPart) {
+                                when (detectedFormat) {
+                                    OfficeFormat.DOCX -> if (uri == DocxEngine.W_NS && loc == "body") hasDocxBody = true
+                                    OfficeFormat.XLSX -> if (uri == XlsxEngine.SS_NS && loc == "sheet") hasXlsxSheet = true
+                                    OfficeFormat.PPTX -> if (uri == PptxEngine.P_NS && loc == "sldId") hasPptxSldId = true
+                                    null -> Unit
+                                }
+                            }
+                        }
+                    },
+                    maxElements = MAX_XML_ELEMENTS,
+                    sharedElementCounter = archiveElementCounter,
+                    maxAttributes = MAX_XML_ATTRIBUTES,
+                    sharedAttributeCounter = archiveAttributeCounter,
+                )
+                if (isMainPart) mainPartParsed = true
             } catch (t: Throwable) {
                 errors += "Invalid XML in '$name': ${t.message ?: t.javaClass.simpleName}"
             }
         }
 
-        for ((relsName, doc) in parsedDocs) {
-            if (!relsName.endsWith(".rels", ignoreCase = true)) continue
-            val nodes = doc.getElementsByTagNameNS(REL_NS, "Relationship")
-            for (i in 0 until nodes.length) {
-                val el = nodes.item(i) as? Element ?: continue
-                if (el.getAttribute("TargetMode").equals("External", ignoreCase = true)) continue
-                val target = el.getAttribute("Target")
-                val resolved = resolveRelationshipTarget(relsName, target)
-                if (resolved.isNotEmpty() && resolved.lowercase(Locale.ROOT) !in entryKeysLower) {
-                    errors += "Broken relationship in '$relsName': target '$target' (resolved '$resolved') missing"
-                }
+        if (mainPartParsed) {
+            when (detectedFormat) {
+                OfficeFormat.DOCX -> if (!hasDocxBody) errors += "word/document.xml is missing <w:body>"
+                OfficeFormat.XLSX -> if (!hasXlsxSheet) errors += "xl/workbook.xml contains zero <sheet> entries"
+                OfficeFormat.PPTX -> if (!hasPptxSldId) warnings += "ppt/presentation.xml contains zero slides"
+                null -> Unit
             }
-        }
-
-        when (detectedFormat) {
-            OfficeFormat.DOCX -> {
-                val docPart = entryKeysLower["word/document.xml"]?.let { parsedDocs[it] }
-                if (docPart != null) {
-                    val bodies = docPart.getElementsByTagNameNS(DocxEngine.W_NS, "body")
-                    if (bodies.length == 0) errors += "word/document.xml is missing <w:body>"
-                }
-            }
-            OfficeFormat.XLSX -> {
-                val wbPart = entryKeysLower["xl/workbook.xml"]?.let { parsedDocs[it] }
-                if (wbPart != null) {
-                    val sheets = wbPart.getElementsByTagNameNS(XlsxEngine.SS_NS, "sheet")
-                    if (sheets.length == 0) errors += "xl/workbook.xml contains zero <sheet> entries"
-                }
-            }
-            OfficeFormat.PPTX -> {
-                val presPart = entryKeysLower["ppt/presentation.xml"]?.let { parsedDocs[it] }
-                if (presPart != null) {
-                    val sldIds = presPart.getElementsByTagNameNS(PptxEngine.P_NS, "sldId")
-                    if (sldIds.length == 0) warnings += "ppt/presentation.xml contains zero slides"
-                }
-            }
-            null -> Unit
         }
 
         return OfficeValidationReport(

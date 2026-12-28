@@ -10,6 +10,7 @@ import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import com.harmony.qwen4.engine.DspSkelExtractor
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -729,6 +730,7 @@ class WaraqaOcrSessionManager(
         forceTile: Boolean = false,
         verifyCrc32: Boolean = false,
         expectedSha256: String = "",
+        scriptPolicy: OcrScriptPolicy = OcrScriptPolicy.AS_WRITTEN,
     ): WaraqaPageResult {
         if (!isValidRgbaBuffer(width, height, rgbaBytes.size)) {
             return WaraqaPageResult(
@@ -805,7 +807,20 @@ class WaraqaOcrSessionManager(
                 } else {
                     backend.vlocrRecognizeRgba(handle, rgbaBytes, width, height, maxTokens)
                 }
-                WaraqaNativeBridge.parseRecognitionJson(rawJson)
+                val parsed = WaraqaNativeBridge.parseRecognitionJson(rawJson)
+                if (parsed.isSuccess && scriptPolicy == OcrScriptPolicy.ORDINARY_BOOK_IMLAI) {
+                    // Fail-closed Sacred Quran isolation: SACRED_QURAN_UTHMANI_VERBATIM & AS_WRITTEN
+                    // NEVER invoke OrdinaryArabicScriptConverter.toOrdinaryScript!
+                    val isQuran = QuranMushafPipeline.containsUthmaniQuranMarkers(parsed.text)
+                    val converted = OrdinaryArabicScriptConverter.convertIfPermitted(
+                        text = parsed.text,
+                        policy = scriptPolicy,
+                        isVerifiedSacredQuran = isQuran,
+                    )
+                    if (converted != parsed.text) parsed.copy(text = converted) else parsed
+                } else {
+                    parsed
+                }
             } catch (t: Throwable) {
                 WaraqaPageResult(
                     text = "",
@@ -1393,10 +1408,57 @@ object WaraqaOcrService {
                 maxTokens = maxTokens,
                 maxStrips = maxStrips,
                 forceTile = forceTile,
+                scriptPolicy = OcrScriptPolicy.AS_WRITTEN,
             )
         } finally {
             if (leaseToken != null) {
-                runCatching { ocrLeaseCompleteHook?.invoke(leaseToken) }
+                withContext(NonCancellable) {
+                    runCatching { ocrLeaseCompleteHook?.invoke(leaseToken) }
+                }
+            }
+        }
+    }
+
+    /**
+     * Runs V8 `Q4VLOCR` (`Nuqta-0.8B` / `OvisOCR3`) on a raw RGBA buffer through the shared warm
+     * [session], preserving pinned SHA-256 pack verification (`VlocrPackVerifyCache`), single warm
+     * `~1.01 GiB` native handle reuse, non-cancellable hardware lease cleanup, and explicit
+     * [OcrScriptPolicy] enforcement (`SACRED_QURAN_UTHMANI_VERBATIM` for Mushaf scans) (#204).
+     */
+    suspend fun recognizeVlocrRgba(
+        vlocrModelPath: String,
+        rgbaBytes: ByteArray,
+        width: Int,
+        height: Int,
+        forceTile: Boolean = false,
+        maxTokens: Int = WaraqaNativeBridge.DEFAULT_VLOCR_MAX_TOKENS,
+        maxStrips: Int = WaraqaNativeBridge.DEFAULT_VLOCR_MAX_STRIPS,
+        expectedSha256: String = "",
+        scriptPolicy: OcrScriptPolicy = OcrScriptPolicy.AS_WRITTEN,
+        leaseReason: String = "vlocr_nuqta_rgba",
+    ): WaraqaPageResult = withContext(Dispatchers.Default) {
+        val leaseToken = if (!session.isVlocrWarmFor(vlocrModelPath)) {
+            runCatching { ocrLeasePrepareHook?.invoke(leaseReason) }.getOrNull()
+        } else {
+            null
+        }
+        try {
+            session.recognizeAutoFormatRgba(
+                modelPath = vlocrModelPath,
+                rgbaBytes = rgbaBytes,
+                width = width,
+                height = height,
+                maxTokens = maxTokens,
+                maxStrips = maxStrips,
+                forceTile = forceTile,
+                expectedSha256 = expectedSha256,
+                scriptPolicy = scriptPolicy,
+            )
+        } finally {
+            if (leaseToken != null) {
+                withContext(NonCancellable) {
+                    runCatching { ocrLeaseCompleteHook?.invoke(leaseToken) }
+                }
             }
         }
     }

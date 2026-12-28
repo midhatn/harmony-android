@@ -1382,8 +1382,22 @@ private fun AddCustomMcpServerDialog(
                     OutlinedTextField(
                         value = customHeadersRaw,
                         onValueChange = { customHeadersRaw = it },
-                        label = { Text("Header-Name: value (encrypted)") },
-                        placeholder = { Text("X-API-Key: your-secret") },
+                        label = {
+                            Text(
+                                if (isArabic) {
+                                    "اسم الترويسة: القيمة (مشفّرة)"
+                                } else {
+                                    "Header-Name: value (encrypted)"
+                                },
+                            )
+                        },
+                        placeholder = {
+                            Text(
+                                text = "X-API-Key: your-secret",
+                                style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Ltr),
+                            )
+                        },
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Ltr),
                         minLines = 2,
                         maxLines = 4,
                         modifier = Modifier.fillMaxWidth(),
@@ -2022,14 +2036,29 @@ private fun ImportMcpJsonDialog(
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.SemiBold,
                                 )
-                                Text(
-                                    text = s.supergatewayCommand,
-                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 10.5.sp),
-                                )
-                                Text(
-                                    text = s.mcpProxyCommand,
-                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 10.5.sp),
-                                )
+                                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Text(
+                                            text = s.supergatewayCommand,
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 10.5.sp,
+                                                textDirection = TextDirection.Ltr,
+                                            ),
+                                        )
+                                        Text(
+                                            text = s.mcpProxyCommand,
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 10.5.sp,
+                                                textDirection = TextDirection.Ltr,
+                                            ),
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -2209,16 +2238,37 @@ fun McpTofuRetrustDialog(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
-                            text = "Host: ${mismatch.hostPort}",
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            text = if (isArabic) {
+                                "المضيف: ${isolateLtr(mismatch.hostPort)}"
+                            } else {
+                                "Host: ${mismatch.hostPort}"
+                            },
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                textDirection = if (isArabic) TextDirection.Content else TextDirection.Ltr,
+                            ),
                         )
                         Text(
-                            text = "Pinned: ${mismatch.expectedSha256.take(24)}…",
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            text = if (isArabic) {
+                                "المثبّتة: ${isolateLtr("${mismatch.expectedSha256.take(24)}…")}"
+                            } else {
+                                "Pinned: ${mismatch.expectedSha256.take(24)}…"
+                            },
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                textDirection = if (isArabic) TextDirection.Content else TextDirection.Ltr,
+                            ),
                         )
                         Text(
-                            text = "Observed: ${mismatch.observedSha256.take(24)}…",
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            text = if (isArabic) {
+                                "المرصودة: ${isolateLtr("${mismatch.observedSha256.take(24)}…")}"
+                            } else {
+                                "Observed: ${mismatch.observedSha256.take(24)}…"
+                            },
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                textDirection = if (isArabic) TextDirection.Content else TextDirection.Ltr,
+                            ),
                             color = MaterialTheme.colorScheme.error,
                         )
                     }

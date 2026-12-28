@@ -56,10 +56,11 @@ object OfficeDocumentExtractor {
     private val DOCTYPE_OR_ENTITY_RE = Regex("(?i)<!\\s*(?:DOCTYPE|ENTITY)\\b")
     private val DOCX_HEADER_RE = Regex("^word/header(\\d*)\\.xml$", RegexOption.IGNORE_CASE)
     private val DOCX_FOOTER_RE = Regex("^word/footer(\\d*)\\.xml$", RegexOption.IGNORE_CASE)
-    private val SLIDE_NUM_RE = Regex("ppt/slides/slide(\\d+)\\.xml$", RegexOption.IGNORE_CASE)
-    private val SLIDE_RELS_RE = Regex("ppt/slides/_rels/slide(\\d+)\\.xml\\.rels$", RegexOption.IGNORE_CASE)
-    private val NOTES_SLIDE_RE = Regex("ppt/notesslides/notesslide(\\d+)\\.xml$", RegexOption.IGNORE_CASE)
-    private val SHEET_NUM_RE = Regex("xl/worksheets/sheet(\\d+)\\.xml$", RegexOption.IGNORE_CASE)
+    private val SLIDE_NUM_RE = Regex("^ppt/slides/slide(\\d+)\\.xml$", RegexOption.IGNORE_CASE)
+    private val SLIDE_RELS_RE = Regex("^ppt/slides/_rels/slide(\\d+)\\.xml\\.rels$", RegexOption.IGNORE_CASE)
+    private val NOTES_SLIDE_RE = Regex("^ppt/notesslides/notesslide(\\d+)\\.xml$", RegexOption.IGNORE_CASE)
+    private val SHEET_NUM_RE = Regex("^xl/worksheets/sheet(\\d+)\\.xml$", RegexOption.IGNORE_CASE)
+    private val SHEET_XML_RE = Regex("^xl/worksheets/[^/]+\\.xml$", RegexOption.IGNORE_CASE)
     private val CELL_COL_RE = Regex("^([A-Z]+)(\\d+)$")
 
     fun extract(
@@ -117,12 +118,12 @@ object OfficeDocumentExtractor {
             Format.XLSX -> lower == "xl/sharedstrings.xml" ||
                 lower == "xl/workbook.xml" ||
                 lower == "xl/_rels/workbook.xml.rels" ||
-                SHEET_NUM_RE.containsMatchIn(lower)
+                SHEET_XML_RE.matches(lower)
             Format.PPTX -> lower == "ppt/presentation.xml" ||
                 lower == "ppt/_rels/presentation.xml.rels" ||
-                SLIDE_NUM_RE.containsMatchIn(lower) ||
-                SLIDE_RELS_RE.containsMatchIn(lower) ||
-                NOTES_SLIDE_RE.containsMatchIn(lower)
+                SLIDE_NUM_RE.matches(lower) ||
+                SLIDE_RELS_RE.matches(lower) ||
+                NOTES_SLIDE_RE.matches(lower)
             Format.ODT -> lower == "content.xml"
             Format.EPUB -> lower == "meta-inf/container.xml" ||
                 lower.endsWith(".opf") ||
@@ -433,6 +434,13 @@ object OfficeDocumentExtractor {
         var curCell: StringBuilder? = null,
     )
 
+    private class ParaParseFrame(
+        val text: StringBuilder = StringBuilder(),
+        var headingLevel: Int = 0,
+        var isListItem: Boolean = false,
+        val nestedBlocks: MutableList<String> = ArrayList(),
+    )
+
     // ---- DOCX ----
 
     private fun extractDocxXmlBlocks(
@@ -441,10 +449,8 @@ object OfficeDocumentExtractor {
     ): List<String> {
         val blocks = ArrayList<String>()
         val tableStack = ArrayDeque<TableParseFrame>()
-        var curPara: StringBuilder? = null
-        var headingLevel = 0
-        var isListItem = false
-        var inTextRun = false
+        val paraStack = ArrayDeque<ParaParseFrame>()
+        var textRunDepth = 0
         var skipDepth = 0
 
         parseXmlSafe(
@@ -454,6 +460,15 @@ object OfficeDocumentExtractor {
                     val tag = localTag(localName, qName)
                     if (skipDepth > 0) {
                         skipDepth++
+                        return
+                    }
+                    // Skip AlternateContent mc:Fallback branches so text boxes / shapes are never duplicated
+                    if (tag == "Fallback" && (
+                            uri.equals("http://schemas.openxmlformats.org/markup-compatibility/2006", ignoreCase = true) ||
+                                qName.orEmpty().endsWith(":Fallback", ignoreCase = true)
+                            )
+                    ) {
+                        skipDepth = 1
                         return
                     }
                     if (skipSeparatorNotes && (tag == "footnote" || tag == "endnote")) {
@@ -469,25 +484,28 @@ object OfficeDocumentExtractor {
                         "tr" -> if (activeTable != null) activeTable.curRow = ArrayList()
                         "tc" -> if (activeTable != null) activeTable.curCell = StringBuilder()
                         "p" -> {
-                            headingLevel = 0
-                            isListItem = false
-                            if (activeTable == null) curPara = StringBuilder()
+                            if (activeTable == null) {
+                                paraStack.addLast(ParaParseFrame())
+                            }
                         }
                         "pStyle" -> {
-                            val v = findAttrByLocal(attributes, "val").orEmpty()
-                            val m = Regex("(?i)Heading([1-6])").find(v)
-                            if (m != null) headingLevel = m.groupValues[1].toIntOrNull() ?: 0
+                            val activePara = paraStack.lastOrNull()
+                            if (activeTable == null && activePara != null) {
+                                val v = findAttrByLocal(attributes, "val").orEmpty()
+                                val m = Regex("(?i)Heading([1-6])").find(v)
+                                if (m != null) activePara.headingLevel = m.groupValues[1].toIntOrNull() ?: 0
+                            }
                         }
-                        "numPr" -> isListItem = true
-                        "t" -> inTextRun = true
-                        "tab" -> (activeTable?.curCell ?: curPara)?.append('\t')
-                        "br" -> (activeTable?.curCell ?: curPara)?.append(if (activeTable != null) " " else "\n")
+                        "numPr" -> if (activeTable == null) paraStack.lastOrNull()?.isListItem = true
+                        "t" -> textRunDepth++
+                        "tab" -> (activeTable?.curCell ?: paraStack.lastOrNull()?.text)?.append('\t')
+                        "br" -> (activeTable?.curCell ?: paraStack.lastOrNull()?.text)?.append(if (activeTable != null) " " else "\n")
                     }
                 }
 
                 override fun characters(ch: CharArray?, start: Int, length: Int) {
-                    if (skipDepth > 0 || !inTextRun || ch == null || length <= 0) return
-                    val dst = tableStack.lastOrNull()?.curCell ?: curPara
+                    if (skipDepth > 0 || textRunDepth <= 0 || ch == null || length <= 0) return
+                    val dst = tableStack.lastOrNull()?.curCell ?: paraStack.lastOrNull()?.text
                     dst?.append(ch, start, length)
                 }
 
@@ -498,18 +516,30 @@ object OfficeDocumentExtractor {
                     }
                     val activeTable = tableStack.lastOrNull()
                     when (localTag(localName, qName)) {
-                        "t" -> inTextRun = false
+                        "t" -> textRunDepth = (textRunDepth - 1).coerceAtLeast(0)
                         "p" -> {
                             if (activeTable != null) {
                                 activeTable.curCell?.let { if (it.isNotEmpty() && !it.endsWith(" ")) it.append(' ') }
                             } else {
-                                val text = curPara?.toString()?.trim().orEmpty()
-                                curPara = null
-                                if (text.isNotEmpty()) {
-                                    blocks += when {
-                                        headingLevel in 1..6 -> "${"#".repeat(headingLevel)} $text"
-                                        isListItem -> "- $text"
-                                        else -> text
+                                val finished = if (paraStack.isNotEmpty()) paraStack.removeLast() else null
+                                if (finished != null) {
+                                    val text = finished.text.toString().trim()
+                                    val formatted = if (text.isNotEmpty()) {
+                                        when {
+                                            finished.headingLevel in 1..6 -> "${"#".repeat(finished.headingLevel)} $text"
+                                            finished.isListItem -> "- $text"
+                                            else -> text
+                                        }
+                                    } else {
+                                        null
+                                    }
+                                    val parentPara = paraStack.lastOrNull()
+                                    if (parentPara != null) {
+                                        if (formatted != null) parentPara.nestedBlocks += formatted
+                                        parentPara.nestedBlocks += finished.nestedBlocks
+                                    } else {
+                                        if (formatted != null) blocks += formatted
+                                        blocks += finished.nestedBlocks
                                     }
                                 }
                             }
@@ -545,7 +575,13 @@ object OfficeDocumentExtractor {
                                         parentCell.append(nestedFlat)
                                     }
                                 } else {
-                                    blocks += formatMarkdownTable(finished.rows)
+                                    val mdTable = formatMarkdownTable(finished.rows)
+                                    val parentPara = paraStack.lastOrNull()
+                                    if (parentPara != null) {
+                                        parentPara.nestedBlocks += mdTable
+                                    } else {
+                                        blocks += mdTable
+                                    }
                                 }
                             }
                         }
@@ -689,36 +725,37 @@ object OfficeDocumentExtractor {
             )
         }
 
-        val sheetsByLowerPath = LinkedHashMap<String, Triple<Int, String, ByteArray>>()
+        val entriesByLower = entries.entries.associateBy { it.key.lowercase(Locale.ROOT) }
         val numericSheets = entries.entries
             .mapNotNull { (k, v) ->
-                val m = SHEET_NUM_RE.find(k) ?: return@mapNotNull null
+                val m = SHEET_NUM_RE.matchEntire(k) ?: return@mapNotNull null
                 val num = m.groupValues[1].toIntOrNull() ?: return@mapNotNull null
-                Triple(num, k, v).also { sheetsByLowerPath[k.lowercase(Locale.ROOT)] = it }
+                Triple(num, k, v)
             }
             .sortedBy { it.first }
-
-        if (numericSheets.isEmpty()) {
-            throw IOException("XLSX archive contains no worksheets")
-        }
 
         val orderedSheets = ArrayList<Triple<String, Int, ByteArray>>()
         val usedPaths = HashSet<String>()
         if (workbookSheetDefs.any { it.second != null }) {
             for ((name, targetPath) in workbookSheetDefs) {
                 val key = targetPath?.lowercase(Locale.ROOT) ?: continue
-                val found = sheetsByLowerPath[key] ?: continue
+                val found = entriesByLower[key] ?: continue
                 if (usedPaths.add(key)) {
-                    orderedSheets += Triple(name, found.first, found.third)
+                    val sheetNum = SHEET_NUM_RE.matchEntire(found.key)?.groupValues?.get(1)?.toIntOrNull()
+                        ?: (orderedSheets.size + 1)
+                    orderedSheets += Triple(name, sheetNum, found.value)
                 }
             }
         }
-        // Fallback / append any remaining worksheets in numeric order
+        // Fallback / append any remaining numeric worksheets in numeric order
         numericSheets.forEachIndexed { idx, (sheetNum, path, bytes) ->
             if (usedPaths.add(path.lowercase(Locale.ROOT))) {
                 val label = workbookSheetDefs.getOrNull(idx)?.first ?: "Sheet $sheetNum"
                 orderedSheets += Triple(label, sheetNum, bytes)
             }
+        }
+        if (orderedSheets.isEmpty()) {
+            throw IOException("XLSX archive contains no worksheets")
         }
 
         val sections = ArrayList<String>()
@@ -802,7 +839,7 @@ object OfficeDocumentExtractor {
                                         anyTruncated = true
                                     }
                                 }
-                                curColIdx++
+                                if (curColIdx < 16_384) curColIdx++
                             }
                             "row" -> {
                                 val map = curRowCells ?: return
@@ -833,12 +870,15 @@ object OfficeDocumentExtractor {
     }
 
     private fun parseExcelColumnIndex(cellRef: String, fallback: Int): Int {
-        val m = CELL_COL_RE.find(cellRef) ?: return fallback
+        val m = CELL_COL_RE.find(cellRef.trim().uppercase(Locale.ROOT)) ?: return fallback
+        val letters = m.groupValues[1]
+        if (letters.length > 3) return 16_384 // Exceeds Excel max column XFD; safely triggers truncation without Int32 overflow
         var col = 0
-        for (ch in m.groupValues[1]) {
+        for (ch in letters) {
             col = col * 26 + (ch - 'A' + 1)
         }
-        return (col - 1).coerceAtLeast(0)
+        val zeroBased = col - 1
+        return if (zeroBased in 0..16_383) zeroBased else 16_384
     }
 
     // ---- PPTX ----
@@ -1084,84 +1124,94 @@ object OfficeDocumentExtractor {
             ?: throw IOException("ODT archive is missing content.xml")
 
         val blocks = ArrayList<String>()
-        var inTable = false
-        val tableRows = ArrayList<List<String>>()
-        var curRow: MutableList<String>? = null
-        var curCell: StringBuilder? = null
-        var curBlock: StringBuilder? = null
-        var curHeadingLevel = 0
+        val tableStack = ArrayDeque<TableParseFrame>()
+        val blockStack = ArrayDeque<Pair<Int, StringBuilder>>() // (headingLevel, text)
         var listDepth = 0
 
         parseXmlSafe(
             contentBytes,
             object : DefaultHandler() {
                 override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
+                    val activeTable = tableStack.lastOrNull()
                     when (localTag(localName, qName)) {
-                        "table" -> {
-                            inTable = true
-                            tableRows.clear()
-                        }
-                        "table-row" -> if (inTable) curRow = ArrayList()
-                        "table-cell" -> if (inTable) curCell = StringBuilder()
+                        "table" -> tableStack.addLast(TableParseFrame())
+                        "table-row" -> if (activeTable != null) activeTable.curRow = ArrayList()
+                        "table-cell" -> if (activeTable != null) activeTable.curCell = StringBuilder()
                         "list" -> listDepth++
                         "h" -> {
-                            curHeadingLevel = findAttrByLocal(attributes, "outline-level")?.toIntOrNull()?.coerceIn(1, 6) ?: 2
-                            if (!inTable) curBlock = StringBuilder()
+                            val lvl = findAttrByLocal(attributes, "outline-level")?.toIntOrNull()?.coerceIn(1, 6) ?: 2
+                            if (activeTable == null) blockStack.addLast(lvl to StringBuilder())
                         }
                         "p" -> {
-                            curHeadingLevel = 0
-                            if (!inTable) curBlock = StringBuilder()
+                            if (activeTable == null) blockStack.addLast(0 to StringBuilder())
                         }
-                        "s" -> (if (inTable) curCell else curBlock)?.append(' ')
-                        "tab" -> (if (inTable) curCell else curBlock)?.append('\t')
-                        "line-break" -> (if (inTable) curCell else curBlock)?.append(if (inTable) " " else "\n")
+                        "s" -> (activeTable?.curCell ?: blockStack.lastOrNull()?.second)?.append(' ')
+                        "tab" -> (activeTable?.curCell ?: blockStack.lastOrNull()?.second)?.append('\t')
+                        "line-break" -> (activeTable?.curCell ?: blockStack.lastOrNull()?.second)?.append(
+                            if (activeTable != null) " " else "\n",
+                        )
                     }
                 }
 
                 override fun characters(ch: CharArray?, start: Int, length: Int) {
                     if (ch == null || length <= 0) return
-                    val dst = if (inTable) curCell else curBlock
+                    val dst = tableStack.lastOrNull()?.curCell ?: blockStack.lastOrNull()?.second
                     dst?.append(ch, start, length)
                 }
 
                 override fun endElement(uri: String?, localName: String?, qName: String?) {
+                    val activeTable = tableStack.lastOrNull()
                     when (localTag(localName, qName)) {
                         "list" -> listDepth = (listDepth - 1).coerceAtLeast(0)
                         "h", "p" -> {
-                            if (inTable) {
-                                curCell?.let { if (it.isNotEmpty() && !it.endsWith(" ")) it.append(' ') }
+                            if (activeTable != null) {
+                                activeTable.curCell?.let { if (it.isNotEmpty() && !it.endsWith(" ")) it.append(' ') }
                             } else {
-                                val text = curBlock?.toString()?.trim().orEmpty()
-                                curBlock = null
-                                if (text.isNotEmpty()) {
-                                    blocks += when {
-                                        curHeadingLevel in 1..6 -> "${"#".repeat(curHeadingLevel)} $text"
-                                        listDepth > 0 -> "- $text"
-                                        else -> text
+                                val finished = if (blockStack.isNotEmpty()) blockStack.removeLast() else null
+                                if (finished != null) {
+                                    val text = finished.second.toString().trim()
+                                    if (text.isNotEmpty()) {
+                                        blocks += when {
+                                            finished.first in 1..6 -> "${"#".repeat(finished.first)} $text"
+                                            listDepth > 0 -> "- $text"
+                                            else -> text
+                                        }
                                     }
                                 }
                             }
                         }
                         "table-cell" -> {
-                            if (inTable) {
-                                val txt = curCell?.toString()?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+                            if (activeTable != null) {
+                                val txt = activeTable.curCell?.toString()?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
                                     .replace("|", "\\|")
-                                curRow?.add(txt)
-                                curCell = null
+                                activeTable.curRow?.add(txt)
+                                activeTable.curCell = null
                             }
                         }
                         "table-row" -> {
-                            if (inTable) {
-                                val row = curRow
-                                curRow = null
-                                if (!row.isNullOrEmpty() && row.any { it.isNotBlank() }) tableRows += row
+                            if (activeTable != null) {
+                                val row = activeTable.curRow
+                                activeTable.curRow = null
+                                if (!row.isNullOrEmpty() && row.any { it.isNotBlank() }) {
+                                    activeTable.rows += row
+                                }
                             }
                         }
                         "table" -> {
-                            inTable = false
-                            if (tableRows.isNotEmpty()) {
-                                blocks += formatMarkdownTable(tableRows)
-                                tableRows.clear()
+                            val finished = if (tableStack.isNotEmpty()) tableStack.removeLast() else null
+                            if (finished != null && finished.rows.isNotEmpty()) {
+                                val parentCell = tableStack.lastOrNull()?.curCell
+                                if (parentCell != null) {
+                                    val nestedFlat = finished.rows.joinToString("; ") { r ->
+                                        r.filter { it.isNotBlank() }.joinToString(" / ")
+                                    }
+                                    if (nestedFlat.isNotBlank()) {
+                                        if (parentCell.isNotEmpty() && !parentCell.endsWith(" ")) parentCell.append(' ')
+                                        parentCell.append(nestedFlat)
+                                    }
+                                } else {
+                                    blocks += formatMarkdownTable(finished.rows)
+                                }
                             }
                         }
                     }
@@ -1274,7 +1324,8 @@ object OfficeDocumentExtractor {
         fun appendChaptersFromPaths(paths: List<String>) {
             for (chapPath in paths) {
                 val rawBytes = entries.entries.firstOrNull { it.key.equals(chapPath, ignoreCase = true) }?.value ?: continue
-                val md = HtmlToMarkdown.convert(rawBytes.toString(Charsets.UTF_8))
+                val htmlText = decodeXmlBytesForSecurityScan(rawBytes).removePrefix("\uFEFF")
+                val md = HtmlToMarkdown.convert(htmlText)
                 if (md.isNotBlank()) {
                     chapters += md
                 }

@@ -425,6 +425,11 @@ object VideoAudioTrackTranscriber {
         sampleRateHz: Int = TARGET_SAMPLE_RATE_HZ,
     ): File {
         wavFile.parentFile?.mkdirs()
+        if (!wavFile.exists()) {
+            runCatching { wavFile.createNewFile() }
+        }
+        // Restrict permissions to owner-only 0600 BEFORE writing any voice PCM bytes (#210).
+        applyOwnerOnlyPermissions0600(wavFile)
         val dataBytes = pcm16.size.toLong() * 2L
         val header = buildPcm16MonoWavHeader(dataBytes, sampleRateHz)
         val chunkBytes = ByteArray(16_384)
@@ -529,9 +534,27 @@ object VideoAudioTrackTranscriber {
         }.getOrNull()
     }
 
+    private const val MAX_WAV_WINDOW_FRAMES: Long = 6_000_000L // 6M frames (~12 MB ShortArray max; >=60s @ 96kHz, 375s @ 16kHz)
+
+    internal fun msToFrameClamped(ms: Long, sampleRateHz: Int, totalFrames: Long): Long {
+        if (ms <= 0L || totalFrames <= 0L || sampleRateHz <= 0) return 0L
+        val rate = sampleRateHz.toLong()
+        val sec = ms / 1_000L
+        val remMs = ms % 1_000L
+        // Overflow-safe check before `sec * rate` (e.g., when caller passes Long.MAX_VALUE for EOF)
+        if (sec > Long.MAX_VALUE / rate || sec > (totalFrames / rate) + 1L) {
+            return totalFrames
+        }
+        val baseFrames = sec * rate
+        val fracFrames = (remMs * rate) / 1_000L
+        if (baseFrames > totalFrames - fracFrames) return totalFrames
+        return (baseFrames + fracFrames).coerceIn(0L, totalFrames)
+    }
+
     /**
      * Reads only the `[startMs, endMs]` PCM16 mono window from [wavFile] via direct `RandomAccessFile`
-     * seek (`0` whole-file heap allocation). Downmixes multi-channel PCM16 to mono if needed.
+     * seek with overflow-safe `Long` frame math and bounded chunked downmixing (`0` whole-file or
+     * multi-GB buffer allocation). Downmixes multi-channel PCM16 to mono if needed.
      */
     fun readWavPcm16WindowShortArray(
         wavFile: File,
@@ -543,39 +566,50 @@ object VideoAudioTrackTranscriber {
         if (totalFrames <= 0L) return ShortArray(0)
         val safeStartMs = startMs.coerceAtLeast(0L)
         val safeEndMs = endMs.coerceAtLeast(safeStartMs)
-        val startFrame = ((safeStartMs * hdr.sampleRateHz.toLong()) / 1_000L).coerceIn(0L, totalFrames)
-        val endFrame = ((safeEndMs * hdr.sampleRateHz.toLong()) / 1_000L).coerceIn(startFrame, totalFrames)
-        val frameCount = (endFrame - startFrame).coerceAtMost(Int.MAX_VALUE.toLong() / hdr.frameBytes.toLong()).toInt()
+        val startFrame = msToFrameClamped(safeStartMs, hdr.sampleRateHz, totalFrames)
+        val endFrame = msToFrameClamped(safeEndMs, hdr.sampleRateHz, totalFrames).coerceAtLeast(startFrame)
+        val frameCount = (endFrame - startFrame)
+            .coerceAtMost(MAX_WAV_WINDOW_FRAMES)
+            .coerceAtMost(Int.MAX_VALUE.toLong() / hdr.frameBytes.toLong())
+            .toInt()
         if (frameCount <= 0) return ShortArray(0)
-        val rawByteCount = frameCount * hdr.frameBytes
-        val raw = runCatching {
+        return runCatching {
+            val out = ShortArray(frameCount)
+            val chunkFrames = (65_536 / hdr.frameBytes).coerceAtLeast(1)
+            val buf = ByteArray(chunkFrames * hdr.frameBytes)
+            val bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN)
+            var outIdx = 0
             RandomAccessFile(wavFile, "r").use { raf ->
-                val buf = ByteArray(rawByteCount)
                 raf.seek(hdr.dataOffset + startFrame * hdr.frameBytes.toLong())
-                var off = 0
-                while (off < rawByteCount) {
-                    val n = raf.read(buf, off, rawByteCount - off)
-                    if (n <= 0) break
-                    off += n
+                var remainingFrames = frameCount
+                while (remainingFrames > 0) {
+                    val wantFrames = min(remainingFrames, chunkFrames)
+                    val wantBytes = wantFrames * hdr.frameBytes
+                    var readBytes = 0
+                    while (readBytes < wantBytes) {
+                        val n = raf.read(buf, readBytes, wantBytes - readBytes)
+                        if (n <= 0) break
+                        readBytes += n
+                    }
+                    val gotFrames = readBytes / hdr.frameBytes
+                    if (gotFrames <= 0) break
+                    bb.position(0)
+                    if (hdr.channels == 1) {
+                        for (i in 0 until gotFrames) out[outIdx++] = bb.short
+                    } else {
+                        val ch = hdr.channels
+                        for (f in 0 until gotFrames) {
+                            var sum = 0
+                            for (c in 0 until ch) sum += bb.short.toInt()
+                            out[outIdx++] = (sum / ch).coerceIn(-32768, 32767).toShort()
+                        }
+                    }
+                    remainingFrames -= gotFrames
+                    if (gotFrames < wantFrames) break
                 }
-                if (off == rawByteCount) buf else buf.copyOf(off)
             }
-        }.getOrNull() ?: return ShortArray(0)
-        val actualFrames = raw.size / hdr.frameBytes
-        if (actualFrames <= 0) return ShortArray(0)
-        val out = ShortArray(actualFrames)
-        val bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
-        if (hdr.channels == 1) {
-            for (i in 0 until actualFrames) out[i] = bb.short
-        } else {
-            val ch = hdr.channels
-            for (f in 0 until actualFrames) {
-                var sum = 0
-                for (c in 0 until ch) sum += bb.short.toInt()
-                out[f] = (sum / ch).coerceIn(-32768, 32767).toShort()
-            }
-        }
-        return out
+            if (outIdx == frameCount) out else out.copyOf(outIdx)
+        }.getOrElse { ShortArray(0) }
     }
 
     /**
@@ -693,8 +727,9 @@ object VideoAudioTrackTranscriber {
     }
 
     /**
-     * Pure-JVM decoder converting raw `MediaCodec` PCM output bytes (`PCM_16BIT`, `PCM_FLOAT`, or
-     * `PCM_8BIT`, `1..8` channels) into downmixed mono normalized `[-1f, 1f]` float samples.
+     * Pure-JVM decoder converting raw `MediaCodec` PCM output bytes (`PCM_16BIT`, `PCM_24BIT_PACKED`,
+     * `PCM_32BIT`, `PCM_FLOAT`, or `PCM_8BIT`, `1..8` channels) into downmixed mono normalized
+     * `[-1f, 1f]` float samples.
      */
     fun decodePcmBytesToMonoFloat(
         rawBytes: ByteArray,
@@ -721,6 +756,43 @@ object VideoAudioTrackTranscriber {
                 }
                 out
             }
+            AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
+                val frameBytes = ch * 3
+                val frameCount = rawBytes.size / frameBytes
+                if (frameCount <= 0) return FloatArray(0)
+                val out = FloatArray(frameCount)
+                val invScale = 1.0 / (8_388_608.0 * ch.toDouble())
+                var idx = 0
+                for (f in 0 until frameCount) {
+                    var sum = 0L
+                    for (c in 0 until ch) {
+                        val b0 = rawBytes[idx].toInt() and 0xFF
+                        val b1 = rawBytes[idx + 1].toInt() and 0xFF
+                        val b2 = rawBytes[idx + 2].toInt() // sign-extended MSB
+                        idx += 3
+                        val s24 = (b2 shl 16) or (b1 shl 8) or b0
+                        sum += s24.toLong()
+                    }
+                    out[f] = (sum.toDouble() * invScale).toFloat().coerceIn(-1f, 1f)
+                }
+                out
+            }
+            AudioFormat.ENCODING_PCM_32BIT -> {
+                val frameBytes = ch * 4
+                val frameCount = rawBytes.size / frameBytes
+                if (frameCount <= 0) return FloatArray(0)
+                val bb = ByteBuffer.wrap(rawBytes).order(ByteOrder.LITTLE_ENDIAN)
+                val out = FloatArray(frameCount)
+                val invScale = 1.0 / (2_147_483_648.0 * ch.toDouble())
+                for (f in 0 until frameCount) {
+                    var sum = 0L
+                    for (c in 0 until ch) {
+                        sum += bb.int.toLong()
+                    }
+                    out[f] = (sum.toDouble() * invScale).toFloat().coerceIn(-1f, 1f)
+                }
+                out
+            }
             AudioFormat.ENCODING_PCM_8BIT -> {
                 val frameCount = rawBytes.size / ch
                 if (frameCount <= 0) return FloatArray(0)
@@ -737,7 +809,7 @@ object VideoAudioTrackTranscriber {
                 }
                 out
             }
-            else -> {
+            AudioFormat.ENCODING_PCM_16BIT -> {
                 val frameBytes = ch * 2
                 val frameCount = rawBytes.size / frameBytes
                 if (frameCount <= 0) return FloatArray(0)
@@ -753,6 +825,61 @@ object VideoAudioTrackTranscriber {
                 }
                 out
             }
+            else -> FloatArray(0)
+        }
+    }
+
+    /**
+     * Stateful fractional linear resampler carrying sub-sample phase and boundary sample across
+     * decoded AAC/Opus frames so long streams have zero cumulative sample-rate timing drift (#210).
+     */
+    internal class StreamingLinearResampler(
+        private val targetSampleRateHz: Int = TARGET_SAMPLE_RATE_HZ,
+    ) {
+        private var lastSrcRateHz: Int = -1
+        private var pos: Double = 0.0
+        private var prevSample: Float = 0f
+        private var hasPrevSample: Boolean = false
+
+        fun process(monoSamples: FloatArray, inputSampleRateHz: Int): FloatArray {
+            if (monoSamples.isEmpty()) return FloatArray(0)
+            val srcRate = inputSampleRateHz.coerceIn(8_000, 96_000)
+            val dstRate = targetSampleRateHz.coerceIn(8_000, 48_000)
+            if (srcRate != lastSrcRateHz) {
+                lastSrcRateHz = srcRate
+                pos = 0.0
+                hasPrevSample = false
+            }
+            if (srcRate == dstRate) {
+                prevSample = monoSamples[monoSamples.lastIndex]
+                hasPrevSample = true
+                return monoSamples
+            }
+            val step = srcRate.toDouble() / dstRate.toDouble()
+            val n = monoSamples.size
+            val maxPos = (n - 1).toDouble()
+            val cap = (((n.toDouble() - pos) / step) + 2.0).toInt().coerceAtLeast(1)
+            val out = FloatArray(cap)
+            var outCount = 0
+            while (pos <= maxPos) {
+                val sample = if (pos < 0.0) {
+                    val frac = (pos + 1.0).toFloat().coerceIn(0f, 1f)
+                    if (hasPrevSample) prevSample * (1f - frac) + monoSamples[0] * frac else monoSamples[0]
+                } else {
+                    val i0 = pos.toInt().coerceIn(0, n - 1)
+                    val i1 = (i0 + 1).coerceAtMost(n - 1)
+                    val frac = (pos - i0.toDouble()).toFloat()
+                    monoSamples[i0] * (1f - frac) + monoSamples[i1] * frac
+                }
+                if (outCount < out.size) {
+                    out[outCount++] = sample
+                }
+                pos += step
+            }
+            prevSample = monoSamples[n - 1]
+            hasPrevSample = true
+            pos -= n.toDouble()
+            return if (outCount == out.size) out else out.copyOf(outCount)
         }
     }
 
@@ -1145,57 +1272,61 @@ object VideoAudioTrackTranscriber {
         applyOwnerOnlyPermissions0600(tempWav)
 
         return try {
-            var totalSamples = 0L
-            var sumSq = 0.0
-            val streamOutcome: Pair<Long, Boolean>? = FileOutputStream(tempWav).use { fos ->
-                BufferedOutputStream(fos, 32_768).use { bos ->
-                    bos.write(buildPcm16MonoWavHeader(0L, TARGET_SAMPLE_RATE_HZ))
-                    val writeScratch = ByteArray(16_384)
-                    val res = streamDecodedPcm16kFromExtractor(
-                        configureExtractor = configureExtractor,
-                        maxDurationSec = maxDurationSec.coerceIn(5, 3_600),
-                    ) { pcm16k, length ->
-                        var idx = 0
-                        while (idx < length) {
-                            var outPos = 0
-                            while (idx < length && outPos + 1 < writeScratch.size) {
-                                val f = pcm16k[idx++].coerceIn(-1f, 1f)
-                                sumSq += f.toDouble() * f.toDouble()
-                                val s = (f * 32767f).roundToInt().coerceIn(-32768, 32767)
-                                writeScratch[outPos++] = (s and 0xFF).toByte()
-                                writeScratch[outPos++] = ((s ushr 8) and 0xFF).toByte()
+            val extracted: ExtractedVideoWav? = try {
+                var totalSamples = 0L
+                var sumSq = 0.0
+                val streamOutcome: Pair<Long, Boolean>? = FileOutputStream(tempWav).use { fos ->
+                    BufferedOutputStream(fos, 32_768).use { bos ->
+                        bos.write(buildPcm16MonoWavHeader(0L, TARGET_SAMPLE_RATE_HZ))
+                        val writeScratch = ByteArray(16_384)
+                        val res = streamDecodedPcm16kFromExtractor(
+                            configureExtractor = configureExtractor,
+                            maxDurationSec = maxDurationSec.coerceIn(5, 3_600),
+                        ) { pcm16k, length ->
+                            var idx = 0
+                            while (idx < length) {
+                                var outPos = 0
+                                while (idx < length && outPos + 1 < writeScratch.size) {
+                                    val f = pcm16k[idx++].coerceIn(-1f, 1f)
+                                    sumSq += f.toDouble() * f.toDouble()
+                                    val s = (f * 32767f).roundToInt().coerceIn(-32768, 32767)
+                                    writeScratch[outPos++] = (s and 0xFF).toByte()
+                                    writeScratch[outPos++] = ((s ushr 8) and 0xFF).toByte()
+                                }
+                                bos.write(writeScratch, 0, outPos)
                             }
-                            bos.write(writeScratch, 0, outPos)
+                            totalSamples += length.toLong()
                         }
-                        totalSamples += length.toLong()
+                        bos.flush()
+                        res
                     }
-                    bos.flush()
-                    res
                 }
+                if (streamOutcome == null || totalSamples <= 0L) {
+                    null
+                } else {
+                    val dataBytes = totalSamples * 2L
+                    RandomAccessFile(tempWav, "rw").use { raf ->
+                        raf.seek(0L)
+                        raf.write(buildPcm16MonoWavHeader(dataBytes, TARGET_SAMPLE_RATE_HZ))
+                    }
+                    applyOwnerOnlyPermissions0600(tempWav)
+                    val durationMs = (totalSamples * 1_000L) / TARGET_SAMPLE_RATE_HZ.toLong()
+                    val rms = sqrt(sumSq / totalSamples.toDouble()).toFloat()
+                    ExtractedVideoWav(
+                        wavFile = tempWav,
+                        durationMs = durationMs,
+                        sampleCount = totalSamples,
+                        sampleRateHz = TARGET_SAMPLE_RATE_HZ,
+                        truncatedByDurationCap = streamOutcome.second,
+                        rms = rms,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
             }
-            if (streamOutcome == null || totalSamples <= 0L) return null
-            val dataBytes = totalSamples * 2L
-            RandomAccessFile(tempWav, "rw").use { raf ->
-                raf.seek(0L)
-                raf.write(buildPcm16MonoWavHeader(dataBytes, TARGET_SAMPLE_RATE_HZ))
-            }
-            applyOwnerOnlyPermissions0600(tempWav)
-            val durationMs = (totalSamples * 1_000L) / TARGET_SAMPLE_RATE_HZ.toLong()
-            val rms = sqrt(sumSq / totalSamples.toDouble()).toFloat()
-            block(
-                ExtractedVideoWav(
-                    wavFile = tempWav,
-                    durationMs = durationMs,
-                    sampleCount = totalSamples,
-                    sampleRateHz = TARGET_SAMPLE_RATE_HZ,
-                    truncatedByDurationCap = streamOutcome.second,
-                    rms = rms,
-                ),
-            )
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
-            null
+            if (extracted == null) null else block(extracted)
         } finally {
             runCatching { if (tempWav.exists()) tempWav.delete() }
         }
@@ -1295,7 +1426,11 @@ object VideoAudioTrackTranscriber {
             } else {
                 1
             }
-            var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
+            var pcmEncoding = if (trackFormat.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                trackFormat.getInteger(MediaFormat.KEY_PCM_ENCODING)
+            } else {
+                AudioFormat.ENCODING_PCM_16BIT
+            }
 
             codec = MediaCodec.createDecoderByType(mime).apply {
                 configure(trackFormat, null, null, 0)
@@ -1304,6 +1439,7 @@ object VideoAudioTrackTranscriber {
 
             var totalSamplesProcessed = 0L
             var truncatedByCap = false
+            val resampler = StreamingLinearResampler(TARGET_SAMPLE_RATE_HZ)
 
             val info = MediaCodec.BufferInfo()
             val stallGuard = DecoderStallGuard(MAX_DECODER_STALL_POLLS)
@@ -1350,39 +1486,47 @@ object VideoAudioTrackTranscriber {
                     }
                     outIdx >= 0 -> {
                         madeProgress = true
-                        val outBuf = codec.getOutputBuffer(outIdx)
-                        if (outBuf != null && info.size > 0) {
-                            outBuf.clear()
-                            val safeLimit = (info.offset + info.size).coerceIn(0, outBuf.capacity())
-                            val safePos = info.offset.coerceIn(0, safeLimit)
-                            outBuf.limit(safeLimit)
-                            outBuf.position(safePos)
-                            val readable = safeLimit - safePos
-                            if (readable > 0) {
-                                val raw = ByteArray(readable)
-                                outBuf.get(raw)
-                                val mono = decodePcmBytesToMonoFloat(raw, pcmEncoding, channels)
-                                val pcm16k = resampleMonoToTargetRate(mono, sampleRate, TARGET_SAMPLE_RATE_HZ)
-                                val remainingCap = maxTotalSamples - totalSamplesProcessed
-                                if (remainingCap <= 0L) {
+                        val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                        // Copy raw PCM out and immediately release hardware MediaCodec output buffer
+                        // BEFORE resampling or running multi-second ASR inference (#210).
+                        var raw: ByteArray? = null
+                        try {
+                            val outBuf = codec.getOutputBuffer(outIdx)
+                            if (outBuf != null && info.size > 0) {
+                                outBuf.clear()
+                                val safeLimit = (info.offset + info.size).coerceIn(0, outBuf.capacity())
+                                val safePos = info.offset.coerceIn(0, safeLimit)
+                                outBuf.limit(safeLimit)
+                                outBuf.position(safePos)
+                                val readable = safeLimit - safePos
+                                if (readable > 0) {
+                                    raw = ByteArray(readable).also { outBuf.get(it) }
+                                }
+                            }
+                        } finally {
+                            codec.releaseOutputBuffer(outIdx, false)
+                        }
+                        if (raw != null) {
+                            val mono = decodePcmBytesToMonoFloat(raw, pcmEncoding, channels)
+                            val pcm16k = resampler.process(mono, sampleRate)
+                            val remainingCap = maxTotalSamples - totalSamplesProcessed
+                            if (remainingCap <= 0L) {
+                                truncatedByCap = true
+                            } else {
+                                val toFeed = min(
+                                    pcm16k.size.toLong(),
+                                    remainingCap,
+                                ).toInt()
+                                if (toFeed < pcm16k.size) {
                                     truncatedByCap = true
-                                } else {
-                                    val toFeed = min(
-                                        pcm16k.size.toLong(),
-                                        remainingCap,
-                                    ).toInt()
-                                    if (toFeed < pcm16k.size) {
-                                        truncatedByCap = true
-                                    }
-                                    if (toFeed > 0) {
-                                        onPcm16kChunk(pcm16k, toFeed)
-                                        totalSamplesProcessed += toFeed.toLong()
-                                    }
+                                }
+                                if (toFeed > 0) {
+                                    onPcm16kChunk(pcm16k, toFeed)
+                                    totalSamplesProcessed += toFeed.toLong()
                                 }
                             }
                         }
-                        codec.releaseOutputBuffer(outIdx, false)
-                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        if (isEos) {
                             outputDone = true
                         }
                     }
