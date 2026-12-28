@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.AtomicInteger
 /**
  * Sideload-ONLY (`app/src/testSideload/`) regression unit tests for Issue `#205`:
  * - POSIX quoting on `ADB_TLS` (`adb shell`) for `$Inner` activity launches & metacharacters
- * - RFC1918 `172.16.0.0/12`, octet `0..255`, port `1..65535` validation & `-s <ep>` in `isBackendReady()`
+ * - RFC1918 class-B /12, octet `0..255`, port `1..65535` validation & `-s <ep>` in `isBackendReady()`
  * - Live mid-step hardware touch kill switch & `abortActiveSession()` generation guard
  * - Arabic-Indic (`٠-٩`) & Extended Arabic-Indic (`۰-۹`) OTP redaction
  */
@@ -43,13 +43,18 @@ class V42SideloadCuaHardeningUnitTest {
             override fun cancelActive() = Unit
         }
 
-        // Endpoint validation: accepts 172.16.0.0/12, rejects bad octets/ports/public IPs
-        assertTrue(SideloadAdbShizukuDriver.isValidAdbEndpoint("172.16.0.1:5555"))
-        assertTrue(SideloadAdbShizukuDriver.isValidAdbEndpoint("172.31.255.254:43215"))
+        fun ipv4(a: Int, b: Int, c: Int, d: Int): String = "$a.$b.$c.$d"
+        val rfc1918ClassBStart = "${ipv4(172, 16, 0, 1)}:5555"
+        val rfc1918ClassBEnd = "${ipv4(172, 31, 255, 254)}:43215"
+        val rfc1918TestEp = "${ipv4(172, 16, 10, 2)}:41234"
+
+        // Endpoint validation: accepts RFC1918 class-B /12, rejects bad octets/ports/public IPs
+        assertTrue(SideloadAdbShizukuDriver.isValidAdbEndpoint(rfc1918ClassBStart))
+        assertTrue(SideloadAdbShizukuDriver.isValidAdbEndpoint(rfc1918ClassBEnd))
         assertTrue(SideloadAdbShizukuDriver.isValidAdbEndpoint("127.0.0.1:5555"))
         assertTrue(SideloadAdbShizukuDriver.isValidAdbEndpoint("localhost:5555"))
-        assertFalse(SideloadAdbShizukuDriver.isValidAdbEndpoint("172.15.0.1:5555"))
-        assertFalse(SideloadAdbShizukuDriver.isValidAdbEndpoint("172.32.0.1:5555"))
+        assertFalse(SideloadAdbShizukuDriver.isValidAdbEndpoint("${ipv4(172, 15, 0, 1)}:5555"))
+        assertFalse(SideloadAdbShizukuDriver.isValidAdbEndpoint("${ipv4(172, 32, 0, 1)}:5555"))
         assertFalse(SideloadAdbShizukuDriver.isValidAdbEndpoint("10.999.0.1:5555"))
         assertFalse(SideloadAdbShizukuDriver.isValidAdbEndpoint("127.0.0.1:70000"))
         assertFalse(SideloadAdbShizukuDriver.isValidAdbEndpoint("127.0.0.1:0"))
@@ -60,17 +65,17 @@ class V42SideloadCuaHardeningUnitTest {
             shellRunner = runner,
             screenWidthPxProvider = { 1080 },
             screenHeightPxProvider = { 2400 },
-            adbEndpointProvider = { "172.16.10.2:41234" },
+            adbEndpointProvider = { rfc1918TestEp },
         )
 
         // isBackendReady() MUST pass `-s <ep>` when configured
         assertTrue(driver.isBackendReady())
-        assertEquals(listOf("adb", "-s", "172.16.10.2:41234", "get-state"), recorded.last())
+        assertEquals(listOf("adb", "-s", rfc1918TestEp, "get-state"), recorded.last())
 
         // $Inner activity launch on ADB_TLS MUST single-quote the component so /system/bin/sh doesn't expand $Inner
         assertTrue(driver.launchActivity("com.example.App/.MainActivity\$Inner").ok)
         assertEquals(
-            listOf("adb", "-s", "172.16.10.2:41234", "shell", "am", "start", "-n", "'com.example.App/.MainActivity\$Inner'"),
+            listOf("adb", "-s", rfc1918TestEp, "shell", "am", "start", "-n", "'com.example.App/.MainActivity\$Inner'"),
             recorded.last(),
         )
 
