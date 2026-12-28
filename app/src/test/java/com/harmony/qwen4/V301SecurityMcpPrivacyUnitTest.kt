@@ -1009,8 +1009,8 @@ class V301SecurityMcpPrivacyUnitTest {
 
         val readme = resolveRepoFile("README.md").readText()
         assertTrue("README pins MidhatN/Harmony-v4", readme.contains("MidhatN/Harmony-v4"))
-        assertTrue("README Image Generation Pack exact bytes pinned", readme.contains("6,662,429,648 B"))
-        assertTrue("README Voice Pack exact bytes pinned", readme.contains("1,395,665,728 B"))
+        assertTrue("README Image Generation Pack exact bytes pinned", readme.contains("4,668,816,318 B"))
+        assertTrue("README Voice Pack exact bytes pinned", readme.contains("1,410,759,168 B"))
 
         val deviceCatalog = resolveRepoFile("play-store/DEVICE_CATALOG_TARGETING.md").readText()
         assertTrue(deviceCatalog.contains("10,000 MiB"))
