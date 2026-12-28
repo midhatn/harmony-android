@@ -136,7 +136,11 @@ internal fun resolveBackDestination(
     AppDestination.DEVELOPER_OPTIONS -> AppDestination.SETTINGS
     AppDestination.SETTINGS -> AppDestination.CHAT
     AppDestination.MODELS -> if (modelsReturnDest == AppDestination.SETTINGS) AppDestination.SETTINGS else AppDestination.CHAT
-    AppDestination.API_HUB -> if (apiHubReturnDest == AppDestination.DEVELOPER_OPTIONS) AppDestination.DEVELOPER_OPTIONS else AppDestination.CHAT
+    AppDestination.API_HUB -> when (apiHubReturnDest) {
+        AppDestination.DEVELOPER_OPTIONS -> AppDestination.DEVELOPER_OPTIONS
+        AppDestination.SETTINGS -> AppDestination.SETTINGS
+        else -> AppDestination.CHAT
+    }
 }
 
 /**
@@ -185,6 +189,17 @@ fun HarmonyApp(
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+
+    // Observe external entrypoint chat navigation requests (ShareSheet, PROCESS_TEXT, ACTION_ASSIST,
+    // Widgets, QS tile, notification tap — #207 item 3).
+    LaunchedEffect(state.navigateToChatNonce) {
+        if (state.navigateToChatNonce > 0L) {
+            dest = AppDestination.CHAT
+            if (!adaptive.usePermanentDrawer && drawerState.isOpen) {
+                drawerState.close()
+            }
+        }
+    }
 
     val effectiveArabic = isArabic ?: resolveIsArabic(state.appLanguage, Locale.getDefault())
     val strings = stringsForLanguage(effectiveArabic)
@@ -452,10 +467,10 @@ fun HarmonyApp(
                                 onRequestNotifications = requestNotifIfNeeded,
                                 onToast = showToast,
                                 onBack = { dest = resolveBackDestination(AppDestination.API_HUB, modelsReturnDest, apiHubReturnDest) },
-                                backContentDescription = if (apiHubReturnDest == AppDestination.DEVELOPER_OPTIONS) {
-                                    strings.backToDeveloperOptionsDesc
-                                } else {
-                                    null
+                                backContentDescription = when (apiHubReturnDest) {
+                                    AppDestination.DEVELOPER_OPTIONS -> strings.backToDeveloperOptionsDesc
+                                    AppDestination.SETTINGS -> strings.settingsTitle
+                                    else -> null
                                 },
                             )
                             AppDestination.SETTINGS -> ApiIntegrationsScreen(
@@ -470,7 +485,7 @@ fun HarmonyApp(
                                 },
                                 onOpenDeveloperOptions = { dest = AppDestination.DEVELOPER_OPTIONS },
                                 onOpenApiHub = {
-                                    apiHubReturnDest = AppDestination.DEVELOPER_OPTIONS
+                                    apiHubReturnDest = AppDestination.SETTINGS
                                     dest = AppDestination.API_HUB
                                 },
                             )
@@ -780,7 +795,8 @@ fun FirstTimeModelSetupContent(
     val adaptive = LocalHarmonyAdaptiveSpec.current
     val warningColor = if (isDark) Color(0xFFFBBF24) else Color(0xFFB45309)
 
-    val isDownloading = coreProgress.status == HarmonyPackStatus.DOWNLOADING
+    val isDownloading = coreProgress.status == HarmonyPackStatus.DOWNLOADING ||
+        coreProgress.status == HarmonyPackStatus.QUEUED
     val aggFraction = coreProgress.fraction
     val aggSpeedBps = coreProgress.speedBps
     val aggEtaSec = coreProgress.etaSeconds
@@ -793,13 +809,17 @@ fun FirstTimeModelSetupContent(
         if (networkStatus == NetworkStatus.OFFLINE) {
             onToast(strings.offlineDownloadBlockedToast)
         } else if (
+            state.wifiOnlyDownloads &&
             requiresWifiWarningOnCellular &&
-            (networkStatus == NetworkStatus.CELLULAR_OR_METERED || vm.isActiveNetworkMetered())
+            networkStatus == NetworkStatus.CELLULAR_OR_METERED
         ) {
             pendingDownloadAfterCellular = true
             showCellularConfirm = true
         } else {
             onRequestNotifications()
+            if (networkStatus == NetworkStatus.WIFI_METERED) {
+                onToast(strings.meteredWifiDownloadNotice)
+            }
             vm.startRecommendedDownload(preferMaxQuality = false)
         }
     }
@@ -1017,6 +1037,13 @@ fun FirstTimeModelSetupContent(
                     MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f),
                     Icons.Default.Wifi,
                     MaterialTheme.colorScheme.secondary,
+                    dynamicNetText,
+                )
+                NetworkStatus.WIFI_METERED -> Quintuple(
+                    Color(0xFFF59E0B).copy(alpha = 0.12f),
+                    Color(0xFFF59E0B).copy(alpha = 0.45f),
+                    Icons.Default.Wifi,
+                    warningColor,
                     dynamicNetText,
                 )
                 NetworkStatus.CELLULAR_OR_METERED -> Quintuple(

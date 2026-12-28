@@ -70,7 +70,7 @@ object ApiHubConfig {
      * - On API 31–36: always permitted (no `ACCESS_LOCAL_NETWORK` runtime permission exists).
      * - On API 37+: requires `ACCESS_LOCAL_NETWORK` grant whenever the app targets API 37+
      *   or explicitly declares `ACCESS_LOCAL_NETWORK` in its manifest, preserving compatibility
-     *   for `targetSdk = 36` Play builds (`PLAY_PERMS = 11`).
+     *   for `targetSdk = 36` Play builds (`PLAY_PERMS = 12`).
      */
     fun isLocalNetworkAccessPermitted(
         sdkInt: Int,

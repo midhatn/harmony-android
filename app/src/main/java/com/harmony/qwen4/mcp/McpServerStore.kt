@@ -131,9 +131,9 @@ data class McpServerConfig(
         const val MAX_FALLBACK_ENDPOINT_URLS = 8
 
         /**
-         * Enforces [McpPolicyFirewall.validateEndpointUrl] on EVERY fallback endpoint URL,
-         * removes blank entries and duplicates of [primaryEndpointUrl], preserves order, and
-         * bounds the list length to [MAX_FALLBACK_ENDPOINT_URLS].
+         * Restricts fallback endpoint URLs strictly to validated `*.ts.net` HTTPS or private
+         * LAN/Tailscale endpoints (#199 P1-1), removing arbitrary public origins, duplicates of
+         * [primaryEndpointUrl], and bounding the list length to [MAX_FALLBACK_ENDPOINT_URLS].
          */
         fun sanitizeFallbackUrls(
             primaryEndpointUrl: String,
@@ -146,7 +146,7 @@ data class McpServerConfig(
             for (raw in candidates) {
                 val trimmed = raw.trim()
                 if (trimmed.isEmpty()) continue
-                if (McpPolicyFirewall.validateEndpointUrl(trimmed) != null) continue
+                if (!McpNetworkSecurityGuard.isAllowedTailscaleOrLanFallbackUrl(trimmed)) continue
                 val key = normalizeEndpointKey(trimmed)
                 if (key.isEmpty() || !seen.add(key)) continue
                 out += trimmed

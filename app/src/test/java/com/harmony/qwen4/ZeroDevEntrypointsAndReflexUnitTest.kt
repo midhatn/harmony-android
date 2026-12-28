@@ -319,6 +319,7 @@ class ZeroDevEntrypointsAndReflexUnitTest {
             "android.permission.WAKE_LOCK",
             "android.permission.RECORD_AUDIO",
             "android.permission.MODIFY_AUDIO_SETTINGS",
+            "com.android.alarm.permission.SET_ALARM",
         )
         assertEquals("Only exact Play-approved permissions allowed in main manifest!", expectedBaselinePerms, mainPerms)
         assertTrue("Play flavor overlay must add zero active permissions", playPerms.isEmpty())

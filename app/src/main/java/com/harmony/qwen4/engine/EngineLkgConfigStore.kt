@@ -63,6 +63,25 @@ data class EngineLkgConfigSnapshot(
     val aceGspExpectedSha256: String = AceGspVerifier.EXPECTED_SHA256,
     val voiceHexagonNpuOffloadEnabled: Boolean = HarmonyPreferences.DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD,
 ) {
+    fun clearMissingOptionalSidecars(isFileAvailable: (String) -> Boolean): EngineLkgConfigSnapshot {
+        fun keepIfPresent(path: String): String =
+            if (path.isNotBlank() && isFileAvailable(path)) path else ""
+        return copy(
+            engramPath = keepIfPresent(engramPath),
+            dflash2Path = keepIfPresent(dflash2Path),
+            visionPath = keepIfPresent(visionPath),
+            denseOverlayPath = keepIfPresent(denseOverlayPath),
+            lmHeadW2Path = keepIfPresent(lmHeadW2Path),
+            notesDbPath = keepIfPresent(notesDbPath),
+            quranDbPath = keepIfPresent(quranDbPath),
+            engramWarmseedPath = keepIfPresent(engramWarmseedPath),
+            frspecVocabPath = keepIfPresent(frspecVocabPath),
+            expertPermPath = keepIfPresent(expertPermPath),
+            expertProfilePath = keepIfPresent(expertProfilePath),
+            aceGspPath = keepIfPresent(aceGspPath),
+        )
+    }
+
     fun applyTo(requested: HarmonyEngineService.StartConfig): HarmonyEngineService.StartConfig =
         requested.copy(
             modelPath = modelPath,
@@ -295,8 +314,11 @@ class EngineLkgConfigStore(
         if (shouldFallback) {
             safeModeActive = true
             val lkg = pinnedLkg
-            if (lkg != null && isPinnedModelAvailable(lkg.modelPath)) {
-                effectiveConfig = lkg.applyTo(requested)
+            if (lkg != null &&
+                isPinnedModelAvailable(lkg.modelPath) &&
+                isPinnedModelAvailable(lkg.tokenizerPath)
+            ) {
+                effectiveConfig = lkg.clearMissingOptionalSidecars(isPinnedModelAvailable).applyTo(requested)
                 usedFallback = true
                 reason = REASON_TWO_STRIKE_LKG_FALLBACK
             } else {

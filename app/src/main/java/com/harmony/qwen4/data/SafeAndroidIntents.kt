@@ -414,9 +414,22 @@ object SafeAndroidIntents {
         }
 
         if (!built.ok || built.spec == null || executor == null) return built
-        val launched = runCatching { executor(built.spec) }.getOrDefault(false)
+        var securityBlocked = false
+        val launched = try {
+            executor(built.spec)
+        } catch (_: SecurityException) {
+            securityBlocked = true
+            false
+        } catch (_: Throwable) {
+            false
+        }
         return if (launched) {
             built
+        } else if (securityBlocked) {
+            built.copy(
+                ok = false,
+                message = "Missing Android permission to handle '${built.toolName}'.",
+            )
         } else {
             built.copy(
                 ok = false,
@@ -435,6 +448,18 @@ object SafeAndroidIntents {
             context.startActivity(intent)
             true
         }.getOrDefault(false)
+    }
+
+    internal fun launchPropagatingSecurity(context: Context, spec: SafeIntentSpec): Boolean {
+        val intent = buildAndroidIntent(context, spec) ?: return false
+        return try {
+            context.startActivity(intent)
+            true
+        } catch (se: SecurityException) {
+            throw se
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     /**
@@ -516,7 +541,7 @@ object SafeAndroidIntents {
             toolName = toolName,
             argsJson = argsJson,
             installedApps = visibleApps,
-            executor = { spec -> launch(context, spec) },
+            executor = { spec -> launchPropagatingSecurity(context, spec) },
         )
     }
 

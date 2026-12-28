@@ -142,14 +142,18 @@ object LiveCanvasSandboxPolicy {
 
     private val HTML_LANGS = setOf("html", "htm")
     private val SVG_LANGS = setOf("svg")
-    private val META_REFRESH_RE = Regex(
-        """<meta\b[^>]*http-equiv\s*=\s*["']?\s*refresh\b[^>]*>""",
-        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+    private val HTML5_RAW_OR_RCDATA_ELEMENTS = setOf(
+        "script",
+        "style",
+        "title",
+        "textarea",
+        "xmp",
+        "noembed",
+        "noframes",
+        "noscript",
+        "iframe",
     )
-    private val BASE_TAG_RE = Regex(
-        """<base\b[^>]*>""",
-        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
-    )
+    private val HTML_ENTITY_RE = Regex("&(?:#x([0-9a-fA-F]{1,6})|#(\\d{1,7})|([a-zA-Z]{2,12}));?")
     private val DIR_ATTR_RE = Regex("""\bdir\s*=\s*["']?\s*(rtl|ltr|auto)\b""", RegexOption.IGNORE_CASE)
     private val LANG_ATTR_RE = Regex("""\blang\s*=\s*["']([^"']*)["']""", RegexOption.IGNORE_CASE)
 
@@ -231,13 +235,142 @@ object LiveCanvasSandboxPolicy {
     }
 
     /**
-     * Strips dangerous meta-refresh redirects and `<base href=...>` tags before wrapping in strict
-     * offline CSP.
+     * Quote-aware, HTML5-comment/RCDATA-aware, entity-decoding sanitizer that strips `<base ...>`
+     * and `<meta http-equiv="refresh" ...>` tags even when attributes contain quoted `>` characters
+     * or HTML character references like `&#x72;efresh` (#199 P1-4).
      */
     fun sanitizeHtmlMarkup(rawHtml: String): String {
         if (rawHtml.isEmpty()) return ""
-        return BASE_TAG_RE.replace(META_REFRESH_RE.replace(rawHtml, ""), "")
+        val len = rawHtml.length
+        val out = StringBuilder(len)
+        var i = 0
+        while (i < len) {
+            val lt = rawHtml.indexOf('<', i)
+            if (lt < 0) {
+                out.append(rawHtml, i, len)
+                break
+            }
+            if (lt > i) out.append(rawHtml, i, lt)
+            if (lt + 3 < len && rawHtml[lt + 1] == '!' && rawHtml[lt + 2] == '-' && rawHtml[lt + 3] == '-') {
+                val end = findHtmlCommentEnd(rawHtml, lt)
+                out.append(rawHtml, lt, end)
+                i = end
+                continue
+            }
+            if (lt + 1 < len && rawHtml[lt + 1].isLetter()) {
+                var nameEnd = lt + 1
+                while (nameEnd < len && (rawHtml[nameEnd].isLetterOrDigit() || rawHtml[nameEnd] == '-')) {
+                    nameEnd++
+                }
+                val tagName = rawHtml.substring(lt + 1, nameEnd).lowercase()
+                val tagClose = findHtmlTagCloseStrict(rawHtml, nameEnd)
+                if (tagClose >= 0) {
+                    if (tagName == "base") {
+                        i = tagClose + 1
+                        continue
+                    }
+                    if (tagName == "meta") {
+                        val attrsRaw = rawHtml.substring(nameEnd, tagClose)
+                        if (isMetaRefreshAttributes(attrsRaw)) {
+                            i = tagClose + 1
+                            continue
+                        }
+                    }
+                    if (tagName == "plaintext") {
+                        out.append(rawHtml, lt, len)
+                        break
+                    }
+                    if (tagName in HTML5_RAW_OR_RCDATA_ELEMENTS) {
+                        val rawEnd = findHtmlRawTextEnd(rawHtml, tagClose + 1, tagName)
+                        out.append(rawHtml, lt, rawEnd)
+                        i = rawEnd
+                        continue
+                    }
+                    out.append(rawHtml, lt, tagClose + 1)
+                    i = tagClose + 1
+                    continue
+                }
+            }
+            out.append('<')
+            i = lt + 1
+        }
+        return out.toString()
     }
+
+    private fun decodeHtmlAttributeEntities(raw: String): String {
+        if (!raw.contains('&')) return raw
+        return HTML_ENTITY_RE.replace(raw) { m ->
+            val hex = m.groupValues[1]
+            val dec = m.groupValues[2]
+            val named = m.groupValues[3]
+            when {
+                hex.isNotEmpty() -> hex.toIntOrNull(16)?.takeIf { it in 0..0x10FFFF }?.let { String(Character.toChars(it)) } ?: m.value
+                dec.isNotEmpty() -> dec.toIntOrNull()?.takeIf { it in 0..0x10FFFF }?.let { String(Character.toChars(it)) } ?: m.value
+                named.equals("amp", ignoreCase = true) -> "&"
+                named.equals("quot", ignoreCase = true) -> "\""
+                named.equals("apos", ignoreCase = true) -> "'"
+                named.equals("lt", ignoreCase = true) -> "<"
+                named.equals("gt", ignoreCase = true) -> ">"
+                named.equals("tab", ignoreCase = true) -> "\t"
+                named.equals("newline", ignoreCase = true) -> "\n"
+                else -> m.value
+            }
+        }
+    }
+
+    private fun isMetaRefreshAttributes(attrsRaw: String): Boolean {
+        val len = attrsRaw.length
+        var i = 0
+        while (i < len) {
+            while (i < len && (attrsRaw[i].isWhitespace() || attrsRaw[i] == '/')) i++
+            if (i >= len) break
+            val nameStart = i
+            while (i < len && !attrsRaw[i].isWhitespace() && attrsRaw[i] != '=' && attrsRaw[i] != '/' && attrsRaw[i] != '>') i++
+            val attrName = attrsRaw.substring(nameStart, i).lowercase()
+            while (i < len && attrsRaw[i].isWhitespace()) i++
+            var attrVal = ""
+            if (i < len && attrsRaw[i] == '=') {
+                i++
+                while (i < len && attrsRaw[i].isWhitespace()) i++
+                if (i < len && (attrsRaw[i] == '"' || attrsRaw[i] == '\'')) {
+                    val q = attrsRaw[i++]
+                    val valStart = i
+                    while (i < len && attrsRaw[i] != q) i++
+                    attrVal = attrsRaw.substring(valStart, i)
+                    if (i < len && attrsRaw[i] == q) i++
+                } else {
+                    val valStart = i
+                    while (i < len && !attrsRaw[i].isWhitespace() && attrsRaw[i] != '>') i++
+                    attrVal = attrsRaw.substring(valStart, i)
+                }
+            }
+            if (attrName == "http-equiv") {
+                val decoded = decodeHtmlAttributeEntities(attrVal).trim().lowercase()
+                if (decoded == "refresh") return true
+            }
+        }
+        return false
+    }
+
+    fun buildCspResponseHeaders(): Map<String, String> = mapOf(
+        "Content-Security-Policy" to STRICT_OFFLINE_CSP,
+        "X-Content-Type-Options" to "nosniff",
+        "Referrer-Policy" to "no-referrer",
+        "Cache-Control" to "no-store",
+    )
+
+    /**
+     * Builds an HTTP 200 `text/html` [WebResourceResponse] delivering `Content-Security-Policy`
+     * as a real HTTP response header on synthetic `https://harmony.local/` (#199 P1-4).
+     */
+    fun buildCspDocumentResponse(html: String): WebResourceResponse = WebResourceResponse(
+        "text/html",
+        "UTF-8",
+        200,
+        "OK",
+        buildCspResponseHeaders(),
+        ByteArrayInputStream(html.toByteArray(Charsets.UTF_8)),
+    )
 
     /**
      * Strict WebView URL allowlist used by `shouldInterceptRequest`:
@@ -288,8 +421,10 @@ object LiveCanvasSandboxPolicy {
     }
 
     /**
-     * Comment-aware scanner locating the first real `<html ...>` opening tag strictly outside HTML
-     * comments (`<!-- ... -->`, `<!-->`, `<!--->`, `--!>`) and raw-text `<script>`/`<style>` blocks.
+     * Comment-aware & RCDATA/RAWTEXT-aware scanner locating the first real `<html ...>` opening
+     * tag strictly outside HTML comments (`<!-- ... -->`, `<!-->`, `<!--->`, `--!>`) and HTML5
+     * raw/RCDATA elements (`<script>`, `<style>`, `<title>`, `<textarea>`, `<xmp>`, `<noembed>`,
+     * `<noframes>`, `<noscript>`, `<iframe>`, `<plaintext>`).
      */
     internal fun findHtmlOpeningTagOutsideComments(doc: String): IntRange? {
         val len = doc.length
@@ -309,16 +444,13 @@ object LiveCanvasSandboxPolicy {
                     nameEnd++
                 }
                 val tagName = doc.substring(i + 1, nameEnd).lowercase()
-                val tagClose = findTagClose(doc, nameEnd)
+                val tagClose = findHtmlTagCloseStrict(doc, nameEnd)
                 if (tagClose >= 0) {
                     if (tagName == "html") return i..tagClose
-                    if (tagName == "script" || tagName == "style") {
-                        val rawClose = doc.indexOf("</$tagName", tagClose + 1, ignoreCase = true)
-                        if (rawClose >= 0) {
-                            val rawEnd = doc.indexOf('>', rawClose + tagName.length + 2)
-                            i = if (rawEnd >= 0) rawEnd + 1 else len
-                            continue
-                        }
+                    if (tagName == "plaintext") return null
+                    if (tagName in HTML5_RAW_OR_RCDATA_ELEMENTS) {
+                        i = findHtmlRawTextEnd(doc, tagClose + 1, tagName)
+                        continue
                     }
                     i = tagClose + 1
                     continue
@@ -327,6 +459,31 @@ object LiveCanvasSandboxPolicy {
             i++
         }
         return null
+    }
+
+    /**
+     * Finds the exclusive end index of an HTML5 RCDATA/RAWTEXT element (`</tagName ...>` where
+     * `</tagName` is immediately followed by ASCII whitespace, `/`, or `>`). Returns `doc.length`
+     * when unclosed.
+     */
+    internal fun findHtmlRawTextEnd(doc: String, contentStart: Int, tagName: String): Int {
+        val len = doc.length
+        val closePrefix = "</$tagName"
+        var searchPos = contentStart
+        while (searchPos < len) {
+            val pos = doc.indexOf(closePrefix, searchPos, ignoreCase = true)
+            if (pos < 0) return len
+            val afterName = pos + closePrefix.length
+            if (afterName < len) {
+                val boundary = doc[afterName]
+                if (boundary == '>' || boundary == '/' || boundary.isWhitespace()) {
+                    val endGt = doc.indexOf('>', afterName)
+                    return if (endGt >= 0) endGt + 1 else len
+                }
+            }
+            searchPos = afterName
+        }
+        return len
     }
 
     private fun hasDoctypeOutsideComments(doc: String): Boolean {
@@ -349,22 +506,63 @@ object LiveCanvasSandboxPolicy {
         return false
     }
 
-    private fun findTagClose(doc: String, startIdx: Int): Int {
+    /**
+     * HTML5 attribute-state-aware tag-close scanner (#199 P1-4): quotes (`"`/`'`) ONLY enter
+     * quoted-attribute mode immediately after `=` (plus optional whitespace), NEVER inside an
+     * unquoted attribute value such as `<div a=x" >`, eliminating unquoted-quote desync!
+     */
+    internal fun findHtmlTagCloseStrict(doc: String, startIdx: Int): Int {
+        val len = doc.length
         var i = startIdx
+        // States: 0 = before/between attrs, 1 = attr name, 2 = after attr name, 3 = before attr value (after '='), 4 = unquoted attr value
+        var state = 0
         var quote = '\u0000'
-        while (i < doc.length) {
+        while (i < len) {
             val c = doc[i]
             if (quote != '\u0000') {
-                if (c == quote) quote = '\u0000'
-            } else if (c == '"' || c == '\'') {
-                quote = c
-            } else if (c == '>') {
-                return i
+                if (c == quote) {
+                    quote = '\u0000'
+                    state = 0
+                }
+                i++
+                continue
+            }
+            when (state) {
+                0 -> when {
+                    c == '>' -> return i
+                    c.isWhitespace() || c == '/' -> Unit
+                    else -> state = 1
+                }
+                1 -> when {
+                    c == '>' -> return i
+                    c == '=' -> state = 3
+                    c.isWhitespace() -> state = 2
+                    c == '/' -> state = 0
+                }
+                2 -> when {
+                    c == '>' -> return i
+                    c == '=' -> state = 3
+                    c.isWhitespace() -> Unit
+                    c == '/' -> state = 0
+                    else -> state = 1
+                }
+                3 -> when {
+                    c == '>' -> return i
+                    c.isWhitespace() -> Unit
+                    c == '"' || c == '\'' -> quote = c
+                    else -> state = 4
+                }
+                4 -> when {
+                    c == '>' -> return i
+                    c.isWhitespace() -> state = 0
+                }
             }
             i++
         }
         return -1
     }
+
+    private fun findTagClose(doc: String, startIdx: Int): Int = findHtmlTagCloseStrict(doc, startIdx)
 
     /**
      * Builds a self-contained zero-network HTML5 document supporting comment-safe Arabic RTL
@@ -505,6 +703,7 @@ object LiveCanvasSandboxPolicy {
         onRuntimeError: (String) -> Unit = {},
         onRenderProcessGoneCallback: () -> Unit = {},
         tashkeelStateProvider: (() -> TashkeelRenderState)? = null,
+        htmlDocumentProvider: (() -> String)? = null,
     ) {
         val mainHandler = Handler(Looper.getMainLooper())
         runCatching { CookieManager.getInstance().setAcceptCookie(false) }
@@ -555,6 +754,9 @@ object LiveCanvasSandboxPolicy {
                 val url = request?.url?.toString().orEmpty()
                 tashkeelStateProvider?.invoke()?.let { st ->
                     TashkeelKitabEngine.interceptSandboxedFontRequest(url, st)?.let { return it }
+                }
+                if (url == BASE_URL && htmlDocumentProvider != null) {
+                    return buildCspDocumentResponse(htmlDocumentProvider.invoke())
                 }
                 if (isAllowedUrl(url)) {
                     return super.shouldInterceptRequest(view, request)
@@ -902,6 +1104,8 @@ fun LiveCanvasSheet(
                     key(block, renderGeneration, isDark) {
                         val localWebViewRef = remember { AtomicReference<WebView?>(null) }
                         val localDisposed = remember { AtomicBoolean(false) }
+                        val latestHtmlRef = remember { AtomicReference(htmlDoc) }
+                        latestHtmlRef.set(htmlDoc)
                         DisposableEffect(block, renderGeneration, showCode, isDark) {
                             onDispose {
                                 localDisposed.set(true)
@@ -940,17 +1144,13 @@ fun LiveCanvasSheet(
                                             }
                                         },
                                         tashkeelStateProvider = { tashkeelStateRef.get() },
+                                        htmlDocumentProvider = { latestHtmlRef.get().orEmpty() },
                                     )
                                     localWebViewRef.set(this)
                                     val fontStamp = tashkeelState.webViewFontFile?.lastModified() ?: 0L
                                     tag = "${htmlDoc.hashCode()}:$fontStamp"
-                                    loadDataWithBaseURL(
-                                        LiveCanvasSandboxPolicy.BASE_URL,
-                                        htmlDoc,
-                                        "text/html",
-                                        "utf-8",
-                                        null,
-                                    )
+                                    latestHtmlRef.set(htmlDoc)
+                                    loadUrl(LiveCanvasSandboxPolicy.BASE_URL)
                                 }
                             },
                             update = { wv ->
@@ -959,13 +1159,8 @@ fun LiveCanvasSheet(
                                 if (wv.tag != sig) {
                                     wv.tag = sig
                                     runtimeError = null
-                                    wv.loadDataWithBaseURL(
-                                        LiveCanvasSandboxPolicy.BASE_URL,
-                                        htmlDoc,
-                                        "text/html",
-                                        "utf-8",
-                                        null,
-                                    )
+                                    latestHtmlRef.set(htmlDoc)
+                                    wv.loadUrl(LiveCanvasSandboxPolicy.BASE_URL)
                                 }
                             },
                             onRelease = { wv ->

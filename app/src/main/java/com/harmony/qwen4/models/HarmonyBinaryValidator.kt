@@ -41,6 +41,8 @@ object HarmonyBinaryValidator {
     const val MAGIC_Q4VP: Int = 0x50563451 // "Q4VP" (.q4vp FR-Spec Stratified Vocab Permutation)
     const val MAGIC_Q4EP: Int = 0x50453451 // "Q4EP" (.q4ep V7/v4.1 Expert Permutation Table)
     const val MAGIC_Q4PR: Int = 0x52503451 // "Q4PR" (.q4p Expert Routing Frequency Profile)
+    const val MIN_Q4EP_HEADER_BYTES: Long = 64L
+    const val MIN_Q4PR_HEADER_BYTES: Long = 256L
     const val MAGIC_Q4AC: Int = 0x43413451 // "Q4AC" (q4ac_v7_gsp.bin ACE GSP Prior Table)
     const val MAGIC_Q4RF: Int = 0x46523451 // "Q4RF" (.q4rf Tier-0 Reflex Container)
     const val MAGIC_GGUF: Int = 0x46554747 // "GGUF"
@@ -735,13 +737,15 @@ object HarmonyBinaryValidator {
                         valid = false,
                         errorMessage = "Tier-0 Reflex pack must use .q4rf container extension: $fileName",
                     )
-                } else {
+                } else if (magic == MAGIC_Q4RF) {
                     ValidationResult(
                         valid = true,
                         detectedRole = ModelRole.REFLEX,
-                        magicTag = if (magic == MAGIC_Q4RF) "Q4RF" else magicToReadableTag(magic),
+                        magicTag = "Q4RF",
                         badgeLabel = "Tier-0 Reflex (.q4rf)",
                     )
+                } else {
+                    mismatchError(expected = "Q4RF (.q4rf Tier-0 Reflex)", actualMagic = magic, fileName = fileName)
                 }
             }
             ModelRole.PROFILE -> {
@@ -757,26 +761,38 @@ object HarmonyBinaryValidator {
                         mismatchError(expected = "Q4VP (.q4vp FR-Spec vocab permutation)", actualMagic = magic, fileName = fileName)
                     }
                 } else if (fileName.endsWith(".q4ep", ignoreCase = true)) {
-                    if (magic == MAGIC_Q4EP) {
+                    if (magic != MAGIC_Q4EP) {
+                        mismatchError(expected = "Q4EP (.q4ep expert permutation)", actualMagic = magic, fileName = fileName)
+                    } else if (headerBytes.size < MIN_Q4EP_HEADER_BYTES) {
+                        ValidationResult(
+                            valid = false,
+                            magicTag = "Q4EP",
+                            errorMessage = "Truncated Q4EP expert permutation header in $fileName (< $MIN_Q4EP_HEADER_BYTES bytes).",
+                        )
+                    } else {
                         ValidationResult(
                             valid = true,
                             detectedRole = ModelRole.PROFILE,
                             magicTag = "Q4EP",
                             badgeLabel = "Q4EP Expert Permutation (.q4ep)",
                         )
-                    } else {
-                        mismatchError(expected = "Q4EP (.q4ep expert permutation)", actualMagic = magic, fileName = fileName)
                     }
                 } else if (fileName.endsWith(".q4p", ignoreCase = true)) {
-                    if (magic == MAGIC_Q4PR) {
+                    if (magic != MAGIC_Q4PR) {
+                        mismatchError(expected = "Q4PR (.q4p expert routing profile)", actualMagic = magic, fileName = fileName)
+                    } else if (headerBytes.size < MIN_Q4PR_HEADER_BYTES) {
+                        ValidationResult(
+                            valid = false,
+                            magicTag = "Q4PR",
+                            errorMessage = "Truncated Q4PR expert routing profile header in $fileName (< $MIN_Q4PR_HEADER_BYTES bytes).",
+                        )
+                    } else {
                         ValidationResult(
                             valid = true,
                             detectedRole = ModelRole.PROFILE,
                             magicTag = "Q4PR",
                             badgeLabel = "Q4PR Routing Profile (.q4p)",
                         )
-                    } else {
-                        mismatchError(expected = "Q4PR (.q4p expert routing profile)", actualMagic = magic, fileName = fileName)
                     }
                 } else if (fileName.endsWith(".bin", ignoreCase = true) &&
                     (fileName.contains("q4ac", ignoreCase = true) || fileName.contains("gsp", ignoreCase = true))

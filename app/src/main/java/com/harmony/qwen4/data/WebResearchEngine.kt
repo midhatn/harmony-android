@@ -227,7 +227,6 @@ object WebResearchEngine {
     private val META_CHARSET_RE = Regex("(?is)<meta\\b[^>]*\\bcharset\\s*=\\s*[\"']?\\s*([A-Za-z0-9._-]+)")
     private val XML_ENCODING_RE = Regex("(?is)<\\?xml\\b[^>]*\\bencoding\\s*=\\s*[\"']([A-Za-z0-9._-]+)[\"']")
 
-    private val JINA_DATA_IMG_RE = Regex("!\\[[^\\]]*]\\(data:[^)]+\\)")
     private val SPA_MARKER_RE = Regex(
         "(?i)(__NEXT_DATA__|id\\s*=\\s*[\"'](root|app|__next|__nuxt)[\"']|" +
             "enable\\s+javascript|javascript\\s+(is\\s+)?required|" +
@@ -236,36 +235,66 @@ object WebResearchEngine {
 
     private val URL_IN_TEXT_RE = Regex("https://[^\\s<>\"'\\)\\]]+")
     private val IPV4_RE = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
-    private val STRIP_BLOCKS_RE = Regex(
-        "(?is)<!--[\\s\\S]*?-->|<script[^>]*>[\\s\\S]*?</script>|<style[^>]*>[\\s\\S]*?</style>|" +
-            "<noscript[^>]*>[\\s\\S]*?</noscript>|<svg[^>]*>[\\s\\S]*?</svg>|" +
-            "<nav[^>]*>[\\s\\S]*?</nav>|<header[^>]*>[\\s\\S]*?</header>|" +
-            "<footer[^>]*>[\\s\\S]*?</footer>|<aside[^>]*>[\\s\\S]*?</aside>",
-    )
-    private val UNCLOSED_TRAILING_BLOCK_RE = Regex(
-        "(?is)(?:<!--|<script\\b[^>]*>|<style\\b[^>]*>|<noscript\\b[^>]*>|<svg\\b[^>]*>)[\\s\\S]*$",
-    )
-    private val TRAILING_TRUNCATED_TAG_RE = Regex("(?s)<[^<>\\n]*$")
-    private val MAIN_OR_ARTICLE_RE = Regex("(?is)<(?:article|main)\\b[^>]*>([\\s\\S]*?)</(?:article|main)>")
-    private val TITLE_TAG_RE = Regex("(?is)<title[^>]*>([\\s\\S]*?)</title>")
-    private val HTML_TAG_RE = Regex("(?s)<[^>]+>")
     private val SINGLE_PASS_ENTITY_RE = Regex("&(?:#x([0-9a-fA-F]{1,6})|#(\\d{1,7})|([a-zA-Z][a-zA-Z0-9]{1,10}));")
     private val DDG_DOUBLE_ESCAPED_SAFE_ENTITY_RE = Regex("&amp;(amp|quot|apos|#39|mdash|ndash|hellip|nbsp);", RegexOption.IGNORE_CASE)
-    private val DDG_RESULT_SPLIT_RE = Regex("(?is)(?=<div\\b[^>]*class=\"[^\"]*\\bresult\\b[^\"]*\")")
-    private val DDG_LINK_RE = Regex(
-        "(?is)<a[^>]*class=\"[^\"]*result__a[^\"]*\"[^>]*href=\"([^\"]+)\"[^>]*>([\\s\\S]*?)</a>",
-    )
-    private val DDG_SNIPPET_RE = Regex(
-        "(?is)<(?:a|div)[^>]*class=\"[^\"]*result__snippet[^\"]*\"[^>]*>([\\s\\S]*?)</(?:a|div)>",
-    )
     private val JINA_ERROR_WARNING_RE = Regex(
         "(?im)^Warning:\\s*(?:Target\\s+URL\\s+returned\\s+error\\s+[45]\\d\\d|This\\s+page\\s+maybe\\s+not\\s+yet\\s+fully\\s+loaded.*40[134]|.*\\b(?:401|403|404|429|500|502|503)\\b)",
     )
 
+    private val BOILERPLATE_BLOCK_TAGS = listOf(
+        "script",
+        "style",
+        "noscript",
+        "svg",
+        "nav",
+        "header",
+        "footer",
+        "aside",
+    )
+
+    /**
+     * Checks IPv6 transition/embedded-IPv4 and special-use ranges (#199 P1-5):
+     * NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002::/16`), Teredo (`2001:0::/32`),
+     * IPv4-compatible (`::/96`), IPv4-translated (`::ffff:0:0:0/96`), discard (`100::/64`),
+     * documentation (`2001:db8::/32`), and benchmarking (`2001:2::/48`).
+     */
+    private fun isBlockedIpv6TransitionOrSpecialUse(raw: ByteArray): Boolean {
+        if (raw.size != 16) return true
+        val b0 = raw[0].toInt() and 0xFF
+        val b1 = raw[1].toInt() and 0xFF
+        val b2 = raw[2].toInt() and 0xFF
+        val b3 = raw[3].toInt() and 0xFF
+        // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
+        if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B) return true
+        // 6to4 2002::/16
+        if (b0 == 0x20 && b1 == 0x02) return true
+        // Teredo 2001:0000::/32
+        if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) return true
+        // Discard-only 100::/64
+        if (b0 == 0x01 && b1 == 0x00 && (2..7).all { raw[it].toInt() == 0 }) return true
+        // Documentation 2001:db8::/32
+        if (b0 == 0x20 && b1 == 0x01 && b2 == 0x0D && b3 == 0xB8) return true
+        // Benchmarking 2001:2::/48
+        if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x02 &&
+            raw[4].toInt() == 0 && raw[5].toInt() == 0
+        ) return true
+        // IPv4-translated ::ffff:0:0:0/96
+        if ((0 until 8).all { raw[it].toInt() == 0 } &&
+            (raw[8].toInt() and 0xFF) == 0xFF &&
+            (raw[9].toInt() and 0xFF) == 0xFF &&
+            raw[10].toInt() == 0 &&
+            raw[11].toInt() == 0
+        ) return true
+        // IPv4-compatible ::/96
+        if ((0 until 12).all { raw[it].toInt() == 0 }) return true
+        return false
+    }
+
     /**
      * Pure DNS-rebinding SSRF guard rejecting loopback, unspecified (`0.0.0.0`, `::`),
      * RFC-1918 private, link-local (`169.254.0.0/16`, `fe80::/10`), CGNAT (`100.64.0.0/10`),
-     * ULA IPv6 (`fc00::/7`), IPv4-mapped private IPv6 (`::ffff:...`), and multicast/reserved IPs.
+     * ULA IPv6 (`fc00::/7`), IPv4-mapped private IPv6 (`::ffff:...`), IPv6 transition ranges
+     * (NAT64, 6to4, Teredo, IPv4-compatible/translated), special-use prefixes, and multicast/reserved IPs.
      */
     fun isBlockedInetAddress(addr: InetAddress): Boolean {
         if (
@@ -293,6 +322,7 @@ object WebResearchEngine {
             if ((b0 and 0xFE) == 0xFC) return true
             // Link-local fe80::/10 and deprecated site-local fec0::/10
             if (b0 == 0xFE && ((b1 and 0xC0) == 0x80 || (b1 and 0xC0) == 0xC0)) return true
+            if (b0 == 0xFF) return true
             // IPv4-mapped ::ffff:a.b.c.d
             val isV4Mapped = (0 until 10).all { raw[it].toInt() == 0 } &&
                 (raw[10].toInt() and 0xFF) == 0xFF &&
@@ -305,6 +335,7 @@ object WebResearchEngine {
                     raw[15].toInt() and 0xFF,
                 )
             }
+            if (isBlockedIpv6TransitionOrSpecialUse(raw)) return true
         }
         return false
     }
@@ -447,32 +478,372 @@ object WebResearchEngine {
     }
 
     /**
+     * Strictly linear-time O(N) boilerplate block & comment stripper replacing multi-line
+     * regexes (`STRIP_BLOCKS_RE` / `UNCLOSED_TRAILING_BLOCK_RE`) so adversarial unclosed tags
+     * on 256 KiB inputs can never cause quadratic/cubic ReDoS backtracking (#199 P1-5).
+     */
+    internal fun stripHtmlBoilerplateLinear(html: String): String {
+        val len = html.length
+        if (len == 0) return ""
+        val lower = html.lowercase(Locale.ROOT)
+        val out = StringBuilder(len)
+        val exhaustedCloseTags = HashSet<String>(BOILERPLATE_BLOCK_TAGS.size)
+        var i = 0
+        while (i < len) {
+            val lt = lower.indexOf('<', i)
+            if (lt < 0) {
+                out.append(html, i, len)
+                break
+            }
+            if (lt > i) out.append(html, i, lt)
+            // HTML comment <!-- ... -->
+            if (lt + 3 < len && lower[lt + 1] == '!' && lower[lt + 2] == '-' && lower[lt + 3] == '-') {
+                val close = lower.indexOf("-->", lt + 4)
+                out.append(' ')
+                if (close < 0) break
+                i = close + 3
+                continue
+            }
+            val matchedTag = matchOpeningTagName(lower, lt, BOILERPLATE_BLOCK_TAGS)
+            if (matchedTag != null) {
+                val openEnd = lower.indexOf('>', lt + 1 + matchedTag.length)
+                if (openEnd < 0) break
+                val closeMarker = "</$matchedTag"
+                val closePos = if (matchedTag in exhaustedCloseTags) {
+                    -1
+                } else {
+                    lower.indexOf(closeMarker, openEnd + 1).also { pos ->
+                        if (pos < 0) exhaustedCloseTags += matchedTag
+                    }
+                }
+                if (closePos >= 0) {
+                    val closeEnd = lower.indexOf('>', closePos + closeMarker.length)
+                    out.append(' ')
+                    i = if (closeEnd >= 0) closeEnd + 1 else len
+                    continue
+                } else if (matchedTag in setOf("script", "style", "noscript", "svg")) {
+                    // Unclosed trailing raw/active block at 256 KiB boundary -> drop tail
+                    out.append(' ')
+                    break
+                } else {
+                    // Unclosed <nav>/<header>/<footer>/<aside>: drop just the opening tag, keep scanning linearly!
+                    out.append(' ')
+                    i = openEnd + 1
+                    continue
+                }
+            }
+            out.append('<')
+            i = lt + 1
+        }
+        return out.toString()
+    }
+
+    private fun matchOpeningTagName(lower: String, lt: Int, candidates: List<String>): String? {
+        val len = lower.length
+        for (tag in candidates) {
+            val end = lt + 1 + tag.length
+            if (end <= len && lower.regionMatches(lt + 1, tag, 0, tag.length)) {
+                if (end == len || !lower[end].isLetterOrDigit() && lower[end] != '-' && lower[end] != '_') {
+                    return tag
+                }
+            }
+        }
+        return null
+    }
+
+    /**
+     * Strictly linear-time O(N) extractor for `<title>`, `<article>`, or `<main>` sections
+     * (replaces `TITLE_TAG_RE` and `MAIN_OR_ARTICLE_RE`, zero catastrophic backtracking).
+     */
+    private fun extractTagBodiesLinear(html: String, tags: List<String>, removeFromOutput: Boolean = false): Pair<List<String>, String> {
+        val len = html.length
+        val lower = html.lowercase(Locale.ROOT)
+        val bodies = mutableListOf<String>()
+        val cleaned = if (removeFromOutput) StringBuilder(len) else null
+        val exhaustedCloseTags = HashSet<String>(tags.size)
+        var i = 0
+        while (i < len) {
+            val lt = lower.indexOf('<', i)
+            if (lt < 0) {
+                cleaned?.append(html, i, len)
+                break
+            }
+            val tag = matchOpeningTagName(lower, lt, tags)
+            if (tag != null) {
+                val openEnd = lower.indexOf('>', lt + 1 + tag.length)
+                if (openEnd < 0) {
+                    cleaned?.append(html, i, len)
+                    break
+                }
+                val closeMarker = "</$tag"
+                val closePos = if (tag in exhaustedCloseTags) {
+                    -1
+                } else {
+                    lower.indexOf(closeMarker, openEnd + 1).also { pos ->
+                        if (pos < 0) exhaustedCloseTags += tag
+                    }
+                }
+                if (closePos >= 0) {
+                    val closeEnd = lower.indexOf('>', closePos + closeMarker.length)
+                    cleaned?.append(html, i, lt)?.append(' ')
+                    bodies += html.substring(openEnd + 1, closePos)
+                    i = if (closeEnd >= 0) closeEnd + 1 else len
+                    continue
+                }
+                if (exhaustedCloseTags.size >= tags.size) {
+                    cleaned?.append(html, i, len)
+                    break
+                }
+            }
+            cleaned?.append(html, i, lt + 1)
+            i = lt + 1
+        }
+        return bodies to (cleaned?.toString() ?: html)
+    }
+
+    /**
+     * Strictly linear-time O(N) scrubber for Jina Reader inline `![alt](data:...)` images
+     * replacing `JINA_DATA_IMG_RE` (zero quadratic backtracking on repeated unclosed `![`).
+     */
+    internal fun stripJinaDataImagesLinear(text: String): String {
+        val len = text.length
+        if (len < 10 || !text.contains("![")) return text
+        val out = StringBuilder(len)
+        var i = 0
+        var nextCloseDataIdx = -2
+        var nextBracketIdx = -2
+        var nextCloseParenIdx = -2
+        while (i < len) {
+            val bang = text.indexOf("![", i)
+            if (bang < 0) {
+                out.append(text, i, len)
+                break
+            }
+            out.append(text, i, bang)
+            if (nextCloseDataIdx != -1 && nextCloseDataIdx < bang + 2) {
+                nextCloseDataIdx = text.indexOf("](data:", bang + 2)
+            }
+            if (nextCloseDataIdx < 0) {
+                out.append(text, bang, len)
+                break
+            }
+            if (nextBracketIdx != -1 && nextBracketIdx < bang + 2) {
+                nextBracketIdx = text.indexOf(']', bang + 2)
+            }
+            if (nextBracketIdx == nextCloseDataIdx) {
+                if (nextCloseParenIdx != -1 && nextCloseParenIdx < nextCloseDataIdx + 7) {
+                    nextCloseParenIdx = text.indexOf(')', nextCloseDataIdx + 7)
+                }
+                if (nextCloseParenIdx < 0) {
+                    out.append(text, bang, len)
+                    break
+                }
+                if (nextCloseParenIdx > nextCloseDataIdx + 7) {
+                    i = nextCloseParenIdx + 1
+                    continue
+                }
+            }
+            out.append("![")
+            i = bang + 2
+        }
+        return out.toString()
+    }
+
+    /**
+     * Extracts attribute value (double or single quoted) from an opening HTML tag string in O(tagLen).
+     */
+    private fun extractHtmlAttrValue(tagText: String, attrName: String): String? {
+        val lower = tagText.lowercase(Locale.ROOT)
+        var pos = 0
+        var noMoreDoubleQuote = false
+        var noMoreSingleQuote = false
+        while (pos < lower.length) {
+            val idx = lower.indexOf(attrName, pos)
+            if (idx < 0) return null
+            val beforeOk = idx == 0 || lower[idx - 1].isWhitespace() || lower[idx - 1] == '<'
+            var cur = idx + attrName.length
+            if (beforeOk && cur < lower.length) {
+                while (cur < lower.length && lower[cur].isWhitespace()) cur++
+                if (cur < lower.length && lower[cur] == '=') {
+                    cur++
+                    while (cur < lower.length && lower[cur].isWhitespace()) cur++
+                    if (cur < lower.length && (tagText[cur] == '"' || tagText[cur] == '\'')) {
+                        val q = tagText[cur]
+                        val exhausted = if (q == '"') noMoreDoubleQuote else noMoreSingleQuote
+                        if (!exhausted) {
+                            val end = tagText.indexOf(q, cur + 1)
+                            if (end > cur) return tagText.substring(cur + 1, end)
+                            if (q == '"') noMoreDoubleQuote = true else noMoreSingleQuote = true
+                        }
+                    }
+                }
+            }
+            pos = idx + attrName.length
+        }
+        return null
+    }
+
+    private fun hasClassToken(classValue: String?, token: String): Boolean {
+        if (classValue.isNullOrBlank()) return false
+        return classValue.split(Regex("\\s+")).any { it.equals(token, ignoreCase = true) }
+    }
+
+    private fun findDdgLinkLinear(chunk: String): Pair<String, String>? {
+        val lower = chunk.lowercase(Locale.ROOT)
+        var i = 0
+        while (i < lower.length) {
+            val lt = lower.indexOf("<a", i)
+            if (lt < 0) return null
+            val after = lt + 2
+            if (after < lower.length && !lower[after].isWhitespace() && lower[after] != '>') {
+                i = after
+                continue
+            }
+            val gt = lower.indexOf('>', after)
+            if (gt < 0) return null
+            val openTag = chunk.substring(lt, gt + 1)
+            val cls = extractHtmlAttrValue(openTag, "class")
+            if (cls != null && cls.contains("result__a", ignoreCase = true)) {
+                val href = extractHtmlAttrValue(openTag, "href")
+                if (!href.isNullOrEmpty()) {
+                    val closeA = lower.indexOf("</a>", gt + 1)
+                    return if (closeA >= 0) href to chunk.substring(gt + 1, closeA) else null
+                }
+            }
+            i = gt + 1
+        }
+        return null
+    }
+
+    private fun findDdgSnippetLinear(chunk: String): String {
+        val lower = chunk.lowercase(Locale.ROOT)
+        val exhaustedCloseTags = HashSet<String>(2)
+        var i = 0
+        while (i < lower.length) {
+            val lt = lower.indexOf('<', i)
+            if (lt < 0) return ""
+            val tag = matchOpeningTagName(lower, lt, listOf("a", "div"))
+            if (tag != null) {
+                val gt = lower.indexOf('>', lt + 1 + tag.length)
+                if (gt < 0) return ""
+                val openTag = chunk.substring(lt, gt + 1)
+                val cls = extractHtmlAttrValue(openTag, "class")
+                if (cls != null && cls.contains("result__snippet", ignoreCase = true) && tag !in exhaustedCloseTags) {
+                    val close = lower.indexOf("</$tag>", gt + 1)
+                    if (close >= 0) return chunk.substring(gt + 1, close)
+                    exhaustedCloseTags += tag
+                    if (exhaustedCloseTags.size >= 2) return ""
+                }
+                i = gt + 1
+                continue
+            }
+            i = lt + 1
+        }
+        return ""
+    }
+
+    private fun splitDdgResultBlocksLinear(html: String): List<String> {
+        val lower = html.lowercase(Locale.ROOT)
+        val starts = mutableListOf<Int>()
+        var i = 0
+        while (i < lower.length) {
+            val lt = lower.indexOf("<div", i)
+            if (lt < 0) break
+            val after = lt + 4
+            if (after < lower.length && !lower[after].isWhitespace() && lower[after] != '>') {
+                i = after
+                continue
+            }
+            val gt = lower.indexOf('>', after)
+            if (gt < 0) break
+            val openTag = html.substring(lt, gt + 1)
+            val cls = extractHtmlAttrValue(openTag, "class")
+            if (hasClassToken(cls, "result")) {
+                starts += lt
+            }
+            i = gt + 1
+        }
+        if (starts.isEmpty()) return emptyList()
+        return starts.mapIndexed { idx, start ->
+            val end = if (idx + 1 < starts.size) starts[idx + 1] else html.length
+            html.substring(start, end)
+        }
+    }
+
+    /**
+     * Strictly linear-time O(N) HTML tag stripper replacing `HTML_TAG_RE` (`(?s)<[^>]+>`) so
+     * pathological inputs with tens of thousands of unclosed `<` tokens (e.g. `"<article".repeat(32_000)`)
+     * finish in < 5 ms instead of triggering O(N^2) regex backtracking (#199 P1-5).
+     */
+    internal fun stripHtmlTagsLinear(raw: String): String {
+        val len = raw.length
+        if (len == 0 || !raw.contains('<')) return raw
+        val out = StringBuilder(len)
+        var i = 0
+        while (i < len) {
+            val lt = raw.indexOf('<', i)
+            if (lt < 0) {
+                out.append(raw, i, len)
+                break
+            }
+            if (lt > i) out.append(raw, i, lt)
+            val gt = raw.indexOf('>', lt + 1)
+            if (gt < 0) {
+                out.append(raw, lt, len)
+                break
+            }
+            if (gt == lt + 1) {
+                out.append("<>")
+            } else {
+                out.append(' ')
+            }
+            i = gt + 1
+        }
+        return out.toString()
+    }
+
+    /**
+     * Strictly linear-time O(N) removal of a trailing truncated `<...` tag at the end of a
+     * 256 KiB page buffer (no `>` or `\n` after the final `<`).
+     */
+    private fun stripTrailingTruncatedTagLinear(raw: String): String {
+        val lastLt = raw.lastIndexOf('<')
+        if (lastLt < 0) return raw
+        for (idx in (lastLt + 1) until raw.length) {
+            val c = raw[idx]
+            if (c == '>' || c == '\n') return raw
+        }
+        return raw.substring(0, lastLt)
+    }
+
+    /**
      * Strips scripts, styles, nav/header/footer/aside boilerplate, comments, truncated trailing
      * `<svg>`/`<script>`/`<style>`/`<...` fragments at the 256 KiB boundary (`#96`), and HTML tags,
      * preferring `<article>`/`<main>` content when substantial before falling back to full document.
      */
     fun extractReadableText(html: String, maxChars: Int = 2200): ExtractedPage {
         if (html.isBlank()) return ExtractedPage("", "", "")
-        var stripped = STRIP_BLOCKS_RE.replace(html, " ")
-        stripped = UNCLOSED_TRAILING_BLOCK_RE.replace(stripped, " ")
-        stripped = TRAILING_TRUNCATED_TAG_RE.replace(stripped, "")
+        var stripped = stripHtmlBoilerplateLinear(html)
+        stripped = stripTrailingTruncatedTagLinear(stripped)
 
-        val title = TITLE_TAG_RE.find(stripped)?.groupValues?.get(1)
-            ?.let { decodeHtmlEntities(HTML_TAG_RE.replace(it, " ")) }
+        val (titles, bodySource) = extractTagBodiesLinear(stripped, listOf("title"), removeFromOutput = true)
+        val title = titles.firstOrNull()
+            ?.let { decodeHtmlEntities(stripHtmlTagsLinear(it)) }
             ?.replace(Regex("\\s+"), " ")
             ?.trim()
             .orEmpty()
-        val bodySource = TITLE_TAG_RE.replace(stripped, " ")
 
         fun cleanFragment(frag: String): String =
-            decodeHtmlEntities(HTML_TAG_RE.replace(frag, " "))
+            decodeHtmlEntities(stripHtmlTagsLinear(frag))
                 .replace(Regex("\\s+"), " ")
                 .trim()
 
         // Prefer primary <article>/<main> section when non-trivial so navigation chrome & SVG boilerplate
         // on large sites (e.g. GitHub) do not exhaust the 2,200-char evidence budget (#96).
-        val focusedBody = MAIN_OR_ARTICLE_RE.findAll(bodySource)
-            .map { cleanFragment(it.groupValues[1]) }
+        val (articleOrMainBodies, _) = extractTagBodiesLinear(bodySource, listOf("article", "main"), removeFromOutput = false)
+        val focusedBody = articleOrMainBodies
+            .asSequence()
+            .map { cleanFragment(it) }
             .filter { it.length >= 200 }
             .maxByOrNull { it.length }
 
@@ -484,34 +855,89 @@ object WebResearchEngine {
 
     /**
      * Parses DuckDuckGo HTML Lite search results per result container (`#96` — never zipping
-     * global link & snippet arrays by index), unwrapping `uddg=` redirects, decoding DuckDuckGo's
-     * double-escaped safe entities (`&amp;amp;` -> `&`), and enforcing [isSafePublicHttpsUrl].
+     * global link & snippet arrays by index) in linear O(N) time (#199 P1-5), unwrapping `uddg=`
+     * redirects, decoding DuckDuckGo's double-escaped safe entities, and enforcing [isSafePublicHttpsUrl].
      */
     fun parseDuckDuckGoHtml(html: String, maxResults: Int = 5): List<WebSource> {
         if (html.isBlank()) return emptyList()
-        val blocks = DDG_RESULT_SPLIT_RE.split(html).filter { DDG_LINK_RE.containsMatchIn(it) }
-        val candidates: List<Pair<MatchResult, String>> = if (blocks.isNotEmpty()) {
+        val blocks = splitDdgResultBlocksLinear(html)
+        val candidates: List<Triple<String, String, String>> = if (blocks.isNotEmpty()) {
             blocks.mapNotNull { block ->
-                val linkMatch = DDG_LINK_RE.find(block) ?: return@mapNotNull null
-                val rawSnippet = DDG_SNIPPET_RE.find(block)?.groupValues?.get(1).orEmpty()
-                linkMatch to rawSnippet
+                val (href, rawTitle) = findDdgLinkLinear(block) ?: return@mapNotNull null
+                val rawSnippet = findDdgSnippetLinear(block)
+                Triple(href, rawTitle, rawSnippet)
             }
         } else {
-            val links = DDG_LINK_RE.findAll(html).toList()
-            val snippets = DDG_SNIPPET_RE.findAll(html).map { it.groupValues[1] }.toList()
-            links.mapIndexed { idx, m -> m to snippets.getOrElse(idx) { "" } }
+            // Linear fallback scan for standalone result__a anchors outside div.result containers
+            val foundLinks = mutableListOf<Pair<String, String>>()
+            val lower = html.lowercase(Locale.ROOT)
+            var scanPos = 0
+            while (scanPos < lower.length && foundLinks.size < maxResults * 4) {
+                val lt = lower.indexOf("<a", scanPos)
+                if (lt < 0) break
+                val after = lt + 2
+                if (after < lower.length && !lower[after].isWhitespace() && lower[after] != '>') {
+                    scanPos = after
+                    continue
+                }
+                val gt = lower.indexOf('>', after)
+                if (gt < 0) break
+                val openTag = html.substring(lt, gt + 1)
+                val cls = extractHtmlAttrValue(openTag, "class")
+                if (cls != null && cls.contains("result__a", ignoreCase = true)) {
+                    val href = extractHtmlAttrValue(openTag, "href")
+                    if (!href.isNullOrEmpty()) {
+                        val closeA = lower.indexOf("</a>", gt + 1)
+                        if (closeA < 0) break
+                        foundLinks += href to html.substring(gt + 1, closeA)
+                        scanPos = closeA + 4
+                        continue
+                    }
+                }
+                scanPos = gt + 1
+            }
+            val foundSnippets = mutableListOf<String>()
+            val exhaustedSnippetCloseTags = HashSet<String>(2)
+            scanPos = 0
+            while (scanPos < lower.length && foundSnippets.size < foundLinks.size) {
+                val lt = lower.indexOf('<', scanPos)
+                if (lt < 0) break
+                val tag = matchOpeningTagName(lower, lt, listOf("a", "div"))
+                if (tag != null) {
+                    val gt = lower.indexOf('>', lt + 1 + tag.length)
+                    if (gt < 0) break
+                    val openTag = html.substring(lt, gt + 1)
+                    val cls = extractHtmlAttrValue(openTag, "class")
+                    if (cls != null && cls.contains("result__snippet", ignoreCase = true) && tag !in exhaustedSnippetCloseTags) {
+                        val close = lower.indexOf("</$tag>", gt + 1)
+                        if (close >= 0) {
+                            foundSnippets += html.substring(gt + 1, close)
+                            scanPos = close + tag.length + 3
+                            continue
+                        }
+                        exhaustedSnippetCloseTags += tag
+                        if (exhaustedSnippetCloseTags.size >= 2) break
+                    }
+                    scanPos = gt + 1
+                    continue
+                }
+                scanPos = lt + 1
+            }
+            foundLinks.mapIndexed { idx, (href, rawTitle) ->
+                Triple(href, rawTitle, foundSnippets.getOrElse(idx) { "" })
+            }
         }
 
         val out = mutableListOf<WebSource>()
         val seenUrls = HashSet<String>()
-        for ((m, rawSnippet) in candidates) {
-            val rawHref = decodeHtmlEntities(m.groupValues[1]).trim()
+        for ((rawHrefVal, rawTitleHtml, rawSnippet) in candidates) {
+            val rawHref = decodeHtmlEntities(rawHrefVal).trim()
             val resolvedUrl = unwrapDuckDuckGoHref(rawHref)
             if (!isSafePublicHttpsUrl(resolvedUrl)) continue
             val canon = canonicalizeUrl(resolvedUrl)
             if (!seenUrls.add(canon)) continue
             val titleRaw = DDG_DOUBLE_ESCAPED_SAFE_ENTITY_RE.replace(
-                HTML_TAG_RE.replace(m.groupValues[2], " "),
+                stripHtmlTagsLinear(rawTitleHtml),
                 "&$1;",
             )
             val title = decodeHtmlEntities(titleRaw)
@@ -519,7 +945,7 @@ object WebResearchEngine {
                 .trim()
             if (title.isEmpty()) continue
             val snippetRaw = DDG_DOUBLE_ESCAPED_SAFE_ENTITY_RE.replace(
-                HTML_TAG_RE.replace(rawSnippet, " "),
+                stripHtmlTagsLinear(rawSnippet),
                 "&$1;",
             )
             val snippet = decodeHtmlEntities(snippetRaw)
@@ -987,6 +1413,7 @@ object WebResearchEngine {
                     raw[13].toInt() and 0xFF,
                 )
             }
+            if (isBlockedIpv6TransitionOrSpecialUse(raw)) return true
         }
         return false
     }
@@ -1175,7 +1602,7 @@ object WebResearchEngine {
                 bodyLines += line
             }
         }
-        val cleaned = JINA_DATA_IMG_RE.replace(bodyLines.joinToString("\n"), "")
+        val cleaned = stripJinaDataImagesLinear(bodyLines.joinToString("\n"))
             .replace(Regex("\\n{3,}"), "\n\n")
             .trim()
         if (cleaned.isBlank() || (sawHttpErrorWarning && cleaned.length < 300)) {

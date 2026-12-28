@@ -187,6 +187,9 @@ class KeepAliveLifecycleCoordinator {
                 startDispatched = false
                 false
             } else {
+                if (effectiveForceStop || !promotedOk) {
+                    activeRefCount = 0
+                }
                 startDispatched = false
                 foregroundPromoted = false
                 true
@@ -243,7 +246,7 @@ class KeepAliveLifecycleCoordinator {
  * screen mid-stream (both Local NPU and Custom HTTPS modes). Uses `FOREGROUND_SERVICE_DEFERRED`
  * on API 31+ so fast `< 10 s` foreground replies cause zero notification flicker, holds a
  * bounded `5 min` partial wake lock only while streaming, and tears down cleanly the instant
- * generation finishes or aborts. Zero additional Play permissions (`PLAY_PERMS = 11`).
+ * generation finishes or aborts. Zero additional Play permissions (`PLAY_PERMS = 12`).
  */
 class HarmonyStreamKeepAliveService : Service() {
 

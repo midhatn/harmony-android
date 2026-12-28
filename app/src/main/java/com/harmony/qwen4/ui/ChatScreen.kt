@@ -956,6 +956,7 @@ fun ChatScreen(
                     } else {
                         EmptyChatStarterView(
                             endpointMode = state.endpointMode,
+                            hasStatusBanner = !state.engineStatusBanner.isNullOrBlank() || state.isIncognito,
                             onSnapAndAsk = { launchFullResCamera() },
                             onPickPhoto = {
                                 imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
@@ -2546,9 +2547,15 @@ internal fun shouldUseCompactEmptyStarterLayout(
     fontScale: Float,
 ): Boolean = isCompactHeight || fontScale >= 1.5f
 
+internal fun shouldUseHorizontalStarterChipStrip(
+    isCompactHeight: Boolean,
+    @Suppress("UNUSED_PARAMETER") hasStatusBanner: Boolean = false,
+): Boolean = isCompactHeight
+
 @Composable
 private fun EmptyChatStarterView(
     endpointMode: EndpointMode,
+    hasStatusBanner: Boolean = false,
     onSnapAndAsk: () -> Unit,
     onPickPhoto: () -> Unit,
     onPrefillPrompt: (String) -> Unit,
@@ -2558,6 +2565,7 @@ private fun EmptyChatStarterView(
     val adaptive = LocalHarmonyAdaptiveSpec.current
     val fontScale = LocalDensity.current.fontScale
     val compactTileRow = shouldUseCompactEmptyStarterLayout(adaptive.isCompactHeight, fontScale)
+    val useHorizontalChipStrip = shouldUseHorizontalStarterChipStrip(adaptive.isCompactHeight, hasStatusBanner)
     val cardBg = if (isDark) Color(0xFF111318) else MaterialTheme.colorScheme.surface
     val cardBorder = if (isDark) Color(0xFF222630) else MaterialTheme.colorScheme.outlineVariant
     val subtitle = when (endpointMode) {
@@ -2624,77 +2632,122 @@ private fun EmptyChatStarterView(
             text = strings.emptyHeroTitle,
             style = when {
                 adaptive.isCompactHeight && fontScale >= 1.3f -> MaterialTheme.typography.titleMedium
-                adaptive.isCompactHeight -> MaterialTheme.typography.titleLarge
+                adaptive.isCompactHeight -> MaterialTheme.typography.titleMedium
                 else -> MaterialTheme.typography.headlineSmall
             },
             fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.onBackground,
             textAlign = TextAlign.Center,
-            maxLines = if (adaptive.isCompactHeight) 2 else Int.MAX_VALUE,
+            maxLines = if (adaptive.isCompactHeight) 1 else Int.MAX_VALUE,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.semantics { heading() },
         )
-        Spacer(Modifier.height(if (adaptive.isCompactHeight) 2.dp else 6.dp))
-        Text(
-            text = subtitle,
-            style = if (adaptive.isCompactHeight && fontScale >= 1.3f) {
-                MaterialTheme.typography.labelSmall
-            } else {
-                MaterialTheme.typography.bodyMedium
-            },
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center,
-            maxLines = if (adaptive.isCompactHeight) 1 else Int.MAX_VALUE,
-            overflow = TextOverflow.Ellipsis,
-        )
+        if (!(adaptive.isCompactHeight && hasStatusBanner)) {
+            Spacer(Modifier.height(if (adaptive.isCompactHeight) 2.dp else 6.dp))
+            Text(
+                text = subtitle,
+                style = if (adaptive.isCompactHeight && fontScale >= 1.3f) {
+                    MaterialTheme.typography.labelSmall
+                } else {
+                    MaterialTheme.typography.bodyMedium
+                },
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                maxLines = if (adaptive.isCompactHeight) 1 else Int.MAX_VALUE,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
         Spacer(
             Modifier.height(
                 when {
-                    adaptive.isCompactHeight -> 8.dp
+                    adaptive.isCompactHeight -> 6.dp
                     isNarrowScreen -> 14.dp
                     else -> 28.dp
                 },
             ),
         )
 
-        // Adaptive 1-col (<360dp / 200% font), 2x2 (phones/medium), or 4-col (Expanded >=840dp) starter grid
-        Column(
-            verticalArrangement = Arrangement.spacedBy(if (adaptive.isCompactHeight) 8.dp else 10.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            tiles.chunked(cols).forEach { rowItems ->
-                if (rowItems.size == 1) {
-                    val item = rowItems.first()
-                    StarterActionTile(
-                        icon = item.icon,
-                        title = item.title,
-                        subtitle = item.subtitle,
-                        containerColor = cardBg,
-                        borderColor = cardBorder,
-                        compactRowLayout = compactTileRow,
+        if (useHorizontalChipStrip) {
+            // Compact landscape single-row horizontal chip strip (#211 item 4): guarantees all
+            // quick-action starters remain cleanly visible and >= 48.dp tappable above the composer.
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+            ) {
+                tiles.forEach { item ->
+                    Surface(
                         onClick = item.onClick,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                } else {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(IntrinsicSize.Max),
+                        color = cardBg,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, cardBorder),
+                        modifier = Modifier.heightIn(min = 48.dp),
                     ) {
-                        rowItems.forEach { item ->
-                            StarterActionTile(
-                                icon = item.icon,
-                                title = item.title,
-                                subtitle = item.subtitle,
-                                containerColor = cardBg,
-                                borderColor = cardBorder,
-                                compactRowLayout = compactTileRow,
-                                onClick = item.onClick,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxHeight(),
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        ) {
+                            Icon(
+                                imageVector = item.icon,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
                             )
+                            Text(
+                                text = item.title,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            // Adaptive 1-col (<360dp / 200% font), 2x2 (phones/medium), or 4-col (Expanded >=840dp) starter grid
+            Column(
+                verticalArrangement = Arrangement.spacedBy(if (adaptive.isCompactHeight) 8.dp else 10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                tiles.chunked(cols).forEach { rowItems ->
+                    if (rowItems.size == 1) {
+                        val item = rowItems.first()
+                        StarterActionTile(
+                            icon = item.icon,
+                            title = item.title,
+                            subtitle = item.subtitle,
+                            containerColor = cardBg,
+                            borderColor = cardBorder,
+                            compactRowLayout = compactTileRow,
+                            onClick = item.onClick,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(IntrinsicSize.Max),
+                        ) {
+                            rowItems.forEach { item ->
+                                StarterActionTile(
+                                    icon = item.icon,
+                                    title = item.title,
+                                    subtitle = item.subtitle,
+                                    containerColor = cardBg,
+                                    borderColor = cardBorder,
+                                    compactRowLayout = compactTileRow,
+                                    onClick = item.onClick,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight(),
+                                )
+                            }
                         }
                     }
                 }

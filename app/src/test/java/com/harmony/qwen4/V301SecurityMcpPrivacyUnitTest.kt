@@ -906,9 +906,9 @@ class V301SecurityMcpPrivacyUnitTest {
         assertTrue("Loopback ::1 must be preserved", diag.contains("::1"))
         assertTrue("Timestamp 12:34:56 must be preserved", diag.contains("12:34:56"))
 
-        // 5. NetworkMonitor classifies metered Wi-Fi hotspot as CELLULAR_OR_METERED and unvalidated as OFFLINE
+        // 5. NetworkMonitor classifies metered Wi-Fi as WIFI_METERED (#198 P0) and unvalidated as OFFLINE
         assertEquals(
-            NetworkStatus.CELLULAR_OR_METERED,
+            NetworkStatus.WIFI_METERED,
             NetworkMonitor.classifyNetworkCapabilities(hasInternet = true, hasWifi = true, isNotMetered = false, isValidated = true),
         )
         assertEquals(

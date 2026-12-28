@@ -157,16 +157,22 @@ object DspSkelExtractor {
             (mfgLower.isNotEmpty() && !mfgLower.contains("qualcomm") && !mfgLower.contains("qti") && !mfgLower.contains("qcom")) ||
                 (hwLower.isNotEmpty() && !hwLower.contains("qcom") && !hwLower.contains("qualcomm") && NON_QUALCOMM_HINT_RE.containsMatchIn(hwLower)) ||
                 NON_QUALCOMM_HINT_RE.containsMatchIn(joined)
+        if (explicitlyNonQualcomm) {
+            return SocProfile(
+                tier = SupportTier.UNSUPPORTED,
+                targetArch = null,
+                detectedSoc = displaySoc,
+                badgeLabel = "ARM64 CPU Mode (Unsupported NPU SoC: $displaySoc)",
+            )
+        }
         val cleanBoard = boardPlatform.trim().lowercase()
 
         // 1. SM8975 (Snapdragon 8 Elite Extreme Gen 6 / Pro, Hexagon v81+ forward-compatible)
-        val isSm8975 = !explicitlyNonQualcomm && (
-            lowerTokens.any { tok ->
-                tok.contains("sm8975") ||
-                    (tok.contains("8 elite") && tok.contains("gen 6") && (tok.contains("extreme") || tok.contains("pro"))) ||
-                    SM8975_HAWI_CODENAME_RE.containsMatchIn(tok)
-            } || (cleanBoard.isNotEmpty() && SM8975_ART_BOARD_RE.matches(cleanBoard))
-            )
+        val isSm8975 = lowerTokens.any { tok ->
+            tok.contains("sm8975") ||
+                (tok.contains("8 elite") && tok.contains("gen 6") && (tok.contains("extreme") || tok.contains("pro"))) ||
+                SM8975_HAWI_CODENAME_RE.containsMatchIn(tok)
+        } || (cleanBoard.isNotEmpty() && SM8975_ART_BOARD_RE.matches(cleanBoard))
         if (isSm8975) {
             return SocProfile(
                 tier = SupportTier.BETA_SM8975,

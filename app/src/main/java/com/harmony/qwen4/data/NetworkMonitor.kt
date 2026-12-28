@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 
 enum class NetworkStatus {
     WIFI_UNMETERED,
+    WIFI_METERED,
     CELLULAR_OR_METERED,
     OFFLINE,
 }
@@ -128,17 +129,20 @@ object NetworkMonitor {
     /**
      * Pure JVM-testable network capability classifier:
      * - `OFFLINE` when `!hasInternet || !isValidated` (blocks captive portals / dead routers)
-     * - `WIFI_UNMETERED` strictly when `isNotMetered` (metered Wi-Fi hotspots NEVER bypass mobile-data warnings!)
-     * - `CELLULAR_OR_METERED` otherwise
+     * - `WIFI_UNMETERED` when `isNotMetered` (unmetered Wi-Fi / Ethernet)
+     * - `WIFI_METERED` when `hasWifi && !isNotMetered` (Wi-Fi carrying Android's metered hint,
+     *   e.g. hotspot, 5G CPE router, enterprise Wi-Fi, or user-marked metered Wi-Fi)
+     * - `CELLULAR_OR_METERED` otherwise (mobile data / cellular)
      */
     fun classifyNetworkCapabilities(
         hasInternet: Boolean,
-        @Suppress("UNUSED_PARAMETER") hasWifi: Boolean,
+        hasWifi: Boolean,
         isNotMetered: Boolean,
         isValidated: Boolean = true,
     ): NetworkStatus = when {
         !hasInternet || !isValidated -> NetworkStatus.OFFLINE
         isNotMetered -> NetworkStatus.WIFI_UNMETERED
+        hasWifi -> NetworkStatus.WIFI_METERED
         else -> NetworkStatus.CELLULAR_OR_METERED
     }
 

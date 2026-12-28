@@ -60,7 +60,7 @@ import kotlin.math.sin
  * (c) `video_inspect_clip` conditional schema registration (`0` extra tokens on text/image-only
  *     chats), active-conversation URI scoping, path-traversal / unknown-video rejection, bounded
  *     `start_sec` / `end_sec` / `frames` / `fps` clamping, and hard per-turn max-zoom-call cap.
- * (d) Strict preservation of 5-Item Consumer Settings, 3-Option Model Catalog, `PLAY_PERMS=11`
+ * (d) Strict preservation of 5-Item Consumer Settings, 3-Option Model Catalog, `PLAY_PERMS=12`
  *     (main manifest `9` + Play-safe runtime/install-time merges), and `FORBIDDEN_PERMS_COUNT=0`.
  */
 class V41LiveVideoVmWireUnitTest {
@@ -680,7 +680,7 @@ class V41LiveVideoVmWireUnitTest {
             HarmonyPackCatalog.USER_VISIBLE_PACKS.map { it.id },
         )
 
-        // 3. Main AndroidManifest.xml strictly preserves exact 9 declared permissions (11 after Play merge) & 0 forbidden!
+        // 3. Main AndroidManifest.xml strictly preserves exact 10 declared permissions (12 after Play merge, with normal SET_ALARM) & 0 forbidden!
         val manifestFile = resolveAppFile("src/main/AndroidManifest.xml")
         val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(manifestFile)
         val permNodes = doc.getElementsByTagName("uses-permission")
@@ -700,6 +700,7 @@ class V41LiveVideoVmWireUnitTest {
             "android.permission.WAKE_LOCK",
             "android.permission.RECORD_AUDIO",
             "android.permission.MODIFY_AUDIO_SETTINGS",
+            "com.android.alarm.permission.SET_ALARM",
         )
         assertEquals(expectedMainPerms, declaredPerms)
 

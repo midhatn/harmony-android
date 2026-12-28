@@ -213,7 +213,12 @@ fun ApiIntegrationsScreen(
             state.customProfiles.any { it.id == state.activeCustomProfileId && File(it.trunkPath).isFile }
         hasCustom || state.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
     }
-    val usedGb = state.storageSummary.usedBytes / (1024.0 * 1024.0 * 1024.0)
+    val liveUsedBytes = computeLiveStorageUsedBytes(
+        summaryUsedBytes = state.storageSummary.usedBytes,
+        localFiles = state.localFiles,
+        downloads = state.downloads,
+    )
+    val usedGb = liveUsedBytes / (1024.0 * 1024.0 * 1024.0)
     val freeGb = state.storageSummary.freeBytes / (1024.0 * 1024.0 * 1024.0)
     val storageLine = formatModelsStorageSummary(usedGb, freeGb, strings.isArabic)
     val openDeveloperOptionsAction: () -> Unit = {

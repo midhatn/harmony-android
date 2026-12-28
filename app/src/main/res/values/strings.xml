@@ -7,6 +7,7 @@
     <string name="tile_api_starting">Starting…</string>
     <string name="tile_api_stopping">Stopping…</string>
     <string name="tile_api_stopped">Stopped</string>
+    <string name="tile_api_models_missing_toast">Download Harmony core models in Models &amp; Storage before starting the local API server.</string>
     <string name="process_text_label">Ask Harmony</string>
     <string name="shortcut_new_chat_short">New Chat</string>
     <string name="shortcut_new_chat_long">Start a new Harmony AI chat</string>
