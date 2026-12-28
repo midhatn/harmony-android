@@ -70,6 +70,7 @@ import com.harmony.qwen4.ui.DownloadUiState
 import com.harmony.qwen4.ui.EnglishStrings
 import com.harmony.qwen4.ui.LiveCanvasSandboxPolicy
 import com.harmony.qwen4.ui.computeLiveStorageUsedBytes
+import com.harmony.qwen4.ui.retranslateKnownEngineBanner
 import com.harmony.qwen4.ui.resolveBackDestination
 import com.harmony.qwen4.ui.shouldUseHorizontalStarterChipStrip
 import kotlinx.coroutines.CancellationException
@@ -433,6 +434,18 @@ class V42NetDlMcpSvcHardeningUnitTest {
         )
         ModelDownloadWorker.clearUserCancelled(fname, "")
         assertTrue(ModelDownloadWorker.shouldRetryStoppedWork(fname, ""))
+
+        // Cancelling a BYOM profile download must NOT collide with official downloads of the same filename
+        ModelDownloadWorker.clearUserCancelled(fname, "byom_p1")
+        ModelDownloadWorker.markUserCancelled(fname, "byom_p1")
+        assertTrue(
+            "BYOM cancel must NOT block retry for official download with same filename",
+            ModelDownloadWorker.shouldRetryStoppedWork(fname, ""),
+        )
+        assertFalse(
+            "BYOM cancel MUST block retry for matching profileId",
+            ModelDownloadWorker.shouldRetryStoppedWork(fname, "byom_p1"),
+        )
     }
 
     // =========================================================================
@@ -455,6 +468,20 @@ class V42NetDlMcpSvcHardeningUnitTest {
         assertTrue(McpNetworkSecurityGuard.isEligibleForSelfSignedLanTofu(lanHost))
         assertTrue(McpNetworkSecurityGuard.isEligibleForSelfSignedLanTofu("127.0.0.1"))
         assertTrue(McpNetworkSecurityGuard.isEligibleForSelfSignedLanTofu("workstation.local"))
+
+        // URL wrapper used by QR deep-link & mDNS pre-pinning parses host before TOFU check
+        assertTrue(McpNetworkSecurityGuard.isEligibleForSelfSignedLanTofuUrl("https://$lanHost:8765/mcp"))
+        assertTrue(McpNetworkSecurityGuard.isEligibleForSelfSignedLanTofuUrl("https://workstation.local:8765/mcp"))
+        assertTrue(McpNetworkSecurityGuard.isEligibleForSelfSignedLanTofuUrl("https://127.0.0.1:8765/mcp"))
+        assertTrue(McpNetworkSecurityGuard.isEligibleForSelfSignedLanTofuUrl("https://[fd12::1]:8765/mcp"))
+        assertFalse(McpNetworkSecurityGuard.isEligibleForSelfSignedLanTofuUrl("http://$lanHost:8765/mcp"))
+        assertFalse(McpNetworkSecurityGuard.isEligibleForSelfSignedLanTofuUrl("https://box.tail12345.ts.net/mcp"))
+        assertFalse(McpNetworkSecurityGuard.isEligibleForSelfSignedLanTofuUrl("https://$cgnatHost:8765/mcp"))
+        assertFalse(McpNetworkSecurityGuard.isEligibleForSelfSignedLanTofuUrl("https://example.com/mcp"))
+
+        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        assertTrue(vmSrc.contains("isEligibleForSelfSignedLanTofuUrl(parsed.endpointUrl)"))
+        assertTrue(vmSrc.contains("isEligibleForSelfSignedLanTofuUrl(svc.endpointUrl)"))
 
         // CGNAT 100.64.0.0/10 origin host requires active Tailscale VPN interface
         try {
@@ -615,19 +642,44 @@ class V42NetDlMcpSvcHardeningUnitTest {
             assertTrue("WebResearchEngine.isBlockedSearxngInetAddress must block $addr", WebResearchEngine.isBlockedSearxngInetAddress(addr))
         }
 
-        // Pathological ReDoS input must finish well under 500 ms (linear-time O(N) scanners)
-        val evilHtml = buildString {
-            append("<html><head><title>Test</title></head><body>")
-            repeat(5_000) { append("<script>var a='") }
-            append("<article><p>Safe readable paragraph</p></article>")
-            repeat(2_000) { append("![img](data:image/png;base64," + "A".repeat(12) + " ") }
-            append("</body></html>")
+        // Pathological 256 KiB ReDoS inputs across ALL linear HTML/Markdown/DDG scanners MUST finish < 500 ms
+        val unclosedNavHtml = "<nav>".repeat(52_000) + "<article><p>Safe readable paragraph</p></article>"
+        val unclosedArticleHtml = "<article>".repeat(28_500) + "<p>Tail</p>"
+        val unclosedBracketArticle = "<article".repeat(32_000)
+        val unclosedJinaBangs = "![".repeat(130_000)
+        val unclosedJinaData = "![img](data:image/png;base64,".repeat(9_000)
+        val unclosedDdgLinks = "<a class=\"result__a\" href=\"https://example.com\">".repeat(5_500)
+        val unclosedDdgSnippets = "<div class=\"result__snippet\">".repeat(8_500)
+
+        fun assertUnder500Ms(label: String, block: () -> Unit) {
+            val t0 = System.nanoTime()
+            block()
+            val ms = (System.nanoTime() - t0) / 1_000_000L
+            assertTrue("$label must run in linear O(N) time (took ${ms}ms)", ms < 500L)
         }
-        val t0 = System.nanoTime()
-        val extracted = WebResearchEngine.extractReadableText(evilHtml, maxChars = 4096)
-        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
-        assertTrue("extractReadableText must run in linear time (took ${elapsedMs}ms)", elapsedMs < 500L)
-        assertNotNull(extracted)
+
+        assertUnder500Ms("stripHtmlBoilerplateLinear(<nav>x52k)") {
+            val res = WebResearchEngine.extractReadableText(unclosedNavHtml, maxChars = 4096)
+            assertTrue(res.cleanText.contains("Safe readable paragraph"))
+        }
+        assertUnder500Ms("extractReadableText(<article>x28.5k)") {
+            assertNotNull(WebResearchEngine.extractReadableText(unclosedArticleHtml, maxChars = 4096))
+        }
+        assertUnder500Ms("extractReadableText(<articlex32k)") {
+            assertNotNull(WebResearchEngine.extractReadableText(unclosedBracketArticle, maxChars = 4096))
+        }
+        assertUnder500Ms("stripJinaDataImagesLinear(![x130k)") {
+            assertEquals(unclosedJinaBangs.length, WebResearchEngine.stripJinaDataImagesLinear(unclosedJinaBangs).length)
+        }
+        assertUnder500Ms("stripJinaDataImagesLinear(![img](data:x9k)") {
+            assertEquals(unclosedJinaData.length, WebResearchEngine.stripJinaDataImagesLinear(unclosedJinaData).length)
+        }
+        assertUnder500Ms("parseDuckDuckGoHtml(unclosed result__a x5.5k)") {
+            assertTrue(WebResearchEngine.parseDuckDuckGoHtml(unclosedDdgLinks).isEmpty())
+        }
+        assertUnder500Ms("parseDuckDuckGoHtml(unclosed result__snippet x8.5k)") {
+            assertTrue(WebResearchEngine.parseDuckDuckGoHtml(unclosedDdgSnippets).isEmpty())
+        }
     }
 
     // =========================================================================
@@ -1002,6 +1054,7 @@ class V42NetDlMcpSvcHardeningUnitTest {
             ArabicStrings.bannerResumingPausedDownloads(2),
             ArabicStrings.bannerDownloadsPaused,
             ArabicStrings.bannerDisableApiBeforeClearKey,
+            ArabicStrings.bannerPreviewDemoActive,
         )
         for (b in arBanners) {
             assertTrue("Arabic banner must contain Arabic letters: '$b'", b.any { it in '\u0600'..'\u06FF' })
@@ -1009,6 +1062,20 @@ class V42NetDlMcpSvcHardeningUnitTest {
             assertFalse("Arabic banner must not leak English prefix: '$b'", b.startsWith("Stopping engine"))
             assertFalse("Arabic banner must not leak English prefix: '$b'", b.startsWith("Download verified!"))
         }
+
+        // Mid-session language switch re-translates active known banners cleanly EN <-> AR
+        assertEquals(
+            ArabicStrings.bannerPreviewDemoActive,
+            retranslateKnownEngineBanner(EnglishStrings.bannerPreviewDemoActive, targetIsArabic = true),
+        )
+        assertEquals(
+            EnglishStrings.bannerPreviewDemoActive,
+            retranslateKnownEngineBanner(ArabicStrings.bannerPreviewDemoActive, targetIsArabic = false),
+        )
+        assertEquals(
+            ArabicStrings.bannerDownloadsPaused,
+            retranslateKnownEngineBanner(EnglishStrings.bannerDownloadsPaused, targetIsArabic = true),
+        )
 
         // 3. Live storage counter adds active in-flight delta above stale summaryUsedBytes
         val dir = tempFolder.newFolder("live_storage")

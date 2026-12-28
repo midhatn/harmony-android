@@ -900,6 +900,13 @@ data class AppStrings(
             "Disable Local OpenAI API and LAN mode before clearing the Bearer API key."
         }
 
+    val bannerPreviewDemoActive: String
+        get() = if (isArabic) {
+            "وضع المعاينة الإرشادية نشط — لم يتم تحميل نموذج ذكاء اصطناعي محلي بعد."
+        } else {
+            "Guided Preview Mode active — no local AI model loaded yet."
+        }
+
     fun hwRamRequiredBody(detectedRamLabel: String): String {
         val clean = detectedRamLabel.trim()
         if (clean.isEmpty()) return hwRamRequiredBodyFallback
@@ -930,6 +937,29 @@ data class AppStrings(
 }
 
 data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+/**
+ * Re-translates active known static status banners (such as Guided Preview Mode) when the user
+ * toggles app language mid-session so Arabic RTL / English UI stays 100% consistent (#211).
+ */
+internal fun retranslateKnownEngineBanner(currentBanner: String, targetIsArabic: Boolean): String {
+    if (currentBanner.isEmpty()) return currentBanner
+    val pairs = listOf(
+        EnglishStrings.bannerPreviewDemoActive to ArabicStrings.bannerPreviewDemoActive,
+        EnglishStrings.bannerDownloadVerifiedStarting to ArabicStrings.bannerDownloadVerifiedStarting,
+        EnglishStrings.bannerDownloadVerifiedOpenToStart to ArabicStrings.bannerDownloadVerifiedOpenToStart,
+        EnglishStrings.bannerStartingIsolatedEngine to ArabicStrings.bannerStartingIsolatedEngine,
+        EnglishStrings.bannerStoppingEngine to ArabicStrings.bannerStoppingEngine,
+        EnglishStrings.bannerDownloadsPaused to ArabicStrings.bannerDownloadsPaused,
+        EnglishStrings.bannerDisableApiBeforeClearKey to ArabicStrings.bannerDisableApiBeforeClearKey,
+    )
+    for ((en, ar) in pairs) {
+        if (currentBanner == en || currentBanner == ar) {
+            return if (targetIsArabic) ar else en
+        }
+    }
+    return currentBanner
+}
 
 val EnglishStrings = AppStrings(
     isArabic = false,

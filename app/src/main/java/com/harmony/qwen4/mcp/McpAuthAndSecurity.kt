@@ -465,6 +465,23 @@ object McpNetworkSecurityGuard {
     }
 
     /**
+     * URL wrapper around [isEligibleForSelfSignedLanTofu] for QR/deep-link & mDNS pairing (#199 P0):
+     * parses [rawUrl] cleanly (supporting `https://` / `wss://`) and tests the extracted host so
+     * local LAN `https://<rfc1918|ula|loopback|.local|.lan>` endpoints CAN pre-pin their TOFU cert
+     * while `*.ts.net`, `100.64.0.0/10`, public hosts, and cleartext `http://` are strictly excluded.
+     */
+    fun isEligibleForSelfSignedLanTofuUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return false
+        val parsed = trimmed
+            .replaceFirst(Regex("^wss://", RegexOption.IGNORE_CASE), "https://")
+            .replaceFirst(Regex("^ws://", RegexOption.IGNORE_CASE), "http://")
+            .toHttpUrlOrNull() ?: return false
+        if (parsed.scheme != "https") return false
+        return isEligibleForSelfSignedLanTofu(parsed.host)
+    }
+
+    /**
      * Validates `ts=` and `fallbackEndpointUrls` candidates (#199 P1-1):
      * restricts fallback/roaming URLs strictly to `*.ts.net` HTTPS or private LAN / verified
      * Tailscale endpoints, rejecting arbitrary public `https://` hosts that could exfiltrate

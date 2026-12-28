@@ -2549,8 +2549,8 @@ internal fun shouldUseCompactEmptyStarterLayout(
 
 internal fun shouldUseHorizontalStarterChipStrip(
     isCompactHeight: Boolean,
-    hasStatusBanner: Boolean,
-): Boolean = isCompactHeight && (hasStatusBanner || true)
+    @Suppress("UNUSED_PARAMETER") hasStatusBanner: Boolean = false,
+): Boolean = isCompactHeight
 
 @Composable
 private fun EmptyChatStarterView(

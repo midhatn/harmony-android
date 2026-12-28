@@ -235,8 +235,6 @@ object WebResearchEngine {
 
     private val URL_IN_TEXT_RE = Regex("https://[^\\s<>\"'\\)\\]]+")
     private val IPV4_RE = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
-    private val TRAILING_TRUNCATED_TAG_RE = Regex("(?s)<[^<>\\n]*$")
-    private val HTML_TAG_RE = Regex("(?s)<[^>]+>")
     private val SINGLE_PASS_ENTITY_RE = Regex("&(?:#x([0-9a-fA-F]{1,6})|#(\\d{1,7})|([a-zA-Z][a-zA-Z0-9]{1,10}));")
     private val DDG_DOUBLE_ESCAPED_SAFE_ENTITY_RE = Regex("&amp;(amp|quot|apos|#39|mdash|ndash|hellip|nbsp);", RegexOption.IGNORE_CASE)
     private val JINA_ERROR_WARNING_RE = Regex(
@@ -489,6 +487,7 @@ object WebResearchEngine {
         if (len == 0) return ""
         val lower = html.lowercase(Locale.ROOT)
         val out = StringBuilder(len)
+        val exhaustedCloseTags = HashSet<String>(BOILERPLATE_BLOCK_TAGS.size)
         var i = 0
         while (i < len) {
             val lt = lower.indexOf('<', i)
@@ -510,7 +509,13 @@ object WebResearchEngine {
                 val openEnd = lower.indexOf('>', lt + 1 + matchedTag.length)
                 if (openEnd < 0) break
                 val closeMarker = "</$matchedTag"
-                val closePos = lower.indexOf(closeMarker, openEnd + 1)
+                val closePos = if (matchedTag in exhaustedCloseTags) {
+                    -1
+                } else {
+                    lower.indexOf(closeMarker, openEnd + 1).also { pos ->
+                        if (pos < 0) exhaustedCloseTags += matchedTag
+                    }
+                }
                 if (closePos >= 0) {
                     val closeEnd = lower.indexOf('>', closePos + closeMarker.length)
                     out.append(' ')
@@ -555,6 +560,7 @@ object WebResearchEngine {
         val lower = html.lowercase(Locale.ROOT)
         val bodies = mutableListOf<String>()
         val cleaned = if (removeFromOutput) StringBuilder(len) else null
+        val exhaustedCloseTags = HashSet<String>(tags.size)
         var i = 0
         while (i < len) {
             val lt = lower.indexOf('<', i)
@@ -565,16 +571,28 @@ object WebResearchEngine {
             val tag = matchOpeningTagName(lower, lt, tags)
             if (tag != null) {
                 val openEnd = lower.indexOf('>', lt + 1 + tag.length)
-                if (openEnd >= 0) {
-                    val closeMarker = "</$tag"
-                    val closePos = lower.indexOf(closeMarker, openEnd + 1)
-                    if (closePos >= 0) {
-                        val closeEnd = lower.indexOf('>', closePos + closeMarker.length)
-                        cleaned?.append(html, i, lt)?.append(' ')
-                        bodies += html.substring(openEnd + 1, closePos)
-                        i = if (closeEnd >= 0) closeEnd + 1 else len
-                        continue
+                if (openEnd < 0) {
+                    cleaned?.append(html, i, len)
+                    break
+                }
+                val closeMarker = "</$tag"
+                val closePos = if (tag in exhaustedCloseTags) {
+                    -1
+                } else {
+                    lower.indexOf(closeMarker, openEnd + 1).also { pos ->
+                        if (pos < 0) exhaustedCloseTags += tag
                     }
+                }
+                if (closePos >= 0) {
+                    val closeEnd = lower.indexOf('>', closePos + closeMarker.length)
+                    cleaned?.append(html, i, lt)?.append(' ')
+                    bodies += html.substring(openEnd + 1, closePos)
+                    i = if (closeEnd >= 0) closeEnd + 1 else len
+                    continue
+                }
+                if (exhaustedCloseTags.size >= tags.size) {
+                    cleaned?.append(html, i, len)
+                    break
                 }
             }
             cleaned?.append(html, i, lt + 1)
@@ -592,6 +610,9 @@ object WebResearchEngine {
         if (len < 10 || !text.contains("![")) return text
         val out = StringBuilder(len)
         var i = 0
+        var nextCloseDataIdx = -2
+        var nextBracketIdx = -2
+        var nextCloseParenIdx = -2
         while (i < len) {
             val bang = text.indexOf("![", i)
             if (bang < 0) {
@@ -599,16 +620,27 @@ object WebResearchEngine {
                 break
             }
             out.append(text, i, bang)
-            val closeBracket = text.indexOf("](data:", bang + 2)
-            if (closeBracket >= 0) {
-                // Ensure no nested ']' before "](data:"
-                val earlierBracket = text.indexOf(']', bang + 2)
-                if (earlierBracket == closeBracket) {
-                    val closeParen = text.indexOf(')', closeBracket + 7)
-                    if (closeParen > closeBracket + 7) {
-                        i = closeParen + 1
-                        continue
-                    }
+            if (nextCloseDataIdx != -1 && nextCloseDataIdx < bang + 2) {
+                nextCloseDataIdx = text.indexOf("](data:", bang + 2)
+            }
+            if (nextCloseDataIdx < 0) {
+                out.append(text, bang, len)
+                break
+            }
+            if (nextBracketIdx != -1 && nextBracketIdx < bang + 2) {
+                nextBracketIdx = text.indexOf(']', bang + 2)
+            }
+            if (nextBracketIdx == nextCloseDataIdx) {
+                if (nextCloseParenIdx != -1 && nextCloseParenIdx < nextCloseDataIdx + 7) {
+                    nextCloseParenIdx = text.indexOf(')', nextCloseDataIdx + 7)
+                }
+                if (nextCloseParenIdx < 0) {
+                    out.append(text, bang, len)
+                    break
+                }
+                if (nextCloseParenIdx > nextCloseDataIdx + 7) {
+                    i = nextCloseParenIdx + 1
+                    continue
                 }
             }
             out.append("![")
@@ -623,6 +655,8 @@ object WebResearchEngine {
     private fun extractHtmlAttrValue(tagText: String, attrName: String): String? {
         val lower = tagText.lowercase(Locale.ROOT)
         var pos = 0
+        var noMoreDoubleQuote = false
+        var noMoreSingleQuote = false
         while (pos < lower.length) {
             val idx = lower.indexOf(attrName, pos)
             if (idx < 0) return null
@@ -635,8 +669,12 @@ object WebResearchEngine {
                     while (cur < lower.length && lower[cur].isWhitespace()) cur++
                     if (cur < lower.length && (tagText[cur] == '"' || tagText[cur] == '\'')) {
                         val q = tagText[cur]
-                        val end = tagText.indexOf(q, cur + 1)
-                        if (end > cur) return tagText.substring(cur + 1, end)
+                        val exhausted = if (q == '"') noMoreDoubleQuote else noMoreSingleQuote
+                        if (!exhausted) {
+                            val end = tagText.indexOf(q, cur + 1)
+                            if (end > cur) return tagText.substring(cur + 1, end)
+                            if (q == '"') noMoreDoubleQuote = true else noMoreSingleQuote = true
+                        }
                     }
                 }
             }
@@ -667,9 +705,9 @@ object WebResearchEngine {
             val cls = extractHtmlAttrValue(openTag, "class")
             if (cls != null && cls.contains("result__a", ignoreCase = true)) {
                 val href = extractHtmlAttrValue(openTag, "href")
-                val closeA = lower.indexOf("</a>", gt + 1)
-                if (!href.isNullOrEmpty() && closeA >= 0) {
-                    return href to chunk.substring(gt + 1, closeA)
+                if (!href.isNullOrEmpty()) {
+                    val closeA = lower.indexOf("</a>", gt + 1)
+                    return if (closeA >= 0) href to chunk.substring(gt + 1, closeA) else null
                 }
             }
             i = gt + 1
@@ -679,6 +717,7 @@ object WebResearchEngine {
 
     private fun findDdgSnippetLinear(chunk: String): String {
         val lower = chunk.lowercase(Locale.ROOT)
+        val exhaustedCloseTags = HashSet<String>(2)
         var i = 0
         while (i < lower.length) {
             val lt = lower.indexOf('<', i)
@@ -689,9 +728,11 @@ object WebResearchEngine {
                 if (gt < 0) return ""
                 val openTag = chunk.substring(lt, gt + 1)
                 val cls = extractHtmlAttrValue(openTag, "class")
-                if (cls != null && cls.contains("result__snippet", ignoreCase = true)) {
+                if (cls != null && cls.contains("result__snippet", ignoreCase = true) && tag !in exhaustedCloseTags) {
                     val close = lower.indexOf("</$tag>", gt + 1)
                     if (close >= 0) return chunk.substring(gt + 1, close)
+                    exhaustedCloseTags += tag
+                    if (exhaustedCloseTags.size >= 2) return ""
                 }
                 i = gt + 1
                 continue
@@ -730,6 +771,52 @@ object WebResearchEngine {
     }
 
     /**
+     * Strictly linear-time O(N) HTML tag stripper replacing `HTML_TAG_RE` (`(?s)<[^>]+>`) so
+     * pathological inputs with tens of thousands of unclosed `<` tokens (e.g. `"<article".repeat(32_000)`)
+     * finish in < 5 ms instead of triggering O(N^2) regex backtracking (#199 P1-5).
+     */
+    internal fun stripHtmlTagsLinear(raw: String): String {
+        val len = raw.length
+        if (len == 0 || !raw.contains('<')) return raw
+        val out = StringBuilder(len)
+        var i = 0
+        while (i < len) {
+            val lt = raw.indexOf('<', i)
+            if (lt < 0) {
+                out.append(raw, i, len)
+                break
+            }
+            if (lt > i) out.append(raw, i, lt)
+            val gt = raw.indexOf('>', lt + 1)
+            if (gt < 0) {
+                out.append(raw, lt, len)
+                break
+            }
+            if (gt == lt + 1) {
+                out.append("<>")
+            } else {
+                out.append(' ')
+            }
+            i = gt + 1
+        }
+        return out.toString()
+    }
+
+    /**
+     * Strictly linear-time O(N) removal of a trailing truncated `<...` tag at the end of a
+     * 256 KiB page buffer (no `>` or `\n` after the final `<`).
+     */
+    private fun stripTrailingTruncatedTagLinear(raw: String): String {
+        val lastLt = raw.lastIndexOf('<')
+        if (lastLt < 0) return raw
+        for (idx in (lastLt + 1) until raw.length) {
+            val c = raw[idx]
+            if (c == '>' || c == '\n') return raw
+        }
+        return raw.substring(0, lastLt)
+    }
+
+    /**
      * Strips scripts, styles, nav/header/footer/aside boilerplate, comments, truncated trailing
      * `<svg>`/`<script>`/`<style>`/`<...` fragments at the 256 KiB boundary (`#96`), and HTML tags,
      * preferring `<article>`/`<main>` content when substantial before falling back to full document.
@@ -737,17 +824,17 @@ object WebResearchEngine {
     fun extractReadableText(html: String, maxChars: Int = 2200): ExtractedPage {
         if (html.isBlank()) return ExtractedPage("", "", "")
         var stripped = stripHtmlBoilerplateLinear(html)
-        stripped = TRAILING_TRUNCATED_TAG_RE.replace(stripped, "")
+        stripped = stripTrailingTruncatedTagLinear(stripped)
 
         val (titles, bodySource) = extractTagBodiesLinear(stripped, listOf("title"), removeFromOutput = true)
         val title = titles.firstOrNull()
-            ?.let { decodeHtmlEntities(HTML_TAG_RE.replace(it, " ")) }
+            ?.let { decodeHtmlEntities(stripHtmlTagsLinear(it)) }
             ?.replace(Regex("\\s+"), " ")
             ?.trim()
             .orEmpty()
 
         fun cleanFragment(frag: String): String =
-            decodeHtmlEntities(HTML_TAG_RE.replace(frag, " "))
+            decodeHtmlEntities(stripHtmlTagsLinear(frag))
                 .replace(Regex("\\s+"), " ")
                 .trim()
 
@@ -788,14 +875,20 @@ object WebResearchEngine {
             while (scanPos < lower.length && foundLinks.size < maxResults * 4) {
                 val lt = lower.indexOf("<a", scanPos)
                 if (lt < 0) break
-                val gt = lower.indexOf('>', lt + 2)
+                val after = lt + 2
+                if (after < lower.length && !lower[after].isWhitespace() && lower[after] != '>') {
+                    scanPos = after
+                    continue
+                }
+                val gt = lower.indexOf('>', after)
                 if (gt < 0) break
                 val openTag = html.substring(lt, gt + 1)
                 val cls = extractHtmlAttrValue(openTag, "class")
                 if (cls != null && cls.contains("result__a", ignoreCase = true)) {
                     val href = extractHtmlAttrValue(openTag, "href")
-                    val closeA = lower.indexOf("</a>", gt + 1)
-                    if (!href.isNullOrEmpty() && closeA >= 0) {
+                    if (!href.isNullOrEmpty()) {
+                        val closeA = lower.indexOf("</a>", gt + 1)
+                        if (closeA < 0) break
                         foundLinks += href to html.substring(gt + 1, closeA)
                         scanPos = closeA + 4
                         continue
@@ -804,6 +897,7 @@ object WebResearchEngine {
                 scanPos = gt + 1
             }
             val foundSnippets = mutableListOf<String>()
+            val exhaustedSnippetCloseTags = HashSet<String>(2)
             scanPos = 0
             while (scanPos < lower.length && foundSnippets.size < foundLinks.size) {
                 val lt = lower.indexOf('<', scanPos)
@@ -814,13 +908,15 @@ object WebResearchEngine {
                     if (gt < 0) break
                     val openTag = html.substring(lt, gt + 1)
                     val cls = extractHtmlAttrValue(openTag, "class")
-                    if (cls != null && cls.contains("result__snippet", ignoreCase = true)) {
+                    if (cls != null && cls.contains("result__snippet", ignoreCase = true) && tag !in exhaustedSnippetCloseTags) {
                         val close = lower.indexOf("</$tag>", gt + 1)
                         if (close >= 0) {
                             foundSnippets += html.substring(gt + 1, close)
                             scanPos = close + tag.length + 3
                             continue
                         }
+                        exhaustedSnippetCloseTags += tag
+                        if (exhaustedSnippetCloseTags.size >= 2) break
                     }
                     scanPos = gt + 1
                     continue
@@ -841,7 +937,7 @@ object WebResearchEngine {
             val canon = canonicalizeUrl(resolvedUrl)
             if (!seenUrls.add(canon)) continue
             val titleRaw = DDG_DOUBLE_ESCAPED_SAFE_ENTITY_RE.replace(
-                HTML_TAG_RE.replace(rawTitleHtml, " "),
+                stripHtmlTagsLinear(rawTitleHtml),
                 "&$1;",
             )
             val title = decodeHtmlEntities(titleRaw)
@@ -849,7 +945,7 @@ object WebResearchEngine {
                 .trim()
             if (title.isEmpty()) continue
             val snippetRaw = DDG_DOUBLE_ESCAPED_SAFE_ENTITY_RE.replace(
-                HTML_TAG_RE.replace(rawSnippet, " "),
+                stripHtmlTagsLinear(rawSnippet),
                 "&$1;",
             )
             val snippet = decodeHtmlEntities(snippetRaw)

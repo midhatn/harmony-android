@@ -3236,16 +3236,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun enterPreviewDemoMode() {
         setEndpointMode(EndpointMode.DEMO_REPLAY)
-        val isAr = resolveIsArabic(_ui.value.appLanguage)
+        val banner = stringsForLanguage(resolveIsArabic(_ui.value.appLanguage)).bannerPreviewDemoActive
         _ui.update {
             it.copy(
                 composerText = "",
                 composerExternalVersion = it.composerExternalVersion + 1L,
-                engineStatusBanner = if (isAr) {
-                    "وضع المعاينة الإرشادية نشط — لم يتم تحميل نموذج ذكاء اصطناعي محلي بعد."
-                } else {
-                    "Guided Preview Mode active — no local AI model loaded yet."
-                },
+                engineStatusBanner = banner,
             )
         }
     }
@@ -4511,7 +4507,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun setAppLanguage(language: AppLanguage) {
         prefs.appLanguage = language
-        _ui.update { it.copy(appLanguage = language) }
+        val targetIsArabic = resolveIsArabic(language)
+        _ui.update {
+            it.copy(
+                appLanguage = language,
+                engineStatusBanner = retranslateKnownEngineBanner(it.engineStatusBanner, targetIsArabic),
+            )
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             runCatching {
                 val lm = appContext.getSystemService(LocaleManager::class.java)
@@ -11697,7 +11699,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             discoveredServiceName = serviceName,
         )
         if (parsed.tlsFingerprintSha256.isNotBlank() &&
-            McpNetworkSecurityGuard.isEligibleForSelfSignedLanTofu(parsed.endpointUrl)
+            McpNetworkSecurityGuard.isEligibleForSelfSignedLanTofuUrl(parsed.endpointUrl)
         ) {
             mcpTofuPinStore.prePinFromPairing(parsed.endpointUrl, parsed.tlsFingerprintSha256)
         }
@@ -11772,7 +11774,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             discoveredServiceName = svc.serviceName,
         )
         if (svc.tlsFingerprintSha256.isNotBlank() &&
-            McpNetworkSecurityGuard.isEligibleForSelfSignedLanTofu(svc.endpointUrl)
+            McpNetworkSecurityGuard.isEligibleForSelfSignedLanTofuUrl(svc.endpointUrl)
         ) {
             mcpTofuPinStore.prePinFromPairing(svc.endpointUrl, svc.tlsFingerprintSha256)
         }

@@ -310,22 +310,15 @@ class ModelDownloadWorker(
         }
 
         fun markUserCancelled(filename: String, profileId: String = "") {
-            val safeFile = ModelCatalog.sanitizeFilename(filename)
-            userCancelledWorkKeys.add(safeFile)
-            userCancelledWorkKeys.add(cancelKey(safeFile, profileId))
+            userCancelledWorkKeys.add(cancelKey(filename, profileId))
         }
 
         fun clearUserCancelled(filename: String, profileId: String = "") {
-            val safeFile = ModelCatalog.sanitizeFilename(filename)
-            userCancelledWorkKeys.remove(safeFile)
-            userCancelledWorkKeys.remove(cancelKey(safeFile, profileId))
+            userCancelledWorkKeys.remove(cancelKey(filename, profileId))
         }
 
         internal fun consumeUserCancelledFlag(filename: String, profileId: String = ""): Boolean {
-            val safeFile = ModelCatalog.sanitizeFilename(filename)
-            val removedExact = userCancelledWorkKeys.remove(cancelKey(safeFile, profileId))
-            val removedBare = userCancelledWorkKeys.remove(safeFile)
-            return removedExact || removedBare
+            return userCancelledWorkKeys.remove(cancelKey(filename, profileId))
         }
 
         internal fun shouldRetryStoppedWork(
