@@ -95,9 +95,12 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         vm.setUiForeground(true)
+        val snap = vm.ui.value
+        val localSessionActive = !snap.telemetry.attachedExternal &&
+            (snap.telemetry.running || snap.telemetry.loadStage.isNotBlank() || snap.isImageHandoffActive)
         HtpLifecycleGuardService.notifyUiForeground(
             context = this,
-            sessionActive = vm.ui.value.telemetry.running,
+            sessionActive = localSessionActive,
         )
     }
 
@@ -119,10 +122,12 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         vm.setUiForeground(false)
         val snap = vm.ui.value
+        val localSessionActive = !snap.telemetry.attachedExternal &&
+            (snap.telemetry.running || snap.telemetry.loadStage.isNotBlank() || snap.isImageHandoffActive)
         HtpLifecycleGuardService.notifyUiBackground(
             context = this,
-            sessionActive = snap.telemetry.running,
-            inferenceBusy = snap.isGenerating || snap.telemetry.busy,
+            sessionActive = localSessionActive,
+            inferenceBusy = snap.isGenerating || snap.telemetry.busy || snap.isImageHandoffActive,
             keepLoaded = snap.keepEngineLoaded,
             headlessApiPersistence = snap.apiHubKeepAwake,
         )

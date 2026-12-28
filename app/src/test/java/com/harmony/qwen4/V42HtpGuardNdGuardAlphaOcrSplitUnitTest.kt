@@ -3,10 +3,15 @@ package com.harmony.qwen4
 
 import android.os.PowerManager
 import com.harmony.qwen4.data.ClauseStreamSplitter
+import com.harmony.qwen4.data.HarmonyApiClient
 import com.harmony.qwen4.data.MultilingualSentenceSplitter
 import com.harmony.qwen4.data.OfflineTtsController
 import com.harmony.qwen4.data.SentenceSpeechQueue
+import com.harmony.qwen4.data.WireChatMessage
+import com.harmony.qwen4.engine.EngineStopDispatchMode
+import com.harmony.qwen4.engine.HarmonyEngineService
 import com.harmony.qwen4.engine.HtpLifecycleGuardController
+import com.harmony.qwen4.engine.HtpLifecycleGuardService
 import com.harmony.qwen4.engine.HtpTeardownHooks
 import com.harmony.qwen4.engine.HtpTeardownStep
 import com.harmony.qwen4.engine.HtpTeardownTrigger
@@ -16,6 +21,7 @@ import com.harmony.qwen4.engine.NpuTenant
 import com.harmony.qwen4.ocr.AlphaWhiteCompositor
 import com.harmony.qwen4.ocr.WaraqaOcrBackend
 import com.harmony.qwen4.ocr.WaraqaOcrSessionManager
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -75,7 +81,8 @@ class V42HtpGuardNdGuardAlphaOcrSplitUnitTest {
         }
         assertTrue("HtpLifecycleGuardService must be declared in main AndroidManifest.xml", foundGuard)
 
-        // Confirm exact +0 new permissions and 0 forbidden Play permissions
+        // Confirm exact +0 new permissions from PR #216 (10 main / 12 merged Play perms post-#215 SET_ALARM)
+        // and 0 forbidden Play permissions.
         val perms = doc.getElementsByTagName("uses-permission")
         val declared = (0 until perms.length).mapNotNull {
             perms.item(it).attributes.getNamedItem("android:name")?.nodeValue
@@ -90,8 +97,13 @@ class V42HtpGuardNdGuardAlphaOcrSplitUnitTest {
             "android.permission.WAKE_LOCK",
             "android.permission.RECORD_AUDIO",
             "android.permission.MODIFY_AUDIO_SETTINGS",
+            "com.android.alarm.permission.SET_ALARM",
         )
-        assertEquals("Main manifest permissions must remain strictly unchanged (+0 perms)", expectedMainPerms, declared)
+        assertEquals(
+            "Main manifest permissions must remain strictly unchanged (+0 perms from PR #216)",
+            expectedMainPerms,
+            declared,
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -311,6 +323,205 @@ class V42HtpGuardNdGuardAlphaOcrSplitUnitTest {
         assertTrue(severeSnap.forceDeterministicCpuFallback)
         assertFalse(severeSnap.shouldPreemptUnload)
         assertFalse(lease.canAcquireSecondary(nowMs))
+    }
+
+    @Test
+    fun idleOnTaskRemovedAndThermalCriticalNeverColdSpawnEngine() {
+        var hookCalls = 0
+        val lease = NdGuardNpuLease()
+        val controller = HtpLifecycleGuardController(
+            hooks = object : HtpTeardownHooks {
+                override fun onHtpIfaceStop(trigger: HtpTeardownTrigger) { hookCalls++ }
+                override fun onFastRpcMunmap(trigger: HtpTeardownTrigger) { hookCalls++ }
+                override fun onRpcMemFree(trigger: HtpTeardownTrigger) { hookCalls++ }
+            },
+            npuLease = lease,
+        )
+
+        // Fresh onboarding / Preview Mode (no active engine session, NPU lease idle):
+        // Swiping away from Recents must NOT execute teardown hooks or cold-spawn :engine!
+        val swipeIdle = controller.onTaskRemoved()
+        assertFalse(swipeIdle.executed)
+        assertEquals("no_active_session", swipeIdle.skippedReason)
+        assertEquals(0, hookCalls)
+
+        // Thermal CRITICAL while idle still records CRITICAL into NdGuard (blocking future starts)
+        // without cold-spawning :engine!
+        val thermIdle = controller.onThermalStatusChanged(PowerManager.THERMAL_STATUS_CRITICAL)
+        assertFalse(thermIdle.executed)
+        assertEquals("no_active_session", thermIdle.skippedReason)
+        assertEquals(0, hookCalls)
+        assertEquals(NdGuardRiskLevel.CRITICAL_UNLOAD, lease.snapshot().riskLevel)
+    }
+
+    @Test
+    fun dispatchEngineStopSkipsWhenNotRunningAndUsesBackgroundSafeStopServiceFallback() {
+        var startCalls = 0
+        var stopServiceCalls = 0
+
+        // 1. :engine process not running -> SKIPPED_NOT_RUNNING (0 startService / 0 stopService IPC!)
+        val skipped = HtpLifecycleGuardService.dispatchEngineStop(
+            trigger = HtpTeardownTrigger.TASK_REMOVED,
+            isEngineRunningCheck = { false },
+            startServiceStopFn = { startCalls++ },
+            stopServiceFn = {
+                stopServiceCalls++
+                true
+            },
+        )
+        assertEquals(EngineStopDispatchMode.SKIPPED_NOT_RUNNING, skipped)
+        assertEquals(0, startCalls)
+        assertEquals(0, stopServiceCalls)
+
+        // 2. BACKGROUND_IDLE_60S while :engine IS running -> unbinds bound client BEFORE background-safe stopService()
+        val stopOrder = mutableListOf<String>()
+        val direct = HtpLifecycleGuardService.dispatchEngineStop(
+            trigger = HtpTeardownTrigger.BACKGROUND_IDLE_60S,
+            isEngineRunningCheck = { true },
+            startServiceStopFn = { startCalls++ },
+            stopServiceFn = {
+                stopOrder += "stopService"
+                stopServiceCalls++
+                true
+            },
+            onBeforeStopService = { stopOrder += "unbindClient" },
+        )
+        assertEquals(EngineStopDispatchMode.STOP_SERVICE_DIRECT, direct)
+        assertEquals(listOf("unbindClient", "stopService"), stopOrder)
+        assertEquals(0, startCalls)
+        assertEquals(1, stopServiceCalls)
+
+        // 3. TASK_REMOVED when startService() throws BackgroundServiceStartNotAllowedException -> stopService fallback!
+        val fallback = HtpLifecycleGuardService.dispatchEngineStop(
+            trigger = HtpTeardownTrigger.TASK_REMOVED,
+            isEngineRunningCheck = { true },
+            startServiceStopFn = {
+                startCalls++
+                throw IllegalStateException("BackgroundServiceStartNotAllowedException")
+            },
+            stopServiceFn = {
+                stopServiceCalls++
+                true
+            },
+        )
+        assertEquals(EngineStopDispatchMode.STOP_SERVICE_FALLBACK, fallback)
+        assertEquals(1, startCalls)
+        assertEquals(2, stopServiceCalls)
+
+        // 4. TASK_REMOVED when startService() succeeds -> START_SERVICE_STOP
+        val graceful = HtpLifecycleGuardService.dispatchEngineStop(
+            trigger = HtpTeardownTrigger.TASK_REMOVED,
+            isEngineRunningCheck = { true },
+            startServiceStopFn = { startCalls++ },
+            stopServiceFn = {
+                stopServiceCalls++
+                true
+            },
+        )
+        assertEquals(EngineStopDispatchMode.START_SERVICE_STOP, graceful)
+        assertEquals(2, startCalls)
+        assertEquals(2, stopServiceCalls)
+    }
+
+    @Test
+    fun ndGuardCrossProcessBroadcastSyncBlocksAppWaraqaHmxAndPreemptsSecondaryOwner() {
+        var nowMs = 5_000L
+        val engineLease = NdGuardNpuLease(clockMs = { nowMs })
+        val appLease = NdGuardNpuLease.shared
+        appLease.resetForTest()
+
+        // Suppose :app currently holds secondary OCR_HMX before :engine acquires LLM_ENGINE
+        var ocrRevoked = false
+        val ocrAcq = appLease.tryAcquire(NpuTenant.OCR_HMX, onRevoke = { ocrRevoked = true }, nowMs = nowMs)
+        assertTrue(ocrAcq.granted)
+
+        // :engine acquires LLM_ENGINE and broadcasts state JSON
+        val engAcq = engineLease.tryAcquire(NpuTenant.LLM_ENGINE, nowMs = nowMs)
+        assertTrue(engAcq.granted)
+        val payload = JSONObject().apply {
+            put("running", true)
+            put("attached_external", false)
+            engineLease.writeSnapshotToJson(this, nowMs = nowMs)
+        }.toString()
+
+        // :app receives ACTION_ENGINE_STATE_BROADCAST -> syncs remote ownership & preempts local OCR_HMX!
+        val synced = appLease.syncFromStateBroadcastJson(payload, nowMs = nowMs)
+        assertNotNull(synced)
+        assertTrue("Local secondary OCR_HMX must be preempted when :engine acquires LLM_ENGINE", ocrRevoked)
+        assertEquals(NpuTenant.LLM_ENGINE, synced!!.owner)
+        assertFalse(appLease.canAcquireSecondary(nowMs))
+
+        val stubBackend = object : WaraqaOcrBackend {
+            override val isAvailable: Boolean = true
+            override val unavailableReason: String = ""
+            override fun init(q4ocrPath: String, numThreads: Int): Long = 1L
+            override fun initEx(q4ocrPath: String, numThreads: Int, dspLibDir: String?): Long = 2L
+            override fun destroy(handle: Long) {}
+            override fun recognizePageRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, autoOrient: Boolean): String = "{}"
+            override fun recognizeLineRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int): String = "{}"
+        }
+        val ocrMgr = WaraqaOcrSessionManager(backend = stubBackend, isNpuIdleProvider = { true })
+        assertNull("Waraqa OCR in :app must fail closed to CPU while :engine mirrors LLM_ENGINE", ocrMgr.resolveEffectiveDspLibDir("/dsp/v81"))
+
+        // :engine stops & broadcasts idle -> :app clears mirror & restores HMX availability
+        engineLease.preemptAndRevoke("engine_stopped")
+        val stopPayload = JSONObject().apply {
+            put("running", false)
+            engineLease.writeSnapshotToJson(this, nowMs = nowMs + 100L)
+        }.toString()
+        val cleared = appLease.syncFromStateBroadcastJson(stopPayload, nowMs = nowMs + 100L)
+        assertNotNull(cleared)
+        assertNull(cleared!!.owner)
+        assertTrue(appLease.isIdle())
+        assertEquals("/dsp/v81", ocrMgr.resolveEffectiveDspLibDir("/dsp/v81"))
+    }
+
+    @Test
+    fun preStartNpuGateBlocksCriticalThermalBeforeDspStartAndFallsBackToCpuWhenBusy() {
+        val lease = NdGuardNpuLease()
+
+        // 1. Nominal thermal -> grants LLM_ENGINE lease & preserves dspDir BEFORE safeStartServer()
+        val ok = HarmonyEngineService.evaluatePreStartNpuGate(
+            requestedDspDir = "/dsp/v81",
+            thermalStatus = PowerManager.THERMAL_STATUS_NONE,
+            npuLease = lease,
+        )
+        assertTrue(ok.allowStart)
+        assertEquals("/dsp/v81", ok.effectiveDspDir)
+        assertNotNull(ok.token)
+        assertTrue(lease.isOwnedBy(NpuTenant.LLM_ENGINE))
+        lease.release(ok.token)
+
+        // 2. Another tenant owns NPU (IMAGE_DIT) -> fails closed to CPU fallback (effectiveDspDir == "")
+        val imgTok = lease.tryAcquire(NpuTenant.IMAGE_DIT).token
+        val cpuFallback = HarmonyEngineService.evaluatePreStartNpuGate(
+            requestedDspDir = "/dsp/v81",
+            thermalStatus = PowerManager.THERMAL_STATUS_NONE,
+            npuLease = lease,
+        )
+        assertTrue(cpuFallback.allowStart)
+        assertEquals("", cpuFallback.effectiveDspDir)
+        assertNull(cpuFallback.token)
+        lease.release(imgTok)
+
+        // 3. THERMAL_STATUS_CRITICAL -> fails closed BEFORE calling safeStartServer()!
+        val blocked = HarmonyEngineService.evaluatePreStartNpuGate(
+            requestedDspDir = "/dsp/v81",
+            thermalStatus = PowerManager.THERMAL_STATUS_CRITICAL,
+            npuLease = lease,
+        )
+        assertFalse(blocked.allowStart)
+        assertEquals("", blocked.effectiveDspDir)
+        assertNull(blocked.token)
+        assertEquals(NdGuardRiskLevel.CRITICAL_UNLOAD, blocked.riskLevel)
+        assertEquals("Harmony Thermal Guard", blocked.failureTitle)
+
+        // 4. Local prompt token estimator drives >= 2,048-token NDGuard burst threshold cleanly
+        val longPrompt = "أ".repeat(6_200)
+        val estTokens = HarmonyApiClient.estimateLocalPromptTokens(
+            listOf(WireChatMessage(role = "user", content = longPrompt)),
+        )
+        assertTrue("Long prompt must exceed 2048-token NDGuard threshold (got $estTokens)", estTokens >= NdGuardNpuLease.DEFAULT_LONG_PROMPT_TOKEN_THRESHOLD)
     }
 
     @Test

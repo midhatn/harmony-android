@@ -3,6 +3,7 @@ package com.harmony.qwen4.data
 
 import androidx.compose.runtime.Immutable
 import com.harmony.qwen4.engine.EngineTelemetry
+import com.harmony.qwen4.engine.NdGuardNpuLease
 import com.harmony.qwen4.models.HarmonyPackCatalog
 import com.harmony.qwen4.video.VideoTimelineFormatter
 import kotlinx.coroutines.CancellationException
@@ -523,6 +524,13 @@ class HarmonyApiClient {
                 }
             }
             var sawAnyStreamEvent = false
+            val isLocalNpu = endpoint.mode == EndpointMode.LOCAL_NPU
+            val estimatedPromptTokens = if (isLocalNpu) estimateLocalPromptTokens(messages) else 0
+            var ndGuardTurnRecorded = false
+            if (isLocalNpu && estimatedPromptTokens >= NdGuardNpuLease.DEFAULT_LONG_PROMPT_TOKEN_THRESHOLD) {
+                NdGuardNpuLease.shared.recordInferenceTurn(estimatedPromptTokens)
+                ndGuardTurnRecorded = true
+            }
             try {
                 call.execute().use { resp ->
                     if (!resp.isSuccessful) {
@@ -554,7 +562,13 @@ class HarmonyApiClient {
                             reader = reader,
                             port = endpoint.localPort,
                             onEventObserved = { sawAnyStreamEvent = true },
-                            emitEvent = { ev -> emit(ev) },
+                            emitEvent = { ev ->
+                                if (isLocalNpu && !ndGuardTurnRecorded && ev is ChatStreamEvent.UsageUpdate && ev.promptTokens > 0) {
+                                    NdGuardNpuLease.shared.recordInferenceTurn(ev.promptTokens)
+                                    ndGuardTurnRecorded = true
+                                }
+                                emit(ev)
+                            },
                         )
                     }
                 }
@@ -572,6 +586,9 @@ class HarmonyApiClient {
                     ),
                 )
             } finally {
+                if (isLocalNpu && !ndGuardTurnRecorded && sawAnyStreamEvent) {
+                    NdGuardNpuLease.shared.recordInferenceTurn(estimatedPromptTokens)
+                }
                 cancelHandle.dispose()
             }
         }.flowOn(Dispatchers.IO)
@@ -653,6 +670,24 @@ class HarmonyApiClient {
 
         const val MAX_CONTROL_BODY_BYTES = 256 * 1024
         const val MAX_ERROR_BODY_BYTES = 4 * 1024
+
+        /**
+         * Conservative UTF-16 character + vision-frame prompt token estimator for NDGuard
+         * long-prompt burst tracking (`>= 2,048` tokens triggers back-to-back `ELEVATED` tier).
+         */
+        fun estimateLocalPromptTokens(messages: List<WireChatMessage>): Int {
+            var totalChars = 0L
+            var mediaFrames = 0
+            for (m in messages) {
+                totalChars += m.content.length
+                for (att in m.attachments) {
+                    mediaFrames += att.dataUris.size.coerceAtLeast(1)
+                }
+            }
+            val textTokens = (totalChars + 2L) / 3L
+            val visionTokens = mediaFrames.toLong() * 256L
+            return (textTokens + visionTokens).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        }
         const val MAX_SSE_LINE_CHARS = 512 * 1024
 
         const val VIDEO_MIN_TOKENS = 384

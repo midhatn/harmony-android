@@ -2,6 +2,7 @@
 package com.harmony.qwen4.engine
 
 import android.os.PowerManager
+import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -16,8 +17,29 @@ enum class NpuTenant(
     IMAGE_DIT("image_dit", isPrimary = true),
     OCR_HMX("ocr_hmx", isPrimary = false),
     VOICE_NPU("voice_npu", isPrimary = false),
-    PROBE("probe", isPrimary = false),
+    PROBE("probe", isPrimary = false);
+
+    companion object {
+        fun fromWire(raw: String?): NpuTenant? {
+            val cleaned = raw?.trim().orEmpty()
+            if (cleaned.isEmpty()) return null
+            return entries.firstOrNull { it.wire.equals(cleaned, ignoreCase = true) }
+        }
+    }
 }
+
+/**
+ * Structured cross-process NDGuard state parsed from `:engine` broadcast JSON so `:app`
+ * (`WaraqaOcrService`, `HtpLifecycleGuardService`, `HarmonyViewModel`) enforces single-owner
+ * Hexagon isolation across separate Android process JVMs.
+ */
+data class NdGuardRemoteState(
+    val owner: NpuTenant?,
+    val epoch: Long,
+    val thermalStatus: Int?,
+    val consecutiveLongPrompts: Int?,
+    val lastRevokeReason: String = "",
+)
 
 /**
  * Clean-room NDGuard (`arXiv:2612.40881`) edge-NPU nondeterminism & thermal contention risk tier.
@@ -107,16 +129,20 @@ class NdGuardNpuLease(
 
     private var currentToken: NpuLeaseToken? = null
     private var currentReleaseCallback: (() -> Unit)? = null
+    private var remotePrimaryOwner: NpuTenant? = null
+    private var remotePrimaryEpoch: Long = 0L
     private var epoch: Long = 0L
     private var thermalStatus: Int = PowerManager.THERMAL_STATUS_NONE
     private var lastLongPromptAtMs: Long = Long.MIN_VALUE
     private var consecutiveLongPrompts: Int = 0
     private var lastRevokeReason: String = ""
 
-    fun isIdle(): Boolean = synchronized(lock) { currentToken == null }
+    fun isIdle(): Boolean = synchronized(lock) {
+        currentToken == null && remotePrimaryOwner == null
+    }
 
     fun isOwnedBy(tenant: NpuTenant): Boolean = synchronized(lock) {
-        currentToken?.tenant == tenant
+        currentToken?.tenant == tenant || remotePrimaryOwner == tenant
     }
 
     fun isTokenActive(token: NpuLeaseToken?): Boolean {
@@ -128,11 +154,11 @@ class NdGuardNpuLease(
     }
 
     /**
-     * Returns `true` ONLY when no NPU tenant holds the lease AND the current NDGuard risk level
-     * allows opportunistic secondary NPU offload (e.g., Hybrid HMX OCR or Voice NPU offload).
+     * Returns `true` ONLY when no local OR remote (`:engine`) NPU tenant holds the lease AND the
+     * current NDGuard risk level allows opportunistic secondary NPU offload (e.g., Hybrid HMX OCR).
      */
     fun canAcquireSecondary(nowMs: Long = clockMs()): Boolean = synchronized(lock) {
-        if (currentToken != null) return@synchronized false
+        if (currentToken != null || remotePrimaryOwner != null) return@synchronized false
         val risk = computeRiskLevelLocked(nowMs)
         risk == NdGuardRiskLevel.NOMINAL
     }
@@ -149,10 +175,11 @@ class NdGuardNpuLease(
         nowMs: Long = clockMs(),
     ): NpuLeaseAcquireResult = synchronized(lock) {
         val risk = computeRiskLevelLocked(nowMs)
+        val effectiveOwner = currentToken?.tenant ?: remotePrimaryOwner
         if (risk == NdGuardRiskLevel.CRITICAL_UNLOAD) {
             return@synchronized NpuLeaseAcquireResult(
                 granted = false,
-                activeOwner = currentToken?.tenant,
+                activeOwner = effectiveOwner,
                 riskLevel = risk,
                 reason = "thermal_critical_npu_blocked",
             )
@@ -160,9 +187,18 @@ class NdGuardNpuLease(
         if (!tenant.isPrimary && risk != NdGuardRiskLevel.NOMINAL) {
             return@synchronized NpuLeaseAcquireResult(
                 granted = false,
-                activeOwner = currentToken?.tenant,
+                activeOwner = effectiveOwner,
                 riskLevel = risk,
                 reason = "ndguard_secondary_blocked_${risk.wire}",
+            )
+        }
+        val remoteOwner = remotePrimaryOwner
+        if (remoteOwner != null) {
+            return@synchronized NpuLeaseAcquireResult(
+                granted = false,
+                activeOwner = remoteOwner,
+                riskLevel = risk,
+                reason = "npu_owned_by_remote_${remoteOwner.wire}",
             )
         }
         val active = currentToken
@@ -233,17 +269,19 @@ class NdGuardNpuLease(
     }
 
     /**
-     * Cooperatively revokes any active NPU lease, advances the monotonic [epoch] fence, and
-     * invokes the owner's teardown callback OUTSIDE the monitor lock to prevent deadlock.
+     * Cooperatively revokes any active local or mirrored NPU lease, advances the monotonic [epoch]
+     * fence, and invokes the owner's teardown callback OUTSIDE the monitor lock to prevent deadlock.
      */
     fun preemptAndRevoke(reason: String): NpuTenant? {
         val revokedTenant: NpuTenant?
         val callback: (() -> Unit)?
         synchronized(lock) {
-            revokedTenant = currentToken?.tenant
+            revokedTenant = currentToken?.tenant ?: remotePrimaryOwner
             callback = currentReleaseCallback
             currentToken = null
             currentReleaseCallback = null
+            remotePrimaryOwner = null
+            remotePrimaryEpoch = 0L
             epoch++
             lastRevokeReason = reason.trim().ifBlank { "preempted" }
         }
@@ -251,6 +289,120 @@ class NdGuardNpuLease(
             runCatching { callback.invoke() }
         }
         return revokedTenant
+    }
+
+    /**
+     * Mirrors authoritative `:engine` process NPU ownership, thermal status, and burst state into
+     * the `:app` process singleton so [WaraqaOcrService] and [HtpLifecycleGuardService] observe
+     * real cross-process single-owner state instead of an isolated empty JVM singleton.
+     *
+     * When a remote primary tenant (`LLM_ENGINE` / `IMAGE_DIT`) becomes active while a local
+     * secondary tenant (`OCR_HMX` / `VOICE_NPU`) holds a lease in `:app`, the secondary tenant is
+     * immediately revoked outside the lock.
+     */
+    fun syncFromRemoteProcess(
+        remoteOwner: NpuTenant?,
+        remoteEpoch: Long = 0L,
+        remoteThermalStatus: Int? = null,
+        remoteConsecutiveLongPrompts: Int? = null,
+        remoteRevokeReason: String? = null,
+        nowMs: Long = clockMs(),
+    ): NdGuardSnapshot {
+        var secondaryRevokeCb: (() -> Unit)? = null
+        val snap = synchronized(lock) {
+            if (remoteThermalStatus != null &&
+                ThermalCoolingHysteresis.isKnownAndroidThermalStatus(remoteThermalStatus)
+            ) {
+                thermalStatus = remoteThermalStatus
+            }
+            if (remoteConsecutiveLongPrompts != null && remoteConsecutiveLongPrompts > consecutiveLongPrompts) {
+                consecutiveLongPrompts = remoteConsecutiveLongPrompts
+                lastLongPromptAtMs = nowMs
+            }
+            if (remoteOwner == null) {
+                if (remoteEpoch == 0L || remoteEpoch >= remotePrimaryEpoch) {
+                    remotePrimaryOwner = null
+                    remotePrimaryEpoch = 0L
+                }
+            } else {
+                // Accept monotonically advancing epochs or fresh :engine restart (epoch restarted at 1 while mirror was idle).
+                if (remotePrimaryOwner == null || remoteEpoch == 0L || remoteEpoch >= remotePrimaryEpoch) {
+                    remotePrimaryOwner = remoteOwner
+                    if (remoteEpoch > 0L) {
+                        remotePrimaryEpoch = remoteEpoch
+                    }
+                    // Preempt any local secondary NPU tenant in :app when :engine takes primary ownership.
+                    val localActive = currentToken
+                    if (localActive != null && !localActive.tenant.isPrimary) {
+                        secondaryRevokeCb = currentReleaseCallback
+                        currentToken = null
+                        currentReleaseCallback = null
+                        epoch++
+                        lastRevokeReason = "preempted_by_remote_${remoteOwner.wire}"
+                    }
+                }
+            }
+            if (!remoteRevokeReason.isNullOrBlank()) {
+                lastRevokeReason = remoteRevokeReason.trim()
+            }
+            buildSnapshotLocked(nowMs)
+        }
+        secondaryRevokeCb?.let { cb ->
+            runCatching { cb.invoke() }
+        }
+        return snap
+    }
+
+    /**
+     * Clears any mirrored `:engine` ownership when `:engine` stops or dies unexpectedly.
+     */
+    fun clearRemoteProcessMirror(
+        reason: String = "remote_engine_stopped",
+        nowMs: Long = clockMs(),
+    ): NdGuardSnapshot = synchronized(lock) {
+        remotePrimaryOwner = null
+        remotePrimaryEpoch = 0L
+        if (reason.isNotBlank()) {
+            lastRevokeReason = reason.trim()
+        }
+        buildSnapshotLocked(nowMs)
+    }
+
+    /**
+     * Serializes the live NDGuard snapshot into an `:engine` state broadcast [JSONObject].
+     */
+    fun writeSnapshotToJson(
+        target: JSONObject,
+        nowMs: Long = clockMs(),
+    ) {
+        val snap = snapshot(nowMs)
+        target.put(JSON_KEY_OWNER, snap.owner?.wire.orEmpty())
+        target.put(JSON_KEY_EPOCH, snap.epoch)
+        target.put(JSON_KEY_THERMAL, snap.thermalStatus)
+        target.put(JSON_KEY_RISK, snap.riskLevel.wire)
+        target.put(JSON_KEY_LONG_PROMPTS, snap.consecutiveLongPrompts)
+        if (snap.lastRevokeReason.isNotEmpty()) {
+            target.put(JSON_KEY_REVOKE_REASON, snap.lastRevokeReason)
+        }
+    }
+
+    /**
+     * Parses `:engine`'s `ACTION_ENGINE_STATE_BROADCAST` JSON payload and mirrors it into this
+     * process's [NdGuardNpuLease]. Returns `null` if [jsonStr] is invalid JSON.
+     */
+    fun syncFromStateBroadcastJson(
+        jsonStr: String,
+        nowMs: Long = clockMs(),
+    ): NdGuardSnapshot? {
+        val parsed = parseRemoteStateFromJson(jsonStr) ?: return null
+        return syncFromRemoteProcess(
+            remoteOwner = parsed.owner,
+            remoteEpoch = parsed.epoch,
+            remoteThermalStatus = parsed.thermalStatus,
+            remoteConsecutiveLongPrompts = parsed.consecutiveLongPrompts,
+            remoteRevokeReason = parsed.lastRevokeReason,
+            nowMs = nowMs,
+        )
     }
 
     /**
@@ -297,6 +449,8 @@ class NdGuardNpuLease(
     fun resetForTest() = synchronized(lock) {
         currentToken = null
         currentReleaseCallback = null
+        remotePrimaryOwner = null
+        remotePrimaryEpoch = 0L
         epoch = 0L
         thermalStatus = PowerManager.THERMAL_STATUS_NONE
         lastLongPromptAtMs = Long.MIN_VALUE
@@ -324,9 +478,9 @@ class NdGuardNpuLease(
     private fun buildSnapshotLocked(nowMs: Long): NdGuardSnapshot {
         val risk = computeRiskLevelLocked(nowMs)
         return NdGuardSnapshot(
-            owner = currentToken?.tenant,
+            owner = currentToken?.tenant ?: remotePrimaryOwner,
             activeLeaseId = currentToken?.leaseId ?: 0L,
-            epoch = epoch,
+            epoch = maxOf(epoch, remotePrimaryEpoch),
             thermalStatus = thermalStatus,
             riskLevel = risk,
             consecutiveLongPrompts = consecutiveLongPrompts,
@@ -342,7 +496,43 @@ class NdGuardNpuLease(
         const val DEFAULT_BACK_TO_BACK_WINDOW_MS: Long = 30_000L
         const val BACK_TO_BACK_LONG_PROMPT_COUNT: Int = 2
 
-        /** Process-wide single-owner Hexagon NPU lease guard. */
+        const val JSON_KEY_OWNER: String = "ndguard_owner"
+        const val JSON_KEY_EPOCH: String = "ndguard_epoch"
+        const val JSON_KEY_THERMAL: String = "ndguard_thermal"
+        const val JSON_KEY_RISK: String = "ndguard_risk"
+        const val JSON_KEY_LONG_PROMPTS: String = "ndguard_long_prompts"
+        const val JSON_KEY_REVOKE_REASON: String = "ndguard_revoke_reason"
+
+        fun parseRemoteStateFromJson(jsonStr: String): NdGuardRemoteState? = runCatching {
+            val obj = JSONObject(jsonStr)
+            val hasExplicitOwner = obj.has(JSON_KEY_OWNER)
+            val owner = if (hasExplicitOwner) {
+                NpuTenant.fromWire(obj.optString(JSON_KEY_OWNER, ""))
+            } else {
+                // Backward-compatible fallback if broadcast omits explicit ndguard_owner:
+                // treat local running engine (not attachedExternal) as LLM_ENGINE owner.
+                val running = obj.optBoolean("running", false)
+                val external = obj.optBoolean("attached_external", false)
+                if (running && !external) NpuTenant.LLM_ENGINE else null
+            }
+            val epoch = if (obj.has(JSON_KEY_EPOCH)) obj.optLong(JSON_KEY_EPOCH, 0L).coerceAtLeast(0L) else 0L
+            val thermal = if (obj.has(JSON_KEY_THERMAL)) obj.optInt(JSON_KEY_THERMAL, -1) else null
+            val longPrompts = if (obj.has(JSON_KEY_LONG_PROMPTS)) {
+                obj.optInt(JSON_KEY_LONG_PROMPTS, 0).coerceAtLeast(0)
+            } else {
+                null
+            }
+            val revokeReason = obj.optString(JSON_KEY_REVOKE_REASON, "")
+            NdGuardRemoteState(
+                owner = owner,
+                epoch = epoch,
+                thermalStatus = thermal,
+                consecutiveLongPrompts = longPrompts,
+                lastRevokeReason = revokeReason,
+            )
+        }.getOrNull()
+
+        /** Process-wide single-owner Hexagon NPU lease guard (cross-process synced from `:engine`). */
         val shared: NdGuardNpuLease = NdGuardNpuLease()
     }
 }

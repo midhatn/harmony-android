@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.engine
 
+import android.app.ActivityManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -15,6 +16,23 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+/**
+ * How [HtpLifecycleGuardService.stopEngineBackgroundSafe] dispatched `:engine` teardown.
+ */
+enum class EngineStopDispatchMode {
+    /** `:engine` process was not running; skipped all IPC so idle swipe-away NEVER cold-spawns `:engine`. */
+    SKIPPED_NOT_RUNNING,
+
+    /** Dispatched graceful `ACTION_CANCEL_IMAGE_GENERATION` + `ACTION_STOP` via `startService()`. */
+    START_SERVICE_STOP,
+
+    /** Directly called background-safe `Context.stopService()` (e.g. `BACKGROUND_IDLE_60S` on API 31–36). */
+    STOP_SERVICE_DIRECT,
+
+    /** `startService()` was rejected in background (API 31–36); fell back to background-safe `Context.stopService()`. */
+    STOP_SERVICE_FALLBACK,
+}
 
 /**
  * Trigger that initiated graceful Hexagon CDSP / HTP DMA-BUF teardown (`MobiInfer#766`).
@@ -87,6 +105,7 @@ class HtpLifecycleGuardController(
     val backgroundIdleUnloadMs: Long = DEFAULT_BACKGROUND_IDLE_UNLOAD_MS,
     private val scheduleDelay: (delayMs: Long, action: () -> Unit) -> () -> Unit = { _, _ -> {} },
     private val clockMs: () -> Long = ::defaultMonotonicClockMs,
+    private val onTeardownExecuted: ((HtpTeardownReceipt) -> Unit)? = null,
 ) {
     private val lock = Any()
 
@@ -103,6 +122,9 @@ class HtpLifecycleGuardController(
     val isBackgroundIdleTimerArmed: Boolean
         get() = synchronized(lock) { cancelIdleTimer != null }
 
+    val isSessionActive: Boolean
+        get() = synchronized(lock) { sessionActive }
+
     val lastTeardownTrigger: HtpTeardownTrigger?
         get() = synchronized(lock) { lastTrigger }
 
@@ -117,6 +139,12 @@ class HtpLifecycleGuardController(
         if (!uiInForeground) {
             reconcileBackgroundTimerLocked()
         }
+    }
+
+    fun markSessionStopped() = synchronized(lock) {
+        sessionActive = false
+        teardownCompletedForSession = false
+        cancelBackgroundTimerLocked()
     }
 
     fun onUiForeground() = synchronized(lock) {
@@ -158,8 +186,9 @@ class HtpLifecycleGuardController(
 
     /**
      * Handles Android `Service.onTaskRemoved()` (user swipe-away from Recents).
-     * Always executes ordered CDSP teardown before Android sends `SIGKILL` unless explicit
-     * headless Local API persistence was opted into by the user.
+     * Executes ordered CDSP teardown ONLY when a session or NPU lease is actually active
+     * (never cold-spawns `:engine` on idle Preview Mode swipe-away), unless explicit headless
+     * Local API persistence was opted into by the user.
      */
     fun onTaskRemoved(): HtpTeardownReceipt {
         synchronized(lock) {
@@ -173,12 +202,14 @@ class HtpLifecycleGuardController(
                 )
             }
         }
-        return executeOrderedTeardown(HtpTeardownTrigger.TASK_REMOVED, forceEvenIfIdle = true)
+        return executeOrderedTeardown(HtpTeardownTrigger.TASK_REMOVED, forceEvenIfIdle = false)
     }
 
     /**
      * Handles API 29+ `PowerManager.OnThermalStatusChangedListener` callbacks.
-     * Pre-emptively unloads Hexagon CDSP at `THERMAL_STATUS_CRITICAL` (`>= 4`).
+     * Always records the thermal status into [npuLease] (blocking future startup if CRITICAL)
+     * and pre-emptively unloads active Hexagon CDSP allocations at `THERMAL_STATUS_CRITICAL` (`>= 4`)
+     * without cold-spawning `:engine` when idle.
      */
     fun onThermalStatusChanged(status: Int): HtpTeardownReceipt {
         val snap = npuLease.onThermalStatusChanged(status, nowMs = clockMs())
@@ -190,7 +221,7 @@ class HtpLifecycleGuardController(
                 skippedReason = "thermal_below_critical_$status",
             )
         }
-        return executeOrderedTeardown(HtpTeardownTrigger.THERMAL_CRITICAL, forceEvenIfIdle = true)
+        return executeOrderedTeardown(HtpTeardownTrigger.THERMAL_CRITICAL, forceEvenIfIdle = false)
     }
 
     fun onExplicitStop(): HtpTeardownReceipt =
@@ -276,11 +307,13 @@ class HtpLifecycleGuardController(
         runCatching { hooks.onRpcMemFree(trigger) }
         steps += HtpTeardownStep.RPCMEM_FREE
 
-        return HtpTeardownReceipt(
+        val receipt = HtpTeardownReceipt(
             executed = true,
             trigger = trigger,
             steps = steps,
         )
+        runCatching { onTeardownExecuted?.invoke(receipt) }
+        return receipt
     }
 
     companion object {
@@ -318,12 +351,10 @@ class HtpLifecycleGuardService : Service() {
         HtpLifecycleGuardController(
             hooks = object : HtpTeardownHooks {
                 override fun onHtpIfaceStop(trigger: HtpTeardownTrigger) {
-                    runCatching {
-                        startService(HarmonyEngineService.buildCancelImageGenerationIntent(applicationContext))
-                    }
-                    runCatching {
-                        startService(HarmonyEngineService.buildStopIntent(applicationContext))
-                    }
+                    stopEngineBackgroundSafe(
+                        context = applicationContext,
+                        trigger = trigger,
+                    )
                 }
 
                 override fun onFastRpcMunmap(trigger: HtpTeardownTrigger) {
@@ -343,6 +374,11 @@ class HtpLifecycleGuardService : Service() {
                 val cancelFn: () -> Unit = { job.cancel() }
                 cancelFn
             },
+            onTeardownExecuted = { receipt ->
+                if (receipt.trigger == HtpTeardownTrigger.BACKGROUND_IDLE_60S) {
+                    stopSelf()
+                }
+            },
         )
     }
 
@@ -350,18 +386,27 @@ class HtpLifecycleGuardService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isGuardServiceRunning = true
+        activeController = controller
         registerThermalCriticalListener()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        if (intent == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        when (intent.action) {
             ACTION_UI_FOREGROUND -> {
                 controller.onUiForeground()
-                if (intent.getBooleanExtra(EXTRA_SESSION_ACTIVE, false)) {
+                val sessionActive = intent.getBooleanExtra(EXTRA_SESSION_ACTIVE, false)
+                if (sessionActive) {
                     controller.markSessionActive(
                         keepLoaded = intent.getBooleanExtra(EXTRA_KEEP_LOADED, false),
                         headlessApiPersistence = intent.getBooleanExtra(EXTRA_HEADLESS_API_PERSISTENCE, false),
                     )
+                } else if (!controller.isSessionActive && NdGuardNpuLease.shared.isIdle()) {
+                    stopSelf()
                 }
             }
             ACTION_UI_BACKGROUND -> {
@@ -371,6 +416,10 @@ class HtpLifecycleGuardService : Service() {
                 val active = intent.getBooleanExtra(EXTRA_SESSION_ACTIVE, false)
                 if (active) {
                     controller.markSessionActive(keepLoaded = keepLoaded, headlessApiPersistence = headless)
+                } else if (!controller.isSessionActive && NdGuardNpuLease.shared.isIdle()) {
+                    // Never stay startRequested=true in background while idle (eliminates API 31-36 idle leak & API 34 respawn).
+                    stopSelf()
+                    return START_NOT_STICKY
                 }
                 controller.onUiBackground(
                     inferenceBusy = busy,
@@ -384,9 +433,18 @@ class HtpLifecycleGuardService : Service() {
                     headlessApiPersistence = intent.getBooleanExtra(EXTRA_HEADLESS_API_PERSISTENCE, false),
                 )
             }
+            ACTION_SESSION_STOPPED -> {
+                controller.markSessionStopped()
+                stopSelf()
+            }
             ACTION_FORCE_TEARDOWN -> {
                 controller.onExplicitStop()
                 stopSelf()
+            }
+            else -> {
+                if (!controller.isSessionActive && NdGuardNpuLease.shared.isIdle()) {
+                    stopSelf()
+                }
             }
         }
         return START_NOT_STICKY
@@ -394,13 +452,17 @@ class HtpLifecycleGuardService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val receipt = controller.onTaskRemoved()
-        if (receipt.executed) {
+        if (receipt.skippedReason != "headless_api_persistence_enabled") {
             stopSelf()
         }
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
+        isGuardServiceRunning = false
+        if (activeController === controller) {
+            activeController = null
+        }
         unregisterThermalCriticalListener()
         controller.destroy()
         scope.cancel()
@@ -439,6 +501,7 @@ class HtpLifecycleGuardService : Service() {
         const val ACTION_UI_FOREGROUND = "com.harmony.qwen4.action.HTP_GUARD_UI_FOREGROUND"
         const val ACTION_UI_BACKGROUND = "com.harmony.qwen4.action.HTP_GUARD_UI_BACKGROUND"
         const val ACTION_SESSION_ACTIVE = "com.harmony.qwen4.action.HTP_GUARD_SESSION_ACTIVE"
+        const val ACTION_SESSION_STOPPED = "com.harmony.qwen4.action.HTP_GUARD_SESSION_STOPPED"
         const val ACTION_FORCE_TEARDOWN = "com.harmony.qwen4.action.HTP_GUARD_FORCE_TEARDOWN"
 
         const val EXTRA_KEEP_LOADED = "extra_htp_keep_loaded"
@@ -446,11 +509,123 @@ class HtpLifecycleGuardService : Service() {
         const val EXTRA_HEADLESS_API_PERSISTENCE = "extra_htp_headless_api_persistence"
         const val EXTRA_SESSION_ACTIVE = "extra_htp_session_active"
 
+        @Volatile
+        internal var isGuardServiceRunning: Boolean = false
+
+        @Volatile
+        private var activeController: HtpLifecycleGuardController? = null
+
+        @Volatile
+        private var engineUnbindCallback: (() -> Unit)? = null
+
+        fun registerEngineUnbindCallback(callback: (() -> Unit)?) {
+            engineUnbindCallback = callback
+        }
+
+        internal fun isEngineProcessRunning(context: Context): Boolean = runCatching {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+            val targetProc = "${context.packageName}:engine"
+            am.runningAppProcesses?.any { it.processName == targetProc } == true
+        }.getOrDefault(false)
+
+        /**
+         * Pure-JVM testable `:engine` teardown dispatch strategy:
+         * 1. Never cold-spawns `:engine` if the `:engine` process is not running.
+         * 2. Uses background-safe `Context.stopService()` directly for `BACKGROUND_IDLE_60S`
+         *    (immune to Android 12–16 `BackgroundServiceStartNotAllowedException`), invoking
+         *    `HarmonyEngineService.onDestroy()` -> `cancelActiveImageHandoff()` + `safeStopServer()`.
+         * 3. For `TASK_REMOVED` / `THERMAL_CRITICAL` / `EXPLICIT_STOP`, attempts graceful
+         *    `startService()` intents and falls back immediately to `Context.stopService()` if the
+         *    OS rejects background `startService()`.
+         */
+        internal fun dispatchEngineStop(
+            trigger: HtpTeardownTrigger,
+            isEngineRunningCheck: () -> Boolean,
+            startServiceStopFn: () -> Unit,
+            stopServiceFn: () -> Boolean,
+            onBeforeStopService: () -> Unit = {},
+        ): EngineStopDispatchMode {
+            if (!isEngineRunningCheck()) {
+                return EngineStopDispatchMode.SKIPPED_NOT_RUNNING
+            }
+            if (trigger == HtpTeardownTrigger.BACKGROUND_IDLE_60S) {
+                runCatching { onBeforeStopService() }
+                runCatching { stopServiceFn() }
+                return EngineStopDispatchMode.STOP_SERVICE_DIRECT
+            }
+            val startOk = runCatching { startServiceStopFn() }.isSuccess
+            if (startOk) {
+                return EngineStopDispatchMode.START_SERVICE_STOP
+            }
+            runCatching { onBeforeStopService() }
+            runCatching { stopServiceFn() }
+            return EngineStopDispatchMode.STOP_SERVICE_FALLBACK
+        }
+
+        internal fun stopEngineBackgroundSafe(
+            context: Context,
+            trigger: HtpTeardownTrigger,
+        ): EngineStopDispatchMode = dispatchEngineStop(
+            trigger = trigger,
+            isEngineRunningCheck = { isEngineProcessRunning(context) },
+            startServiceStopFn = {
+                context.startService(HarmonyEngineService.buildCancelImageGenerationIntent(context))
+                context.startService(HarmonyEngineService.buildStopIntent(context))
+            },
+            stopServiceFn = {
+                context.stopService(Intent(context, HarmonyEngineService::class.java))
+            },
+            onBeforeStopService = {
+                engineUnbindCallback?.invoke()
+            },
+        )
+
+        fun notifySessionState(
+            context: Context,
+            sessionActive: Boolean,
+            keepLoaded: Boolean = false,
+            headlessApiPersistence: Boolean = false,
+        ) {
+            if (!sessionActive) {
+                activeController?.markSessionStopped()
+                if (isGuardServiceRunning) {
+                    runCatching { context.stopService(Intent(context, HtpLifecycleGuardService::class.java)) }
+                }
+                return
+            }
+            val live = activeController
+            if (isGuardServiceRunning && live != null) {
+                live.markSessionActive(keepLoaded = keepLoaded, headlessApiPersistence = headlessApiPersistence)
+                return
+            }
+            runCatching {
+                val intent = Intent(context, HtpLifecycleGuardService::class.java).apply {
+                    action = ACTION_SESSION_ACTIVE
+                    putExtra(EXTRA_SESSION_ACTIVE, true)
+                    putExtra(EXTRA_KEEP_LOADED, keepLoaded)
+                    putExtra(EXTRA_HEADLESS_API_PERSISTENCE, headlessApiPersistence)
+                }
+                context.startService(intent)
+            }
+        }
+
         fun notifyUiForeground(context: Context, sessionActive: Boolean = false) {
+            if (!sessionActive) {
+                if (isGuardServiceRunning && NdGuardNpuLease.shared.isIdle()) {
+                    runCatching { context.stopService(Intent(context, HtpLifecycleGuardService::class.java)) }
+                }
+                return
+            }
+            val live = activeController
+            if (isGuardServiceRunning && live != null) {
+                live.onUiForeground()
+                live.markSessionActive()
+                return
+            }
             runCatching {
                 val intent = Intent(context, HtpLifecycleGuardService::class.java).apply {
                     action = ACTION_UI_FOREGROUND
-                    putExtra(EXTRA_SESSION_ACTIVE, sessionActive)
+                    putExtra(EXTRA_SESSION_ACTIVE, true)
                 }
                 context.startService(intent)
             }
@@ -463,10 +638,28 @@ class HtpLifecycleGuardService : Service() {
             keepLoaded: Boolean,
             headlessApiPersistence: Boolean,
         ) {
+            if (!sessionActive) {
+                if (isGuardServiceRunning && NdGuardNpuLease.shared.isIdle()) {
+                    runCatching { context.stopService(Intent(context, HtpLifecycleGuardService::class.java)) }
+                }
+                return
+            }
+            // Dispatch directly to the in-process guard controller when already running so onStop()
+            // during Recents navigation never queues a new startService() on API 31–36.
+            val live = activeController
+            if (isGuardServiceRunning && live != null) {
+                live.markSessionActive(keepLoaded = keepLoaded, headlessApiPersistence = headlessApiPersistence)
+                live.onUiBackground(
+                    inferenceBusy = inferenceBusy,
+                    keepLoaded = keepLoaded,
+                    headlessApiPersistence = headlessApiPersistence,
+                )
+                return
+            }
             runCatching {
                 val intent = Intent(context, HtpLifecycleGuardService::class.java).apply {
                     action = ACTION_UI_BACKGROUND
-                    putExtra(EXTRA_SESSION_ACTIVE, sessionActive)
+                    putExtra(EXTRA_SESSION_ACTIVE, true)
                     putExtra(EXTRA_INFERENCE_BUSY, inferenceBusy)
                     putExtra(EXTRA_KEEP_LOADED, keepLoaded)
                     putExtra(EXTRA_HEADLESS_API_PERSISTENCE, headlessApiPersistence)

@@ -181,9 +181,12 @@ import com.harmony.qwen4.engine.HarmonyNative
 import com.harmony.qwen4.engine.HarmonyQuickTileService
 import com.harmony.qwen4.engine.HardwareCompatibility
 import com.harmony.qwen4.engine.HardwareCompatibilityReport
+import com.harmony.qwen4.engine.HtpLifecycleGuardService
 import com.harmony.qwen4.engine.ImageHandoffPhase
 import com.harmony.qwen4.engine.ImageRenderJob
 import com.harmony.qwen4.engine.ImageRenderSlotResult
+import com.harmony.qwen4.engine.NdGuardNpuLease
+import com.harmony.qwen4.engine.NpuTenant
 import com.harmony.qwen4.engine.ElasticTrimLevel
 import com.harmony.qwen4.engine.LiveMemorySnapshot
 import com.harmony.qwen4.engine.MemoryGuard
@@ -1651,6 +1654,18 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     if (!parsed.running && parsed.loadStage.isBlank()) {
                         unbindEngineServiceSafely()
                     }
+                    // Mirror :engine NDGuard single-owner lease & thermal state into :app so Waraqa OCR
+                    // and HtpLifecycleGuardService see live cross-process Hexagon ownership.
+                    NdGuardNpuLease.shared.syncFromStateBroadcastJson(json)
+                    val curUi = _ui.value
+                    val localEngineSessionActive = !parsed.attachedExternal &&
+                        (parsed.running || parsed.loadStage.isNotBlank() || curUi.isImageHandoffActive)
+                    HtpLifecycleGuardService.notifySessionState(
+                        context = appContext,
+                        sessionActive = localEngineSessionActive,
+                        keepLoaded = curUi.keepEngineLoaded,
+                        headlessApiPersistence = curUi.apiHubKeepAwake,
+                    )
                     _ui.update { cur ->
                         cur.copy(
                             telemetry = if (parsed.running) {
@@ -1866,6 +1881,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         // battery opt status, and incognito disk sweeps strictly on Dispatchers.IO.
         startupHydrationJob = hydrateDeferredStartupState()
         registerEngineReceiver()
+        HtpLifecycleGuardService.registerEngineUnbindCallback { unbindEngineServiceSafely() }
         registerBatteryShutdownReceiver()
         checkLmkdSelfHeal()
         loadInitialChatHistory()
@@ -2352,6 +2368,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         engineStartOrRunning.set(false)
+        NdGuardNpuLease.shared.clearRemoteProcessMirror("engine_$source")
+        HtpLifecycleGuardService.notifySessionState(
+            context = appContext,
+            sessionActive = false,
+        )
         unbindEngineServiceSafely()
 
         val canRebind = (uiForeground.value || cur.isGenerating) && hasInstalledCoreTrunk(cur)
@@ -10235,6 +10256,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 ImageGenPhase.PREPARING_ENGINE
             }
             ImageHandoffPhase.RUNNING_IMAGE.wire -> {
+                NdGuardNpuLease.shared.syncFromRemoteProcess(remoteOwner = NpuTenant.IMAGE_DIT)
                 val isVaeStep = step >= total && total > 0
                 applyReflexLeasePacing(HardwareLeaseState.RUNNING_EPHEMERAL, isVaePhase = isVaeStep)
                 ImageGenPhase.CREATING_IMAGE
@@ -10265,6 +10287,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     private fun handleImageResultBroadcast(intent: Intent) {
         val jobId = intent.getStringExtra(HarmonyEngineService.EXTRA_IMAGE_JOB_ID).orEmpty()
+        if (NdGuardNpuLease.shared.isOwnedBy(NpuTenant.IMAGE_DIT) && !_ui.value.telemetry.running) {
+            NdGuardNpuLease.shared.clearRemoteProcessMirror("image_handoff_complete")
+        }
         val pending = pendingEphemeralBatch ?: return
         if (jobId != pending.jobId) return
         pending.resultDeferred.complete(intent)
@@ -14001,6 +14026,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         runCatching { appContext.unregisterReceiver(batteryShutdownReceiver) }
         engineAutoRebindJob?.cancel()
         engineAutoRebindJob = null
+        HtpLifecycleGuardService.registerEngineUnbindCallback(null)
         unbindEngineServiceSafely()
         HarmonyStreamKeepAliveService.releaseAll(appContext)
         cancelTypingPrewarm(resetFingerprint = true)

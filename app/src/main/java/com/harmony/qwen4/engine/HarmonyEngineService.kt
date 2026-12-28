@@ -560,6 +560,29 @@ class HarmonyEngineService : Service() {
         // Apply V1.1 / v0.4.0 engine knobs cleanly via Os.setenv/unsetenv before nativeStartServer (0 JNI ABI breaks!)
         currentCoroutineContext().ensureActive()
         if (stopping.get()) return
+        // NDGuard pre-start single-owner NPU & API 29+ thermal gate BEFORE initializing Hexagon DSP:
+        // fail closed on THERMAL_STATUS_CRITICAL (never start HTP), or fall back to CPU if another tenant owns HMX.
+        val pmPreStart = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val initialThermalStatus = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && pmPreStart != null) {
+            runCatching { pmPreStart.currentThermalStatus }.getOrDefault(PowerManager.THERMAL_STATUS_NONE)
+        } else {
+            PowerManager.THERMAL_STATUS_NONE
+        }
+        val npuGate = evaluatePreStartNpuGate(
+            requestedDspDir = dspDir,
+            thermalStatus = initialThermalStatus,
+            npuLease = NdGuardNpuLease.shared,
+        )
+        if (!npuGate.allowStart) {
+            lkgHook.finishActiveBoot(EngineExitKind.HEALTHY_STOP)
+            failAndStop(npuGate.failureTitle, npuGate.failureMessage)
+            return
+        }
+        activeNpuLeaseToken = npuGate.token
+        val effectiveDspDir = npuGate.effectiveDspDir
+        if (effectiveDspDir.isNotEmpty()) {
+            broadcastState(running = false, loadStage = "3/4 Loading Qwen4 weights…")
+        }
         applyV11Environment(effectiveCfg, memInfo.memTotalMb)
         val rc = HarmonyNative.safeStartServer(
             modelPath = modelFile.absolutePath,
@@ -567,7 +590,7 @@ class HarmonyEngineService : Service() {
             tokenizerPath = tokFile.absolutePath,
             dflash2Path = launchCfg.dflash2Path.takeIf { it.isNotBlank() && File(it).isFile } ?: "",
             visionPath = launchCfg.visionPath.takeIf { it.isNotBlank() && File(it).isFile } ?: "",
-            dspLibDir = dspDir,
+            dspLibDir = effectiveDspDir,
             bindHost = launchCfg.bindHost,
             port = launchCfg.port,
             apiKey = launchCfg.apiKey,
@@ -578,6 +601,9 @@ class HarmonyEngineService : Service() {
         )
 
         if (!currentCoroutineContext().isActive || stopping.get()) {
+            NdGuardNpuLease.shared.release(activeNpuLeaseToken)
+            NdGuardNpuLease.shared.releaseIfOwnedBy(NpuTenant.LLM_ENGINE)
+            activeNpuLeaseToken = null
             lkgHook.finishActiveBoot(EngineExitKind.HEALTHY_STOP)
             if (rc == 0 || HarmonyNative.safeIsRunning()) {
                 HarmonyNative.safeStopServer()
@@ -587,6 +613,9 @@ class HarmonyEngineService : Service() {
         }
 
         if (rc != 0) {
+            NdGuardNpuLease.shared.release(activeNpuLeaseToken)
+            NdGuardNpuLease.shared.releaseIfOwnedBy(NpuTenant.LLM_ENGINE)
+            activeNpuLeaseToken = null
             lkgHook.finishActiveBoot(EngineExitKind.STARTUP_CRASH)
             val nativeErr = HarmonyNative.nativeLoadError
             val telemetryErr = runCatching {
@@ -606,22 +635,13 @@ class HarmonyEngineService : Service() {
         }
 
         currentCoroutineContext().ensureActive()
-        // Acquire single-owner NDGuard NPU lease when Hexagon DSP backend is active (fail-closed if critical thermal).
-        if (dspDir.isNotEmpty()) {
-            val leaseRes = NdGuardNpuLease.shared.tryAcquire(
-                tenant = NpuTenant.LLM_ENGINE,
-                allowSameTenantReacquire = true,
-            )
-            if (leaseRes.granted) {
-                activeNpuLeaseToken = leaseRes.token
-            }
-        }
-        recordProcessBreadcrumb("phase=RUNNING;budget=${preflight.recommendedRamBudgetMb};arch=${skel.selectedArch ?: "cpu"}")
-        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-        if (pm != null) {
-            val initialThermal = pm.currentThermalStatus
-            HarmonyNative.safeSetThermalStatus(initialThermal)
-            NdGuardNpuLease.shared.onThermalStatusChanged(initialThermal)
+        recordProcessBreadcrumb(
+            "phase=RUNNING;budget=${preflight.recommendedRamBudgetMb};arch=${if (effectiveDspDir.isNotEmpty()) skel.selectedArch ?: "cpu" else "cpu"}",
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && pmPreStart != null) {
+            val postThermal = runCatching { pmPreStart.currentThermalStatus }.getOrDefault(initialThermalStatus)
+            HarmonyNative.safeSetThermalStatus(postThermal)
+            NdGuardNpuLease.shared.onThermalStatusChanged(postThermal)
         }
 
         broadcastState(running = true, attached = false, loadStage = "4/4 Ready")
@@ -1043,6 +1063,7 @@ class HarmonyEngineService : Service() {
             var boundDeathRecipient: IBinder.DeathRecipient? = null
             var boundRemoteDied: CompletableDeferred<Unit>? = null
             var workerBound = false
+            var imageNpuLeaseToken: NpuLeaseToken? = null
             var resultSuccess = false
             var resultCancelled = false
             var resultPngPath = ""
@@ -1052,6 +1073,19 @@ class HarmonyEngineService : Service() {
 
             try {
                 syncPowerLocks(busy = true, lanMode = false)
+
+                // NDGuard thermal pre-flight before suspending LLM or spinning up :image
+                val pmImg = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && pmImg != null) {
+                    val imgThermal = runCatching { pmImg.currentThermalStatus }
+                        .getOrDefault(PowerManager.THERMAL_STATUS_NONE)
+                    val thermSnap = NdGuardNpuLease.shared.onThermalStatusChanged(imgThermal)
+                    if (thermSnap.shouldPreemptUnload) {
+                        resultError = "Critical thermal status ($imgThermal): deferred image generation to protect device."
+                        lease.transitionTo(HardwareLeaseState.FAILED)
+                        return@launch
+                    }
+                }
 
                 // Step 1: Suspend `:engine` cleanly if Qwen4 is running.
                 // [P2-1] Skip redundant pre-suspend loopback HTTP shrink/trim immediately before
@@ -1085,6 +1119,9 @@ class HarmonyEngineService : Service() {
                     } else {
                         throw IllegalStateException("Could not suspend Qwen4 engine cleanly (rc=$sRc)")
                     }
+                    NdGuardNpuLease.shared.release(activeNpuLeaseToken)
+                    NdGuardNpuLease.shared.releaseIfOwnedBy(NpuTenant.LLM_ENGINE)
+                    activeNpuLeaseToken = null
                     recordProcessBreadcrumb("phase=PHASE_SUSPENDED")
                     broadcastImageProgress(jobId, ImageHandoffPhase.PHASE_SUSPENDED.wire, 0, steps)
                 }
@@ -1096,10 +1133,23 @@ class HarmonyEngineService : Service() {
                     memAvailMb = mem.memAvailMb,
                     requiredImageMb = effectiveRequiredMb,
                 )
+                val imgLeaseRes = if (memDecision.allowed) {
+                    NdGuardNpuLease.shared.tryAcquire(
+                        tenant = NpuTenant.IMAGE_DIT,
+                        allowSameTenantReacquire = true,
+                    )
+                } else {
+                    null
+                }
                 if (!memDecision.allowed) {
                     resultError = memDecision.reason
                     lease.transitionTo(HardwareLeaseState.FAILED)
+                } else if (imgLeaseRes != null && !imgLeaseRes.granted) {
+                    resultError = "Hexagon NPU busy or thermally gated (${imgLeaseRes.reason})"
+                    lease.transitionTo(HardwareLeaseState.FAILED)
                 } else {
+                    imageNpuLeaseToken = imgLeaseRes?.token
+                    broadcastState(running = false, loadStage = "Creating image…")
                     // Step 3: Bind ephemeral worker (`:image` or pluggable service) via BIND_AUTO_CREATE | BIND_IMPORTANT
                     lease.transitionTo(HardwareLeaseState.RUNNING_EPHEMERAL)
                     recordProcessBreadcrumb("phase=RUNNING_EPHEMERAL;mem=${mem.memAvailMb}")
@@ -1285,6 +1335,11 @@ class HarmonyEngineService : Service() {
                             workerBound = false
                         }
 
+                        // Release IMAGE_DIT lease as soon as :image PID has exited, BEFORE resuming or re-launching :engine
+                        NdGuardNpuLease.shared.release(imageNpuLeaseToken)
+                        NdGuardNpuLease.shared.releaseIfOwnedBy(NpuTenant.IMAGE_DIT)
+                        imageNpuLeaseToken = null
+
                         // Step 6: Deterministically resume `:engine` with 250 ms x 3 VTCM-busy linear backoff
                         // (skip resurrection if stopEngineAndSelf/onDestroy fired, and cold-rebind if local API
                         // settings changed mid-handoff so pre-suspend 0.0.0.0 / revoked keys never resume!)
@@ -1315,7 +1370,16 @@ class HarmonyEngineService : Service() {
                                     }
                                     delay(VTCM_RESUME_BACKOFF_STEP_MS * attempt)
                                 }
-                                if (!resumed && !stopping.get() && scope.isActive) {
+                                if (resumed && !stopping.get() && scope.isActive) {
+                                    if (lastStartConfig?.forceCpuFallback != true) {
+                                        val reAcq = NdGuardNpuLease.shared.tryAcquire(
+                                            tenant = NpuTenant.LLM_ENGINE,
+                                            allowSameTenantReacquire = true,
+                                        )
+                                        if (reAcq.granted) activeNpuLeaseToken = reAcq.token
+                                    }
+                                    broadcastState(running = true, attached = false, loadStage = "4/4 Ready")
+                                } else if (!resumed && !stopping.get() && scope.isActive) {
                                     lastStartConfig?.let { cfg -> launchEngine(cfg) }
                                 }
                             } else if (!stopping.get() && scope.isActive) {
@@ -1325,6 +1389,9 @@ class HarmonyEngineService : Service() {
                             dispatchNativeStopAsync()
                         }
                     } finally {
+                        NdGuardNpuLease.shared.release(imageNpuLeaseToken)
+                        NdGuardNpuLease.shared.releaseIfOwnedBy(NpuTenant.IMAGE_DIT)
+                        imageNpuLeaseToken = null
                         if (stateFile != null && stateFile.exists()) {
                             runCatching { stateFile.delete() }
                         }
@@ -1343,6 +1410,7 @@ class HarmonyEngineService : Service() {
                             elapsedMs = resultElapsedMs,
                         )
                         if (!hadLiveEngine && !HarmonyNative.safeIsRunning() && !attachedExternal) {
+                            broadcastState(running = false)
                             releaseWakeLock()
                             stopForeground(STOP_FOREGROUND_REMOVE)
                             stopSelf()
@@ -1445,8 +1513,7 @@ class HarmonyEngineService : Service() {
             if (lkgHookLazy.isInitialized()) {
                 lkgHook.finishActiveBoot(EngineExitKind.HEALTHY_STOP)
             }
-            NdGuardNpuLease.shared.release(activeNpuLeaseToken)
-            NdGuardNpuLease.shared.releaseIfOwnedBy(NpuTenant.LLM_ENGINE)
+            NdGuardNpuLease.shared.preemptAndRevoke("engine_stopped")
             activeNpuLeaseToken = null
             releaseWakeLock()
             releaseWifiLock()
@@ -1477,14 +1544,14 @@ class HarmonyEngineService : Service() {
         stopping.set(true)
         pendingLocalApiRebindAfterHandoff = false
         apiHubKeepAwake = false
+        cancelActiveImageHandoff()
         monitorJob?.cancel()
         startJob?.cancel()
         probeJob?.cancel()
         if (lkgHookLazy.isInitialized()) {
             lkgHook.finishActiveBoot(EngineExitKind.LMKD_OR_EXTERNAL_KILL)
         }
-        NdGuardNpuLease.shared.release(activeNpuLeaseToken)
-        NdGuardNpuLease.shared.releaseIfOwnedBy(NpuTenant.LLM_ENGINE)
+        NdGuardNpuLease.shared.preemptAndRevoke("engine_destroyed")
         activeNpuLeaseToken = null
         releaseWakeLock()
         releaseWifiLock()
@@ -1589,6 +1656,7 @@ class HarmonyEngineService : Service() {
                 put("lkg_fallback", true)
                 put("lkg_reason", activeLkgFallbackReason)
             }
+            NdGuardNpuLease.shared.writeSnapshotToJson(this)
         }.toString()
         val b = Intent(ACTION_ENGINE_STATE_BROADCAST).apply {
             setPackage(packageName)
@@ -2377,5 +2445,71 @@ class HarmonyEngineService : Service() {
             Intent(context, HarmonyEngineService::class.java).apply {
                 action = ACTION_CANCEL_IMAGE_GENERATION
             }
+
+        /**
+         * Result of [evaluatePreStartNpuGate] executed strictly BEFORE `HarmonyNative.safeStartServer()`.
+         */
+        data class PreStartNpuGateDecision(
+            val allowStart: Boolean,
+            val effectiveDspDir: String,
+            val token: NpuLeaseToken? = null,
+            val failureTitle: String = "",
+            val failureMessage: String = "",
+            val riskLevel: NdGuardRiskLevel = NdGuardRiskLevel.NOMINAL,
+        )
+
+        /**
+         * Pure-JVM testable NDGuard pre-start single-owner & API 29+ thermal gate:
+         * - Records live thermal status into [npuLease].
+         * - When Hexagon DSP is requested (`requestedDspDir.isNotEmpty()`):
+         *   - Under `THERMAL_STATUS_CRITICAL` (`CRITICAL_UNLOAD`): **fail closed** (`allowStart = false`)
+         *     before touching FastRPC / HTP DSP.
+         *   - When another tenant owns the NPU: **fail closed to ARM64 CPU** (`effectiveDspDir = ""`).
+         *   - Otherwise acquires `LLM_ENGINE` single-owner lease token BEFORE `safeStartServer()`.
+         */
+        internal fun evaluatePreStartNpuGate(
+            requestedDspDir: String,
+            thermalStatus: Int,
+            npuLease: NdGuardNpuLease = NdGuardNpuLease.shared,
+        ): PreStartNpuGateDecision {
+            val snap = npuLease.onThermalStatusChanged(thermalStatus)
+            val cleanedDsp = requestedDspDir.trim()
+            if (cleanedDsp.isEmpty()) {
+                return PreStartNpuGateDecision(
+                    allowStart = true,
+                    effectiveDspDir = "",
+                    token = null,
+                    riskLevel = snap.riskLevel,
+                )
+            }
+            val leaseRes = npuLease.tryAcquire(
+                tenant = NpuTenant.LLM_ENGINE,
+                allowSameTenantReacquire = true,
+            )
+            if (leaseRes.granted) {
+                return PreStartNpuGateDecision(
+                    allowStart = true,
+                    effectiveDspDir = cleanedDsp,
+                    token = leaseRes.token,
+                    riskLevel = leaseRes.riskLevel,
+                )
+            }
+            if (leaseRes.riskLevel == NdGuardRiskLevel.CRITICAL_UNLOAD || snap.shouldPreemptUnload) {
+                return PreStartNpuGateDecision(
+                    allowStart = false,
+                    effectiveDspDir = "",
+                    token = null,
+                    failureTitle = "Harmony Thermal Guard",
+                    failureMessage = "Critical thermal status ($thermalStatus): blocked Hexagon NPU startup to protect device.",
+                    riskLevel = NdGuardRiskLevel.CRITICAL_UNLOAD,
+                )
+            }
+            return PreStartNpuGateDecision(
+                allowStart = true,
+                effectiveDspDir = "",
+                token = null,
+                riskLevel = leaseRes.riskLevel,
+            )
+        }
     }
 }
