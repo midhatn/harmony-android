@@ -83,6 +83,8 @@ class MemoryPressureController(
     private val pendingPriority = AtomicReference(ElasticTrimLevel.NONE)
     private val lastExecuted = AtomicReference(ElasticTrimLevel.NONE)
     private val lastReason = AtomicReference("")
+    private val uiHiddenLock = Any()
+    private val uiHiddenGeneration = AtomicLong(0L)
     private val uiHiddenJobRef = AtomicReference<Job?>(null)
 
     val currentEpoch: Long
@@ -132,23 +134,36 @@ class MemoryPressureController(
 
         // 5-second debounced UI_HIDDEN trim when moving to background
         if (androidTrimLevel == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && scope != null) {
-            val currentPending = pendingPriority.get()
-            if (currentPending.priority > mapped.priority) {
-                return TrimDispatchOutcome.COALESCED_LOWER_PRIORITY
+            synchronized(uiHiddenLock) {
+                if (capturedEpoch != epoch.get()) {
+                    return TrimDispatchOutcome.IGNORED_STALE_EPOCH
+                }
+                val currentPending = pendingPriority.get()
+                if (currentPending.priority > mapped.priority) {
+                    return TrimDispatchOutcome.COALESCED_LOWER_PRIORITY
+                }
+                pendingPriority.set(mapped)
+                val myGen = uiHiddenGeneration.incrementAndGet()
+                val targetEpoch = capturedEpoch
+                val job = scope.launch {
+                    delay(uiHiddenDebounceMs.coerceAtLeast(0L))
+                    val stillValid = synchronized(uiHiddenLock) {
+                        if (uiHiddenGeneration.get() != myGen || targetEpoch != epoch.get()) {
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    if (!stillValid) return@launch
+                    executeCoalescedIfEpochMatches(
+                        level = ElasticTrimLevel.MODERATE_KV,
+                        reason = "ui_hidden_5s_debounce",
+                        capturedEpoch = targetEpoch,
+                        isLmkdPressure = false,
+                    )
+                }
+                uiHiddenJobRef.getAndSet(job)?.cancel()
             }
-            pendingPriority.set(mapped)
-            cancelPendingUiHiddenTrim()
-            val targetEpoch = capturedEpoch
-            val job = scope.launch {
-                delay(uiHiddenDebounceMs.coerceAtLeast(0L))
-                executeCoalescedIfEpochMatches(
-                    level = ElasticTrimLevel.MODERATE_KV,
-                    reason = "ui_hidden_5s_debounce",
-                    capturedEpoch = targetEpoch,
-                    isLmkdPressure = false,
-                )
-            }
-            uiHiddenJobRef.set(job)
             return TrimDispatchOutcome.SCHEDULED_DEBOUNCED
         }
 
@@ -313,7 +328,10 @@ class MemoryPressureController(
     }
 
     private fun cancelPendingUiHiddenTrim() {
-        uiHiddenJobRef.getAndSet(null)?.cancel()
+        synchronized(uiHiddenLock) {
+            uiHiddenGeneration.incrementAndGet()
+            uiHiddenJobRef.getAndSet(null)?.cancel()
+        }
     }
 
     companion object {

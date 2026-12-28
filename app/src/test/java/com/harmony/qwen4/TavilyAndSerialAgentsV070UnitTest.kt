@@ -378,7 +378,7 @@ class TavilyAndSerialAgentsV070UnitTest {
     @Test
     fun prepareSerialTeamStaysStrictlyOfflineWhenWebSearchAllowedIsFalse(): Unit = runBlocking {
         val api = HarmonyApiClient()
-        val demoEndpoint = EndpointConfig(mode = EndpointMode.DEMO_REPLAY)
+        val demoEndpoint = EndpointConfig(mode = EndpointMode.LOCAL_NPU, localPort = 1)
         var searchCalls = 0
         val prepared = SerialAgentRunner.prepareSerialTeam(
             userPrompt = "Explain binary search invariants",
@@ -402,7 +402,7 @@ class TavilyAndSerialAgentsV070UnitTest {
     @Test
     fun prepareSerialTeamGroundsPlannerOnceAndPublishesCitationsWhenWebSearchAllowed(): Unit = runBlocking {
         val api = HarmonyApiClient()
-        val demoEndpoint = EndpointConfig(mode = EndpointMode.DEMO_REPLAY)
+        val demoEndpoint = EndpointConfig(mode = EndpointMode.LOCAL_NPU, localPort = 1)
         val mockSources = listOf(
             WebSource(1, "Hexagon Spec", "https://example.org/hex", "example.org", "8 MB VTCM", "Hexagon v81 has 8 MB VTCM.", WebResearchEngine.PROVIDER_TAVILY),
             WebSource(2, "Android 16", "https://developer.android.com/16", "developer.android.com", "API 36", "Adaptive multi-screen.", WebResearchEngine.PROVIDER_TAVILY),

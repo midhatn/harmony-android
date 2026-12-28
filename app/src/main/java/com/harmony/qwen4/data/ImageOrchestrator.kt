@@ -18,7 +18,10 @@ import com.harmony.qwen4.image.ArabicTypographyPlan
 import com.harmony.qwen4.image.MingPromptEnhancer
 import com.harmony.qwen4.image.OcrVerificationDecision
 import com.harmony.qwen4.models.ImageModelCatalog
+import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
+import java.io.File
+import java.util.Base64
 
 /**
  * Pure, JVM-testable conversational image generation orchestration core:
@@ -526,7 +529,8 @@ object ImageOrchestrator {
         }
 
         // Deterministic HarfBuzz RTL Arabic typography fix (0 NPU cost, 100% connected cursive spelling!)
-        val targetArabic = critique.expectedArabicText.ifBlank { expectedArabicText }.trim()
+        // Deterministic user-extracted expectedArabicText always takes precedence over ViT JSON echo (#209).
+        val targetArabic = expectedArabicText.ifBlank { critique.expectedArabicText }.trim()
         if (!critique.arabicTextOk && targetArabic.isNotEmpty()) {
             val arSafety = ContentSafetyFilter.evaluateImageRequest(
                 rawUserPrompt = targetArabic,
@@ -595,7 +599,7 @@ object ImageOrchestrator {
         enableMingPromptEnhance: Boolean = false,
         transparentRgba: Boolean = false,
         readThermalPolicy: () -> ThermalRetryPolicy = { ThermalRetryPolicy.ALLOW_RENDER_WITH_ONE_RETRY },
-        resolveCritiqueAttachment: (PipelineBlackboard) -> List<MediaAttachment> = { emptyList() },
+        resolveCritiqueAttachment: (PipelineBlackboard) -> List<MediaAttachment> = ::defaultResolveCritiqueAttachment,
         compositeArabicText: (PipelineBlackboard, String) -> Boolean = { _, _ -> true },
         snapshotPath1Backup: (PipelineBlackboard) -> ByteArray? = { null },
         restorePath1Backup: (PipelineBlackboard, ByteArray) -> Boolean = { _, _ -> false },
@@ -722,14 +726,24 @@ object ImageOrchestrator {
             )
         }
 
-        val buildRenderJob: (PipelineBlackboard, String, String, Boolean) -> ImageRenderJob = { bb, slotId, promptText, editMode ->
+        fun buildRenderJob(
+            bb: PipelineBlackboard,
+            slotId: String,
+            promptText: String,
+            editMode: Boolean,
+            useOriginalReference: Boolean = false,
+        ): ImageRenderJob {
             val (w, h) = dimensionsForAspectRatio(bb.aspectRatio)
             val ref = if (editMode) {
-                bb.renderedSlots["slot_1"]?.outPngPath?.ifBlank { bb.referenceImagePath } ?: bb.referenceImagePath
+                if (useOriginalReference && bb.referenceImagePath.isNotBlank()) {
+                    bb.referenceImagePath
+                } else {
+                    bb.renderedSlots["slot_1"]?.outPngPath?.ifBlank { bb.referenceImagePath } ?: bb.referenceImagePath
+                }
             } else {
                 ""
             }
-            ImageRenderJob(
+            return ImageRenderJob(
                 slotId = slotId,
                 prompt = MingPromptEnhancer.stripRewriterMetaDirectives(promptText),
                 aspectRatio = bb.aspectRatio,
@@ -825,6 +839,8 @@ object ImageOrchestrator {
                             val (refW, refH) = referenceCardDimensionsForTarget(bb.aspectRatio, targetW, targetH)
                             val cardPath = try {
                                 renderArabicReferenceCard(bb, plan, refW, refH)
+                            } catch (e: CancellationException) {
+                                throw e
                             } catch (_: Exception) {
                                 null
                             }
@@ -935,6 +951,8 @@ object ImageOrchestrator {
                             verifyF2BilingualWithOcr != null -> {
                                 val decision = try {
                                     verifyF2BilingualWithOcr.invoke(bb, expectedAr, expectedEn)
+                                } catch (e: CancellationException) {
+                                    throw e
                                 } catch (_: Throwable) {
                                     null
                                 }
@@ -950,6 +968,8 @@ object ImageOrchestrator {
                             readF2OcrText != null -> {
                                 val observed = try {
                                     readF2OcrText.invoke(bb)
+                                } catch (e: CancellationException) {
+                                    throw e
                                 } catch (_: Throwable) {
                                     null
                                 }
@@ -974,6 +994,8 @@ object ImageOrchestrator {
                                     ArabicTypographyHarmonizer.withScopedExpectedEnglishTexts(expectedEn) {
                                         verifyF2ArabicWithOcr?.invoke(bb, expectedAr)
                                     }
+                                } catch (e: CancellationException) {
+                                    throw e
                                 } catch (_: Throwable) {
                                     null
                                 }
@@ -1005,6 +1027,8 @@ object ImageOrchestrator {
             requiresVision = true,
             optionalSkippable = false,
             buildMessages = { bb ->
+                val attachments = resolveCritiqueAttachment(bb)
+                bb.extras["vitBlendAttachmentCount"] = attachments.size
                 listOf(
                     WireChatMessage(
                         role = "user",
@@ -1013,14 +1037,15 @@ object ImageOrchestrator {
                             isPhotoEdit = true,
                             expectedArabicText = targetArabic,
                         ),
-                        attachments = resolveCritiqueAttachment(bb),
+                        attachments = attachments,
                     ),
                 )
             },
             onComplete = { bb, out ->
+                val attachedCount = (bb.extras["vitBlendAttachmentCount"] as? Int) ?: 0
                 val critique = parseVitCritiqueJson(out)
                 val path1Backup = bb.extras["path1ArabicPngBackup"] as? ByteArray
-                if (critique == null) {
+                if (attachedCount <= 0 || critique == null) {
                     bb.generatedImageRefs.clear()
                     StageDirective.Abort(
                         failClosedSafetyMessage(bb.isArabicUi),
@@ -1066,6 +1091,8 @@ object ImageOrchestrator {
             optionalSkippable = false,
             buildMessages = { bb ->
                 val expectedAr = bb.expectedArabicText.ifBlank { extractRequestedArabicText(bb.userPrompt).orEmpty() }
+                val attachments = resolveCritiqueAttachment(bb)
+                bb.extras["vitFinalAttachmentCount"] = attachments.size
                 listOf(
                     WireChatMessage(
                         role = "user",
@@ -1074,13 +1101,14 @@ object ImageOrchestrator {
                             isPhotoEdit = bb.isPhotoEdit,
                             expectedArabicText = expectedAr,
                         ),
-                        attachments = resolveCritiqueAttachment(bb),
+                        attachments = attachments,
                     ),
                 )
             },
             onComplete = { bb, out ->
+                val attachedCount = (bb.extras["vitFinalAttachmentCount"] as? Int) ?: 0
                 val critique = parseVitCritiqueJson(out)
-                if (critique == null) {
+                if (attachedCount <= 0 || critique == null) {
                     bb.generatedImageRefs.clear()
                     return@LlmStage StageDirective.Abort(
                         failClosedSafetyMessage(bb.isArabicUi),
@@ -1129,6 +1157,8 @@ object ImageOrchestrator {
                 if (expectedAr.isNotBlank() && bb.expectedArabicText.isBlank()) {
                     bb.expectedArabicText = expectedAr
                 }
+                val attachments = resolveCritiqueAttachment(bb)
+                bb.extras["vitCriticAttachmentCount"] = attachments.size
                 listOf(
                     WireChatMessage(
                         role = "user",
@@ -1137,14 +1167,15 @@ object ImageOrchestrator {
                             isPhotoEdit = bb.isPhotoEdit,
                             expectedArabicText = expectedAr,
                         ),
-                        attachments = resolveCritiqueAttachment(bb),
+                        attachments = attachments,
                     ),
                 )
             },
             onComplete = { bb, out ->
                 val expectedAr = bb.expectedArabicText.ifBlank { extractRequestedArabicText(bb.userPrompt).orEmpty() }
+                val attachedCount = (bb.extras["vitCriticAttachmentCount"] as? Int) ?: 0
                 val critique = parseVitCritiqueJson(out)
-                if (critique == null) {
+                if (attachedCount <= 0 || critique == null) {
                     bb.generatedImageRefs.clear()
                     return@LlmStage StageDirective.Abort(
                         failClosedSafetyMessage(bb.isArabicUi),
@@ -1219,7 +1250,17 @@ object ImageOrchestrator {
                                 stepTitleAr = "جاري تحسين المشهد…",
                                 requiredMemMb = requiredMemMb,
                                 optionalSkippable = true,
-                                slotsProvider = { b -> listOf(buildRenderJob(b, "slot_1", outcome.refinedPrompt, b.isPhotoEdit)) },
+                                slotsProvider = { b ->
+                                    listOf(
+                                        buildRenderJob(
+                                            b,
+                                            "slot_1",
+                                            outcome.refinedPrompt,
+                                            b.isPhotoEdit,
+                                            useOriginalReference = true,
+                                        ),
+                                    )
+                                },
                             )
                         }
                         StageDirective.InsertAllNext(listOf(healStage, buildFinalSafetyCriticStage()))
@@ -1241,6 +1282,24 @@ object ImageOrchestrator {
         )
 
         return stages
+    }
+
+    private fun defaultResolveCritiqueAttachment(bb: PipelineBlackboard): List<MediaAttachment> {
+        val slot = bb.renderedSlots.values.lastOrNull { it.success } ?: return emptyList()
+        val bytes = slot.pngBytes?.takeIf { it.isNotEmpty() }
+            ?: slot.outPngPath.takeIf { it.isNotBlank() }?.let { path ->
+                val f = File(path)
+                if (f.isFile && f.canRead() && f.length() > 0L) runCatching { f.readBytes() }.getOrNull() else null
+            }
+            ?: return emptyList()
+        val b64 = Base64.getEncoder().encodeToString(bytes)
+        return listOf(
+            MediaAttachment(
+                kind = MediaAttachment.Kind.IMAGE,
+                label = slot.slotId.ifBlank { "Generated image" },
+                dataUris = listOf("data:image/png;base64,$b64"),
+            ),
+        )
     }
 
     private fun parseSignQuadOrBbox(obj: JSONObject): SignQuad? {

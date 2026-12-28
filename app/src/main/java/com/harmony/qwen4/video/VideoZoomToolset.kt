@@ -94,6 +94,7 @@ class VideoZoomToolset(
     private val maxDim: Int = DEFAULT_ZOOM_MAX_DIM,
     private val maxCallsPerTurn: Int = MAX_CALLS_PER_TURN,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val ownPackageName: String = "",
 ) {
     private val safeMaxCallsPerTurn: Int = maxCallsPerTurn.coerceAtLeast(1)
     private val executedZoomCalls = AtomicInteger(0)
@@ -192,6 +193,7 @@ class VideoZoomToolset(
                 activeVideos = activeVideosProvider(),
                 requestedVideoId = requestedVideoId,
                 allowedLocalRootDir = allowedLocalRootDir,
+                ownPackageName = ownPackageName,
             ).getOrElse { err ->
                 return errorOutcome(
                     callId = call.id,
@@ -449,10 +451,69 @@ class VideoZoomToolset(
          * schemes, or NUL bytes), resolves strictly to a registered active attachment, and — if
          * backed by a local [File] with [allowedLocalRootDir] — stays canonically inside that root.
          */
+        fun isUnsafeVideoSourceUri(
+            rawUri: String,
+            ownPackageName: String = "",
+        ): Boolean {
+            val trimmed = rawUri.trim()
+            if (trimmed.isEmpty()) return false
+            if (trimmed.contains('\u0000')) return true
+            val lower = trimmed.lowercase(Locale.ROOT)
+            if (lower.startsWith("file:")) return true
+            // Iteratively percent-decode to block %2e%2e / %252e%252e traversal bypasses (#200).
+            var decoded = trimmed
+            repeat(3) {
+                if (decoded.contains("..")) return true
+                val next = decodePercentEscapes(decoded)
+                if (next == decoded) return@repeat
+                decoded = next
+            }
+            if (decoded.contains("..")) return true
+            if (lower.startsWith("content://")) {
+                val authority = lower.removePrefix("content://").substringBefore('/').substringBefore('?')
+                val cleanPkg = ownPackageName.trim().lowercase(Locale.ROOT)
+                if (cleanPkg.isNotEmpty() &&
+                    (authority == "$cleanPkg.fileprovider" ||
+                        (authority.endsWith(".fileprovider") && authority.startsWith("$cleanPkg.")))
+                ) {
+                    return true
+                }
+                if (authority == "com.harmony.qwen4.fileprovider" ||
+                    authority == "com.harmony.qwen4.direct.fileprovider" ||
+                    (authority.endsWith(".fileprovider") && authority.startsWith("com.harmony.qwen4."))
+                ) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        private fun decodePercentEscapes(input: String): String {
+            if ('%' !in input) return input
+            val sb = StringBuilder(input.length)
+            var i = 0
+            while (i < input.length) {
+                val c = input[i]
+                if (c == '%' && i + 2 < input.length) {
+                    val hi = Character.digit(input[i + 1], 16)
+                    val lo = Character.digit(input[i + 2], 16)
+                    if (hi >= 0 && lo >= 0) {
+                        sb.append(((hi shl 4) or lo).toChar())
+                        i += 3
+                        continue
+                    }
+                }
+                sb.append(c)
+                i++
+            }
+            return sb.toString()
+        }
+
         fun resolveActiveVideoHandle(
             activeVideos: List<ActiveVideoHandle>,
             requestedVideoId: String = "",
             allowedLocalRootDir: File? = null,
+            ownPackageName: String = "",
         ): Result<ActiveVideoHandle> {
             if (activeVideos.isEmpty()) {
                 return Result.failure(SecurityException("No active video attachment is available to inspect."))
@@ -491,7 +552,7 @@ class VideoZoomToolset(
                     }
                 }
             }
-            if (handle.sourceUri.contains("..")) {
+            if (isUnsafeVideoSourceUri(handle.sourceUri, ownPackageName = ownPackageName)) {
                 return Result.failure(SecurityException("Unsafe video source URI rejected."))
             }
             return Result.success(handle)
@@ -662,14 +723,19 @@ class VideoZoomToolset(
                                 },
                             )
                             if (bmp != null) {
-                                val scaled = scaleBitmapToMaxDim(bmp, safeMaxDim)
-                                val dataUri = encodeJpegDataUri(scaled, quality = 86)
-                                if (scaled !== bmp) scaled.recycle()
-                                bmp.recycle()
-                                out += ExtractedZoomFrame(
-                                    timestampMs = (timeUs + 500L) / 1_000L,
-                                    dataUri = dataUri,
-                                )
+                                var scaled: Bitmap? = null
+                                try {
+                                    scaled = scaleBitmapToMaxDim(bmp, safeMaxDim)
+                                    val dataUri = encodeJpegDataUri(scaled, quality = 86)
+                                    out += ExtractedZoomFrame(
+                                        timestampMs = (timeUs + 500L) / 1_000L,
+                                        dataUri = dataUri,
+                                    )
+                                } finally {
+                                    val s = scaled
+                                    if (s != null && s !== bmp && !s.isRecycled) s.recycle()
+                                    if (!bmp.isRecycled) bmp.recycle()
+                                }
                             }
                         }
                         out

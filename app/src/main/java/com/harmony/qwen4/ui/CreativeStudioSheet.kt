@@ -26,11 +26,13 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -868,7 +870,52 @@ private fun SandboxedStudioWebView(
     val hardenedHtml = remember(htmlContent, viewport) {
         StudioWebViewSandbox.hardenPreviewHtml(htmlContent, viewport)
     }
+    val isArabic = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val maxAutoCrashRecoveries = 1
     var renderCrashRecoveryKey by remember { mutableIntStateOf(0) }
+    var autoCrashRecoveries by remember(hardenedHtml) { mutableIntStateOf(0) }
+    var renderCrashExhausted by remember(hardenedHtml) { mutableStateOf(false) }
+
+    if (renderCrashExhausted) {
+        Box(
+            modifier = Modifier.fillMaxSize().padding(24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = if (isArabic) {
+                        "توقف عارض المعاينة عن الاستجابة"
+                    } else {
+                        "Preview renderer stopped responding"
+                    },
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                Text(
+                    text = if (isArabic) {
+                        "تم إيقاف الاستعادة التلقائية مؤقتاً بعد تعطل متكرر لمنع حلقة إعادة تحميل لا نهائية."
+                    } else {
+                        "Automatic recovery paused after repeated renderer crashes to prevent a reload loop."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                    onClick = {
+                        autoCrashRecoveries = 0
+                        renderCrashExhausted = false
+                        renderCrashRecoveryKey++
+                    },
+                ) {
+                    Text(if (isArabic) "إعادة تحميل المعاينة" else "Reload preview")
+                }
+            }
+        }
+        return
+    }
 
     key(renderCrashRecoveryKey) {
         // Scope WebView ref & DisposableEffect strictly inside key() so a previous generation's
@@ -917,8 +964,26 @@ private fun SandboxedStudioWebView(
                         ): Boolean {
                             val claimed = localWebViewRef.getAndSet(null) ?: view
                             destroyStudioWebViewSafely(claimed)
-                            onConsoleError("Preview renderer restarted cleanly")
-                            renderCrashRecoveryKey++
+                            if (autoCrashRecoveries < maxAutoCrashRecoveries) {
+                                autoCrashRecoveries++
+                                onConsoleError(
+                                    if (isArabic) {
+                                        "تمت إعادة تشغيل عارض المعاينة بنجاح"
+                                    } else {
+                                        "Preview renderer restarted cleanly"
+                                    },
+                                )
+                                renderCrashRecoveryKey++
+                            } else {
+                                renderCrashExhausted = true
+                                onConsoleError(
+                                    if (isArabic) {
+                                        "تعطل عارض المعاينة بشكل متكرر — اضغط إعادة تحميل المعاينة"
+                                    } else {
+                                        "Preview renderer crashed repeatedly — tap Reload preview"
+                                    },
+                                )
+                            }
                             return true
                         }
 

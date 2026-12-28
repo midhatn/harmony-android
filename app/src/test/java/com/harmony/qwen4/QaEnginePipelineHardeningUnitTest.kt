@@ -321,7 +321,12 @@ class QaEnginePipelineHardeningUnitTest {
                 ): List<ImageRenderSlotResult> {
                     imageCalls.incrementAndGet()
                     return jobs.map { j ->
-                        ImageRenderSlotResult(slotId = j.slotId, success = true, savedMediaRef = "${j.slotId}.png")
+                        ImageRenderSlotResult(
+                            slotId = j.slotId,
+                            success = true,
+                            savedMediaRef = "${j.slotId}.png",
+                            pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A),
+                        )
                     }
                 }
             }
@@ -451,15 +456,18 @@ class QaEnginePipelineHardeningUnitTest {
         // Part C: flush() immediately aborts a blocked producer without waiting full timeout
         // (`tinyQueue` is currently full at capacity=2 with chunks [2, 3]).
         assertEquals(2, tinyQueue.size)
+        val flushProducerStarted = CountDownLatch(1)
         val flushProducerDone = CountDownLatch(1)
         val flushProducerResult = AtomicBoolean(true)
         val flushProducer = Thread {
+            flushProducerStarted.countDown()
             val ok = tinyQueue.offerBlocking(1L, shortArrayOf(5)) { running.get() }
             flushProducerResult.set(ok)
             flushProducerDone.countDown()
         }.apply { start() }
 
-        Thread.sleep(30L)
+        assertTrue(flushProducerStarted.await(2, TimeUnit.SECONDS))
+        Thread.sleep(50L)
         tinyQueue.flush()
         assertTrue("Flush must unblock waiting producer promptly", flushProducerDone.await(500, TimeUnit.MILLISECONDS))
         assertFalse("Flushed in-flight write must return false", flushProducerResult.get())

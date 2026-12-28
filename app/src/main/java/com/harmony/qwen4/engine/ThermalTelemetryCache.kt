@@ -229,7 +229,7 @@ class ThermalTelemetryCache(
             if (ThermalCoolingHysteresis.isKnownAndroidThermalStatus(rawStatus)) {
                 cachedStatus = rawStatus
             }
-            lastStatusAtMs = nowMs
+            lastStatusAtMs = clockMs().coerceAtLeast(nowMs)
         }
         val hysteresis = coolingHysteresis.update(cachedStatus, nowMs)
 

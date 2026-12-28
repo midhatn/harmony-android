@@ -247,7 +247,14 @@ class MingPromptEnhancerUnitTest {
                 onSlotProgress: (Int, Int, Int, ByteArray?, Int, Int) -> Unit,
             ): List<ImageRenderSlotResult> {
                 renderedPrompt = jobs.first().prompt
-                return listOf(ImageRenderSlotResult(jobs.first().slotId, success = true, savedMediaRef = "cafe_sign.png"))
+                return listOf(
+                    ImageRenderSlotResult(
+                        jobs.first().slotId,
+                        success = true,
+                        savedMediaRef = "cafe_sign.png",
+                        pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A),
+                    ),
+                )
             }
         }
 
@@ -480,7 +487,12 @@ class MingPromptEnhancerUnitTest {
                 blackboard: PipelineBlackboard,
                 onSlotProgress: (Int, Int, Int, ByteArray?, Int, Int) -> Unit,
             ): List<ImageRenderSlotResult> = listOf(
-                ImageRenderSlotResult(slotId = jobs.first().slotId, success = true, savedMediaRef = "rig_out.png"),
+                ImageRenderSlotResult(
+                    slotId = jobs.first().slotId,
+                    success = true,
+                    savedMediaRef = "rig_out.png",
+                    pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A),
+                ),
             )
         }
         val (rigSys, rigUser) = MingPromptEnhancer.buildCharacterRiggingRequest("hero knight")

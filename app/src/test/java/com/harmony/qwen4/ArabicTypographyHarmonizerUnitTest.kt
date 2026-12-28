@@ -248,7 +248,14 @@ class ArabicTypographyHarmonizerUnitTest {
                 onSlotProgress: (Int, Int, Int, ByteArray?, Int, Int) -> Unit,
             ): List<ImageRenderSlotResult> {
                 capturedRenderPrompt = jobs.first().prompt
-                return listOf(ImageRenderSlotResult(jobs.first().slotId, success = true, savedMediaRef = "ar_sign.png"))
+                return listOf(
+                    ImageRenderSlotResult(
+                        jobs.first().slotId,
+                        success = true,
+                        savedMediaRef = "ar_sign.png",
+                        pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A),
+                    ),
+                )
             }
         }
 
@@ -447,7 +454,14 @@ class ArabicTypographyHarmonizerUnitTest {
                 onSlotProgress: (Int, Int, Int, ByteArray?, Int, Int) -> Unit,
             ): List<ImageRenderSlotResult> {
                 capturedJob = jobs.first()
-                return listOf(ImageRenderSlotResult(jobs.first().slotId, success = true, savedMediaRef = "f2_accept.png"))
+                return listOf(
+                    ImageRenderSlotResult(
+                        jobs.first().slotId,
+                        success = true,
+                        savedMediaRef = "f2_accept.png",
+                        pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A),
+                    ),
+                )
             }
         }
 
@@ -539,7 +553,14 @@ class ArabicTypographyHarmonizerUnitTest {
                 onSlotProgress: (Int, Int, Int, ByteArray?, Int, Int) -> Unit,
             ): List<ImageRenderSlotResult> {
                 transparentJob = jobs.first()
-                return listOf(ImageRenderSlotResult(jobs.first().slotId, success = true, savedMediaRef = "rgba_cutout.png"))
+                return listOf(
+                    ImageRenderSlotResult(
+                        jobs.first().slotId,
+                        success = true,
+                        savedMediaRef = "rgba_cutout.png",
+                        pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A),
+                    ),
+                )
             }
         }
         val transparentStages = ImageOrchestrator.buildImageStudioPipeline(
@@ -584,7 +605,14 @@ class ArabicTypographyHarmonizerUnitTest {
                 onSlotProgress: (Int, Int, Int, ByteArray?, Int, Int) -> Unit,
             ): List<ImageRenderSlotResult> {
                 userEditJob = jobs.first()
-                return listOf(ImageRenderSlotResult(jobs.first().slotId, success = true, savedMediaRef = "edited_user.png"))
+                return listOf(
+                    ImageRenderSlotResult(
+                        jobs.first().slotId,
+                        success = true,
+                        savedMediaRef = "edited_user.png",
+                        pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A),
+                    ),
+                )
             }
         }
         val userEditStages = ImageOrchestrator.buildImageStudioPipeline(

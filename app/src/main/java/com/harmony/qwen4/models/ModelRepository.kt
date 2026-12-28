@@ -19,7 +19,10 @@ import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.engine.AceGspVerifier
 import com.harmony.qwen4.engine.HarmonyEngineService
 import com.harmony.qwen4.ocr.WaraqaAssetExtractor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -122,10 +125,12 @@ class ModelRepository(private val context: Context) {
         return File(customModelsRootDir, safeId).apply { mkdirs() }
     }
 
-    private val httpClient: OkHttpClient by lazy {
+    internal val httpClient: OkHttpClient by lazy {
         HarmonyApiClient.sharedBaseOkHttpClient.newBuilder()
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
             .build()
     }
 
@@ -139,19 +144,29 @@ class ModelRepository(private val context: Context) {
                     .header("User-Agent", "HarmonyQwen4-Android/4.0")
                     .get()
                     .build()
-                httpClient.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
-                        val body = resp.body?.string().orEmpty()
-                        if (body.isNotBlank()) {
-                            return@withContext ModelCatalog.parseManifestJson(body) to null
+                val call = httpClient.newCall(req)
+                val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
+                    if (cause != null) call.cancel()
+                }
+                try {
+                    call.execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val body = HarmonyApiClient.readBoundedBodyString(resp, MAX_MANIFEST_BODY_BYTES).orEmpty()
+                            if (body.isNotBlank()) {
+                                return@withContext ModelCatalog.parseManifestJson(body) to null
+                            }
+                        } else {
+                            lastCode = resp.code
                         }
-                    } else {
-                        lastCode = resp.code
                     }
+                } finally {
+                    cancelHandle.dispose()
                 }
             }
             val detail = if (lastCode > 0) "Manifest HTTP $lastCode" else "Empty manifest"
             ModelCatalog.defaultArtifacts to "$detail; using built-in MidhatN/Harmony-v4 catalog."
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
             ModelCatalog.defaultArtifacts to "Offline or unreachable (${t.message ?: "network"}); using built-in catalog."
         }
@@ -343,11 +358,14 @@ class ModelRepository(private val context: Context) {
         val safeProfile = CustomModelProfile.sanitizeProfileId(profileId)
         ModelTransferJobService.cancelUserInitiatedTransfer(context, safeFile, profileId = safeProfile)
         val wm = WorkManager.getInstance(context)
-        wm.cancelUniqueWork("dl_$safeFile")
         if (safeProfile.isNotBlank()) {
+            // Profile-scoped BYOM cancel MUST NOT kill official catalog downloads sharing the same filename (#209).
             wm.cancelUniqueWork("dl_byom_${safeProfile}_$safeFile")
+            wm.cancelAllWorkByTag("byom:${safeProfile}:$safeFile")
+        } else {
+            wm.cancelUniqueWork("dl_$safeFile")
+            wm.cancelAllWorkByTag("file:$safeFile")
         }
-        wm.cancelAllWorkByTag("file:$safeFile")
         DownloadProgressBus.remove(safeFile)
     }
 
@@ -504,7 +522,7 @@ class ModelRepository(private val context: Context) {
             .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
             .setInputData(ModelDownloadWorker.buildCustomInputData(url.trim(), safeName, safeProfile, expectedRole))
             .addTag(WORK_TAG_MODEL_DL)
-            .addTag("file:$safeName")
+            .addTag("byom:${safeProfile}:$safeName")
             .build()
         val uniqueName = "dl_byom_${safeProfile}_$safeName"
         WorkManager.getInstance(context).enqueueUniqueWork(uniqueName, ExistingWorkPolicy.KEEP, req)
@@ -564,31 +582,37 @@ class ModelRepository(private val context: Context) {
             }
 
             val destDir = customProfileDir(profileId)
-            val isOverlayManifest = expectedRole == ModelRole.OVERLAY && safeName.lowercase().endsWith(".q4sc.json")
+            val destFile = File(destDir, safeName)
+            if (!isContainedPath(destDir, destFile, allowEqualRoot = false)) {
+                return@withContext null to HarmonyBinaryValidator.ValidationResult(
+                    valid = false,
+                    errorMessage = "Rejected path outside custom profile directory: $safeName",
+                )
+            }
+            val isOverlayManifest = expectedRole == ModelRole.OVERLAY && safeName.lowercase(Locale.ROOT).endsWith(".q4sc.json")
 
-            // 1. Fast header peek BEFORE allocating/copying multi-GB files
-            if (!isOverlayManifest) {
-                val peekStream = cr.openInputStream(uri)
-                    ?: return@withContext null to HarmonyBinaryValidator.ValidationResult(
-                        valid = false,
-                        errorMessage = "Unable to open selected document.",
-                    )
-                val siblingJson = if (expectedRole == ModelRole.OVERLAY) {
-                    val s = File(destDir, "$safeName.json")
-                    s.isFile && s.length() > 0L
-                } else {
-                    false
-                }
-                val peekRes = peekStream.use {
-                    HarmonyBinaryValidator.validateStreamPrefix(it, safeName, expectedRole, siblingJsonExists = siblingJson)
-                }
-                val allowOverlayPendingJson = expectedRole == ModelRole.OVERLAY &&
-                    !peekRes.isBlockedEngineBinary &&
-                    !peekRes.isRawGguf &&
-                    safeName.lowercase().endsWith(".q4sc")
-                if (!peekRes.valid && !allowOverlayPendingJson) {
-                    return@withContext null to peekRes
-                }
+            // 1. Fast header peek BEFORE allocating/copying multi-GB files (including .q4sc.json to reject ELF/corrupt files immediately!)
+            val peekStream = cr.openInputStream(uri)
+                ?: return@withContext null to HarmonyBinaryValidator.ValidationResult(
+                    valid = false,
+                    errorMessage = "Unable to open selected document.",
+                )
+            val siblingJson = if (expectedRole == ModelRole.OVERLAY && !isOverlayManifest) {
+                val s = File(destDir, "$safeName.json")
+                s.isFile && s.length() > 0L
+            } else {
+                false
+            }
+            val peekRes = peekStream.use {
+                HarmonyBinaryValidator.validateStreamPrefix(it, safeName, expectedRole, siblingJsonExists = siblingJson)
+            }
+            val allowOverlayPendingJson = expectedRole == ModelRole.OVERLAY &&
+                !isOverlayManifest &&
+                !peekRes.isBlockedEngineBinary &&
+                !peekRes.isRawGguf &&
+                safeName.lowercase(Locale.ROOT).endsWith(".q4sc")
+            if (!peekRes.valid && !allowOverlayPendingJson) {
+                return@withContext null to peekRes
             }
 
             if (totalSize > 0L && !getStorageSummary().hasRoomFor(totalSize)) {
@@ -598,7 +622,6 @@ class ModelRepository(private val context: Context) {
                 )
             }
 
-            val destFile = File(destDir, safeName)
             val tmpFile = File(destDir, "$safeName.import.tmp")
             val input = cr.openInputStream(uri)
                 ?: return@withContext null to HarmonyBinaryValidator.ValidationResult(
@@ -621,6 +644,25 @@ class ModelRepository(private val context: Context) {
                         fos.fd.sync()
                     }
                 }
+
+                // 2. Validate tmpFile BEFORE publishing/renaming to destFile (eliminates TOCTOU window
+                //    and prevents corrupt imports from destroying an existing valid model at destFile!).
+                val prePublishCheck = validateStagedCustomFile(
+                    tmpFile = tmpFile,
+                    logicalFileName = safeName,
+                    expectedRole = expectedRole,
+                    siblingJsonExists = siblingJson,
+                )
+                val keepPendingOverlay = expectedRole == ModelRole.OVERLAY &&
+                    !isOverlayManifest &&
+                    !prePublishCheck.isBlockedEngineBinary &&
+                    !prePublishCheck.isRawGguf &&
+                    safeName.lowercase(Locale.ROOT).endsWith(".q4sc")
+                if (!prePublishCheck.valid && !keepPendingOverlay) {
+                    runCatching { tmpFile.delete() }
+                    return@withContext null to prePublishCheck
+                }
+
                 if (!tmpFile.renameTo(destFile)) {
                     if (destFile.exists()) destFile.delete()
                     if (!tmpFile.renameTo(destFile)) {
@@ -628,41 +670,28 @@ class ModelRepository(private val context: Context) {
                         tmpFile.delete()
                     }
                 }
+
+                if (isOverlayManifest) {
+                    val parentQ4sc = File(destDir, safeName.removeSuffix(".json"))
+                    val check = if (parentQ4sc.isFile) {
+                        HarmonyBinaryValidator.validateFile(parentQ4sc, ModelRole.OVERLAY)
+                    } else {
+                        prePublishCheck
+                    }
+                    return@withContext (if (parentQ4sc.isFile) parentQ4sc else destFile) to check
+                }
+
+                return@withContext destFile to prePublishCheck
             } catch (t: Throwable) {
                 runCatching { tmpFile.delete() }
-                if (t is kotlinx.coroutines.CancellationException) throw t
+                if (t is CancellationException) throw t
                 return@withContext null to HarmonyBinaryValidator.ValidationResult(
                     valid = false,
                     errorMessage = "Import failed: ${t.message ?: "I/O error"}",
                 )
             }
-
-            if (isOverlayManifest) {
-                val parentQ4sc = File(destDir, safeName.removeSuffix(".json"))
-                val check = if (parentQ4sc.isFile) {
-                    HarmonyBinaryValidator.validateFile(parentQ4sc, ModelRole.OVERLAY)
-                } else {
-                    HarmonyBinaryValidator.ValidationResult(
-                        valid = true,
-                        detectedRole = ModelRole.OVERLAY,
-                        magicTag = "JSON",
-                        badgeLabel = "Overlay manifest ($safeName)",
-                    )
-                }
-                return@withContext (if (parentQ4sc.isFile) parentQ4sc else destFile) to check
-            }
-
-            val finalCheck = HarmonyBinaryValidator.validateFile(destFile, expectedRole)
-            val keepPendingOverlay = expectedRole == ModelRole.OVERLAY &&
-                !finalCheck.isBlockedEngineBinary &&
-                !finalCheck.isRawGguf &&
-                destFile.name.lowercase().endsWith(".q4sc")
-            if (!finalCheck.valid && !keepPendingOverlay) {
-                runCatching { destFile.delete() }
-                return@withContext null to finalCheck
-            }
-            destFile to finalCheck
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             null to HarmonyBinaryValidator.ValidationResult(
                 valid = false,
                 errorMessage = "Import failed: ${t.message ?: "I/O error"}",
@@ -792,11 +821,12 @@ class ModelRepository(private val context: Context) {
                 }
             } catch (t: Throwable) {
                 runCatching { tmpFile.delete() }
-                if (t is kotlinx.coroutines.CancellationException) throw t
+                if (t is CancellationException) throw t
                 return@withContext Result.failure(t)
             }
             Result.success(destFile)
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             Result.failure(t)
         }
     }
@@ -806,7 +836,12 @@ class ModelRepository(private val context: Context) {
             return false
         }
         val canonical = runCatching { file.canonicalFile }.getOrElse { return false }
-        val meta = File(canonical.parentFile, "${canonical.name}.part.meta")
+        val metaName = if (canonical.name.endsWith(".part", ignoreCase = true)) {
+            "${canonical.name}.meta"
+        } else {
+            "${canonical.name}.part.meta"
+        }
+        val meta = File(canonical.parentFile, metaName)
         if (meta.isFile) meta.delete()
         if (canonical.name.endsWith(".q4sc", ignoreCase = true)) {
             val comp = File(canonical.parentFile, "${canonical.name}.json")
@@ -1004,8 +1039,11 @@ class ModelRepository(private val context: Context) {
     fun verifyAceGspArtifact(customExternalDir: String = ""): AceGspVerifier.VerificationResult {
         val dirs = mutableListOf(modelsDir)
         val cleanExt = customExternalDir.trim()
-        if (cleanExt.isNotEmpty()) {
-            dirs += File(cleanExt)
+        if (BuildConfig.ALLOW_SIDELOAD_EXTERNAL_STORAGE && cleanExt.isNotEmpty()) {
+            val (validPath, _) = validateExternalScanDir(cleanExt)
+            if (validPath) {
+                dirs += File(cleanExt)
+            }
         }
         return AceGspVerifier.locateVerifiedInDirs(dirs)
     }
@@ -1058,6 +1096,7 @@ class ModelRepository(private val context: Context) {
 
     companion object {
         const val WORK_TAG_MODEL_DL = "harmony_model_download"
+        const val MAX_MANIFEST_BODY_BYTES: Int = 2 * 1024 * 1024
         const val STORAGE_SAFETY_FLOOR_BYTES: Long = 2L * 1024L * 1024L * 1024L // Required + 2 GiB safety margin
         private val SHA256_HEX_64_RE = Regex("^[0-9a-f]{64}$")
         private val BLOCKED_EXTERNAL_SCAN_PREFIXES: List<String> = listOf(
@@ -1342,6 +1381,91 @@ class ModelRepository(private val context: Context) {
             return matched to actual
         }
 
+        internal fun isKnownJsonManifestFilename(safeName: String): Boolean {
+            val lower = safeName.lowercase(Locale.ROOT)
+            return lower.endsWith(".q4sc.json") ||
+                lower.endsWith(".q4img.json") ||
+                lower.endsWith(".q4aud.json") ||
+                lower.endsWith(".q4aud.manifest.json") ||
+                lower.endsWith(".q4qr.json") ||
+                lower.endsWith(".q4qr.manifest.json") ||
+                lower == "mllm_tokenizer.json" ||
+                lower == "flux2_qwen3_tokenizer.json"
+        }
+
+        internal fun inferJsonManifestRole(safeName: String): ModelRole {
+            val lower = safeName.lowercase(Locale.ROOT)
+            return when {
+                lower.endsWith(".q4sc.json") -> ModelRole.OVERLAY
+                lower.endsWith(".q4img.json") || lower == "mllm_tokenizer.json" || lower == "flux2_qwen3_tokenizer.json" -> ModelRole.IMAGE_PACK
+                lower.endsWith(".q4aud.json") || lower.endsWith(".q4aud.manifest.json") -> ModelRole.AUDIO_PACK
+                lower.endsWith(".q4qr.json") || lower.endsWith(".q4qr.manifest.json") -> ModelRole.QURAN_DB
+                else -> ModelRole.fromWire("", safeName)
+            }
+        }
+
+        internal fun validateStagedCustomFile(
+            tmpFile: File,
+            logicalFileName: String,
+            expectedRole: ModelRole,
+            siblingJsonExists: Boolean = false,
+        ): HarmonyBinaryValidator.ValidationResult {
+            val safeName = ModelCatalog.sanitizeFilename(logicalFileName)
+            if (HarmonyBinaryValidator.isBlockedEngineFilename(safeName)) {
+                return HarmonyBinaryValidator.validateBytes(ByteArray(0), safeName, expectedRole)
+            }
+            if (!tmpFile.isFile || !tmpFile.canRead() || tmpFile.length() <= 0L) {
+                return HarmonyBinaryValidator.ValidationResult(
+                    valid = false,
+                    errorMessage = "Imported file is missing, unreadable, or empty: $safeName",
+                )
+            }
+            if (safeName.endsWith(".json", ignoreCase = true) &&
+                (expectedRole == ModelRole.OVERLAY ||
+                    expectedRole == ModelRole.IMAGE_PACK ||
+                    expectedRole == ModelRole.AUDIO_PACK ||
+                    expectedRole == ModelRole.QURAN_DB)
+            ) {
+                return HarmonyBinaryValidator.validateJsonManifestFile(
+                    file = tmpFile,
+                    expectedRole = expectedRole,
+                    logicalFileName = safeName,
+                )
+            }
+            if (expectedRole == ModelRole.IMAGE_PACK &&
+                safeName.endsWith(".q4img", ignoreCase = true) &&
+                tmpFile.length() < HarmonyBinaryValidator.Q4IMG_HEADER_BYTES.toLong()
+            ) {
+                return HarmonyBinaryValidator.ValidationResult(
+                    valid = false,
+                    errorMessage = "Image pack file is missing, unreadable, or truncated: $safeName",
+                )
+            }
+            val prefix = runCatching {
+                FileInputStream(tmpFile).use { fis ->
+                    val buf = ByteArray(HarmonyBinaryValidator.HEADER_PEEK_BYTES)
+                    var off = 0
+                    while (off < buf.size) {
+                        val n = fis.read(buf, off, buf.size - off)
+                        if (n <= 0) break
+                        off += n
+                    }
+                    if (off == buf.size) buf else buf.copyOf(off)
+                }
+            }.getOrElse {
+                return HarmonyBinaryValidator.ValidationResult(
+                    valid = false,
+                    errorMessage = "Failed reading header from $safeName: ${it.message}",
+                )
+            }
+            return HarmonyBinaryValidator.validateBytes(
+                headerBytes = prefix,
+                fileName = safeName,
+                expectedRole = expectedRole,
+                siblingJsonExists = siblingJsonExists,
+            )
+        }
+
         /**
          * Fail-closed SAF import header & filename validator enforcing [HarmonyBinaryValidator]
          * engine-binary locks (`\x7fELF`, `.so`, `.apk`, `.dex`) and exact container magics.
@@ -1356,11 +1480,7 @@ class ModelRepository(private val context: Context) {
                 return HarmonyBinaryValidator.validateBytes(ByteArray(0), safeName, ModelRole.TRUNK)
             }
             val lower = safeName.lowercase(Locale.ROOT)
-            val isKnownJsonManifest = lower.endsWith(".q4sc.json") ||
-                lower.endsWith(".q4img.json") ||
-                lower.endsWith(".q4aud.json") ||
-                lower == "mllm_tokenizer.json" ||
-                lower == "flux2_qwen3_tokenizer.json"
+            val isKnownJsonManifest = isKnownJsonManifestFilename(safeName)
             if ((!isKnownJsonManifest && headerBytes.size < 4) || (isKnownJsonManifest && headerBytes.size < 2)) {
                 return HarmonyBinaryValidator.ValidationResult(
                     valid = false,
@@ -1384,7 +1504,7 @@ class ModelRepository(private val context: Context) {
                 return if (HarmonyBinaryValidator.hasValidJsonHeader(headerBytes)) {
                     HarmonyBinaryValidator.ValidationResult(
                         valid = true,
-                        detectedRole = ModelRole.fromWire("", safeName),
+                        detectedRole = inferJsonManifestRole(safeName),
                         magicTag = "JSON",
                         badgeLabel = "Companion Manifest JSON ($safeName)",
                     )
@@ -1398,19 +1518,6 @@ class ModelRepository(private val context: Context) {
 
             val inferredRole = ModelRole.fromWire("", safeName)
             return when (inferredRole) {
-                ModelRole.TRUNK,
-                ModelRole.ENGRAM,
-                ModelRole.TOKENIZER,
-                ModelRole.DFLASH2,
-                ModelRole.VISION,
-                ModelRole.IMAGE_PACK,
-                -> HarmonyBinaryValidator.validateBytes(
-                    headerBytes = headerBytes,
-                    fileName = safeName,
-                    expectedRole = inferredRole,
-                    siblingJsonExists = siblingJsonExists,
-                )
-
                 ModelRole.OVERLAY -> {
                     val res = HarmonyBinaryValidator.validateBytes(
                         headerBytes = headerBytes,
@@ -1424,171 +1531,15 @@ class ModelRepository(private val context: Context) {
                         res
                     }
                 }
-
-                ModelRole.AUDIO_PACK -> {
-                    if (lower.endsWith(".q4st")) {
-                        if (magic == HarmonyBinaryValidator.MAGIC_Q4ST) {
-                            HarmonyBinaryValidator.ValidationResult(
-                                valid = true,
-                                detectedRole = ModelRole.AUDIO_PACK,
-                                magicTag = AudioModelCatalog.Q4ST_MAGIC,
-                                badgeLabel = "Q4ST Smart Turn v3 Detector",
-                            )
-                        } else {
-                            HarmonyBinaryValidator.ValidationResult(
-                                valid = false,
-                                errorMessage = "Invalid Q4ST Smart Turn container header in $safeName",
-                            )
-                        }
-                    } else {
-                        val hdr = AudioModelCatalog.parseQ4auHeader(headerBytes)
-                        if (hdr != null && hdr.version == AudioModelCatalog.Q4AU_VERSION_1 && hdr.modelKind != null && hdr.sampleRate > 0 && hdr.nTensors > 0) {
-                            HarmonyBinaryValidator.ValidationResult(
-                                valid = true,
-                                detectedRole = ModelRole.AUDIO_PACK,
-                                magicTag = AudioModelCatalog.Q4AU_MAGIC,
-                                badgeLabel = "Q4AU Audio Pack (${hdr.modelKind.wire})",
-                            )
-                        } else {
-                            HarmonyBinaryValidator.ValidationResult(
-                                valid = false,
-                                errorMessage = "Invalid Q4AU audio container header in $safeName",
-                            )
-                        }
-                    }
-                }
-
-                ModelRole.OCR_PACK -> {
-                    if (lower.endsWith(".q4vo") || lower.endsWith(".q4vlocr")) {
-                        if (magic == HarmonyBinaryValidator.MAGIC_Q4VO) {
-                            HarmonyBinaryValidator.ValidationResult(
-                                valid = true,
-                                detectedRole = ModelRole.OCR_PACK,
-                                magicTag = "Q4VO",
-                                badgeLabel = "Q4VO Vision-Language OCR Pack",
-                            )
-                        } else {
-                            HarmonyBinaryValidator.ValidationResult(
-                                valid = false,
-                                errorMessage = "Invalid Q4VO OCR container header in $safeName",
-                            )
-                        }
-                    } else if (WaraqaAssetExtractor.hasQ4OcrMagic(headerBytes, headerBytes.size)) {
-                        HarmonyBinaryValidator.ValidationResult(
-                            valid = true,
-                            detectedRole = ModelRole.OCR_PACK,
-                            magicTag = WaraqaAssetExtractor.Q4OCR_MAGIC_PREFIX,
-                            badgeLabel = "Q4OCR Pack",
-                        )
-                    } else {
-                        HarmonyBinaryValidator.ValidationResult(
-                            valid = false,
-                            errorMessage = "Invalid Q4OCR container header in $safeName",
-                        )
-                    }
-                }
-
-                ModelRole.QURAN_DB -> {
-                    if (magic == HarmonyBinaryValidator.MAGIC_HQUR) {
-                        HarmonyBinaryValidator.ValidationResult(
-                            valid = true,
-                            detectedRole = ModelRole.QURAN_DB,
-                            magicTag = "HQUR",
-                            badgeLabel = "HQUR Canonical Quran DB (.q4qr)",
-                        )
-                    } else {
-                        HarmonyBinaryValidator.ValidationResult(
-                            valid = false,
-                            errorMessage = "Invalid HQUR canonical Quran DB header in $safeName",
-                        )
-                    }
-                }
-
-                ModelRole.WARMSEED -> {
-                    if (magic == HarmonyBinaryValidator.MAGIC_Q4WS) {
-                        HarmonyBinaryValidator.ValidationResult(
-                            valid = true,
-                            detectedRole = ModelRole.WARMSEED,
-                            magicTag = "Q4WS",
-                            badgeLabel = "Q4WS Engram Warm-Seed",
-                        )
-                    } else {
-                        HarmonyBinaryValidator.ValidationResult(
-                            valid = false,
-                            errorMessage = "Invalid Q4WS Engram PLE warm-seed header in $safeName",
-                        )
-                    }
-                }
-
-                ModelRole.REFLEX -> {
-                    if (magic == HarmonyBinaryValidator.MAGIC_GGUF) {
-                        HarmonyBinaryValidator.validateBytes(headerBytes, safeName, ModelRole.TRUNK)
-                    } else {
-                        HarmonyBinaryValidator.ValidationResult(
-                            valid = true,
-                            detectedRole = ModelRole.REFLEX,
-                            magicTag = "Q4RF",
-                            badgeLabel = "Tier-0 Reflex (.q4rf)",
-                        )
-                    }
-                }
-
-                ModelRole.PROFILE -> {
-                    if (lower.endsWith(".q4vp")) {
-                        if (magic == HarmonyBinaryValidator.MAGIC_Q4VP) {
-                            HarmonyBinaryValidator.ValidationResult(
-                                valid = true,
-                                detectedRole = ModelRole.PROFILE,
-                                magicTag = "Q4VP",
-                                badgeLabel = "Q4VP FR-Spec Vocab Permutation (.q4vp)",
-                            )
-                        } else {
-                            HarmonyBinaryValidator.ValidationResult(
-                                valid = false,
-                                errorMessage = "Invalid Q4VP FR-Spec vocab permutation header in $safeName",
-                            )
-                        }
-                    } else if (lower.endsWith(".q4ep")) {
-                        if (magic == HarmonyBinaryValidator.MAGIC_Q4EP) {
-                            HarmonyBinaryValidator.ValidationResult(
-                                valid = true,
-                                detectedRole = ModelRole.PROFILE,
-                                magicTag = "Q4EP",
-                                badgeLabel = "Q4EP Expert Permutation (.q4ep)",
-                            )
-                        } else {
-                            HarmonyBinaryValidator.ValidationResult(
-                                valid = false,
-                                errorMessage = "Invalid Q4EP expert permutation header in $safeName",
-                            )
-                        }
-                    } else if (lower.endsWith(".q4p")) {
-                        if (magic == HarmonyBinaryValidator.MAGIC_Q4PR) {
-                            HarmonyBinaryValidator.ValidationResult(
-                                valid = true,
-                                detectedRole = ModelRole.PROFILE,
-                                magicTag = "Q4PR",
-                                badgeLabel = "Q4PR Routing Profile (.q4p)",
-                            )
-                        } else {
-                            HarmonyBinaryValidator.ValidationResult(
-                                valid = false,
-                                errorMessage = "Invalid Q4PR expert routing profile header in $safeName",
-                            )
-                        }
-                    } else if (magic == HarmonyBinaryValidator.MAGIC_GGUF) {
-                        HarmonyBinaryValidator.validateBytes(headerBytes, safeName, ModelRole.TRUNK)
-                    } else {
-                        HarmonyBinaryValidator.ValidationResult(
-                            valid = false,
-                            errorMessage = "Unsupported profile format: $safeName",
-                        )
-                    }
-                }
-
                 ModelRole.OTHER -> HarmonyBinaryValidator.ValidationResult(
                     valid = false,
                     errorMessage = "Unsupported model file format: $safeName",
+                )
+                else -> HarmonyBinaryValidator.validateBytes(
+                    headerBytes = headerBytes,
+                    fileName = safeName,
+                    expectedRole = inferredRole,
+                    siblingJsonExists = siblingJsonExists,
                 )
             }
         }
@@ -1605,16 +1556,19 @@ class ModelRepository(private val context: Context) {
                 )
             }
             val safeName = ModelCatalog.sanitizeFilename(logicalFileName)
-            val lower = safeName.lowercase(Locale.ROOT)
-            if (lower.endsWith(".q4sc.json") ||
-                lower.endsWith(".q4img.json") ||
-                lower.endsWith(".q4aud.json") ||
-                lower == "mllm_tokenizer.json" ||
-                lower == "flux2_qwen3_tokenizer.json"
-            ) {
+            if (isKnownJsonManifestFilename(safeName)) {
                 return HarmonyBinaryValidator.validateJsonManifestFile(
                     file = file,
-                    expectedRole = ModelRole.fromWire("", safeName),
+                    expectedRole = inferJsonManifestRole(safeName),
+                    logicalFileName = safeName,
+                )
+            }
+            if (safeName.endsWith(".q4img", ignoreCase = true) &&
+                file.length() < HarmonyBinaryValidator.Q4IMG_HEADER_BYTES.toLong()
+            ) {
+                return HarmonyBinaryValidator.ValidationResult(
+                    valid = false,
+                    errorMessage = "Image pack file is missing, unreadable, or truncated: $safeName",
                 )
             }
             val prefix = runCatching {

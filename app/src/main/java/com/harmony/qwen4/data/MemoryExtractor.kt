@@ -131,8 +131,30 @@ object MemoryExtractor {
 
     private val RULE_PATTERNS: List<Regex> = listOf(
         Regex("^(?:from\\s+now\\s+on[,:\\-]?\\s+)?(?:please\\s+)?(?:make\\s+sure\\s+you\\s+)?(always\\s+.+|never\\s+.+)$", RegexOption.IGNORE_CASE),
-        Regex("^(?:من الان[,،:\\-]?\\s+|من اليوم[,،:\\-]?\\s+)?((?:دايما|دائما)\\s+.+|ابدا لا\\s+.+|لا تستخدم\\s+.+|افضل\\s+.+)$"),
+        Regex(
+            "^(?:من الان[,،:\\-]?\\s+|من اليوم[,،:\\-]?\\s+)?(" +
+                "(?:دايما|دائما)\\s+.+|" +
+                "ابدا لا\\s+.+|" +
+                "لا تستخدم\\s+.+|" +
+                "انا\\s+افضل\\s+.+|" +
+                "افضل\\s+(?:ان|اني|انك|استخدام|الرد|الردود|الاجابه|الاجابات|الشرح|الكتابه|التحدث|الاسلوب|اللغه|التعامل)\\s+.+" +
+                ")$",
+        ),
     )
+
+    private val EXPLICIT_FORM2_PREFER_AR_RE = Regex(
+        "^(?:من\\s+الآن[,،:\\-]?\\s+|من\\s+اليوم[,،:\\-]?\\s+)?([أا]ُ?فَ?ض\\u0651[َِ]?ل\\s+.+)$",
+    )
+
+    private val INTERROGATIVE_START_RE = Regex(
+        "^(?:ما\\s|ماهو\\s|ما\\s+هو\\s|ما\\s+هي\\s|ماهي\\s|ايش\\s|وش\\s|كيف\\s|لماذا\\s|هل\\s|اين\\s|وين\\s|متى\\s|من\\s+هو\\s|كم\\s|اي\\s|what\\s|which\\s|who\\s|where\\s|when\\s|why\\s|how\\s|can\\s+you\\s+recommend\\s)",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private fun isLikelyQuestion(rawTrimmed: String, normalized: String): Boolean {
+        if (rawTrimmed.endsWith("?") || rawTrimmed.endsWith("؟")) return true
+        return INTERROGATIVE_START_RE.containsMatchIn(normalized)
+    }
 
     private val SAVE_PATTERNS: List<Regex> = listOf(
         Regex("^(?:please\\s+)?(?:remember\\s+that|remember\\s+this|keep\\s+in\\s+mind\\s+that|save\\s+to\\s+memory|from\\s+now\\s+on)\\s*[:\\-،,]?\\s*(.+)$", RegexOption.IGNORE_CASE),
@@ -199,13 +221,16 @@ object MemoryExtractor {
             }
         }
 
+        // Do not auto-save standing rules or preferences from questions (e.g., "أفضل لغة برمجة...؟" #208)
+        if (isLikelyQuestion(trimmed, norm)) return emptyList()
+
         // 3. Explicit standing rule -> RULE (auto-pin candidate)
         for (re in RULE_PATTERNS) {
             val m = re.find(trimmed) ?: re.find(norm)
             if (m != null) {
                 val matched = cleanCandidate(extractOriginalBody(trimmed, m.groupValues[1]))
                 if (matched.length >= 8 && !containsSensitiveOrSecretContent(matched)) {
-                    val isPref = norm.startsWith("افضل ") || norm.contains(" افضل ")
+                    val isPref = norm.startsWith("افضل ") || norm.startsWith("انا افضل ") || norm.contains(" افضل ")
                     return listOf(
                         Tier1Action.Save(
                             category = if (isPref) MemoryCategory.PREFERENCE else MemoryCategory.RULE,
@@ -215,6 +240,20 @@ object MemoryExtractor {
                         ),
                     )
                 }
+            }
+        }
+        // Explicit diacritized Form-II verb "أفضّل ..." ("I prefer", distinct from elative "أفضل" "best")
+        EXPLICIT_FORM2_PREFER_AR_RE.find(trimmed)?.let { m ->
+            val matched = cleanCandidate(m.groupValues[1])
+            if (matched.length >= 8 && !containsSensitiveOrSecretContent(matched)) {
+                return listOf(
+                    Tier1Action.Save(
+                        category = MemoryCategory.PREFERENCE,
+                        content = matched,
+                        pinCandidate = false,
+                        confidence = 0.92,
+                    ),
+                )
             }
         }
 

@@ -726,12 +726,16 @@ object QuranQuoteGuard {
             if (q.startIndex > cursor) {
                 sb.append(assistantOutput, cursor, q.startIndex)
             }
-            val verifyRes = runCatching { verifyQuote(q.innerText) }.getOrElse {
+            val verifyRes = try {
+                verifyQuote(q.innerText)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
                 QuranVerifyResult(
                     status = QuranVerifyStatus.UNAVAILABLE,
                     endpointAvailable = false,
                     dbLoaded = false,
-                    error = it.message ?: it.javaClass.simpleName,
+                    error = t.message ?: t.javaClass.simpleName,
                 )
             }
             val vk = verifyRes.effectiveVerseKey()

@@ -172,6 +172,8 @@ object DocumentReader {
                 }
             }
             Result.success(doc)
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             Result.failure(t)
         }
@@ -912,7 +914,7 @@ object DocumentReader {
         // Saves ~16.3 MiB Native heap & ~450 ms whenever Waraqa OCR succeeds.
         val shouldTryWaraqa = WaraqaOcrSessionManager.shouldTriggerScannedPdfOcr(extractedNonWsChars, totalPages)
         val waraqaResult: WaraqaDocumentResult? = if (shouldTryWaraqa && WaraqaOcrService.isAvailable(context)) {
-            runCatching {
+            try {
                 pfd.dup().use { ocrFd ->
                     runCatching { Os.lseek(ocrFd.fileDescriptor, 0L, OsConstants.SEEK_SET) }
                     WaraqaOcrService.recognizePdf(
@@ -923,7 +925,11 @@ object DocumentReader {
                         onPageProgress = onOcrProgress,
                     )
                 }
-            }.getOrNull()
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }
         } else {
             null
         }

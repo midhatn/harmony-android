@@ -34,9 +34,11 @@ data class CapturedReplyableNotification(
 object SideloadNotificationReplyStore {
     const val MAX_CACHED_NOTIFICATIONS: Int = 32
 
+    private const val OTP_DIGITS = "0-9\\u0660-\\u0669\\u06F0-\\u06F9"
+
     private val OTP_CONTEXT_RE = Regex(
-        "(?i)(?:otp|code|passcode|verification|2fa|mfa|pin|token|رمز(?:\\s+التحقق)?)[^\\d\\n]{0,20}(\\d{4,8})\\b|" +
-            "\\b(\\d{4,8})\\b(?=[^\\n]{0,24}(?i:is your|verification|otp|code|passcode|2fa|رمز))",
+        "(?i)(?:otp|code|passcode|verification|2fa|mfa|pin|token|رمز(?:\\s+التحقق)?)[^${OTP_DIGITS}\\n]{0,20}([${OTP_DIGITS}]{4,8})(?![${OTP_DIGITS}])|" +
+            "(?<![${OTP_DIGITS}])([${OTP_DIGITS}]{4,8})(?![${OTP_DIGITS}])(?=[^\\n]{0,24}(?i:is your|verification|otp|code|passcode|2fa|رمز))",
     )
 
     private val lock = Any()

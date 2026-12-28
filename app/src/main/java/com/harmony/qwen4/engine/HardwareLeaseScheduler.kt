@@ -201,7 +201,8 @@ class HardwareLeaseMachine {
         get() = state == HardwareLeaseState.FAULT_RECONCILE
 
     private val _history = mutableListOf(HardwareLeaseState.IDLE)
-    val history: List<HardwareLeaseState> get() = _history.toList()
+    val history: List<HardwareLeaseState>
+        @Synchronized get() = _history.toList()
 
     @Synchronized
     fun transitionTo(next: HardwareLeaseState): Boolean {
@@ -318,6 +319,7 @@ class EarnedRecoveryThermalGate(
 
     private var lastAcceptedSampleMs: Long = Long.MIN_VALUE
     private var recoveryStartMs: Long? = null
+    private var lastRecoverySampleMs: Long = Long.MIN_VALUE
 
     @Synchronized
     fun evaluate(
@@ -328,6 +330,7 @@ class EarnedRecoveryThermalGate(
         if (sample.sampledAtMs < lastAcceptedSampleMs || sample.sampledAtMs > nowMs + MAX_FUTURE_SKEW_MS) {
             isBlocked = true
             recoveryStartMs = null
+            lastRecoverySampleMs = Long.MIN_VALUE
             return ThermalGateDecision(
                 allowHeavyStage = false,
                 blockedReason = "conflicting_or_non_monotonic_clock",
@@ -339,12 +342,14 @@ class EarnedRecoveryThermalGate(
         if (ageMs > MAX_SAMPLE_AGE_MS) {
             isBlocked = true
             recoveryStartMs = null
+            lastRecoverySampleMs = Long.MIN_VALUE
             return ThermalGateDecision(
                 allowHeavyStage = false,
                 blockedReason = "stale_thermal_sample",
             )
         }
 
+        val prevAcceptedMs = lastAcceptedSampleMs
         lastAcceptedSampleMs = sample.sampledAtMs
 
         // 3. Immediate block on invalid/negative headroom or thermal pressure (API 35+ calibrated thresholds).
@@ -369,6 +374,7 @@ class EarnedRecoveryThermalGate(
         if (highPressure) {
             isBlocked = true
             recoveryStartMs = null
+            lastRecoverySampleMs = Long.MIN_VALUE
             return ThermalGateDecision(
                 allowHeavyStage = false,
                 blockedReason = "thermal_pressure",
@@ -386,16 +392,29 @@ class EarnedRecoveryThermalGate(
             }
             if (!cooledEnough) {
                 recoveryStartMs = null
+                lastRecoverySampleMs = Long.MIN_VALUE
                 return ThermalGateDecision(
                     allowHeavyStage = false,
                     blockedReason = "hysteresis_deadband",
                 )
             }
+            // Enforce continuous fresh monitoring during earned recovery: a single unmonitored gap
+            // (>= MAX_RECOVERY_GAP_MS) resets the 5 s sustained-cool window (#200).
+            if (recoveryStartMs != null &&
+                lastRecoverySampleMs != Long.MIN_VALUE &&
+                (sample.sampledAtMs - lastRecoverySampleMs) >= MAX_RECOVERY_GAP_MS
+            ) {
+                recoveryStartMs = sample.sampledAtMs
+            } else if (recoveryStartMs == null && prevAcceptedMs != Long.MIN_VALUE) {
+                recoveryStartMs = sample.sampledAtMs
+            }
             val start = recoveryStartMs ?: sample.sampledAtMs.also { recoveryStartMs = it }
+            lastRecoverySampleMs = sample.sampledAtMs
             val sustained = (sample.sampledAtMs - start).coerceAtLeast(0L)
             if (sustained >= EARNED_RECOVERY_WINDOW_MS) {
                 isBlocked = false
                 recoveryStartMs = null
+                lastRecoverySampleMs = Long.MIN_VALUE
                 return ThermalGateDecision(
                     allowHeavyStage = true,
                     recoveryElapsedMs = sustained,
@@ -418,6 +437,7 @@ class EarnedRecoveryThermalGate(
         const val REOPEN_BATTERY_TEMP_C: Float = 40.0f
         const val MAX_SAMPLE_AGE_MS: Long = 1_500L
         const val EARNED_RECOVERY_WINDOW_MS: Long = 5_000L
+        const val MAX_RECOVERY_GAP_MS: Long = EARNED_RECOVERY_WINDOW_MS
         const val MAX_FUTURE_SKEW_MS: Long = 50L
     }
 }
@@ -1064,10 +1084,29 @@ class HardwareLeaseScheduler(
     val regrowChurnGuard: ElasticRegrowChurnGuard = ElasticRegrowChurnGuard(clockMs = { clockNs() / 1_000_000L }),
 ) {
     private val leaseMutex = Mutex()
+    private val cancelLock = Any()
+    private val cancelledRunIds = LinkedHashSet<Long>()
     private val runIdCounter = AtomicLong(0L)
     private val activeRunId = AtomicLong(0L)
     private val activeCancelled = AtomicBoolean(false)
     val leaseMachine = HardwareLeaseMachine()
+
+    private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
+
+    private fun recordCancelledRunIdLocked(runId: Long) {
+        if (runId <= 0L) return
+        cancelledRunIds.add(runId)
+        while (cancelledRunIds.size > 64) {
+            val oldest = cancelledRunIds.iterator().next()
+            cancelledRunIds.remove(oldest)
+        }
+    }
 
     @Volatile
     var lastPostSuspendMemAvailMb: Long = -1L
@@ -1109,17 +1148,32 @@ class HardwareLeaseScheduler(
     }
 
     fun cancelRun(runId: Long) {
-        if (activeRunId.get() == runId) {
-            activeCancelled.set(true)
+        if (runId <= 0L) return
+        val shouldNotifyExecutor = synchronized(cancelLock) {
+            recordCancelledRunIdLocked(runId)
+            if (activeRunId.get() == runId) {
+                activeCancelled.set(true)
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldNotifyExecutor) {
             executor.cancelActiveNativeWork(runId)
         }
     }
 
     fun cancelActiveRun() {
-        val id = activeRunId.get()
-        if (id != 0L) {
-            activeCancelled.set(true)
-            executor.cancelActiveNativeWork(id)
+        val targetId = synchronized(cancelLock) {
+            val id = activeRunId.get()
+            if (id != 0L) {
+                recordCancelledRunIdLocked(id)
+                activeCancelled.set(true)
+            }
+            id
+        }
+        if (targetId != 0L) {
+            executor.cancelActiveNativeWork(targetId)
         }
     }
 
@@ -1143,13 +1197,16 @@ class HardwareLeaseScheduler(
      * enforces shrink-LLM-before-load on `<= 12 GB` devices (and pressured `16 GB+` devices) before
      * ViT maps `~458–520 MiB` of memory.
      */
-    suspend fun prepareForVisionTurn(reason: String = "chat_vision_turn"): VisionLeaseResult {
+    suspend fun prepareForVisionTurn(reason: String = "chat_vision_turn"): VisionLeaseResult =
+        leaseMutex.withLock { prepareForVisionTurnLocked(reason) }
+
+    private suspend fun prepareForVisionTurnLocked(reason: String): VisionLeaseResult {
         val snapshot = executor.readLiveMemorySnapshot()
         val policy = DeviceMemoryTierPolicy.resolveVisionLeasePolicy(snapshot)
         if (policy == VisionLeasePolicy.SHRINK_LLM_BEFORE_LOAD) {
             val nowMs = clockNs() / 1_000_000L
             regrowChurnGuard.recordProactiveLeaseShrink(reason = reason, nowMs = nowMs)
-            val shrunk = runCatching {
+            val shrunk = runCatchingCancellable {
                 executor.shrinkEngineForLease(
                     reason = reason,
                     targetReclaimMb = DeviceMemoryTierPolicy.VISION_VIT_ESTIMATED_RAM_MB,
@@ -1182,6 +1239,11 @@ class HardwareLeaseScheduler(
     suspend fun completeVisionTurn(
         leaseResult: VisionLeaseResult,
         reason: String = "chat_vision_post_encode",
+    ): Boolean = leaseMutex.withLock { completeVisionTurnLocked(leaseResult, reason) }
+
+    private suspend fun completeVisionTurnLocked(
+        leaseResult: VisionLeaseResult,
+        reason: String,
     ): Boolean {
         if (!leaseResult.shrunkEngineBeforeLoad) return false
         val fresh = executor.readLiveMemorySnapshot()
@@ -1193,7 +1255,7 @@ class HardwareLeaseScheduler(
             ramTier = fresh.ramTier,
         )
         if (!decision.allowed) return false
-        return runCatching { executor.reclaimEngineAfterLease(reason) }.getOrDefault(false)
+        return runCatchingCancellable { executor.reclaimEngineAfterLease(reason) }.getOrDefault(false)
     }
 
     /**
@@ -1204,7 +1266,7 @@ class HardwareLeaseScheduler(
     suspend fun prepareForOcrTurn(
         reason: String = "vlocr_nuqta_turn",
         isVlocrHeavyPack: Boolean = true,
-    ): OcrLeaseResult {
+    ): OcrLeaseResult = leaseMutex.withLock {
         val snapshot = executor.readLiveMemorySnapshot()
         val policy = DeviceMemoryTierPolicy.resolveOcrLeasePolicy(
             snapshot = snapshot,
@@ -1218,13 +1280,13 @@ class HardwareLeaseScheduler(
                 DeviceMemoryTierPolicy.VISION_VIT_ESTIMATED_RAM_MB
             }
             regrowChurnGuard.recordProactiveLeaseShrink(reason = reason, nowMs = nowMs)
-            val shrunk = runCatching {
+            val shrunk = runCatchingCancellable {
                 executor.shrinkEngineForLease(
                     reason = reason,
                     targetReclaimMb = targetMb,
                 )
             }.getOrDefault(false)
-            return OcrLeaseResult(
+            return@withLock OcrLeaseResult(
                 policy = policy,
                 leaseRequirement = LeaseRequirement.SHRINK_LLM_BEFORE_LOAD,
                 ramTier = snapshot.ramTier,
@@ -1234,7 +1296,7 @@ class HardwareLeaseScheduler(
                 reason = "${snapshot.ramTier.wire}:$reason",
             )
         }
-        return OcrLeaseResult(
+        OcrLeaseResult(
             policy = policy,
             leaseRequirement = LeaseRequirement.ENGINE_RESIDENT,
             ramTier = snapshot.ramTier,
@@ -1252,8 +1314,8 @@ class HardwareLeaseScheduler(
     suspend fun completeOcrTurn(
         leaseResult: OcrLeaseResult,
         reason: String = "vlocr_nuqta_post_scan",
-    ): Boolean {
-        if (!leaseResult.shrunkEngineBeforeLoad) return false
+    ): Boolean = leaseMutex.withLock {
+        if (!leaseResult.shrunkEngineBeforeLoad) return@withLock false
         val fresh = executor.readLiveMemorySnapshot()
         val decision = regrowChurnGuard.canRegrow(
             nowMs = clockNs() / 1_000_000L,
@@ -1262,8 +1324,8 @@ class HardwareLeaseScheduler(
             swapFreeMb = fresh.swapFreeMb,
             ramTier = fresh.ramTier,
         )
-        if (!decision.allowed) return false
-        return runCatching { executor.reclaimEngineAfterLease(reason) }.getOrDefault(false)
+        if (!decision.allowed) return@withLock false
+        runCatchingCancellable { executor.reclaimEngineAfterLease(reason) }.getOrDefault(false)
     }
 
     /**
@@ -1276,16 +1338,16 @@ class HardwareLeaseScheduler(
     suspend fun prepareForVoicePhase(
         phase: VoiceTurnPhase,
         threads: Int = 0,
-    ): VoiceLeaseDecision {
+    ): VoiceLeaseDecision = leaseMutex.withLock {
         val snapshot = executor.readLiveMemorySnapshot()
         val decision = DeviceMemoryTierPolicy.resolveVoiceLeaseDecision(snapshot, phase)
         val nowMs = clockNs() / 1_000_000L
         if (decision.unloadVoiceBeforeLlm) {
-            runCatching { executor.releaseVoiceWeightsForTurnTaking(decision.reason) }
+            runCatchingCancellable { executor.releaseVoiceWeightsForTurnTaking(decision.reason) }
         }
         if (decision.shrinkLlmBeforeLoad) {
             regrowChurnGuard.recordProactiveLeaseShrink(reason = decision.reason, nowMs = nowMs)
-            runCatching {
+            runCatchingCancellable {
                 executor.shrinkEngineForLease(
                     reason = decision.reason,
                     targetReclaimMb = decision.targetReclaimMb,
@@ -1303,7 +1365,7 @@ class HardwareLeaseScheduler(
             swapFreeMb = snapshot.swapFreeMb,
             voicePhase = phase,
         )
-        return decision
+        decision
     }
 
     /**
@@ -1311,10 +1373,10 @@ class HardwareLeaseScheduler(
      * weights on 8 GB turn-taking (or IDLE), and optionally requests elastic regrow on `>= 12 GB`
      * ONLY when [regrowChurnGuard] permits.
      */
-    suspend fun completeVoicePhase(decision: VoiceLeaseDecision): Boolean {
+    suspend fun completeVoicePhase(decision: VoiceLeaseDecision): Boolean = leaseMutex.withLock {
         val nowMs = clockNs() / 1_000_000L
         if (decision.releaseVoiceAfterPhase || decision.phase == VoiceTurnPhase.IDLE) {
-            runCatching { executor.releaseVoiceWeightsForTurnTaking("complete_${decision.phase.wire}") }
+            runCatchingCancellable { executor.releaseVoiceWeightsForTurnTaking("complete_${decision.phase.wire}") }
         }
         recordCpuVoiceSessionActive(
             active = false,
@@ -1322,7 +1384,7 @@ class HardwareLeaseScheduler(
             clockMs = nowMs,
             voicePhase = VoiceTurnPhase.IDLE,
         )
-        if (!decision.shrinkLlmBeforeLoad) return false
+        if (!decision.shrinkLlmBeforeLoad) return@withLock false
         val fresh = executor.readLiveMemorySnapshot()
         val canRegrow = regrowChurnGuard.canRegrow(
             nowMs = nowMs,
@@ -1331,8 +1393,8 @@ class HardwareLeaseScheduler(
             swapFreeMb = fresh.swapFreeMb,
             ramTier = fresh.ramTier,
         )
-        if (!canRegrow.allowed) return false
-        return runCatching { executor.reclaimEngineAfterLease("voice_phase_complete") }.getOrDefault(false)
+        if (!canRegrow.allowed) return@withLock false
+        runCatchingCancellable { executor.reclaimEngineAfterLease("voice_phase_complete") }.getOrDefault(false)
     }
 
     /**
@@ -1343,10 +1405,10 @@ class HardwareLeaseScheduler(
     suspend fun onMemoryPressureShrink(
         reason: String,
         targetReclaimMb: Long = 0L,
-    ): Boolean {
+    ): Boolean = leaseMutex.withLock {
         val nowMs = clockNs() / 1_000_000L
         regrowChurnGuard.recordPressureShrink(reason = reason, nowMs = nowMs)
-        return runCatching {
+        runCatchingCancellable {
             executor.shrinkEngineForLease(reason = reason, targetReclaimMb = targetReclaimMb)
         }.getOrDefault(false)
     }
@@ -1369,9 +1431,24 @@ class HardwareLeaseScheduler(
                 leaseHistory = leaseMachine.history,
             )
         }
-        activeRunId.set(runId)
-        activeCancelled.set(false)
+        val preCancelled = synchronized(cancelLock) {
+            activeRunId.set(runId)
+            val alreadyCancelled = cancelledRunIds.remove(runId)
+            activeCancelled.set(alreadyCancelled)
+            alreadyCancelled
+        }
         leaseMachine.resetToIdle()
+        if (preCancelled) {
+            synchronized(cancelLock) {
+                activeRunId.compareAndSet(runId, 0L)
+            }
+            return@withLock PipelineRunResult(
+                runId = runId,
+                success = false,
+                cancelled = true,
+                leaseHistory = leaseMachine.history,
+            )
+        }
 
         val budget = NonRefundableExecutionBudget(totalBudgetMs = totalBudgetMs, clockNs = clockNs)
         val queue = ArrayDeque<AgentStage>(stages)
@@ -1457,10 +1534,11 @@ class HardwareLeaseScheduler(
 
                 val stage = queue.removeFirst()
 
-                // Mandatory inter-stage Thermal & Battery Governor + Asymmetric 5 s Earned-Recovery Hysteresis Gate
-                // Single-snapshot reuse avoids back-to-back <1 ms getThermalHeadroom(30) rate-limit trips.
-                val nowMs = clockNs() / 1_000_000L
+                // Mandatory inter-stage Thermal & Battery Governor + Asymmetric 5 s Earned-Recovery Hysteresis Gate.
+                // Capture nowMs AFTER readThermalAndBattery() so Binder IPC latency (> 50 ms) never makes
+                // sample.sampledAtMs appear in the future relative to nowMs (#200).
                 val thermalSnap = executor.readThermalAndBattery()
+                val nowMs = clockNs() / 1_000_000L
                 val thermalPolicy = ImageOrchestrator.evaluateThermalAndBatteryPolicy(
                     snapshot = thermalSnap,
                     retriesUsed = 0,
@@ -1537,7 +1615,7 @@ class HardwareLeaseScheduler(
                             executor.readMemAvailableMb() < stage.suspendEngineIfLowMemMb
                         if (lowMemSuspend && !engineSuspended) {
                             leaseMachine.transitionTo(HardwareLeaseState.SUSPENDING)
-                            val suspended = runCatching { executor.suspendEngine(blackboard.isIncognito) }.getOrDefault(false)
+                            val suspended = runCatchingCancellable { executor.suspendEngine(blackboard.isIncognito) }.getOrDefault(false)
                             if (suspended) {
                                 engineSuspended = true
                                 leaseMachine.transitionTo(HardwareLeaseState.RUNNING_STAGE)
@@ -1563,7 +1641,7 @@ class HardwareLeaseScheduler(
                             executor.readMemAvailableMb() < stage.suspendEngineIfLowMemMb
                         if (lowMemSuspend && !engineSuspended) {
                             leaseMachine.transitionTo(HardwareLeaseState.SUSPENDING)
-                            val suspended = runCatching { executor.suspendEngine(blackboard.isIncognito) }.getOrDefault(false)
+                            val suspended = runCatchingCancellable { executor.suspendEngine(blackboard.isIncognito) }.getOrDefault(false)
                             if (suspended) {
                                 engineSuspended = true
                                 leaseMachine.transitionTo(HardwareLeaseState.RUNNING_STAGE)
@@ -1586,7 +1664,7 @@ class HardwareLeaseScheduler(
                     is AgentStage.LlmStage -> {
                         if (engineSuspended) {
                             leaseMachine.transitionTo(HardwareLeaseState.RESUMING)
-                            val resumed = runCatching { executor.resumeEngine(blackboard.isIncognito) }.getOrDefault(false)
+                            val resumed = runCatchingCancellable { executor.resumeEngine(blackboard.isIncognito) }.getOrDefault(false)
                             if (!resumed) {
                                 leaseMachine.latchFaultReconcile("Engine resume failed before ${stage.stageId}")
                                 StageDirective.Abort("Could not resume engine before ${stage.stageId}", ImageGenPhase.FAILED)
@@ -1594,7 +1672,7 @@ class HardwareLeaseScheduler(
                                 engineSuspended = false
                                 leaseMachine.transitionTo(HardwareLeaseState.RUNNING_STAGE)
                                 val visionLease = if (stage.requiresVision) {
-                                    prepareForVisionTurn("stage:${stage.stageId}").also {
+                                    prepareForVisionTurnLocked("stage:${stage.stageId}").also {
                                         if (it.shrunkEngineBeforeLoad) visionShrinkTriggeredCount++
                                     }
                                 } else {
@@ -1609,14 +1687,14 @@ class HardwareLeaseScheduler(
                                 } finally {
                                     if (visionLease != null) {
                                         withContext(NonCancellable) {
-                                            completeVisionTurn(visionLease, "stage_done:${stage.stageId}")
+                                            completeVisionTurnLocked(visionLease, "stage_done:${stage.stageId}")
                                         }
                                     }
                                 }
                             }
                         } else {
                             val visionLease = if (stage.requiresVision) {
-                                prepareForVisionTurn("stage:${stage.stageId}").also {
+                                prepareForVisionTurnLocked("stage:${stage.stageId}").also {
                                     if (it.shrunkEngineBeforeLoad) visionShrinkTriggeredCount++
                                 }
                             } else {
@@ -1631,7 +1709,7 @@ class HardwareLeaseScheduler(
                             } finally {
                                 if (visionLease != null) {
                                     withContext(NonCancellable) {
-                                        completeVisionTurn(visionLease, "stage_done:${stage.stageId}")
+                                        completeVisionTurnLocked(visionLease, "stage_done:${stage.stageId}")
                                     }
                                 }
                             }
@@ -1941,7 +2019,10 @@ class HardwareLeaseScheduler(
                 }
                 // resetToIdle() is a strict no-op when latched in FAULT_RECONCILE!
                 leaseMachine.resetToIdle()
-                activeRunId.compareAndSet(runId, 0L)
+                synchronized(cancelLock) {
+                    activeRunId.compareAndSet(runId, 0L)
+                    cancelledRunIds.remove(runId)
+                }
             }
         }
 
@@ -2008,13 +2089,13 @@ class HardwareLeaseScheduler(
         block: suspend (remTimeoutMs: Long) -> StageDirective,
     ): StageDirective {
         if (!alreadySuspended) {
-            runCatching { executor.releaseOcrWeightsForHandoff("exclusive_ephemeral:${stage.stageId}") }
+            runCatchingCancellable { executor.releaseOcrWeightsForHandoff("exclusive_ephemeral:${stage.stageId}") }
             if (preShrinkBeforeSuspend && !executor.defersSuspendAndMemCheckToService) {
                 regrowChurnGuard.recordProactiveLeaseShrink(
                     reason = "image_gen_8gb_pre_unload",
                     nowMs = clockNs() / 1_000_000L,
                 )
-                runCatching {
+                runCatchingCancellable {
                     executor.shrinkEngineForLease(
                         reason = "image_gen_8gb_pre_unload",
                         targetReclaimMb = preShrinkTargetMb,
@@ -2022,12 +2103,12 @@ class HardwareLeaseScheduler(
                 }
             }
             leaseMachine.transitionTo(HardwareLeaseState.SUSPENDING)
-            val suspended = runCatching { executor.suspendEngine(isIncognito) }.getOrDefault(false)
+            val suspended = runCatchingCancellable { executor.suspendEngine(isIncognito) }.getOrDefault(false)
             if (!suspended) {
                 leaseMachine.latchFaultReconcile("Mid-suspend error before ${stage.stageId}")
                 return onError("Could not suspend Qwen4 engine cleanly before ephemeral stage")
             }
-            val released = runCatching { executor.verifyEngineReleased() }.getOrDefault(false)
+            val released = runCatchingCancellable { executor.verifyEngineReleased() }.getOrDefault(false)
             if (!released) {
                 leaseMachine.latchFaultReconcile("Engine release proof unconfirmed after suspend")
                 return onError("Engine hardware release proof not confirmed")
@@ -2045,9 +2126,12 @@ class HardwareLeaseScheduler(
                 requiredImageMb = requiredMemMbOverride,
             )
             if (!memCheck.allowed) {
-                leaseMachine.transitionTo(HardwareLeaseState.RESUMING)
-                val resumed = runCatching { executor.resumeEngine(isIncognito) }.getOrDefault(false)
-                markSuspended(false)
+                val resumed = withContext(NonCancellable) {
+                    leaseMachine.transitionTo(HardwareLeaseState.RESUMING)
+                    val ok = runCatching { executor.resumeEngine(isIncognito) }.getOrDefault(false)
+                    markSuspended(false)
+                    ok
+                }
                 if (!resumed) {
                     leaseMachine.latchFaultReconcile("Engine resume failed after low post-suspend memory abort")
                     return onError("Engine resume failed after low-memory abort")
@@ -2059,9 +2143,12 @@ class HardwareLeaseScheduler(
 
         val remTimeoutMs = budget.clampedStageTimeoutMs(stage.timeoutMs)
         if (remTimeoutMs <= 0L) {
-            leaseMachine.transitionTo(HardwareLeaseState.RESUMING)
-            val resumed = runCatching { executor.resumeEngine(isIncognito) }.getOrDefault(false)
-            markSuspended(false)
+            val resumed = withContext(NonCancellable) {
+                leaseMachine.transitionTo(HardwareLeaseState.RESUMING)
+                val ok = runCatching { executor.resumeEngine(isIncognito) }.getOrDefault(false)
+                markSuspended(false)
+                ok
+            }
             if (!resumed) {
                 leaseMachine.latchFaultReconcile("Engine resume failed after budget exhaustion")
             } else {

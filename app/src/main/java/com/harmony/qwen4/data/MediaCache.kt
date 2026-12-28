@@ -9,6 +9,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.Base64
 import android.util.LruCache
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -32,6 +33,13 @@ object MediaCache {
     private const val THUMBS_SUBDIR = "thumbs"
     private const val SHARED_MEDIA_DIR = "shared_media"
     private const val EXPORTS_DIR = "exports"
+    const val AV_TMP_DIR = "av_tmp"
+    const val DOC_TMP_DIR = "doc_tmp"
+    const val OFFLINE_AUDIO_DIR = "offline_audio"
+    const val CAMERA_CAPTURES_DIR = "camera_captures"
+    const val IMAGE_STAGING_DIR = "image_staging"
+    const val INCOGNITO_OFFICE_SUBDIR = "incognito_office"
+    const val OFFICE_EXPORTS_SUBDIR = "office"
     const val INCOGNITO_GEN_DIR = "incognito_gen"
     const val INCOGNITO_REF_PREFIX = "incognito:"
     private const val STALE_SHARE_AGE_MS = 30L * 60L * 1000L
@@ -183,6 +191,8 @@ object MediaCache {
                 }
             }
             filename
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
             null
         }
@@ -238,34 +248,85 @@ object MediaCache {
                 }
                 resolver.update(uri, commit, null, null)
                 true
+            } catch (ce: CancellationException) {
+                runCatching { resolver.delete(uri, null, null) }
+                throw ce
             } catch (_: Throwable) {
                 // Prevent 0-byte ghost Gallery tiles on failure!
                 runCatching { resolver.delete(uri, null, null) }
                 false
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
             false
         }
     }
 
     /**
-     * Pure directory-level helper for wiping Incognito generated PNGs and shared temp media
-     * (used by both runtime [clearIncognitoImageCache] and pure-JVM unit tests).
+     * Pure directory-level helper for wiping Incognito generated PNGs, shared temp media,
+     * temporary AV WAVs (`av_tmp/` and stray `harmony_av_*.wav`), `doc_tmp/`, `offline_audio/`,
+     * `camera_captures/`, `image_staging/`, and `ar_clean_*` temp files (`#200` / `#206`).
+     * Never deletes normal saved chats' `exports/office/` artifacts!
      */
     fun clearIncognitoImageCacheInDir(cacheDir: File): Int {
         var removed = 0
-        for (dirName in listOf(INCOGNITO_GEN_DIR, SHARED_MEDIA_DIR)) {
+        for (dirName in listOf(
+            INCOGNITO_GEN_DIR,
+            SHARED_MEDIA_DIR,
+            AV_TMP_DIR,
+            DOC_TMP_DIR,
+            OFFLINE_AUDIO_DIR,
+            CAMERA_CAPTURES_DIR,
+            IMAGE_STAGING_DIR,
+        )) {
             val dir = File(cacheDir, dirName)
             if (dir.isDirectory) {
-                dir.listFiles()?.forEach { f ->
-                    if (f.isFile && runCatching { f.delete() }.getOrDefault(false)) {
-                        removed++
+                dir.walkBottomUp().forEach { f ->
+                    if (f != dir && runCatching { f.delete() }.getOrDefault(false)) {
+                        if (f.isFile || !f.exists()) removed++
                     }
+                }
+            }
+        }
+        cacheDir.listFiles()?.forEach { f ->
+            if (f.isFile && (
+                    (f.name.startsWith("harmony_av_") && f.name.endsWith(".wav", ignoreCase = true)) ||
+                        f.name.startsWith("ar_clean_")
+                    )
+            ) {
+                if (runCatching { f.delete() }.getOrDefault(false)) {
+                    removed++
                 }
             }
         }
         return removed
     }
+
+    /**
+     * Wipes Incognito-only exports (`exports/incognito_office/`, `exports/studio/`, and flat
+     * temporary share files in `exports/`) WITHOUT touching `exports/office/` where normal saved
+     * chats store `.docx/.xlsx/.pptx` artifacts referenced by SQLite (`#206`).
+     */
+    fun clearIncognitoExportsInDir(cacheDir: File): Int {
+        val exportsRoot = File(cacheDir, EXPORTS_DIR)
+        if (!exportsRoot.isDirectory) return 0
+        var removed = 0
+        exportsRoot.listFiles()?.forEach { child ->
+            if (child.isDirectory && child.name.equals(OFFICE_EXPORTS_SUBDIR, ignoreCase = true)) {
+                return@forEach
+            }
+            child.walkBottomUp().forEach { f ->
+                if (runCatching { f.delete() }.getOrDefault(false)) {
+                    removed++
+                }
+            }
+        }
+        return removed
+    }
+
+    fun clearIncognitoExportsOnly(context: Context): Int =
+        clearIncognitoExportsInDir(context.cacheDir)
 
     /**
      * Pure directory-level helper for saving a generated PNG with verified IPTC XMP provenance.
@@ -305,12 +366,13 @@ object MediaCache {
     }
 
     /**
-     * Wipes all Incognito generated images (`<cacheDir>/incognito_gen/`) and shared image temp files
-     * (`<cacheDir>/shared_media/`) and evicts any cached incognito thumbnails from RAM.
+     * Wipes all Incognito generated images (`<cacheDir>/incognito_gen/`), shared image temp files
+     * (`<cacheDir>/shared_media/`), temporary AV/doc/audio/camera caches, and evicts ALL cached
+     * thumbnails from RAM (including `"d:..."` data-URI thumbnails from user-attached Incognito photos).
      * Invoked on Incognito exit, Clear All Data, AND cold app startup.
      */
     fun clearIncognitoImageCache(context: Context): Int {
-        evictMemoryCachePrefix("r:$INCOGNITO_REF_PREFIX")
+        clearMemoryCache()
         return clearIncognitoImageCacheInDir(context.cacheDir)
     }
 
@@ -344,7 +406,8 @@ object MediaCache {
             try {
                 val rawBytes = decodeDataUriBytes(dataUri) ?: return@withContext null
                 if (rawBytes.isEmpty()) return@withContext null
-                val filename = hashFilenameForBytes(rawBytes)
+                val isPng = isPngRef(dataUri) || PngProvenanceWriter.isPngBytes(rawBytes)
+                val filename = hashFilenameForBytes(rawBytes, extension = if (isPng) "png" else "jpg")
                 val fullFile = File(mediaDir(context), filename)
                 if (!fullFile.exists() || fullFile.length() == 0L) {
                     val tmp = File(fullFile.parentFile, "$filename.${UUID.randomUUID()}.tmp")
@@ -361,15 +424,31 @@ object MediaCache {
                 }
                 val thumbFile = File(thumbsDir(context), filename)
                 if (!thumbFile.exists() || thumbFile.length() == 0L) {
-                    val thumbBmp = decodeSampledBytes(rawBytes, thumbMaxDim, useRgb565 = true)
+                    val thumbBmp = decodeSampledBytes(rawBytes, thumbMaxDim, useRgb565 = !isPng)
                     if (thumbBmp != null) {
                         val baos = ByteArrayOutputStream()
-                        thumbBmp.compress(Bitmap.CompressFormat.JPEG, 82, baos)
-                        thumbFile.writeBytes(baos.toByteArray())
+                        if (isPng) {
+                            thumbBmp.compress(Bitmap.CompressFormat.PNG, 100, baos)
+                        } else {
+                            thumbBmp.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+                        }
+                        val tmpThumb = File(thumbFile.parentFile, "$filename.${UUID.randomUUID()}.thumb.tmp")
+                        try {
+                            tmpThumb.writeBytes(baos.toByteArray())
+                            if (!tmpThumb.renameTo(thumbFile)) {
+                                thumbFile.writeBytes(baos.toByteArray())
+                                runCatching { tmpThumb.delete() }
+                            }
+                        } catch (t: Throwable) {
+                            runCatching { tmpThumb.delete() }
+                            throw t
+                        }
                         thumbCache.put(cacheKey(filename, thumbMaxDim), thumbBmp)
                     }
                 }
                 filename
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Throwable) {
                 null
             }
@@ -387,6 +466,8 @@ object MediaCache {
             val bytes = file.readBytes()
             val mime = if (PngProvenanceWriter.isPngBytes(bytes) || isPngRef(ref)) "image/png" else "image/jpeg"
             "data:$mime;base64,${Base64.encodeToString(bytes, Base64.NO_WRAP)}"
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
             null
         }
@@ -426,6 +507,8 @@ object MediaCache {
                 } else {
                     null
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Throwable) {
                 null
             }
@@ -460,6 +543,8 @@ object MediaCache {
             } else {
                 null
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
             null
         }
@@ -513,6 +598,8 @@ object MediaCache {
                 val out = File(dir, "share_${UUID.randomUUID()}.$ext")
                 out.writeBytes(bytes)
                 out
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Throwable) {
                 null
             }

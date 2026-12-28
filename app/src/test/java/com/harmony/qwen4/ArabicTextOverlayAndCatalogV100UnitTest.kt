@@ -170,7 +170,12 @@ class ArabicTextOverlayAndCatalogV100UnitTest {
                 blackboard: PipelineBlackboard,
                 onSlotProgress: (Int, Int, Int, ByteArray?, Int, Int) -> Unit,
             ): List<ImageRenderSlotResult> = jobs.map { j ->
-                ImageRenderSlotResult(j.slotId, success = true, savedMediaRef = "sign.png")
+                ImageRenderSlotResult(
+                    j.slotId,
+                    success = true,
+                    savedMediaRef = "sign.png",
+                    pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A),
+                )
             }
         }
 

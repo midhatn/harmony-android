@@ -237,20 +237,50 @@ val verifyStagedEngineSha256 = tasks.register("verifyStagedEngineSha256") {
 
     val repoRootDir = rootProject.rootDir
     val rootManifestFile = File(repoRootDir, "ENGINE_VERSION.json")
-    val assetsManifestFile = layout.projectDirectory.file("src/main/assets/ENGINE_VERSION.json").asFile
-    val jniLibsDir = layout.projectDirectory.dir("src/main/jniLibs").asFile
-    val assetsDir = layout.projectDirectory.dir("src/main/assets").asFile
-    val requireAllStaged = project.findProperty("harmony.requireAllStagedEngineArtifacts")
-        ?.toString()
-        ?.equals("true", ignoreCase = true) == true
+    val srcRootDir = layout.projectDirectory.dir("src").asFile
+    val variantSourceDirs = listOf(
+        "main",
+        "play",
+        "sideload",
+        "debug",
+        "release",
+        "playDebug",
+        "playRelease",
+        "sideloadDebug",
+        "sideloadRelease",
+    )
+    val jniLibsDirs = variantSourceDirs.map { File(srcRootDir, "$it/jniLibs") }
+    val assetsDirs = variantSourceDirs.map { File(srcRootDir, "$it/assets") }
+    val isReleasePackageInvocation = gradle.startParameter.taskNames.any { rawName ->
+        val taskName = rawName.substringAfterLast(':')
+        taskName.endsWith("Release", ignoreCase = true) && (
+            taskName.startsWith("assemble", ignoreCase = true) ||
+                taskName.startsWith("bundle", ignoreCase = true) ||
+                taskName.startsWith("package", ignoreCase = true) ||
+                taskName.startsWith("publish", ignoreCase = true)
+            )
+    }
+    val explicitProp = (
+        project.findProperty("harmony.requireAllStagedEngineArtifacts")
+            ?: project.findProperty("harmony.requireStagedEngine")
+        )?.toString()?.trim()
+    val requireAllStaged = if (explicitProp != null && explicitProp.isNotEmpty()) {
+        explicitProp.equals("true", ignoreCase = true)
+    } else {
+        isReleasePackageInvocation
+    }
 
     inputs.file(rootManifestFile).withPathSensitivity(PathSensitivity.RELATIVE)
-    inputs.files(fileTree(jniLibsDir) { include("**/*.so", "**/*.q4ocr") })
-        .optional()
-        .withPathSensitivity(PathSensitivity.RELATIVE)
-    inputs.files(fileTree(assetsDir) { include("**/*.so", "**/*.q4ocr", "ENGINE_VERSION.json") })
-        .optional()
-        .withPathSensitivity(PathSensitivity.RELATIVE)
+    for (dir in jniLibsDirs) {
+        inputs.files(fileTree(dir) { include("**/*.so", "**/*.q4ocr") })
+            .optional()
+            .withPathSensitivity(PathSensitivity.RELATIVE)
+    }
+    for (dir in assetsDirs) {
+        inputs.files(fileTree(dir) { include("**/*.so", "**/*.q4ocr", "ENGINE_VERSION.json") })
+            .optional()
+            .withPathSensitivity(PathSensitivity.RELATIVE)
+    }
 
     doLast {
         fun sha256Hex(file: File): String {
@@ -267,7 +297,7 @@ val verifyStagedEngineSha256 = tasks.register("verifyStagedEngineSha256") {
         }
 
         val stagedFiles = buildList {
-            for (dir in listOf(jniLibsDir, assetsDir)) {
+            for (dir in jniLibsDirs + assetsDirs) {
                 if (!dir.isDirectory) continue
                 dir.walkTopDown()
                     .filter { f ->
@@ -280,7 +310,11 @@ val verifyStagedEngineSha256 = tasks.register("verifyStagedEngineSha256") {
             }
         }.sortedBy { it.relativeTo(repoRootDir).invariantSeparatorsPath }
 
-        if (stagedFiles.isEmpty() && !requireAllStaged) {
+        val assetsManifestFiles = assetsDirs
+            .map { File(it, "ENGINE_VERSION.json") }
+            .filter { it.isFile }
+
+        if (stagedFiles.isEmpty() && assetsManifestFiles.isEmpty() && !requireAllStaged) {
             logger.lifecycle(
                 "[verifyStagedEngineSha256] No staged native .so / .q4ocr binaries present; skipping SHA-256 gate (source-only / CI build).",
             )
@@ -329,11 +363,14 @@ val verifyStagedEngineSha256 = tasks.register("verifyStagedEngineSha256") {
             )
         }
 
-        if (assetsManifestFile.isFile) {
+        if (assetsManifestFiles.isNotEmpty()) {
             val rootSha = sha256Hex(rootManifestFile)
-            val assetsSha = sha256Hex(assetsManifestFile)
-            if (rootSha != assetsSha) {
-                failures += "Stale app/src/main/assets/ENGINE_VERSION.json (sha256=$assetsSha != root sha256=$rootSha)"
+            for (assetsManifestFile in assetsManifestFiles) {
+                val assetsSha = sha256Hex(assetsManifestFile)
+                if (rootSha != assetsSha) {
+                    val rel = assetsManifestFile.relativeTo(repoRootDir).invariantSeparatorsPath
+                    failures += "Stale $rel (sha256=$assetsSha != root sha256=$rootSha)"
+                }
             }
         }
 
