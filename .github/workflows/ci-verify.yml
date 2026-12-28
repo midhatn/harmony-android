@@ -76,6 +76,7 @@ jobs:
               "ocr_jni_arm64",
               "reflex_jni_arm64",
               "audio_jni_arm64",
+              "av_video_jni_arm64",
               "dsp_v81",
               "dsp_v79",
               "dsp_v85",
@@ -109,6 +110,7 @@ jobs:
               "ocr_cli_reference",
               "reflex_cli_reference",
               "audio_cli_reference",
+              "av_video_cli_reference",
           ):
               ref = ev.get(ref_key)
               if not isinstance(ref, dict):
