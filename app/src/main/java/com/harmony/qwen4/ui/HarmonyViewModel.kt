@@ -214,6 +214,7 @@ import com.harmony.qwen4.image.ArabicTypographyPreset
 import com.harmony.qwen4.image.ImageEtaStage
 import com.harmony.qwen4.image.ImageTimingEstimator
 import com.harmony.qwen4.image.ImageTimingKey
+import com.harmony.qwen4.image.RgbPreviewPixelDecoder
 import com.harmony.qwen4.mcp.DiscoveredMcpLanService
 import com.harmony.qwen4.mcp.HarmonyMcpToolHost
 import com.harmony.qwen4.mcp.KeyVaultMcpSecretStorage
@@ -1286,6 +1287,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private var pollJob: Job? = null
     private var startupHydrationJob: Job? = null
     private var siliconSanityJob: Job? = null
+    private val imagePreviewDecoder = RgbPreviewPixelDecoder()
+    private val imagePreviewSeq = AtomicLong(0L)
+    private var imagePreviewDecodeJob: Job? = null
     private val siliconSanityStore = SiliconSanityStore(appContext)
     private val engineBuildId: String by lazy { SiliconSanityCheck.readEngineBuildId(appContext) }
     @Volatile
@@ -1792,6 +1796,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 },
             )
             pendingEphemeralBatch = null
+            imagePreviewSeq.incrementAndGet()
+            imagePreviewDecodeJob?.cancel()
+            imagePreviewDecodeJob = null
+            imagePreviewDecoder.clear()
         }
     }
 
@@ -10895,6 +10903,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         }
                     }
                     blackboard.clearSensitiveData()
+                    imagePreviewSeq.incrementAndGet()
+                    imagePreviewDecodeJob?.cancel()
+                    imagePreviewDecodeJob = null
+                    imagePreviewDecoder.clear()
                     if (chatSessionEpoch.get() == launchEpoch) {
                         _ui.update { cur ->
                             if (chatSessionEpoch.get() == launchEpoch) {
@@ -10922,12 +10934,6 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val ph = intent.getIntExtra(HarmonyEngineService.EXTRA_IMAGE_PREVIEW_HEIGHT, 0)
 
         pending.onProgress(step, total, rgb, pw, ph)
-
-        val previewBmp: Bitmap? = if (rgb != null && pw > 0 && ph > 0 && rgb.size >= pw * ph * 3) {
-            runCatching { decodeRgbPreviewBitmap(rgb, pw, ph) }.getOrNull()
-        } else {
-            null
-        }
 
         val uiPhase = when (phaseWire) {
             ImageHandoffPhase.SUSPENDING_ENGINE.wire,
@@ -10960,9 +10966,45 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         step = step,
                         totalSteps = total,
                         aspectRatio = pending.aspectRatio,
-                        previewBitmap = previewBmp ?: prev?.previewBitmap,
+                        previewBitmap = prev?.previewBitmap,
                     ),
                 )
+            }
+        }
+
+        // Decode progressive RGB preview strictly off the Main Thread using a reusable IntArray
+        // scratch, guarded by monotonic imagePreviewSeq so older steps never clobber newer frames!
+        if (rgb != null && pw > 0 && ph > 0 && rgb.size.toLong() >= pw.toLong() * ph.toLong() * 3L && pending.messageId.isNotBlank()) {
+            val previewGen = imagePreviewSeq.incrementAndGet()
+            val targetMsgId = pending.messageId
+            val aspectRatio = pending.aspectRatio
+            imagePreviewDecodeJob?.cancel()
+            imagePreviewDecodeJob = viewModelScope.launch(Dispatchers.Default) {
+                val decoded = runCatching {
+                    imagePreviewDecoder.decodeRgbToBitmap(rgb, pw, ph)
+                }.getOrNull() ?: return@launch
+                if (imagePreviewSeq.get() != previewGen || pendingEphemeralBatch?.jobId != jobId) {
+                    if (!decoded.isRecycled) decoded.recycle()
+                    return@launch
+                }
+                var installed = false
+                updateAssistantMessage(targetMsgId) { m ->
+                    installed = false
+                    val prev = m.imageGenState ?: return@updateAssistantMessage m
+                    if (prev.jobId != jobId || imagePreviewSeq.get() != previewGen) {
+                        return@updateAssistantMessage m
+                    }
+                    installed = true
+                    m.copy(
+                        imageGenState = prev.copy(
+                            aspectRatio = aspectRatio,
+                            previewBitmap = decoded,
+                        ),
+                    )
+                }
+                if (!installed && !decoded.isRecycled) {
+                    decoded.recycle()
+                }
             }
         }
     }
@@ -10974,20 +11016,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
         val pending = pendingEphemeralBatch ?: return
         if (jobId != pending.jobId) return
+        imagePreviewSeq.incrementAndGet()
+        imagePreviewDecodeJob?.cancel()
+        imagePreviewDecodeJob = null
+        imagePreviewDecoder.clear()
         pending.resultDeferred.complete(intent)
-    }
-
-    private fun decodeRgbPreviewBitmap(rgb: ByteArray, width: Int, height: Int): Bitmap {
-        val pixels = IntArray(width * height)
-        var j = 0
-        for (i in pixels.indices) {
-            val r = rgb[j].toInt() and 0xFF
-            val g = rgb[j + 1].toInt() and 0xFF
-            val b = rgb[j + 2].toInt() and 0xFF
-            pixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-            j += 3
-        }
-        return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
     }
 
     fun startEngine(isAutoRebind: Boolean = false) {
@@ -15241,6 +15274,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         fullDuplexSession.stop()
         pollJob?.cancel()
         streamJob?.cancel()
+        imagePreviewSeq.incrementAndGet()
+        imagePreviewDecodeJob?.cancel()
+        imagePreviewDecodeJob = null
+        imagePreviewDecoder.clear()
         cancelActiveLeaseJobForSessionChange()
         siliconSanityJob?.cancel()
         siliconSanityJob = null

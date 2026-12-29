@@ -634,7 +634,8 @@ class HarmonyEngineService : Service() {
             if (effectiveDspDir.isNotEmpty()) {
                 broadcastState(running = false, loadStage = "3/4 Loading Qwen4 weights…")
             }
-            applyV11Environment(effectiveCfg, memInfo.memTotalMb)
+            val vkCachePath = PrivateShaderCacheProvisioner.provisionVulkanPipelineCacheFilePath(this@HarmonyEngineService)
+            applyV11Environment(effectiveCfg, memInfo.memTotalMb, vulkanPipelineCachePath = vkCachePath)
             enteredNativeStart = true
             rc = HarmonyNative.safeStartServer(
                 modelPath = mountSession.resolvedModelPath,
@@ -2266,13 +2267,18 @@ class HarmonyEngineService : Service() {
         const val ENV_HKV_ALLOW_RI16 = "Q4_HKV_ALLOW_RI16"
         const val ENV_KV_AEAD = "Q4_KV_AEAD"
         const val ENV_STRICT_FASTPATH = "HARMONY_STRICT_FASTPATH"
+        const val ENV_VK_PIPELINE_CACHE = "Q4_VK_PIPELINE_CACHE"
 
         /**
          * Pure deterministic V1.1 / v0.4.0 environment plan matching `src/android_jni.c` (0 JNI ABI breaks):
          * - non-null value -> `Os.setenv(key, value, true)`
          * - null value     -> `Os.unsetenv(key)` (fail-closed default / Auto)
          */
-        fun buildV11EnvPlan(cfg: StartConfig, memTotalMb: Long): Map<String, String?> {
+        fun buildV11EnvPlan(
+            cfg: StartConfig,
+            memTotalMb: Long,
+            vulkanPipelineCachePath: String? = null,
+        ): Map<String, String?> {
             val validOverlay = cfg.denseOverlayPath.takeIf {
                 it.isNotBlank() && ModelRepository.isOverlayReady(File(it))
             }
@@ -2365,6 +2371,9 @@ class HarmonyEngineService : Service() {
                 offloadEnabled = cfg.voiceHexagonNpuOffloadEnabled,
                 forceCpuFallback = cfg.forceCpuFallback,
             )
+            val validVkCachePath = vulkanPipelineCachePath
+                ?.trim()
+                ?.takeIf { PrivateShaderCacheProvisioner.isSafePrivateFilePath(it) }
 
             return linkedMapOf(
                 ENV_DENSE_OVERLAY to validOverlay,
@@ -2399,6 +2408,7 @@ class HarmonyEngineService : Service() {
                 ENV_HKV_ALLOW_RI16 to if (cfg.horizonKvRefreshMode.allowExtendedRi16) "1" else "0",
                 ENV_KV_AEAD to if (cfg.kvAeadEncryptionEnabled) "1" else "0",
                 ENV_STRICT_FASTPATH to if (cfg.strictFastPathEnabled) "1" else "0",
+                ENV_VK_PIPELINE_CACHE to validVkCachePath,
             )
         }
 
@@ -2513,7 +2523,11 @@ class HarmonyEngineService : Service() {
         fun buildFullCliFlagsPreview(cfg: StartConfig): List<String> =
             buildWaveCliFlagsPreview(cfg) + buildV8CliFlagsPreview(cfg)
 
-        private fun applyV11Environment(cfg: StartConfig, memTotalMb: Long) {
+        private fun applyV11Environment(
+            cfg: StartConfig,
+            memTotalMb: Long,
+            vulkanPipelineCachePath: String? = null,
+        ) {
             val cleanNotesPath = cfg.notesDbPath.trim()
             if (cleanNotesPath.isNotEmpty()) {
                 runCatching {
@@ -2524,7 +2538,7 @@ class HarmonyEngineService : Service() {
                     }
                 }
             }
-            val plan = buildV11EnvPlan(cfg, memTotalMb)
+            val plan = buildV11EnvPlan(cfg, memTotalMb, vulkanPipelineCachePath = vulkanPipelineCachePath)
             for ((key, value) in plan) {
                 runCatching {
                     if (value != null) {
