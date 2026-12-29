@@ -438,6 +438,77 @@ class V42Issue223HardeningUnitTest {
         orch.close()
     }
 
+    @Test
+    fun item3_p1_tokenFencedIdleReleaseNeverWipesConcurrentFreshVoiceNpuLease() {
+        val lease = NdGuardNpuLease()
+        val env = LinkedHashMap<String, String>()
+        val backend = object : HarmonyAudioBackend {
+            override val isAvailable: Boolean = true
+            override val unavailableReason: String = ""
+            override fun open(asrModelPath: String, ttsModelPath: String, nThreads: Int): Long = 902L
+            override fun close(handle: Long) {}
+            override fun transcribeWav(handle: Long, wavPath: String, langHint: String): String = "{}"
+            override fun synthesizeToWav(handle: Long, text: String, langHint: String, outWavPath: String, speed: Float): Int = 0
+            override fun getCapabilities(handle: Long): String = "{}"
+            override fun smartTurnLoad(modelPath: String, nThreads: Int): Long = 0L
+            override fun smartTurnUnload(handle: Long) {}
+        }
+
+        val packDir = tempFolder.newFolder("voice_223_fenced")
+        val asr = File(packDir, "cohere_asr.q4aud").apply { writeBytes(ByteArray(16)) }
+        val tts = File(packDir, "supertonic3_q8.q4aud").apply { writeBytes(ByteArray(16)) }
+        val packs = InstalledAudioPacksStatus(
+            asrPackFile = asr,
+            ttsPackFile = tts,
+            asrValid = true,
+            ttsValid = true,
+            asrModelKind = AudioModelKind.COHERE_ASR2,
+            ttsModelKind = AudioModelKind.SUPERTONIC3_TTS,
+        )
+
+        val orch = OfflineAudioOrchestrator(
+            audioModelsDir = tempFolder.newFolder("mf223"),
+            scratchDir = tempFolder.newFolder("sf223"),
+            backend = backend,
+            packInspector = { packs },
+            npuLease = lease,
+            envSetter = { k, v -> env[k] = v },
+        )
+
+        // Simulate a concurrent/fresh VOICE_NPU lease held on the shared NdGuardNpuLease while
+        // orch has voiceNpuLeaseToken == null (idle) and runs release paths (#3583 P1).
+        val freshRevoked = AtomicInteger(0)
+        val freshAcq = lease.tryAcquire(
+            tenant = NpuTenant.VOICE_NPU,
+            onRevoke = { freshRevoked.incrementAndGet() },
+        )
+        assertTrue(freshAcq.granted && freshAcq.token != null)
+
+        // Toggling offload off / releasing idle weights / closing an idle orchestrator whose
+        // own token is null MUST NOT wipe the newer concurrent VOICE_NPU lease or its onRevoke!
+        orch.setVoiceHexagonNpuOffloadEnabled(enabled = false, forceCpuFallback = false)
+        orch.releaseNativeSession()
+        orch.close()
+
+        assertTrue(
+            "Token-fenced release MUST NOT drop a freshly acquired concurrent VOICE_NPU lease",
+            lease.isTokenActive(freshAcq.token),
+        )
+        assertTrue(lease.isOwnedBy(NpuTenant.VOICE_NPU))
+        assertEquals(0, freshRevoked.get())
+
+        // Verify the fresh lease's onRevoke callback is still intact (not silently erased!)
+        lease.preemptAndRevoke("verify_callback_preserved")
+        assertEquals("Fresh VOICE_NPU onRevoke callback must remain intact", 1, freshRevoked.get())
+
+        // Structural guard: zero un-fenced releaseIfOwnedBy(VOICE_NPU) calls remain in OfflineAudioOrchestrator
+        val orchSrc = resolveAppFile("src/main/java/com/harmony/qwen4/data/OfflineAudioOrchestrator.kt").readText()
+        assertFalse(
+            "OfflineAudioOrchestrator must NOT call un-fenced releaseIfOwnedBy(NpuTenant.VOICE_NPU)",
+            orchSrc.contains("releaseIfOwnedBy(NpuTenant.VOICE_NPU)"),
+        )
+    }
+
     // =========================================================================
     // Item 4 [P1]: HtpLifecycleGuard 60 s runtime state + intentional unload recovery
     // =========================================================================

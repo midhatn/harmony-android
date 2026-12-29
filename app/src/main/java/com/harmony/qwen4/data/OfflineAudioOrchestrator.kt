@@ -427,8 +427,8 @@ class OfflineAudioOrchestrator(
     }
 
     private fun retireNativeHandlesAfterNpuRevoke() {
+        // releaseNativeWeightsOnly() also invokes releaseSmartTurn() under smartTurnLock.
         releaseNativeWeightsOnly()
-        releaseSmartTurn()
     }
 
     /**
@@ -509,10 +509,11 @@ class OfflineAudioOrchestrator(
             envSetter(HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD, VoiceNpuStatusResolver.ENV_CPU_ONLY)
             prev
         }
+        // Strictly token-fenced release: checks (leaseId, epoch) atomically so a stale or null
+        // token can NEVER wipe a newer concurrent VOICE_NPU lease (#3583 P1).
         if (tok != null) {
             npuLease.release(tok)
         }
-        npuLease.releaseIfOwnedBy(NpuTenant.VOICE_NPU)
     }
 
     private fun hasAnyOpenNativeHandles(): Boolean {
@@ -523,22 +524,17 @@ class OfflineAudioOrchestrator(
     }
 
     private fun releaseVoiceNpuLeaseIfIdle() {
-        // Atomic check-and-clear under voiceNpuLeaseLock prevents a concurrent
-        // acquireVoiceNpuLeaseForNativeOpen() from being revoked mid-open (#223 item 3).
-        var tokToRelease: NpuLeaseToken? = null
-        var shouldReleaseOwned = false
-        synchronized(voiceNpuLeaseLock) {
+        // Atomic check-and-clear under voiceNpuLeaseLock + strictly token-fenced npuLease.release(tok)
+        // prevents a concurrent acquireVoiceNpuLeaseForNativeOpen() from being revoked mid-open (#223 item 3, #3583 P1).
+        val tokToRelease = synchronized(voiceNpuLeaseLock) {
             if (hasAnyOpenNativeHandles()) return
-            tokToRelease = voiceNpuLeaseToken
+            val prev = voiceNpuLeaseToken
             voiceNpuLeaseToken = null
             envSetter(HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD, VoiceNpuStatusResolver.ENV_CPU_ONLY)
-            shouldReleaseOwned = true
+            prev
         }
         if (tokToRelease != null) {
             npuLease.release(tokToRelease)
-        }
-        if (shouldReleaseOwned) {
-            npuLease.releaseIfOwnedBy(NpuTenant.VOICE_NPU)
         }
     }
 
