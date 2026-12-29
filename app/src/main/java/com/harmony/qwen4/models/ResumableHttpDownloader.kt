@@ -655,6 +655,9 @@ object ResumableHttpDownloader {
         }
 
         return TargetFileDownloadGuard.withFileLock(destFile) {
+            if (isCancelled()) {
+                return@withFileLock Result(false, destFile, error = "Download paused/cancelled")
+            }
             val preResolvedByUrl = HashMap<String, ResolvedEndpoint>()
             val orderedUrls = if (allowedUrls.size > 1 && enableAutoMirrorFailover) {
                 val outcomes = mirrorCoordinator.orderMirrorsWithOutcomesBlocking(allowedUrls) { cand ->
@@ -723,7 +726,9 @@ object ResumableHttpDownloader {
                     requireExpectedSha256 = requireExpectedSha256,
                     stallTimeoutMs = stallTimeoutMs,
                     hasAlternateMirror = hasAlternateMirror,
-                    preResolvedEndpoint = preResolvedByUrl[candidateUrl],
+                    // Reuse pre-resolved endpoint only for the immediate primary mirror (idx == 0);
+                    // fallback mirrors triggered minutes later always resolve fresh signed CDN URLs.
+                    preResolvedEndpoint = if (idx == 0) preResolvedByUrl[candidateUrl] else null,
                 )
                 if (attempt.success || isCancelled()) {
                     return@withFileLock attempt

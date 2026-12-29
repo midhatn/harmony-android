@@ -13301,14 +13301,26 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     fun setSafWorkspaceUri(treeUri: Uri): Boolean {
         userMutatedSafWorkspace.set(true)
         val saved = safWorkspaceStore.saveWorkspaceUri(treeUri) ?: return false
-        val hasUndo = agentWorkspaceUndoStore.hasUndoForWorkspace(saved.treeUriString)
-        val undoSummary = agentWorkspaceUndoStore.peekLatestSummary(saved.treeUriString)
         _ui.update {
             it.copy(
                 safWorkspace = saved,
-                canUndoWorkspaceEdit = hasUndo,
-                lastWorkspaceUndoSummary = undoSummary,
+                canUndoWorkspaceEdit = false,
+                lastWorkspaceUndoSummary = "",
             )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val hasUndo = agentWorkspaceUndoStore.hasUndoForWorkspace(saved.treeUriString)
+            val undoSummary = agentWorkspaceUndoStore.peekLatestSummary(saved.treeUriString)
+            _ui.update { cur ->
+                if (cur.safWorkspace.treeUriString == saved.treeUriString) {
+                    cur.copy(
+                        canUndoWorkspaceEdit = hasUndo,
+                        lastWorkspaceUndoSummary = undoSummary,
+                    )
+                } else {
+                    cur
+                }
+            }
         }
         return true
     }
@@ -13625,9 +13637,6 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     fun clearSafWorkspace() {
         userMutatedSafWorkspace.set(true)
         val prevTreeUri = _ui.value.safWorkspace.treeUriString
-        if (prevTreeUri.isNotBlank()) {
-            agentWorkspaceUndoStore.clearForWorkspace(prevTreeUri)
-        }
         safWorkspaceStore.clearWorkspace()
         _ui.update {
             it.copy(
@@ -13635,6 +13644,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 canUndoWorkspaceEdit = false,
                 lastWorkspaceUndoSummary = "",
             )
+        }
+        if (prevTreeUri.isNotBlank()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                agentWorkspaceUndoStore.clearForWorkspace(prevTreeUri)
+            }
         }
     }
 
@@ -14613,11 +14627,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 appContext.contentResolver.openOutputStream(createdUri)?.use { out ->
                     file.inputStream().use { inp -> inp.copyTo(out) }
                 } ?: error("Unable to open workspace output stream")
-                val actualRel = DocumentsContract.getDocumentId(createdUri)
-                    ?.removePrefix(ws.rootTreeDocId)
-                    ?.trimStart('/')
-                    ?.ifBlank { safeName }
-                    ?: safeName
+                val rawDocId = DocumentsContract.getDocumentId(createdUri)
+                val actualRel = if (rawDocId != null && rawDocId.startsWith(ws.rootTreeDocId)) {
+                    rawDocId.removePrefix(ws.rootTreeDocId).trimStart('/').ifBlank { safeName }
+                } else {
+                    safeName
+                }
                 agentWorkspaceUndoStore.recordMutation(
                     workspace = ws,
                     kind = com.harmony.qwen4.data.UndoMutationKind.CREATE,

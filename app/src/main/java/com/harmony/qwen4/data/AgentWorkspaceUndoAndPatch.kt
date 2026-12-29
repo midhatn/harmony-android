@@ -148,14 +148,7 @@ object FuzzyEditPatch {
         replaceAll: Boolean,
     ): EditPatchResult {
         val origLines = splitPreservingLines(normOriginal)
-        val searchLines = splitPreservingLines(normSearch).let { lines ->
-            // Ignore a trailing empty line artifact caused by a trailing '\n' on multi-line search blocks
-            if (lines.size > 1 && lines.last().isEmpty() && normSearch.endsWith("\n")) {
-                lines.dropLast(1)
-            } else {
-                lines
-            }
-        }
+        val searchLines = splitPreservingLines(normSearch)
         if (searchLines.isEmpty() || searchLines.all { it.isBlank() }) {
             return EditPatchResult(
                 applied = false,
@@ -178,7 +171,9 @@ object FuzzyEditPatch {
             }
             if (allMatch) {
                 matchStarts += i
-                i += window // non-overlapping windows
+                // When replaceAll=false, advance by 1 so overlapping identical-line matches are caught
+                // as ambiguous fail-closed; when replaceAll=true, advance by window for non-overlapping edits.
+                i += if (replaceAll) window else 1
             } else {
                 i++
             }
@@ -200,13 +195,7 @@ object FuzzyEditPatch {
             )
         }
 
-        val replaceLinesRaw = splitPreservingLines(normReplace).let { lines ->
-            if (lines.size > 1 && lines.last().isEmpty() && normReplace.endsWith("\n")) {
-                lines.dropLast(1)
-            } else {
-                lines
-            }
-        }
+        val replaceLinesRaw = splitPreservingLines(normReplace)
         val searchBaseIndent = commonNonBlankIndent(searchLines)
         val targets = if (replaceAll) matchStarts else listOf(matchStarts.first())
 
@@ -541,13 +530,27 @@ class AgentWorkspaceUndoStore(
                         false
                     } else {
                         val movedBack = applicator.moveFile(entry.relativePath, entry.previousRelativePath)
-                        if (movedBack && entry.hadPreviousBytes) {
+                        if (!movedBack) {
+                            false
+                        } else if (entry.hadPreviousBytes) {
                             val overwritten = readSnapshotBytes(entry)
-                            if (overwritten != null) {
-                                applicator.writeFileBytes(entry.relativePath, entry.mimeType, overwritten)
+                            if (overwritten == null) {
+                                errors += "Missing overwritten snapshot bytes for ${entry.relativePath}"
+                                false
+                            } else {
+                                val restoredTarget = applicator.writeFileBytes(
+                                    entry.relativePath,
+                                    entry.mimeType,
+                                    overwritten,
+                                )
+                                if (!restoredTarget) {
+                                    errors += "Failed restoring overwritten target ${entry.relativePath}"
+                                }
+                                restoredTarget
                             }
+                        } else {
+                            true
                         }
-                        movedBack
                     }
                 }
             }
@@ -743,6 +746,25 @@ object SafWorkspaceFileOps {
         return docUri.takeIf { SafPathSecurity.isUriContainedInWorkspace(workspace, it.toString()) }
     }
 
+    /**
+     * Reads up to [maxBytes] from [input], failing closed (`null`) if the stream exceeds [maxBytes]
+     * so huge SAF files can never trigger OOM before the 4 MiB undo cap check.
+     */
+    internal fun readBoundedBytesOrNull(input: java.io.InputStream, maxBytes: Int): ByteArray? {
+        if (maxBytes < 0) return null
+        val out = java.io.ByteArrayOutputStream(minOf(maxBytes, 65_536).coerceAtLeast(1024))
+        val buf = ByteArray(16_384)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) return null
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
     fun applyFuzzyPatchToSafFile(
         context: Context,
         workspace: SafWorkspaceInfo,
@@ -757,9 +779,22 @@ object SafWorkspaceFileOps {
         val docUri = buildContainedChildDocUri(workspace, relativePath)
             ?: return EditPatchResult(false, "", error = "Rejected unsafe workspace path: $relativePath")
         val resolver = context.contentResolver
+        var exceededCap = false
         val originalBytes = runCatching {
-            resolver.openInputStream(docUri)?.use { it.readBytes() }
-        }.getOrNull() ?: return EditPatchResult(false, "", error = "Could not read workspace file: $relativePath")
+            resolver.openInputStream(docUri)?.use { inp ->
+                readBoundedBytesOrNull(inp, AgentWorkspaceUndoStore.MAX_SNAPSHOT_BYTES).also {
+                    if (it == null) exceededCap = true
+                }
+            }
+        }.getOrNull() ?: return EditPatchResult(
+            false,
+            "",
+            error = if (exceededCap) {
+                "Workspace file exceeds 4 MiB undo snapshot cap: $relativePath"
+            } else {
+                "Could not read workspace file: $relativePath"
+            },
+        )
 
         val originalText = String(originalBytes, Charsets.UTF_8)
         val patch = FuzzyEditPatch.apply(

@@ -9,6 +9,7 @@ import com.harmony.qwen4.data.EditPatchMatchTier
 import com.harmony.qwen4.data.FuzzyEditPatch
 import com.harmony.qwen4.data.InMemoryDocumentChunkIndex
 import com.harmony.qwen4.data.SafPathSecurity
+import com.harmony.qwen4.data.SafWorkspaceFileOps
 import com.harmony.qwen4.data.ScoredDocumentChunk
 import com.harmony.qwen4.data.SerialAgentRunner
 import com.harmony.qwen4.data.UndoMutationKind
@@ -40,6 +41,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.InetAddress
@@ -686,5 +688,120 @@ class V42IridisMirrorUndoRagUnitTest {
         assertTrue(enXml.contains("saf_workspace_undo_btn"))
         assertTrue(arXml.contains("saf_workspace_undo_btn"))
         assertTrue(arXml.contains("تراجع عن آخر تعديل"))
+    }
+
+    @Test
+    fun b1_round2_fuzzyPatchPreservesTrailingBlankLineAndRejectsOverlappingAmbiguity() {
+        // Intentional trailing blank line (\n\n) must NOT be double-stripped by applyIndentTolerant
+        val original = "fun run() {\n    val a = 1\n    val b = 2\n\n    println(a + b)\n}\n"
+        val res = FuzzyEditPatch.apply(
+            original = original,
+            search = "val a = 1\nval b = 2\n\n",
+            replace = "val a = 10\nval b = 20\n\n",
+        )
+        assertTrue("Expected indent-tolerant patch with trailing blank line to apply: ${res.error}", res.applied)
+        assertEquals(EditPatchMatchTier.INDENT_TOLERANT, res.matchTier)
+        assertEquals(
+            "fun run() {\n    val a = 10\n    val b = 20\n\n    println(a + b)\n}\n",
+            res.updatedText,
+        )
+
+        // Overlapping identical-line multi-line windows MUST fail closed as ambiguous when replaceAll=false
+        val overlapping = "fun steps() {\n    step()\n    step()\n    step()\n}\n"
+        val ambig = FuzzyEditPatch.apply(
+            original = overlapping,
+            search = "step()\nstep()\n",
+            replace = "done()\n",
+            replaceAll = false,
+        )
+        assertFalse("Overlapping multi-line identical matches must fail closed as ambiguous", ambig.applied)
+        assertEquals(2, ambig.matchCount)
+    }
+
+    @Test
+    fun b1_round2_boundedReadRejectsOver4MiBAndMoveRollbackFailsClosedOnOverwriteRestoreError() {
+        // Bounded read returns exact bytes up to cap and fails closed (null) at cap + 1
+        val exact = ByteArray(1024) { (it and 0xFF).toByte() }
+        val over = ByteArray(1025) { (it and 0xFF).toByte() }
+        assertArrayEquals(exact, SafWorkspaceFileOps.readBoundedBytesOrNull(ByteArrayInputStream(exact), 1024))
+        assertNull(SafWorkspaceFileOps.readBoundedBytesOrNull(ByteArrayInputStream(over), 1024))
+
+        // MOVE rollback with overwritten destination must fail closed and KEEP snapshot when writeFileBytes fails
+        val undoDir = tempFolder.newFolder("agent_undo_move_fail")
+        val store = AgentWorkspaceUndoStore(undoDir)
+        val ws = SafPathSecurity.parseTreeUriMetadata(
+            "content://com.android.externalstorage.documents/tree/primary%3AWork",
+        )!!
+        val entry = store.recordMutation(
+            workspace = ws,
+            kind = UndoMutationKind.MOVE,
+            relativePath = "dst.txt",
+            previousRelativePath = "src.txt",
+            previousBytes = "overwritten target content".toByteArray(),
+            summary = "Moved src.txt -> dst.txt",
+        )
+        assertNotNull(entry)
+        assertTrue(store.hasUndoForWorkspace(ws.treeUriString))
+
+        val failingApplicator = object : WorkspaceUndoApplicator {
+            override fun writeFileBytes(relativePath: String, mimeType: String, bytes: ByteArray): Boolean = false
+            override fun deleteFile(relativePath: String): Boolean = true
+            override fun moveFile(fromRelativePath: String, toRelativePath: String): Boolean = true
+        }
+        val rb = store.undoLastBatch(ws, failingApplicator)
+        assertFalse("MOVE rollback must fail when overwritten target cannot be restored", rb.success)
+        assertTrue(
+            "Snapshot MUST remain preserved on disk after failed rollback so user does not lose data",
+            store.hasUndoForWorkspace(ws.treeUriString),
+        )
+    }
+
+    @Test
+    fun b2b6_round2_fts5DiversifiesPreCancelSkipsProbeAndMainThreadIoOffloaded() {
+        // Pre-cancelled download MUST exit before probing mirrors
+        val probeCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val coord = MirrorProbeCoordinator(probeTimeoutMs = 1_000L)
+        val dest = File(tempFolder.root, "cancelled_before_probe.q4rm")
+        val res = ResumableHttpDownloader.download(
+            url = "http://127.0.0.1:1/a.q4rm",
+            mirrors = listOf("http://127.0.0.1:2/a.q4rm"),
+            destFile = dest,
+            expectedSizeBytes = 1024L,
+            expectedSha256 = "0".repeat(64),
+            isCancelled = { true },
+            onProgress = { _ -> probeCount.incrementAndGet() },
+            allowLoopbackForTest = true,
+            requireExpectedSha256 = true,
+            enableAutoMirrorFailover = true,
+            mirrorCoordinator = coord,
+        )
+        assertFalse(res.success)
+        assertEquals("Download paused/cancelled", res.error)
+        assertEquals(0, probeCount.get())
+
+        // Verify primary SQLite FTS5 branch widens LIMIT and invokes DocumentChunkDiversifier.diversify()
+        val storeSrc = resolveAppFile("src/main/java/com/harmony/qwen4/data/ChatHistoryStore.kt").readText()
+        val fnIdx = storeSrc.indexOf("override fun searchDocumentChunks(")
+        assertTrue("Expected searchDocumentChunks() in ChatHistoryStore.kt", fnIdx > 0)
+        val fts5Idx = storeSrc.indexOf("if (docChunksFtsMode == MEM_FTS_5", fnIdx)
+        val fts4Idx = storeSrc.indexOf("if (docChunksFtsMode == MEM_FTS_4", fnIdx)
+        assertTrue("FTS5 branch must precede FTS4 branch inside searchDocumentChunks", fts5Idx in (fnIdx + 1) until fts4Idx)
+        val fts5Block = storeSrc.substring(fts5Idx, fts4Idx)
+        assertTrue("Primary FTS5 branch must widen candidate cap", fts5Block.contains("val fts5Cap ="))
+        assertTrue("Primary FTS5 branch must call DocumentChunkDiversifier.diversify", fts5Block.contains("DocumentChunkDiversifier.diversify(out, bounded)"))
+
+        // Verify preResolvedEndpoint is only reused for primary mirror (idx == 0)
+        val dlSrc = resolveAppFile("src/main/java/com/harmony/qwen4/models/ResumableHttpDownloader.kt").readText()
+        assertTrue(dlSrc.contains("preResolvedEndpoint = if (idx == 0) preResolvedByUrl[candidateUrl] else null"))
+
+        // Verify SAF workspace undo store checks are offloaded off Main thread and opaque SAF docIds fail safely
+        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val setSafIdx = vmSrc.indexOf("fun setSafWorkspaceUri(")
+        val setSafBody = vmSrc.substring(setSafIdx, (setSafIdx + 900).coerceAtMost(vmSrc.length))
+        assertTrue("setSafWorkspaceUri must offload undo store reads onto Dispatchers.IO", setSafBody.contains("viewModelScope.launch(Dispatchers.IO)"))
+        val clrSafIdx = vmSrc.indexOf("fun clearSafWorkspace()")
+        val clrSafBody = vmSrc.substring(clrSafIdx, (clrSafIdx + 600).coerceAtMost(vmSrc.length))
+        assertTrue("clearSafWorkspace must offload undo store cleanup onto Dispatchers.IO", clrSafBody.contains("viewModelScope.launch(Dispatchers.IO)"))
+        assertTrue(vmSrc.contains("rawDocId.startsWith(ws.rootTreeDocId)"))
     }
 }

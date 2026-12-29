@@ -2464,8 +2464,9 @@ class ChatHistoryStore(context: Context) :
 
         if (docChunksFtsMode == MEM_FTS_5 && ftsQuery.isNotBlank()) {
             var shouldDowngradeToFts4 = false
+            val fts5Cap = maxOf(bounded * 6, 64).coerceAtMost(256)
             val hits = runCatching {
-                val out = ArrayList<ScoredDocumentChunk>(bounded)
+                val out = ArrayList<ScoredDocumentChunk>(fts5Cap)
                 db.rawQuery(
                     """
                     SELECT $DOC_CHUNK_COLUMNS_PREFIXED, bm25(doc_chunks_fts) AS rank_score
@@ -2475,13 +2476,13 @@ class ChatHistoryStore(context: Context) :
                     ORDER BY rank_score ASC
                     LIMIT ?
                     """.trimIndent(),
-                    arrayOf(convId, ftsQuery, bounded.toString()),
+                    arrayOf(convId, ftsQuery, fts5Cap.toString()),
                 ).use { c ->
                     while (c.moveToNext()) {
                         out += ScoredDocumentChunk(chunk = readDocChunkRow(c), score = -c.getDouble(9))
                     }
                 }
-                out
+                DocumentChunkDiversifier.diversify(out, bounded)
             }.onFailure { err ->
                 if (isBm25UnsupportedError(err)) {
                     shouldDowngradeToFts4 = true
