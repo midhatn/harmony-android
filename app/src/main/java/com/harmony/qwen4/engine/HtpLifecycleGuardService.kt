@@ -47,6 +47,9 @@ enum class HtpTeardownTrigger(val wire: String) {
     /** Android API 29+ `PowerManager.THERMAL_STATUS_CRITICAL` (or EMERGENCY/SHUTDOWN). */
     THERMAL_CRITICAL("thermal_critical"),
 
+    /** Sustained Android 15/16 / HyperOS `getThermalHeadroom(30) >= 1.0` held >= 20 s across >= 3 readings. */
+    THERMAL_SUSTAINED_HEADROOM("thermal_sustained_headroom"),
+
     /** Explicit manual unload or service shutdown. */
     EXPLICIT_STOP("explicit_stop"),
 }
@@ -106,6 +109,7 @@ class HtpLifecycleGuardController(
     private val scheduleDelay: (delayMs: Long, action: () -> Unit) -> () -> Unit = { _, _ -> {} },
     private val clockMs: () -> Long = ::defaultMonotonicClockMs,
     private val onTeardownExecuted: ((HtpTeardownReceipt) -> Unit)? = null,
+    private val sustainedHeadroomGuard: SustainedHeadroomGuard = SustainedHeadroomGuard(clockMs = clockMs),
 ) {
     private val lock = Any()
 
@@ -212,7 +216,9 @@ class HtpLifecycleGuardController(
      * without cold-spawning `:engine` when idle.
      */
     fun onThermalStatusChanged(status: Int): HtpTeardownReceipt {
-        val snap = npuLease.onThermalStatusChanged(status, nowMs = clockMs())
+        val now = clockMs()
+        val snap = npuLease.onThermalStatusChanged(status, nowMs = now)
+        sustainedHeadroomGuard.recordSample(headroom30s = null, thermalStatus = status, nowMs = now)
         if (!shouldPreemptUnloadForThermalStatus(status) && !snap.shouldPreemptUnload) {
             return HtpTeardownReceipt(
                 executed = false,
@@ -223,6 +229,72 @@ class HtpLifecycleGuardController(
         }
         return executeOrderedTeardown(HtpTeardownTrigger.THERMAL_CRITICAL, forceEvenIfIdle = false)
     }
+
+    /**
+     * Evaluates a sampled `PowerManager.getThermalHeadroom(30)` value alongside current OS thermal
+     * status through [SustainedHeadroomGuard] (`>= 1.0f` sustained `>= 20 s` across `>= 3` readings).
+     * Single transient HyperOS/OEM launch spikes are debounced without tearing down CDSP; sustained
+     * critical headroom executes ordered CDSP teardown (`htp_iface_stop -> fastrpc_munmap -> rpcmem_free`).
+     */
+    fun onHeadroomSampled(
+        headroom30s: Float?,
+        thermalStatus: Int = PowerManager.THERMAL_STATUS_NONE,
+        cutoffHeadroom: Float = SustainedHeadroomGuard.DEFAULT_CUTOFF_HEADROOM,
+    ): HtpTeardownReceipt {
+        val now = clockMs()
+        val snap = if (ThermalCoolingHysteresis.isKnownAndroidThermalStatus(thermalStatus)) {
+            npuLease.onThermalStatusChanged(thermalStatus, nowMs = now)
+        } else {
+            npuLease.snapshot(nowMs = now)
+        }
+        val state = sustainedHeadroomGuard.recordSample(
+            headroom30s = headroom30s,
+            thermalStatus = thermalStatus,
+            cutoffHeadroom = cutoffHeadroom,
+            nowMs = now,
+        )
+        if (state.latchedByOsCritical || snap.shouldPreemptUnload) {
+            return executeOrderedTeardown(HtpTeardownTrigger.THERMAL_CRITICAL, forceEvenIfIdle = false)
+        }
+        if (state.sustainedCritical) {
+            return executeOrderedTeardown(HtpTeardownTrigger.THERMAL_SUSTAINED_HEADROOM, forceEvenIfIdle = false)
+        }
+        val skipReason = if (state.transientSpikeSuppressed) {
+            "transient_headroom_spike_debounced"
+        } else {
+            "headroom_below_sustained_cutoff"
+        }
+        return HtpTeardownReceipt(
+            executed = false,
+            trigger = HtpTeardownTrigger.THERMAL_SUSTAINED_HEADROOM,
+            steps = emptyList(),
+            skippedReason = skipReason,
+        )
+    }
+
+    /**
+     * Thermal start-or-refuse preflight combining [SustainedHeadroomGuard] hysteresis with [npuLease].
+     */
+    fun canStartEngineForThermal(
+        headroom30s: Float?,
+        thermalStatus: Int = PowerManager.THERMAL_STATUS_NONE,
+        cutoffHeadroom: Float = SustainedHeadroomGuard.DEFAULT_CUTOFF_HEADROOM,
+    ): ThermalStartGateDecision {
+        val now = clockMs()
+        val decision = sustainedHeadroomGuard.evaluateStartOrRefuse(
+            headroom30s = headroom30s,
+            thermalStatus = thermalStatus,
+            cutoffHeadroom = cutoffHeadroom,
+            nowMs = now,
+        )
+        if (!decision.allowed) return decision
+        if (npuLease.snapshot(nowMs = now).shouldPreemptUnload) {
+            return decision.copy(allowed = false, reason = "ndguard_thermal_critical_active")
+        }
+        return decision
+    }
+
+    fun sustainedHeadroomState(): SustainedHeadroomState = sustainedHeadroomGuard.snapshot()
 
     fun onExplicitStop(): HtpTeardownReceipt =
         executeOrderedTeardown(HtpTeardownTrigger.EXPLICIT_STOP, forceEvenIfIdle = true)

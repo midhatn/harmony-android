@@ -2,6 +2,7 @@
 package com.harmony.qwen4.mcp
 
 import com.harmony.qwen4.data.ApiHubConfig
+import com.harmony.qwen4.data.LocalApiRequestGuard
 import com.harmony.qwen4.quran.QuranMetadataCatalog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -10,7 +11,10 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -27,9 +31,12 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.time.Instant
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Capability host backing Harmony's local Streamable-HTTP `/mcp` server tools:
@@ -190,6 +197,7 @@ class McpLocalServerHandler(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val localControlConfirmCallback: (suspend (toolName: String, summary: String) -> Boolean)? = null,
     private val onTaskCancel: ((taskId: String) -> Unit)? = null,
+    private val defaultModelIdProvider: () -> String = { ApiHubConfig.DEFAULT_MODEL_ID },
 ) {
     private data class SessionRecord(
         val lastSeenMs: Long,
@@ -672,10 +680,14 @@ class McpLocalServerHandler(
             )
         }
 
-        // DNS-Rebinding Protection (MCP 2025-11-25 & 2026-07-28) enforced on ALL endpoints (including /health):
+        val isOllamaApiPath = cleanPath == OLLAMA_PATH_TAGS || cleanPath == OLLAMA_PATH_CHAT ||
+            cleanPath.startsWith("/api/")
+
+        // DNS-Rebinding Protection (MCP 2025-11-25 & 2026-07-28 + [B3] Local API Guard) enforced on ALL endpoints:
         // 1. Require non-empty Host header and validate against loopback (or private LAN IP/Tailnet when LAN mode is enabled).
         val hostHeader = normalizedHeaders["host"].orEmpty().trim()
         val lanAllowed = lanExposureProvider()
+        val allowedOrigins = allowedOriginsProvider()
         if (hostHeader.isEmpty() || !isAllowedHostHeader(hostHeader, lanAllowed)) {
             return McpHttpResponse(
                 statusCode = 403,
@@ -686,9 +698,29 @@ class McpLocalServerHandler(
                     .toByteArray(Charsets.UTF_8),
             )
         }
-        // 2. Validate Origin header strictly whenever present (reject non-loopback/unrecognized/wildcard .local Origins with 403).
+        // 2. Validate Origin header strictly whenever present (unconditionally reject Origin: null & non-loopback/wildcard .local Origins with 403).
         val originHeader = normalizedHeaders["origin"].orEmpty().trim()
-        if (originHeader.isNotEmpty() && !isAllowedOriginHeader(originHeader, lanAllowed, allowedOriginsProvider())) {
+        val expectedToken = bearerTokenProvider().trim()
+        val mustAuth = requireAuthProvider() || expectedToken.isNotEmpty()
+        val hasValidCredential = mustAuth && LocalApiRequestGuard.verifyApiCredential(
+            authorizationHeader = normalizedHeaders["authorization"],
+            xApiKeyHeader = normalizedHeaders["x-api-key"],
+            expectedToken = expectedToken,
+        )
+        if (isOllamaApiPath) {
+            // Strict unauthenticated browser-Origin block + Origin: null & non-loopback Host guard on /api/*
+            LocalApiRequestGuard.evaluatePreBodyBrowserGuard(
+                hostHeader = hostHeader,
+                originHeader = originHeader,
+                isAuthenticated = hasValidCredential,
+                allowPrivateLan = lanAllowed,
+                explicitAllowedOrigins = allowedOrigins,
+                lanHostValidator = { h -> isAllowedHostHeader(h, allowPrivateLan = true) },
+            )?.let { rej ->
+                return ollamaErrorHttp(rej.statusCode, rej.statusReason, rej.errorMessage)
+            }
+        }
+        if (originHeader.isNotEmpty() && !isAllowedOriginHeader(originHeader, lanAllowed, allowedOrigins)) {
             return McpHttpResponse(
                 statusCode = 403,
                 statusReason = "Forbidden",
@@ -703,28 +735,50 @@ class McpLocalServerHandler(
             return null
         }
 
-        if (cleanPath != "/mcp") {
-            return jsonErrorHttp(404, "Not Found", -32004, "Unknown endpoint '$cleanPath'; use POST /mcp")
+        val isKnownRoute = cleanPath == "/mcp" || cleanPath == OLLAMA_PATH_TAGS || cleanPath == OLLAMA_PATH_CHAT
+        if (!isKnownRoute) {
+            return if (isOllamaApiPath) {
+                ollamaErrorHttp(404, "Not Found", "Unknown Ollama API endpoint '$cleanPath'; supported: GET /api/tags, POST /api/chat")
+            } else {
+                jsonErrorHttp(404, "Not Found", -32004, "Unknown endpoint '$cleanPath'; use POST /mcp, GET /api/tags, or POST /api/chat")
+            }
         }
 
-        // Enforce Bearer token authentication BEFORE reading request body
-        val expectedToken = bearerTokenProvider().trim()
-        val mustAuth = requireAuthProvider() || expectedToken.isNotEmpty()
-        if (mustAuth) {
-            val authHeader = normalizedHeaders["authorization"].orEmpty().trim()
-            val provided = if (authHeader.startsWith("Bearer ", ignoreCase = true)) {
-                authHeader.substring(7).trim()
-            } else {
-                ""
-            }
-            if (expectedToken.isEmpty() || !constantTimeEquals(expectedToken, provided)) {
+        // Enforce constant-time Bearer / X-Api-Key authentication BEFORE reading request body or taking worker permits
+        if (mustAuth && !hasValidCredential) {
+            return McpHttpResponse(
+                statusCode = 401,
+                statusReason = "Unauthorized",
+                bodyBytes = JSONObject()
+                    .put("error", "Unauthorized: valid Bearer token or X-Api-Key required")
+                    .toString()
+                    .toByteArray(Charsets.UTF_8),
+                extraHeaders = mapOf("WWW-Authenticate" to "Bearer realm=\"Harmony Local API\""),
+            )
+        }
+
+        if (cleanPath == OLLAMA_PATH_TAGS) {
+            if (!method.equals("GET", ignoreCase = true)) {
                 return McpHttpResponse(
-                    statusCode = 401,
-                    statusReason = "Unauthorized",
-                    bodyBytes = JSONObject().put("error", "Unauthorized: valid Bearer token required").toString().toByteArray(Charsets.UTF_8),
-                    extraHeaders = mapOf("WWW-Authenticate" to "Bearer realm=\"Harmony MCP\""),
+                    statusCode = 405,
+                    statusReason = "Method Not Allowed",
+                    bodyBytes = JSONObject().put("error", "Method $method not allowed; use GET /api/tags").toString().toByteArray(Charsets.UTF_8),
+                    extraHeaders = mapOf("Allow" to "GET"),
                 )
             }
+            return null
+        }
+
+        if (cleanPath == OLLAMA_PATH_CHAT) {
+            if (!method.equals("POST", ignoreCase = true)) {
+                return McpHttpResponse(
+                    statusCode = 405,
+                    statusReason = "Method Not Allowed",
+                    bodyBytes = JSONObject().put("error", "Method $method not allowed; use POST /api/chat").toString().toByteArray(Charsets.UTF_8),
+                    extraHeaders = mapOf("Allow" to "POST"),
+                )
+            }
+            return null
         }
 
         if (!method.equals("POST", ignoreCase = true) && !method.equals("DELETE", ignoreCase = true)) {
@@ -770,7 +824,16 @@ class McpLocalServerHandler(
                 .put("service", "harmony-mcp")
                 .put("protocol_version", McpProtocolConstants.PROTOCOL_VERSION_LATEST)
                 .put("tools", advertisedTools().size)
+                .put("ollama_compat", true)
             return McpHttpResponse(200, "OK", bodyBytes = health.toString().toByteArray(Charsets.UTF_8))
+        }
+
+        if (method.equals("GET", ignoreCase = true) && cleanPath == OLLAMA_PATH_TAGS) {
+            return handleOllamaTags()
+        }
+
+        if (method.equals("POST", ignoreCase = true) && cleanPath == OLLAMA_PATH_CHAT) {
+            return handleOllamaChat(body)
         }
 
         val sessionKey = McpProtocolConstants.HEADER_SESSION_ID.lowercase(Locale.ROOT)
@@ -1471,6 +1534,227 @@ class McpLocalServerHandler(
         }
     }
 
+    private suspend fun resolveActiveLocalModelId(): String {
+        val fallback = defaultModelIdProvider().trim().ifEmpty { ApiHubConfig.DEFAULT_MODEL_ID }
+        val statusRes = runCatching { host.harmonyStatus() }.getOrNull() ?: return fallback
+        val candidateJson = statusRes.structuredContentJson?.takeIf { it.isNotBlank() }
+            ?: statusRes.combinedText.trim().takeIf { it.startsWith("{") }
+        if (candidateJson != null) {
+            val obj = runCatching { JSONObject(candidateJson) }.getOrNull()
+            if (obj != null) {
+                for (key in listOf("model", "model_id", "active_model", "loaded_model")) {
+                    val v = optNonNullString(obj, key).trim()
+                    if (v.isNotEmpty()) return v
+                }
+            }
+        }
+        return fallback
+    }
+
+    private suspend fun handleOllamaTags(): McpHttpResponse {
+        val activeModel = resolveActiveLocalModelId()
+        val nowIso = Instant.ofEpochMilli(clockMs()).toString()
+        val details = JSONObject()
+            .put("parent_model", "")
+            .put("format", "q4rm")
+            .put("family", "qwen4")
+            .put("families", JSONArray().put("qwen4"))
+            .put("parameter_size", "local")
+            .put("quantization_level", "Q4")
+        val modelEntry = JSONObject()
+            .put("name", activeModel)
+            .put("model", activeModel)
+            .put("modified_at", nowIso)
+            .put("size", 0L)
+            .put("digest", "local-offline")
+            .put("details", details)
+        val payload = JSONObject().put("models", JSONArray().put(modelEntry))
+        return McpHttpResponse(
+            statusCode = 200,
+            statusReason = "OK",
+            contentType = "application/json; charset=utf-8",
+            bodyBytes = payload.toString().toByteArray(Charsets.UTF_8),
+        )
+    }
+
+    private suspend fun handleOllamaChat(body: String): McpHttpResponse {
+        val reqObj = runCatching { JSONObject(body) }.getOrElse {
+            return ollamaErrorHttp(400, "Bad Request", "Invalid JSON request body for POST /api/chat")
+        }
+        val messagesArr = reqObj.optJSONArray("messages")
+        if (messagesArr == null || messagesArr.length() == 0) {
+            return ollamaErrorHttp(400, "Bad Request", "Missing non-empty 'messages' array")
+        }
+
+        val systemParts = mutableListOf<String>()
+        val turns = mutableListOf<Pair<String, String>>()
+        for (i in 0 until messagesArr.length()) {
+            val msgObj = messagesArr.optJSONObject(i) ?: continue
+            val role = optNonNullString(msgObj, "role").trim().lowercase(Locale.ROOT).ifEmpty { "user" }
+            val content = optNonNullString(msgObj, "content").trim()
+            if (content.isEmpty()) continue
+            if (role == "system") {
+                systemParts += content
+            } else {
+                turns += role to content
+            }
+        }
+        if (turns.isEmpty()) {
+            return ollamaErrorHttp(400, "Bad Request", "At least one non-empty user/assistant message is required")
+        }
+
+        val systemPrompt = systemParts.joinToString("\n\n").ifBlank { null }
+        val prompt = if (turns.size == 1 && turns.first().first == "user") {
+            turns.first().second
+        } else {
+            turns.joinToString("\n") { (role, content) -> "${role.replaceFirstChar { it.uppercase(Locale.ROOT) }}: $content" }
+        }
+
+        val activeModel = resolveActiveLocalModelId()
+        val requestedModel = optNonNullString(reqObj, "model").trim()
+        // Graceful fallback to Harmony's currently loaded local model when an Ollama client
+        // omits `model` or passes a generic alias (e.g. "llama3", "qwen3").
+        val resolvedModel = if (requestedModel.isEmpty() || !requestedModel.equals(activeModel, ignoreCase = true)) {
+            activeModel
+        } else {
+            requestedModel
+        }
+        val fellBackToActiveModel = requestedModel.isNotEmpty() && !requestedModel.equals(activeModel, ignoreCase = true)
+
+        val optionsObj = reqObj.optJSONObject("options")
+        val maxTokens = when {
+            optionsObj != null && optionsObj.has("num_predict") && !optionsObj.isNull("num_predict") ->
+                optionsObj.optInt("num_predict", 1024).takeIf { it > 0 }?.coerceIn(1, 4096)
+            reqObj.has("max_tokens") && !reqObj.isNull("max_tokens") ->
+                reqObj.optInt("max_tokens", 1024).takeIf { it > 0 }?.coerceIn(1, 4096)
+            else -> null
+        }
+
+        val reasoningEffort = when {
+            reqObj.has("reasoning_effort") && !reqObj.isNull("reasoning_effort") ->
+                optNonNullString(reqObj, "reasoning_effort").trim().ifBlank { null }
+            reqObj.has("think") && !reqObj.isNull("think") -> {
+                val thinkVal = reqObj.opt("think")
+                when (thinkVal) {
+                    is Boolean -> if (thinkVal) "medium" else "off"
+                    is String -> thinkVal.trim().lowercase(Locale.ROOT).let {
+                        when (it) {
+                            "false", "off", "none", "0" -> "off"
+                            "true", "on", "1" -> "medium"
+                            else -> it.ifBlank { null }
+                        }
+                    }
+                    else -> null
+                }
+            }
+            else -> null
+        }
+
+        // Ollama `/api/chat` defaults to NDJSON streaming unless `"stream": false` is explicitly requested.
+        val stream = reqObj.optBoolean("stream", true)
+        val startMs = clockMs()
+        val chatResult = try {
+            host.harmonyChat(
+                prompt = prompt,
+                systemPrompt = systemPrompt,
+                reasoningEffort = reasoningEffort,
+                maxTokens = maxTokens,
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            return ollamaErrorHttp(500, "Internal Server Error", redactSecrets(t.message ?: t.javaClass.simpleName))
+        }
+
+        if (chatResult.isError) {
+            val errMsg = redactSecrets(chatResult.combinedText.ifBlank { "Local model execution failed" })
+            return ollamaErrorHttp(500, "Internal Server Error", errMsg)
+        }
+
+        val assistantText = redactSecrets(chatResult.combinedText)
+        val nowMs = clockMs()
+        val nowIso = Instant.ofEpochMilli(nowMs).toString()
+        val totalDurationNs = ((nowMs - startMs).coerceAtLeast(0L)) * 1_000_000L
+        val approxEvalCount = assistantText.split(Regex("\\s+")).count { it.isNotEmpty() }.coerceAtLeast(if (assistantText.isEmpty()) 0 else 1)
+        val extraHeaders = buildMap {
+            if (fellBackToActiveModel) {
+                put("X-Harmony-Model-Fallback", resolvedModel)
+            }
+            if (stream) {
+                put("Cache-Control", "no-cache")
+            }
+        }
+
+        return if (!stream) {
+            val payload = JSONObject()
+                .put("model", resolvedModel)
+                .put("created_at", nowIso)
+                .put(
+                    "message",
+                    JSONObject()
+                        .put("role", "assistant")
+                        .put("content", assistantText),
+                )
+                .put("done", true)
+                .put("done_reason", "stop")
+                .put("total_duration", totalDurationNs)
+                .put("eval_count", approxEvalCount)
+            McpHttpResponse(
+                statusCode = 200,
+                statusReason = "OK",
+                contentType = "application/json; charset=utf-8",
+                bodyBytes = payload.toString().toByteArray(Charsets.UTF_8),
+                extraHeaders = extraHeaders,
+            )
+        } else {
+            val ndjson = StringBuilder(assistantText.length + 256)
+            if (assistantText.isNotEmpty()) {
+                val chunkLine = JSONObject()
+                    .put("model", resolvedModel)
+                    .put("created_at", nowIso)
+                    .put(
+                        "message",
+                        JSONObject()
+                            .put("role", "assistant")
+                            .put("content", assistantText),
+                    )
+                    .put("done", false)
+                ndjson.append(chunkLine.toString()).append('\n')
+            }
+            val doneLine = JSONObject()
+                .put("model", resolvedModel)
+                .put("created_at", nowIso)
+                .put(
+                    "message",
+                    JSONObject()
+                        .put("role", "assistant")
+                        .put("content", ""),
+                )
+                .put("done", true)
+                .put("done_reason", "stop")
+                .put("total_duration", totalDurationNs)
+                .put("eval_count", approxEvalCount)
+            ndjson.append(doneLine.toString()).append('\n')
+            McpHttpResponse(
+                statusCode = 200,
+                statusReason = "OK",
+                contentType = CONTENT_TYPE_NDJSON,
+                bodyBytes = ndjson.toString().toByteArray(Charsets.UTF_8),
+                extraHeaders = extraHeaders,
+            )
+        }
+    }
+
+    private fun ollamaErrorHttp(httpCode: Int, reason: String, msg: String): McpHttpResponse {
+        val body = JSONObject().put("error", msg)
+        return McpHttpResponse(
+            statusCode = httpCode,
+            statusReason = reason,
+            contentType = "application/json; charset=utf-8",
+            bodyBytes = body.toString().toByteArray(Charsets.UTF_8),
+        )
+    }
+
     private fun jsonErrorHttp(httpCode: Int, reason: String, rpcCode: Int, msg: String): McpHttpResponse {
         val body = JSONObject()
             .put("jsonrpc", McpProtocolConstants.JSONRPC_VERSION)
@@ -1505,10 +1789,14 @@ class McpLocalServerHandler(
         const val MAX_QURAN_LOOKUP_AYAH_RANGE = 20
         const val MAX_SESSION_ID_LENGTH = 128
         const val DEFAULT_SESSION_TTL_MS = 30L * 60L * 1000L // 30 minutes
+        const val OLLAMA_PATH_TAGS = "/api/tags"
+        const val OLLAMA_PATH_CHAT = "/api/chat"
+        const val CONTENT_TYPE_NDJSON = "application/x-ndjson; charset=utf-8"
         private val SINGLE_VALUE_SECURITY_HEADERS = setOf(
             "host",
             "origin",
             "authorization",
+            "x-api-key",
             "content-length",
             "transfer-encoding",
             McpProtocolConstants.HEADER_SESSION_ID.lowercase(Locale.ROOT),
@@ -1665,9 +1953,17 @@ class McpLocalHttpServer(
 ) {
     private val lock = Any()
     private val activeClientSockets: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
+    private val preAuthRejections = AtomicLong(0L)
+    private val clientDisconnectCancels = AtomicLong(0L)
     private var serverSocket: ServerSocket? = null
     private var scope: CoroutineScope? = null
     private var acceptJob: Job? = null
+
+    val preAuthRejectedCount: Long
+        get() = preAuthRejections.get()
+
+    val clientDisconnectedCancelCount: Long
+        get() = clientDisconnectCancels.get()
 
     @Volatile
     var boundHost: String = "127.0.0.1"
@@ -1706,9 +2002,12 @@ class McpLocalHttpServer(
         boundHost = cleanHost
         boundPort = ss.localPort
 
-        // Fresh per-start semaphore + ATOMIC launch + active-socket tracking eliminate permit/FD
-        // leaks across stop()/reconfigure races (#202 item 10).
-        val sessionSemaphore = Semaphore(MAX_CONCURRENT_CONNECTIONS)
+        // Two-stage concurrency gates (#202 item 10 + [B3] pre-body auth gate):
+        // - preAuthSemaphore bounds raw socket header reads under HEADER_READ_DEADLINE_MS.
+        // - workSemaphore is acquired ONLY AFTER validateRequestPreBody() passes, so unauthenticated
+        //   or forged-Host/Origin requests NEVER consume body memory OR worker execution slots!
+        val preAuthSemaphore = Semaphore(MAX_PREAUTH_CONNECTIONS)
+        val workSemaphore = Semaphore(MAX_CONCURRENT_CONNECTIONS)
         val connExHandler = CoroutineExceptionHandler { _, _ -> }
         val srvScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + connExHandler)
         scope = srvScope
@@ -1719,7 +2018,7 @@ class McpLocalHttpServer(
                 } catch (_: Throwable) {
                     break
                 }
-                if (!sessionSemaphore.tryAcquire()) {
+                if (!preAuthSemaphore.tryAcquire()) {
                     runCatching {
                         client.use { sock ->
                             sock.soTimeout = 2_000
@@ -1729,7 +2028,7 @@ class McpLocalHttpServer(
                                     statusCode = 503,
                                     statusReason = "Service Unavailable",
                                     bodyBytes = JSONObject()
-                                        .put("error", "Too many concurrent MCP connections")
+                                        .put("error", "Too many concurrent local API connections")
                                         .toString()
                                         .toByteArray(Charsets.UTF_8),
                                 ),
@@ -1742,7 +2041,7 @@ class McpLocalHttpServer(
                 try {
                     srvScope.launch(start = CoroutineStart.ATOMIC) {
                         try {
-                            handleConnection(client)
+                            handleConnection(client, srvScope, workSemaphore)
                         } catch (ce: CancellationException) {
                             throw ce
                         } catch (_: Throwable) {
@@ -1750,13 +2049,13 @@ class McpLocalHttpServer(
                         } finally {
                             activeClientSockets.remove(client)
                             runCatching { client.close() }
-                            sessionSemaphore.release()
+                            preAuthSemaphore.release()
                         }
                     }
                 } catch (_: Throwable) {
                     activeClientSockets.remove(client)
                     runCatching { client.close() }
-                    sessionSemaphore.release()
+                    preAuthSemaphore.release()
                 }
             }
         }
@@ -1782,7 +2081,11 @@ class McpLocalHttpServer(
         boundPort = 0
     }
 
-    private suspend fun handleConnection(socket: Socket) {
+    private suspend fun handleConnection(
+        socket: Socket,
+        srvScope: CoroutineScope,
+        workSemaphore: Semaphore,
+    ) {
         socket.use { sock ->
             sock.soTimeout = SOCKET_TIMEOUT_MS
             val input = BufferedInputStream(sock.getInputStream(), 8192)
@@ -1947,92 +2250,151 @@ class McpLocalHttpServer(
                 return
             }
 
-            // Enforce Host, Origin, path, method, Bearer auth, and header hygiene BEFORE reading any body bytes!
+            // Enforce Host, Origin, path, method, Bearer/X-Api-Key auth, and header hygiene
+            // BEFORE taking a worker execution permit OR reading any body bytes!
             handler.validateRequestPreBody(method = method, path = path, headers = headers)?.let { preAuthErr ->
+                preAuthRejections.incrementAndGet()
                 writeHttpResponse(output, preAuthErr)
                 return
             }
 
-            val transferEncodingEntry = headers.entries
-                .firstOrNull { it.key.equals("Transfer-Encoding", ignoreCase = true) }
-            val contentLengthEntry = headers.entries
-                .firstOrNull { it.key.equals("Content-Length", ignoreCase = true) }
-
-            val transferEncoding = transferEncodingEntry?.value?.trim().orEmpty().lowercase(Locale.ROOT)
-            if (transferEncodingEntry != null && transferEncoding != "chunked") {
+            if (!workSemaphore.tryAcquire()) {
                 writeHttpResponse(
                     output,
                     McpHttpResponse(
-                        501,
-                        "Not Implemented",
-                        bodyBytes = JSONObject().put("error", "Unsupported Transfer-Encoding '$transferEncoding'").toString().toByteArray(Charsets.UTF_8),
+                        statusCode = 503,
+                        statusReason = "Service Unavailable",
+                        bodyBytes = JSONObject()
+                            .put("error", "Too many concurrent local API executions")
+                            .toString()
+                            .toByteArray(Charsets.UTF_8),
                     ),
                 )
                 return
             }
+            try {
+                val transferEncodingEntry = headers.entries
+                    .firstOrNull { it.key.equals("Transfer-Encoding", ignoreCase = true) }
+                val contentLengthEntry = headers.entries
+                    .firstOrNull { it.key.equals("Content-Length", ignoreCase = true) }
 
-            val bodyBytes = if (transferEncoding == "chunked") {
-                try {
-                    readChunkedBody(input, MAX_REQUEST_BODY_BYTES)
-                } catch (e: ChunkPayloadTooLargeException) {
+                val transferEncoding = transferEncodingEntry?.value?.trim().orEmpty().lowercase(Locale.ROOT)
+                if (transferEncodingEntry != null && transferEncoding != "chunked") {
                     writeHttpResponse(
                         output,
                         McpHttpResponse(
-                            413,
-                            "Payload Too Large",
-                            bodyBytes = JSONObject().put("error", e.message ?: "Chunked payload too large").toString().toByteArray(Charsets.UTF_8),
-                        ),
-                    )
-                    return
-                } catch (_: Throwable) {
-                    writeHttpResponse(output, McpHttpResponse(400, "Bad Request"))
-                    return
-                }
-            } else if (contentLengthEntry != null) {
-                val rawCl = contentLengthEntry.value.trim()
-                if (rawCl.isEmpty() || !rawCl.all { it in '0'..'9' }) {
-                    writeHttpResponse(
-                        output,
-                        McpHttpResponse(
-                            400,
-                            "Bad Request",
-                            bodyBytes = JSONObject().put("error", "Invalid Content-Length header").toString().toByteArray(Charsets.UTF_8),
+                            501,
+                            "Not Implemented",
+                            bodyBytes = JSONObject().put("error", "Unsupported Transfer-Encoding '$transferEncoding'").toString().toByteArray(Charsets.UTF_8),
                         ),
                     )
                     return
                 }
-                val contentLengthLong = rawCl.toLongOrNull()
-                if (contentLengthLong == null || contentLengthLong > MAX_REQUEST_BODY_BYTES.toLong()) {
-                    writeHttpResponse(
-                        output,
-                        McpHttpResponse(
-                            413,
-                            "Payload Too Large",
-                            bodyBytes = JSONObject().put("error", "Request exceeds $MAX_REQUEST_BODY_BYTES byte cap").toString().toByteArray(Charsets.UTF_8),
-                        ),
-                    )
-                    return
-                }
-                val contentLength = contentLengthLong.toInt()
-                if (contentLength > 0) {
-                    readExactBytes(input, contentLength) ?: run {
+
+                val bodyBytes = if (transferEncoding == "chunked") {
+                    try {
+                        readChunkedBody(input, MAX_REQUEST_BODY_BYTES)
+                    } catch (e: ChunkPayloadTooLargeException) {
+                        writeHttpResponse(
+                            output,
+                            McpHttpResponse(
+                                413,
+                                "Payload Too Large",
+                                bodyBytes = JSONObject().put("error", e.message ?: "Chunked payload too large").toString().toByteArray(Charsets.UTF_8),
+                            ),
+                        )
+                        return
+                    } catch (_: Throwable) {
                         writeHttpResponse(output, McpHttpResponse(400, "Bad Request"))
                         return
+                    }
+                } else if (contentLengthEntry != null) {
+                    val rawCl = contentLengthEntry.value.trim()
+                    if (rawCl.isEmpty() || !rawCl.all { it in '0'..'9' }) {
+                        writeHttpResponse(
+                            output,
+                            McpHttpResponse(
+                                400,
+                                "Bad Request",
+                                bodyBytes = JSONObject().put("error", "Invalid Content-Length header").toString().toByteArray(Charsets.UTF_8),
+                            ),
+                        )
+                        return
+                    }
+                    val contentLengthLong = rawCl.toLongOrNull()
+                    if (contentLengthLong == null || contentLengthLong > MAX_REQUEST_BODY_BYTES.toLong()) {
+                        writeHttpResponse(
+                            output,
+                            McpHttpResponse(
+                                413,
+                                "Payload Too Large",
+                                bodyBytes = JSONObject().put("error", "Request exceeds $MAX_REQUEST_BODY_BYTES byte cap").toString().toByteArray(Charsets.UTF_8),
+                            ),
+                        )
+                        return
+                    }
+                    val contentLength = contentLengthLong.toInt()
+                    if (contentLength > 0) {
+                        readExactBytes(input, contentLength) ?: run {
+                            writeHttpResponse(output, McpHttpResponse(400, "Bad Request"))
+                            return
+                        }
+                    } else {
+                        ByteArray(0)
                     }
                 } else {
                     ByteArray(0)
                 }
-            } else {
-                ByteArray(0)
-            }
 
-            val resp = handler.handleHttpRequest(
-                method = method,
-                path = path,
-                headers = headers,
-                body = String(bodyBytes, Charsets.UTF_8),
-            )
-            writeHttpResponse(output, resp)
+                // Client-disconnect EOF cancellation ([B3]): watch for TCP peer FIN/RST while long-running
+                // inference or tool work executes, cancelling the in-flight request coroutine promptly so
+                // abandoned generations never wedge the engine (with 15 ms arm delay -> 0 overhead on fast RPCs).
+                val bodyText = String(bodyBytes, Charsets.UTF_8)
+                val workCompleted = AtomicBoolean(false)
+                val workJob = srvScope.async {
+                    handler.handleHttpRequest(
+                        method = method,
+                        path = path,
+                        headers = headers,
+                        body = bodyText,
+                    )
+                }
+                val disconnectWatcher = srvScope.launch(Dispatchers.IO) {
+                    delay(CLIENT_DISCONNECT_ARM_DELAY_MS)
+                    if (workCompleted.get() || !workJob.isActive) return@launch
+                    runCatching { sock.soTimeout = CLIENT_DISCONNECT_POLL_MS }
+                    while (isActive && !workCompleted.get() && workJob.isActive) {
+                        val b = try {
+                            input.read()
+                        } catch (_: SocketTimeoutException) {
+                            continue
+                        } catch (_: IOException) {
+                            -1
+                        }
+                        if (b == -1) {
+                            if (!workCompleted.get() && workJob.isActive) {
+                                clientDisconnectCancels.incrementAndGet()
+                                workJob.cancel(CancellationException("Client disconnected before response"))
+                            }
+                            break
+                        }
+                    }
+                }
+
+                val resp = try {
+                    workJob.await()
+                } catch (ce: CancellationException) {
+                    // Distinguish client disconnect (server still alive -> clean return) from server stop().
+                    if (!currentCoroutineContext().isActive) throw ce
+                    return
+                } finally {
+                    workCompleted.set(true)
+                    disconnectWatcher.cancel()
+                }
+                writeHttpResponse(output, resp)
+            } finally {
+                workSemaphore.release()
+            }
         }
     }
 
@@ -2152,6 +2514,9 @@ class McpLocalHttpServer(
     companion object {
         private const val SOCKET_TIMEOUT_MS = 30_000
         private const val HEADER_READ_DEADLINE_MS = 10_000L
+        private const val CLIENT_DISCONNECT_ARM_DELAY_MS = 15L
+        private const val CLIENT_DISCONNECT_POLL_MS = 100
+        private const val MAX_PREAUTH_CONNECTIONS = 32
         private const val MAX_CONCURRENT_CONNECTIONS = 16
         private const val MAX_HEADERS = 64
         private const val MAX_HEADER_LINE_BYTES = 8192
@@ -2167,6 +2532,7 @@ class McpLocalHttpServer(
             "host",
             "origin",
             "authorization",
+            "x-api-key",
             "content-length",
             "transfer-encoding",
             McpProtocolConstants.HEADER_SESSION_ID.lowercase(Locale.ROOT),

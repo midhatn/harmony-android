@@ -17,6 +17,8 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.harmony.qwen4.MainActivity
 import com.harmony.qwen4.R
+import com.harmony.qwen4.engine.BackgroundFreezeAssessment
+import com.harmony.qwen4.engine.BackgroundFreezeDetector
 import com.harmony.qwen4.engine.BoundedWakeLockGracePolicy
 import com.harmony.qwen4.engine.ServiceGenerationFence
 import com.harmony.qwen4.engine.TeardownWakeLockGraceGuard
@@ -394,12 +396,37 @@ class HarmonyStreamKeepAliveService : Service() {
 
         internal val lifecycleCoordinator = KeepAliveLifecycleCoordinator()
         internal val teardownGraceGuard = TeardownWakeLockGraceGuard(TEARDOWN_WAKELOCK_GRACE_MS)
+        internal val backgroundFreezeDetector = BackgroundFreezeDetector()
 
         @Volatile
         private var lastConversationTitle: String = ""
 
         @Volatile
         private var lastIsArabic: Boolean = false
+
+        /** Records an emitted stream token/chunk so [backgroundFreezeDetector] distinguishes healthy background progress from silent OEM pauses. */
+        fun recordStreamPiece(pieceCount: Long = 1L) {
+            backgroundFreezeDetector.onStreamPiece(pieceCount)
+        }
+
+        /** Marks the UI as backgrounded for silent OEM background-freeze tracking (`[B4]`). */
+        fun onUiBackgrounded() {
+            backgroundFreezeDetector.onUiBackgrounded()
+        }
+
+        /**
+         * Evaluates whether an active generation stream appears silently frozen by OEM battery
+         * management (`awayMs >= 20 s && piecesWhileAway <= 2 && streamStillRunning`) on foreground resume.
+         */
+        fun onUiForegrounded(isArabic: Boolean = lastIsArabic): BackgroundFreezeAssessment =
+            backgroundFreezeDetector.onUiForegrounded(isArabic = isArabic)
+
+        /**
+         * Play-compliant zero-extra-permission Intent opening Android's standard App Info settings
+         * screen (`Settings.ACTION_APPLICATION_DETAILS_SETTINGS`) with zero battery-exemption permissions.
+         */
+        fun buildAppBatterySettingsIntent(context: Context): Intent =
+            BackgroundFreezeDetector.buildAppBatterySettingsIntent(context)
 
         /**
          * Executes a suspending stream teardown / SQLite checkpoint flush under a strictly bounded
@@ -429,6 +456,7 @@ class HarmonyStreamKeepAliveService : Service() {
         fun acquire(context: Context, conversationTitle: String, isArabic: Boolean): Boolean {
             lastConversationTitle = conversationTitle
             lastIsArabic = isArabic
+            backgroundFreezeDetector.onStreamStarted()
             val appCtx = context.applicationContext
             return lifecycleCoordinator.acquire {
                 ContextCompat.startForegroundService(
@@ -447,11 +475,16 @@ class HarmonyStreamKeepAliveService : Service() {
         fun release(context: Context) {
             val appCtx = context.applicationContext
             lifecycleCoordinator.releaseFenced { stopGen ->
+                backgroundFreezeDetector.onStreamEnded()
                 appCtx.startService(buildStopIntent(appCtx, expectedGeneration = stopGen))
+            }
+            if (lifecycleCoordinator.currentRefCount == 0) {
+                backgroundFreezeDetector.onStreamEnded()
             }
         }
 
         fun releaseAll(context: Context) {
+            backgroundFreezeDetector.onStreamEnded()
             val appCtx = context.applicationContext
             lifecycleCoordinator.releaseAllFenced { stopGen ->
                 appCtx.startService(buildStopIntent(appCtx, expectedGeneration = stopGen))

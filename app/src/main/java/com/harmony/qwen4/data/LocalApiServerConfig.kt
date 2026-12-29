@@ -291,3 +291,165 @@ data class LocalApiServerConfig(
             "'" + raw.replace("\u0000", "").replace("'", "'\\''") + "'"
     }
 }
+
+/**
+ * Rejection descriptor returned by [LocalApiRequestGuard] before any request body is read.
+ */
+data class LocalApiGuardRejection(
+    val statusCode: Int,
+    val statusReason: String,
+    val errorMessage: String,
+    val includeWwwAuthenticate: Boolean = false,
+)
+
+/**
+ * Clean-room pre-body HTTP security guard for Harmony's local OpenAI / Ollama / MCP API endpoints (`[B3]`):
+ * - Constant-time credential verification accepting both `Authorization: Bearer <token>` and `X-Api-Key: <token>`.
+ * - Loopback `Host` header DNS-rebinding enforcement (`127.0.0.1`, `localhost`, `[::1]`).
+ * - Strict `Origin` guard unconditionally rejecting `Origin: null` and blocking arbitrary browser
+ *   cross-origin requests when unauthenticated on loopback.
+ */
+object LocalApiRequestGuard {
+
+    /**
+     * Extracts a candidate API credential from `Authorization: Bearer <token>` or `X-Api-Key: <token>`,
+     * rejecting empty values or tokens containing internal whitespace/control characters.
+     */
+    fun extractProvidedApiKey(
+        authorizationHeader: String?,
+        xApiKeyHeader: String?,
+    ): String? {
+        val rawAuth = authorizationHeader?.trim().orEmpty()
+        if (rawAuth.length > 7 && rawAuth.substring(0, 7).equals("Bearer ", ignoreCase = true)) {
+            val bearer = rawAuth.substring(7).trim()
+            if (bearer.isNotEmpty() && bearer.none { it.isWhitespace() || it.code < 0x21 || it.code > 0x7E }) {
+                return bearer
+            }
+            return null
+        }
+        val rawKey = xApiKeyHeader?.trim().orEmpty()
+        if (rawKey.isNotEmpty() && rawKey.none { it.isWhitespace() || it.code < 0x21 || it.code > 0x7E }) {
+            return rawKey
+        }
+        return null
+    }
+
+    /**
+     * Verifies `Authorization: Bearer <token>` OR `X-Api-Key: <token>` against [expectedToken]
+     * in constant time via [LocalApiServerConfig.constantTimeEquals].
+     */
+    fun verifyApiCredential(
+        authorizationHeader: String?,
+        xApiKeyHeader: String?,
+        expectedToken: String,
+    ): Boolean {
+        val expected = expectedToken.trim()
+        if (expected.isEmpty()) return false
+        val provided = extractProvidedApiKey(authorizationHeader, xApiKeyHeader) ?: return false
+        return LocalApiServerConfig.constantTimeEquals(expected, provided)
+    }
+
+    /**
+     * Returns `true` iff [hostHeader] parses cleanly (optional valid `:port` in `1..65535`, zero
+     * userinfo/path/whitespace) and resolves syntactically to loopback (`127.0.0.1`, `localhost`, `::1`).
+     */
+    fun isLoopbackHostHeader(hostHeader: String?): Boolean {
+        val hostOnly = extractNormalizedHost(hostHeader) ?: return false
+        return hostOnly == "127.0.0.1" || hostOnly == "localhost" || hostOnly == "::1"
+    }
+
+    /**
+     * Extracts the lowercase hostname from an HTTP `Host` header (stripping `[...]` and validating
+     * any optional `:port` in `1..65535`), returning `null` on malformed syntax.
+     */
+    fun extractNormalizedHost(hostHeader: String?): String? {
+        val clean = hostHeader?.trim().orEmpty()
+        if (clean.isEmpty()) return null
+        for (ch in clean) {
+            if (ch.isWhitespace() || ch.code < 0x21 || ch.code > 0x7E) return null
+            if (ch == '@' || ch == '/' || ch == '\\' || ch == '?' || ch == '#') return null
+        }
+        if (clean.startsWith("[")) {
+            val closeIdx = clean.indexOf(']')
+            if (closeIdx <= 1) return null
+            val hostPart = clean.substring(1, closeIdx).lowercase(Locale.ROOT)
+            val suffix = clean.substring(closeIdx + 1)
+            if (suffix.isNotEmpty()) {
+                if (!suffix.startsWith(":")) return null
+                if (!isValidPort(suffix.substring(1))) return null
+            }
+            return hostPart
+        }
+        if (clean.contains(']')) return null
+        val colonIdx = clean.indexOf(':')
+        if (colonIdx >= 0) {
+            if (clean.indexOf(':', colonIdx + 1) >= 0) return null
+            val hostPart = clean.substring(0, colonIdx).lowercase(Locale.ROOT)
+            val portPart = clean.substring(colonIdx + 1)
+            if (hostPart.isEmpty() || !isValidPort(portPart)) return null
+            return hostPart
+        }
+        return clean.lowercase(Locale.ROOT)
+    }
+
+    /**
+     * Evaluates pre-body DNS-rebinding & browser-`Origin` defense for local `/api/` routes:
+     * 1. Rejects missing or non-loopback `Host` headers when [allowPrivateLan] is `false`.
+     * 2. Unconditionally rejects `Origin: null` (sandboxed iframe / `file://` / `data:` origin).
+     * 3. When unauthenticated on loopback (`!isAuthenticated && !allowPrivateLan`), rejects ANY
+     *    `Origin` header not explicitly present in [explicitAllowedOrigins] with HTTP `403`,
+     *    preventing drive-by browser tab access to local model inference.
+     */
+    fun evaluatePreBodyBrowserGuard(
+        hostHeader: String?,
+        originHeader: String?,
+        isAuthenticated: Boolean,
+        allowPrivateLan: Boolean = false,
+        explicitAllowedOrigins: Set<String> = emptySet(),
+        lanHostValidator: (String) -> Boolean = { false },
+    ): LocalApiGuardRejection? {
+        val cleanHost = hostHeader?.trim().orEmpty()
+        val hostAllowed = if (cleanHost.isEmpty()) {
+            false
+        } else if (isLoopbackHostHeader(cleanHost)) {
+            true
+        } else {
+            allowPrivateLan && lanHostValidator(cleanHost)
+        }
+        if (!hostAllowed) {
+            return LocalApiGuardRejection(
+                statusCode = 403,
+                statusReason = "Forbidden",
+                errorMessage = "Forbidden: rejected missing or non-loopback Host header '$cleanHost' (DNS-rebinding protection)",
+            )
+        }
+
+        val cleanOrigin = originHeader?.trim().orEmpty()
+        if (cleanOrigin.isEmpty()) return null
+
+        if (cleanOrigin.equals("null", ignoreCase = true)) {
+            return LocalApiGuardRejection(
+                statusCode = 403,
+                statusReason = "Forbidden",
+                errorMessage = "Forbidden: rejected 'Origin: null' header (DNS-rebinding/sandbox protection)",
+            )
+        }
+
+        val explicitlyAllowed = explicitAllowedOrigins.any { it.trim().equals(cleanOrigin, ignoreCase = true) }
+        if (!isAuthenticated && !allowPrivateLan && !explicitlyAllowed) {
+            return LocalApiGuardRejection(
+                statusCode = 403,
+                statusReason = "Forbidden",
+                errorMessage = "Forbidden: browser Origin '$cleanOrigin' rejected on unauthenticated loopback API; configure an API token or explicit allowlist",
+            )
+        }
+        return null
+    }
+
+    private fun isValidPort(portStr: String): Boolean {
+        if (portStr.isEmpty() || portStr.length > 5) return false
+        if (!portStr.all { it in '0'..'9' }) return false
+        val num = portStr.toIntOrNull() ?: return false
+        return num in 1..65535
+    }
+}
