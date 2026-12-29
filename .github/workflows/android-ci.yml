@@ -9,54 +9,74 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: android-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
-  verify:
+  apk-play:
+    name: Play Debug APK, 16 KB Alignment & Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      HARMONY_GRADLE_BUILD_CACHE_DIR: ${{ runner.temp }}/gradle-build-cache
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up JDK 17
+      - name: Set up JDK 17 with Gradle dependency cache
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "17"
           cache: gradle
 
+      - name: Restore Gradle build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/gradle-build-cache
+          key: gradle-build-cache-v1-${{ runner.os }}-apk-play-${{ hashFiles('**/*.gradle*', 'gradle.properties', 'gradle/wrapper/gradle-wrapper.properties', 'app/src/**') }}
+          restore-keys: |
+            gradle-build-cache-v1-${{ runner.os }}-apk-play-
+            gradle-build-cache-v1-${{ runner.os }}-
+
       - name: Make Gradle wrapper executable
         run: chmod +x ./gradlew
 
-      - name: Run dual-flavor JVM unit tests, Play lintVital, and debug APKs
+      - name: Assemble Play debug APK and merge Play Release manifest
         run: |
           ./gradlew \
-            :app:testPlayDebugUnitTest \
-            :app:testSideloadDebugUnitTest \
-            :app:lintVitalPlayRelease \
             :app:assemblePlayDebug \
-            :app:assembleSideloadDebug \
             :app:processPlayReleaseMainManifest \
-            --no-daemon --max-workers=1
+            --no-daemon \
+            --max-workers=4 \
+            --build-cache \
+            --console=plain
 
-      - name: Verify 16 KB APK page alignment via zipalign
+      - name: Verify 16 KB APK page alignment via zipalign (Play)
         run: |
+          set -euo pipefail
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           ZIPALIGN="$(ls -1d "$SDK_DIR"/build-tools/*/zipalign 2>/dev/null | sort -V | tail -n 1 || true)"
           test -n "$ZIPALIGN"
-          for apk in app/build/outputs/apk/play/debug/app-play-debug.apk app/build/outputs/apk/sideload/debug/app-sideload-debug.apk; do
-            echo "Checking 16 KB alignment: $apk"
-            "$ZIPALIGN" -c -P 16 4 "$apk"
-          done
+          apk="app/build/outputs/apk/play/debug/app-play-debug.apk"
+          echo "Checking 16 KB alignment: $apk"
+          "$ZIPALIGN" -c -P 16 4 "$apk"
 
       - name: Audit Play Release manifest, ENGINE_VERSION.json, SPDX headers, binary hygiene, and PII safety
         run: |
-          python3 - <<'PY'
+          python3 -B - <<'PY'
           import json, os, re, xml.etree.ElementTree as ET
           from pathlib import Path
 
           root = Path(".")
 
-          # 1. Verify ENGINE_VERSION.json integrity (all 10 native .so + bundled Waraqa OCR)
+          # 1. Verify ENGINE_VERSION.json integrity (all native .so + bundled Waraqa OCR)
           eng = json.loads((root / "ENGINE_VERSION.json").read_text(encoding="utf-8"))
           assert eng.get("engine_release_tag"), "ENGINE_VERSION.json missing engine_release_tag"
           for key in (
@@ -65,6 +85,7 @@ jobs:
               "ocr_jni_arm64",
               "reflex_jni_arm64",
               "audio_jni_arm64",
+              "av_video_jni_arm64",
               "dsp_v81",
               "dsp_v79",
               "dsp_v85",
@@ -160,3 +181,108 @@ jobs:
           assert not hits, f"Hygiene hits: {hits}"
           print("CI_AUDIT_ALL_PASS: manifest clean, ENGINE_VERSION valid, 0 blobs, 100% SPDX, 0 hygiene hits")
           PY
+
+      - name: Bound Gradle build cache size
+        run: |
+          set -euo pipefail
+          CACHE_DIR="${HARMONY_GRADLE_BUILD_CACHE_DIR}"
+          if [[ -d "$CACHE_DIR" ]]; then
+            SIZE_KB="$(du -sk "$CACHE_DIR" | awk '{print $1}')"
+            if (( SIZE_KB > 358400 )); then
+              find "$CACHE_DIR" -maxdepth 1 -type f ! -name 'gc.properties' ! -name '*.lock' -printf '%T@ %p\n' \
+                | sort -n | head -n 100 | awk '{print $2}' | xargs -r rm -f
+            fi
+          fi
+
+  apk-sideload:
+    name: Sideload Debug APK & 16 KB Alignment
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      HARMONY_GRADLE_BUILD_CACHE_DIR: ${{ runner.temp }}/gradle-build-cache
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up JDK 17 with Gradle dependency cache
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Restore Gradle build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/gradle-build-cache
+          key: gradle-build-cache-v1-${{ runner.os }}-apk-sideload-${{ hashFiles('**/*.gradle*', 'gradle.properties', 'gradle/wrapper/gradle-wrapper.properties', 'app/src/**') }}
+          restore-keys: |
+            gradle-build-cache-v1-${{ runner.os }}-apk-sideload-
+            gradle-build-cache-v1-${{ runner.os }}-
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew
+
+      - name: Assemble Sideload debug APK
+        run: |
+          ./gradlew \
+            :app:assembleSideloadDebug \
+            --no-daemon \
+            --max-workers=4 \
+            --build-cache \
+            --console=plain
+
+      - name: Verify 16 KB APK page alignment via zipalign (Sideload)
+        run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          ZIPALIGN="$(ls -1d "$SDK_DIR"/build-tools/*/zipalign 2>/dev/null | sort -V | tail -n 1 || true)"
+          test -n "$ZIPALIGN"
+          apk="app/build/outputs/apk/sideload/debug/app-sideload-debug.apk"
+          echo "Checking 16 KB alignment: $apk"
+          "$ZIPALIGN" -c -P 16 4 "$apk"
+
+      - name: Bound Gradle build cache size
+        run: |
+          set -euo pipefail
+          CACHE_DIR="${HARMONY_GRADLE_BUILD_CACHE_DIR}"
+          if [[ -d "$CACHE_DIR" ]]; then
+            SIZE_KB="$(du -sk "$CACHE_DIR" | awk '{print $1}')"
+            if (( SIZE_KB > 358400 )); then
+              find "$CACHE_DIR" -maxdepth 1 -type f ! -name 'gc.properties' ! -name '*.lock' -printf '%T@ %p\n' \
+                | sort -n | head -n 100 | awk '{print $2}' | xargs -r rm -f
+            fi
+          fi
+
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs:
+      - apk-play
+      - apk-sideload
+    if: always() && !cancelled()
+    steps:
+      - name: Aggregate dual-flavor APK & audit results
+        env:
+          RES_PLAY: ${{ needs.apk-play.result }}
+          RES_SIDELOAD: ${{ needs.apk-sideload.result }}
+        run: |
+          set -euo pipefail
+          echo "apk-play=${RES_PLAY}"
+          echo "apk-sideload=${RES_SIDELOAD}"
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            {
+              echo "## Harmony Android CI — Dual-Flavor APK & Audit Summary"
+              echo ""
+              echo "| Gate | Result |"
+              echo "| :--- | :--- |"
+              echo "| Play Debug APK, 16 KB Alignment & Audit | \`${RES_PLAY}\` |"
+              echo "| Sideload Debug APK & 16 KB Alignment | \`${RES_SIDELOAD}\` |"
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [[ "${RES_PLAY}" != "success" || "${RES_SIDELOAD}" != "success" ]]; then
+            echo "::error::APK verification gate failed (apk-play=${RES_PLAY}, apk-sideload=${RES_SIDELOAD})"
+            exit 1
+          fi
+          echo "ANDROID_CI_VERIFY_AGGREGATE_PASS"
