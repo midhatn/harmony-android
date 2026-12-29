@@ -17,6 +17,9 @@ import com.harmony.qwen4.engine.DeviceRamTier
 import com.harmony.qwen4.engine.HarmonyEngineService
 import com.harmony.qwen4.engine.HardwareLeaseScheduler
 import com.harmony.qwen4.engine.MemoryGuard
+import com.harmony.qwen4.engine.NdGuardNpuLease
+import com.harmony.qwen4.engine.NpuLeaseToken
+import com.harmony.qwen4.engine.NpuTenant
 import com.harmony.qwen4.engine.VoiceNpuStatusResolver
 import com.harmony.qwen4.engine.VoiceTurnPhase
 import com.harmony.qwen4.arabic.TashkeelKitabPreDiacritizer
@@ -39,9 +42,11 @@ import java.nio.ByteOrder
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Ref-counted native audio handle lease preventing cross-thread use-after-free (`SIGSEGV`) when
@@ -311,6 +316,10 @@ class OfflineAudioOrchestrator(
     private val packInspector: (File) -> InstalledAudioPacksStatus = { dir ->
         AudioModelCatalog.inspectInstalledPacks(dir)
     },
+    private val npuLease: NdGuardNpuLease = NdGuardNpuLease.shared,
+    private val envSetter: (String, String) -> Unit = { key, value ->
+        runCatching { Os.setenv(key, value, true) }
+    },
 ) : AudioHandleLease {
     private data class PackDirFingerprint(
         val dirExists: Boolean,
@@ -364,6 +373,13 @@ class OfflineAudioOrchestrator(
     @Volatile
     private var voiceHexagonNpuOffloadEnabled: Boolean = HarmonyPreferences.DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD
 
+    @Volatile
+    private var voiceForceCpuFallback: Boolean = false
+
+    private val voiceNpuLeaseLock = Any()
+    private var voiceNpuLeaseToken: NpuLeaseToken? = null
+    private val activeNativeOpenOps = AtomicInteger(0)
+
     fun setSupertonic3Steps(steps: Int) {
         supertonic3Steps = HarmonyAudioNative.clampSupertonic3Steps(steps)
     }
@@ -371,21 +387,106 @@ class OfflineAudioOrchestrator(
     fun currentSupertonic3Steps(): Int = supertonic3Steps
 
     /**
-     * Updates the v4.1 Voice Hexagon NPU Offload (CDSP Hypervisor) preference (`auto` vs `0`)
-     * without touching any frozen JNI export signature. Safe on pure-JVM host tests.
+     * Updates the v4.1/v4.2 Voice Hexagon NPU Offload (CDSP Hypervisor) preference (`1` vs `0`)
+     * gated by [NdGuardNpuLease] single-owner Hexagon isolation (`V42_ENGINE_APK_ABI_CONTRACT [M3]`):
+     * never exports `"1"` when `:engine` (`LLM_ENGINE`/`IMAGE_DIT`), `OCR_HMX`, or NDGuard
+     * thermal/burst risk blocks secondary HMX access. Safe on pure-JVM host tests.
      */
     fun setVoiceHexagonNpuOffloadEnabled(enabled: Boolean, forceCpuFallback: Boolean = false) {
         voiceHexagonNpuOffloadEnabled = enabled
-        val envVal = VoiceNpuStatusResolver.resolveEnvValue(
+        voiceForceCpuFallback = forceCpuFallback
+        val requested = VoiceNpuStatusResolver.resolveEnvValue(
             offloadEnabled = enabled,
             forceCpuFallback = forceCpuFallback,
         )
-        runCatching {
-            Os.setenv(HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD, envVal, true)
+        if (requested != VoiceNpuStatusResolver.ENV_ENABLED) {
+            releaseVoiceNpuLeaseAndForceCpuEnv()
+        } else {
+            val canUseNpu = synchronized(voiceNpuLeaseLock) {
+                val cur = voiceNpuLeaseToken
+                (cur != null && npuLease.isTokenActive(cur)) || npuLease.canAcquireSecondary()
+            }
+            envSetter(
+                HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD,
+                if (canUseNpu) VoiceNpuStatusResolver.ENV_ENABLED else VoiceNpuStatusResolver.ENV_CPU_ONLY,
+            )
         }
     }
 
     fun isVoiceHexagonNpuOffloadEnabled(): Boolean = voiceHexagonNpuOffloadEnabled
+
+    fun isVoiceNpuLeaseHeld(): Boolean = synchronized(voiceNpuLeaseLock) {
+        val tok = voiceNpuLeaseToken
+        tok != null && npuLease.isTokenActive(tok)
+    }
+
+    /**
+     * Acquires single-owner [NpuTenant.VOICE_NPU] lease strictly BEFORE calling `nativeOpen` or
+     * `nativeSmartTurnLoad` (`q4_audio_jni.c:q4_audio_npu_auto_acquire`). Forces
+     * `HARMONY_VOICE_NPU_OFFLOAD=0` (ARM64 NEON CPU fallback) whenever another tenant owns HMX or
+     * NDGuard risk is elevated/critical.
+     */
+    private fun acquireVoiceNpuLeaseForNativeOpen(): Boolean {
+        val requestedEnv = VoiceNpuStatusResolver.resolveEnvValue(
+            offloadEnabled = voiceHexagonNpuOffloadEnabled,
+            forceCpuFallback = voiceForceCpuFallback,
+        )
+        if (requestedEnv != VoiceNpuStatusResolver.ENV_ENABLED) {
+            releaseVoiceNpuLeaseAndForceCpuEnv()
+            return false
+        }
+        synchronized(voiceNpuLeaseLock) {
+            val existing = voiceNpuLeaseToken
+            if (existing != null && npuLease.isTokenActive(existing)) {
+                envSetter(HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD, VoiceNpuStatusResolver.ENV_ENABLED)
+                return true
+            }
+            val acq = npuLease.tryAcquire(
+                tenant = NpuTenant.VOICE_NPU,
+                allowSameTenantReacquire = true,
+                onRevoke = {
+                    synchronized(voiceNpuLeaseLock) {
+                        voiceNpuLeaseToken = null
+                    }
+                    envSetter(HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD, VoiceNpuStatusResolver.ENV_CPU_ONLY)
+                },
+            )
+            if (acq.granted) {
+                voiceNpuLeaseToken = acq.token
+                envSetter(HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD, VoiceNpuStatusResolver.ENV_ENABLED)
+                return true
+            }
+            voiceNpuLeaseToken = null
+            envSetter(HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD, VoiceNpuStatusResolver.ENV_CPU_ONLY)
+            return false
+        }
+    }
+
+    private fun releaseVoiceNpuLeaseAndForceCpuEnv() {
+        val tok = synchronized(voiceNpuLeaseLock) {
+            val prev = voiceNpuLeaseToken
+            voiceNpuLeaseToken = null
+            prev
+        }
+        if (tok != null) {
+            npuLease.release(tok)
+        }
+        npuLease.releaseIfOwnedBy(NpuTenant.VOICE_NPU)
+        envSetter(HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD, VoiceNpuStatusResolver.ENV_CPU_ONLY)
+    }
+
+    private fun hasAnyOpenNativeHandles(): Boolean {
+        if (activeNativeOpenOps.get() > 0) return true
+        val audioOpen = lock.withLock { activeEntry != null || retiringEntries.isNotEmpty() }
+        if (audioOpen) return true
+        return smartTurnLock.withLock { activeSmartTurn != null || retiringSmartTurns.isNotEmpty() }
+    }
+
+    private fun releaseVoiceNpuLeaseIfIdle() {
+        if (!hasAnyOpenNativeHandles()) {
+            releaseVoiceNpuLeaseAndForceCpuEnv()
+        }
+    }
 
     /**
      * Non-opening live capabilities query against `libharmony_audio_engine.so` (`nativeGetCapabilities`):
@@ -424,7 +525,10 @@ class OfflineAudioOrchestrator(
                 } finally {
                     lock.unlock()
                 }
-                toClose?.let { runCatching { backend.close(it.handle) } }
+                toClose?.let {
+                    runCatching { backend.close(it.handle) }
+                    releaseVoiceNpuLeaseIfIdle()
+                }
             }
         }
         return HarmonyAudioNative.parseCapabilitiesJson(raw, nativeLoadedFallback = true)
@@ -465,44 +569,55 @@ class OfflineAudioOrchestrator(
         }
         val stFile = inspectPacks().smartTurnModelFile ?: return null
         val path = stFile.absolutePath
-        val opened = runCatching { backend.smartTurnLoad(path, nThreads.coerceIn(1, 4)) }.getOrDefault(0L)
-        if (opened == 0L) return null
+        activeNativeOpenOps.incrementAndGet()
+        var opened = 0L
         var staleToClose = 0L
         var replacedToClose: SmartTurnEntry? = null
         var borrowed: SmartTurnEntry? = null
-        smartTurnLock.lock()
         try {
-            if (smartTurnGeneration != observedGen) {
-                staleToClose = opened
-            } else {
-                val existing = activeSmartTurn
-                if (existing != null && !existing.closeRequested && !existing.closed && existing.path == path) {
-                    existing.refCount++
-                    borrowed = existing
-                    staleToClose = opened
-                } else {
-                    if (existing != null && !existing.closed) {
-                        existing.closeRequested = true
-                        if (existing.refCount == 0) {
-                            existing.closed = true
-                            replacedToClose = existing
+            acquireVoiceNpuLeaseForNativeOpen()
+            opened = runCatching { backend.smartTurnLoad(path, nThreads.coerceIn(1, 4)) }.getOrDefault(0L)
+            if (opened != 0L) {
+                smartTurnLock.lock()
+                try {
+                    if (smartTurnGeneration != observedGen) {
+                        staleToClose = opened
+                    } else {
+                        val existing = activeSmartTurn
+                        if (existing != null && !existing.closeRequested && !existing.closed && existing.path == path) {
+                            existing.refCount++
+                            borrowed = existing
+                            staleToClose = opened
                         } else {
-                            retiringSmartTurns += existing
+                            if (existing != null && !existing.closed) {
+                                existing.closeRequested = true
+                                if (existing.refCount == 0) {
+                                    existing.closed = true
+                                    replacedToClose = existing
+                                } else {
+                                    retiringSmartTurns += existing
+                                }
+                            }
+                            val fresh = SmartTurnEntry(handle = opened, path = path, refCount = 1)
+                            activeSmartTurn = fresh
+                            borrowed = fresh
                         }
                     }
-                    val fresh = SmartTurnEntry(handle = opened, path = path, refCount = 1)
-                    activeSmartTurn = fresh
-                    borrowed = fresh
+                } finally {
+                    smartTurnLock.unlock()
                 }
             }
         } finally {
-            smartTurnLock.unlock()
+            activeNativeOpenOps.decrementAndGet()
         }
         if (staleToClose != 0L) {
             runCatching { backend.smartTurnUnload(staleToClose) }
         }
         if (replacedToClose != null) {
             runCatching { backend.smartTurnUnload(replacedToClose.handle) }
+        }
+        if (borrowed == null) {
+            releaseVoiceNpuLeaseIfIdle()
         }
         return borrowed
     }
@@ -529,6 +644,7 @@ class OfflineAudioOrchestrator(
                 } finally {
                     smartTurnLock.unlock()
                 }
+                releaseVoiceNpuLeaseIfIdle()
             }
         }
     }
@@ -555,6 +671,7 @@ class OfflineAudioOrchestrator(
         if (toCloseNow != null) {
             runCatching { backend.smartTurnUnload(toCloseNow.handle) }
         }
+        releaseVoiceNpuLeaseIfIdle()
     }
 
     val configuredThreads: Int
@@ -908,45 +1025,56 @@ class OfflineAudioOrchestrator(
             }
 
             // Step 4: Open native handle outside lock so barge-in abortTts & teardown never block.
+            // Gate HARMONY_VOICE_NPU_OFFLOAD through NdGuardNpuLease single-owner isolation BEFORE nativeOpen.
             val effectiveThreads = nThreads.coerceIn(1, 8)
-            val opened = runCatching {
-                backend.open(asrPath, ttsPath, effectiveThreads)
-            }.getOrDefault(0L)
-            if (opened == 0L) return null
-
-            // Step 5: Install opened handle unless a concurrent release invalidated openGen.
+            activeNativeOpenOps.incrementAndGet()
+            var opened = 0L
             var closeStaleOpened = false
             var installed: HandleEntry? = null
-            lock.lock()
             try {
-                if (sessionGeneration != openGen) {
-                    closeStaleOpened = true
-                } else {
-                    val entry = HandleEntry(
-                        handle = opened,
-                        asrPath = asrPath,
-                        ttsPath = ttsPath,
-                        refCount = 1,
-                    )
-                    activeEntry = entry
-                    threadBorrowDepth.set(myThreadDepth + 1)
-                    installed = entry
+                acquireVoiceNpuLeaseForNativeOpen()
+                opened = runCatching {
+                    backend.open(asrPath, ttsPath, effectiveThreads)
+                }.getOrDefault(0L)
+                if (opened != 0L) {
+                    // Step 5: Install opened handle unless a concurrent release invalidated openGen.
+                    lock.lock()
+                    try {
+                        if (sessionGeneration != openGen) {
+                            closeStaleOpened = true
+                        } else {
+                            val entry = HandleEntry(
+                                handle = opened,
+                                asrPath = asrPath,
+                                ttsPath = ttsPath,
+                                refCount = 1,
+                            )
+                            activeEntry = entry
+                            threadBorrowDepth.set(myThreadDepth + 1)
+                            installed = entry
+                        }
+                    } finally {
+                        lock.unlock()
+                    }
                 }
             } finally {
-                lock.unlock()
+                activeNativeOpenOps.decrementAndGet()
             }
             if (closeStaleOpened) {
                 runCatching { backend.close(opened) }
+                releaseVoiceNpuLeaseIfIdle()
                 return null
             }
-            if (installed != null) {
-                HardwareLeaseScheduler.recordCpuVoiceSessionActive(
-                    active = true,
-                    threads = effectiveThreads,
-                    memTotalMb = memTotalMbProvider(),
-                    voicePhase = phase,
-                )
+            if (installed == null) {
+                releaseVoiceNpuLeaseIfIdle()
+                return null
             }
+            HardwareLeaseScheduler.recordCpuVoiceSessionActive(
+                active = true,
+                threads = effectiveThreads,
+                memTotalMb = memTotalMbProvider(),
+                voicePhase = phase,
+            )
             return installed
         } finally {
             lock.lock()
@@ -986,6 +1114,7 @@ class OfflineAudioOrchestrator(
                 } finally {
                     lock.unlock()
                 }
+                releaseVoiceNpuLeaseIfIdle()
             }
         }
     }
@@ -1335,6 +1464,7 @@ class OfflineAudioOrchestrator(
             runCatching { backend.close(toCloseNow.handle) }
         }
         releaseSmartTurn()
+        releaseVoiceNpuLeaseIfIdle()
         HardwareLeaseScheduler.recordCpuVoiceSessionActive(active = false, threads = 0)
     }
 

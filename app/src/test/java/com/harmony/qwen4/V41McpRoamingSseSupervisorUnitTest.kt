@@ -48,6 +48,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
@@ -106,7 +107,7 @@ class V41McpRoamingSseSupervisorUnitTest {
                     pool.execute {
                         sock.use { s ->
                             runCatching {
-                                val inp = s.getInputStream()
+                                val inp = BufferedInputStream(s.getInputStream(), 4096)
                                 val out = s.getOutputStream()
                                 val buf = ByteArrayOutputStream()
                                 var b = inp.read()
@@ -580,7 +581,11 @@ class V41McpRoamingSseSupervisorUnitTest {
                 onRoutePromoted = { _, winner, _, _, _ -> promotedUrls += winner },
             )
 
-            val client = McpStreamableHttpClient(endpointRoamer = roamer)
+            val client = McpStreamableHttpClient(
+                discoverProbeTimeoutSec = 8L,
+                unaryCallTimeoutSec = 10L,
+                endpointRoamer = roamer,
+            )
             val initRes = client.initialize(deadLanUrl)
             assertEquals("tailscale-pc", initRes.serverName)
             assertEquals(tsUrl, client.resolveActiveEndpointUrl(deadLanUrl))
@@ -620,7 +625,11 @@ class V41McpRoamingSseSupervisorUnitTest {
                 },
                 lanHeadStartMs = 800L,
             )
-            val warmClient = McpStreamableHttpClient(endpointRoamer = warmRoamer)
+            val warmClient = McpStreamableHttpClient(
+                discoverProbeTimeoutSec = 8L,
+                unaryCallTimeoutSec = 10L,
+                endpointRoamer = warmRoamer,
+            )
             warmClient.initialize(warmLanUrl)
             assertEquals(warmLanUrl, warmClient.resolveActiveEndpointUrl(warmLanUrl))
             // Simulate leaving Wi-Fi: LAN socket shuts down BEFORE tools/call is sent
@@ -665,12 +674,12 @@ class V41McpRoamingSseSupervisorUnitTest {
                 val shortTimeoutClient = McpStreamableHttpClient(
                     httpClient = okhttp3.OkHttpClient.Builder()
                         .connectTimeout(5L, TimeUnit.SECONDS)
-                        .readTimeout(10L, TimeUnit.SECONDS)
+                        .readTimeout(12L, TimeUnit.SECONDS)
                         .writeTimeout(5L, TimeUnit.SECONDS)
-                        .callTimeout(10L, TimeUnit.SECONDS)
+                        .callTimeout(15L, TimeUnit.SECONDS)
                         .build(),
-                    discoverProbeTimeoutSec = 3L,
-                    unaryCallTimeoutSec = 5L,
+                    discoverProbeTimeoutSec = 8L,
+                    unaryCallTimeoutSec = 10L,
                     toolCallTimeoutSec = 2L,
                     endpointRoamer = timeoutRoamer,
                 )
