@@ -270,6 +270,20 @@ class V42McpOllamaSecurityHardeningUnitTest {
             McpStreamableHttpClient.formatHostOnlyForError("https://[::1]:8443/sse?key=xyz"),
         )
 
+        // resolveSameOriginEndpoint cross-origin exception must also redact paths & query strings
+        try {
+            McpStreamableHttpClient.resolveSameOriginEndpoint(
+                "https://good.example.com/mcp?api_key=base_secret_123",
+                "https://evil.example.com/steal?token=redirect_secret_456",
+            )
+            fail("Expected cross-origin McpProtocolException")
+        } catch (e: McpProtocolException) {
+            val msg = e.message.orEmpty()
+            assertTrue("Expected blocked host in error: $msg", msg.contains("https://evil.example.com"))
+            assertFalse("Must never leak redirect query token: $msg", msg.contains("redirect_secret_456"))
+            assertFalse("Must never leak base query token: $msg", msg.contains("base_secret_123"))
+        }
+
         // Unknown endpoint 404 never echoes query strings
         val handler = McpLocalServerHandler(host = fakeHost(), requireAuthProvider = { false })
         val resp404 = handler.handleHttpRequest(
@@ -449,6 +463,14 @@ class V42McpOllamaSecurityHardeningUnitTest {
         assertEquals("", unclosed.content)
         assertTrue(unclosed.thinkingUnclosed)
 
+        // Unicode length-expanding lowercase safety (Turkish 'İ' U+0130 -> "i\u0307"): zero index shift / IOOBE!
+        val turkish = McpLocalServerHandler.splitThinkingAndContent(
+            "<THINK>İstanbul is in Turkey İİİİİİİİİ</THINK>İstanbul is a major city.",
+        )
+        assertEquals("İstanbul is in Turkey İİİİİİİİİ", turkish.thinking)
+        assertEquals("İstanbul is a major city.", turkish.content)
+        assertFalse(turkish.thinkingUnclosed)
+
         val loadedFlag = AtomicReference(true)
         val chatCalls = AtomicInteger(0)
         val nextReply = AtomicReference(
@@ -523,7 +545,7 @@ class V42McpOllamaSecurityHardeningUnitTest {
             }
             loadedFlag.set(true)
 
-            // 4. POST /api/chat with num_predict = 0 -> immediate zero-token load ack (llama.cpp#35893)
+            // 4. POST /api/chat with num_predict = 0 -> immediate zero-token load ack (both non-empty & empty messages: [])
             val zeroPredictReq = """{"model":"qwen4-35b-a3b","stream":false,"options":{"num_predict":0},"messages":[{"role":"user","content":"warmup"}]}"""
             client.newCall(
                 Request.Builder().url("http://127.0.0.1:$port/api/chat").post(zeroPredictReq.toRequestBody(jsonMedia)).build(),
@@ -534,6 +556,24 @@ class V42McpOllamaSecurityHardeningUnitTest {
                 assertEquals("load", obj.getString("done_reason"))
                 assertEquals(0, obj.getInt("eval_count"))
                 assertEquals(0, chatCalls.get())
+            }
+            val zeroPredictEmptyMessagesReq = """{"model":"qwen4-35b-a3b","stream":false,"options":{"num_predict":0},"messages":[]}"""
+            client.newCall(
+                Request.Builder().url("http://127.0.0.1:$port/api/chat").post(zeroPredictEmptyMessagesReq.toRequestBody(jsonMedia)).build(),
+            ).execute().use { resp ->
+                assertEquals(200, resp.code)
+                val obj = JSONObject(resp.body!!.string())
+                assertTrue(obj.getBoolean("done"))
+                assertEquals("load", obj.getString("done_reason"))
+                assertEquals(0, obj.getInt("eval_count"))
+                assertEquals(0, chatCalls.get())
+            }
+            // Normal empty messages without num_predict=0 still fails closed with HTTP 400
+            val normalEmptyMessagesReq = """{"model":"qwen4-35b-a3b","stream":false,"messages":[]}"""
+            client.newCall(
+                Request.Builder().url("http://127.0.0.1:$port/api/chat").post(normalEmptyMessagesReq.toRequestBody(jsonMedia)).build(),
+            ).execute().use { resp ->
+                assertEquals(400, resp.code)
             }
 
             // 5. POST /api/chat (stream=false): separates message.thinking from message.content

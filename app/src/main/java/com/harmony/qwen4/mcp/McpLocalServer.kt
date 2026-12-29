@@ -1866,6 +1866,65 @@ class McpLocalServerHandler(
         val reqObj = runCatching { JSONObject(body) }.getOrElse {
             return ollamaErrorHttp(400, "Bad Request", "Invalid JSON request body for POST /api/chat")
         }
+
+        val activeModel = resolveActiveLocalModelId()
+        val requestedModel = optNonNullString(reqObj, "model").trim()
+        // Graceful fallback to Harmony's currently loaded local model when an Ollama client
+        // omits `model` or passes a generic alias (e.g. "llama3", "qwen3").
+        val resolvedModel = if (requestedModel.isEmpty() || !requestedModel.equals(activeModel, ignoreCase = true)) {
+            activeModel
+        } else {
+            requestedModel
+        }
+        val fellBackToActiveModel = requestedModel.isNotEmpty() && !requestedModel.equals(activeModel, ignoreCase = true)
+
+        val optionsObj = reqObj.optJSONObject("options")
+        val hasExplicitZeroPredict =
+            (optionsObj != null && optionsObj.has("num_predict") && !optionsObj.isNull("num_predict") && optionsObj.optInt("num_predict", -1) == 0) ||
+                (reqObj.has("max_tokens") && !reqObj.isNull("max_tokens") && reqObj.optInt("max_tokens", -1) == 0)
+
+        // Ollama `/api/chat` defaults to NDJSON streaming unless `"stream": false` is explicitly requested.
+        val stream = reqObj.optBoolean("stream", true)
+        val extraHeaders = buildMap {
+            if (fellBackToActiveModel) {
+                put("X-Harmony-Model-Fallback", resolvedModel)
+            }
+            if (stream) {
+                put("Cache-Control", "no-cache")
+            }
+        }
+
+        // Ollama/llama.cpp#35893: num_predict == 0 performs zero-token warm-load ack (including
+        // standard Ollama pings with empty `messages: []`) without running generation.
+        if (hasExplicitZeroPredict) {
+            val nowIso = Instant.ofEpochMilli(clockMs()).toString()
+            val doneObj = JSONObject()
+                .put("model", resolvedModel)
+                .put("created_at", nowIso)
+                .put("message", JSONObject().put("role", "assistant").put("content", ""))
+                .put("done", true)
+                .put("done_reason", "load")
+                .put("total_duration", 0L)
+                .put("eval_count", 0)
+            return if (!stream) {
+                McpHttpResponse(
+                    statusCode = 200,
+                    statusReason = "OK",
+                    contentType = "application/json; charset=utf-8",
+                    bodyBytes = doneObj.toString().toByteArray(Charsets.UTF_8),
+                    extraHeaders = extraHeaders,
+                )
+            } else {
+                McpHttpResponse(
+                    statusCode = 200,
+                    statusReason = "OK",
+                    contentType = CONTENT_TYPE_NDJSON,
+                    bodyBytes = (doneObj.toString() + "\n").toByteArray(Charsets.UTF_8),
+                    extraHeaders = extraHeaders,
+                )
+            }
+        }
+
         val messagesArr = reqObj.optJSONArray("messages")
         if (messagesArr == null || messagesArr.length() == 0) {
             return ollamaErrorHttp(400, "Bad Request", "Missing non-empty 'messages' array")
@@ -1896,21 +1955,6 @@ class McpLocalServerHandler(
             turns.joinToString("\n") { (role, content) -> "${role.replaceFirstChar { it.uppercase(Locale.ROOT) }}: $content" }
         }
 
-        val activeModel = resolveActiveLocalModelId()
-        val requestedModel = optNonNullString(reqObj, "model").trim()
-        // Graceful fallback to Harmony's currently loaded local model when an Ollama client
-        // omits `model` or passes a generic alias (e.g. "llama3", "qwen3").
-        val resolvedModel = if (requestedModel.isEmpty() || !requestedModel.equals(activeModel, ignoreCase = true)) {
-            activeModel
-        } else {
-            requestedModel
-        }
-        val fellBackToActiveModel = requestedModel.isNotEmpty() && !requestedModel.equals(activeModel, ignoreCase = true)
-
-        val optionsObj = reqObj.optJSONObject("options")
-        val hasExplicitZeroPredict =
-            (optionsObj != null && optionsObj.has("num_predict") && !optionsObj.isNull("num_predict") && optionsObj.optInt("num_predict", -1) == 0) ||
-                (reqObj.has("max_tokens") && !reqObj.isNull("max_tokens") && reqObj.optInt("max_tokens", -1) == 0)
         val maxTokens = when {
             optionsObj != null && optionsObj.has("num_predict") && !optionsObj.isNull("num_predict") ->
                 optionsObj.optInt("num_predict", 1024).takeIf { it > 0 }?.coerceIn(1, 4096)
@@ -1937,47 +1981,6 @@ class McpLocalServerHandler(
                 }
             }
             else -> null
-        }
-
-        // Ollama `/api/chat` defaults to NDJSON streaming unless `"stream": false` is explicitly requested.
-        val stream = reqObj.optBoolean("stream", true)
-        val extraHeaders = buildMap {
-            if (fellBackToActiveModel) {
-                put("X-Harmony-Model-Fallback", resolvedModel)
-            }
-            if (stream) {
-                put("Cache-Control", "no-cache")
-            }
-        }
-
-        // Ollama/llama.cpp#35893: num_predict == 0 performs zero-token warm-load ack without generating tokens.
-        if (hasExplicitZeroPredict) {
-            val nowIso = Instant.ofEpochMilli(clockMs()).toString()
-            val doneObj = JSONObject()
-                .put("model", resolvedModel)
-                .put("created_at", nowIso)
-                .put("message", JSONObject().put("role", "assistant").put("content", ""))
-                .put("done", true)
-                .put("done_reason", "load")
-                .put("total_duration", 0L)
-                .put("eval_count", 0)
-            return if (!stream) {
-                McpHttpResponse(
-                    statusCode = 200,
-                    statusReason = "OK",
-                    contentType = "application/json; charset=utf-8",
-                    bodyBytes = doneObj.toString().toByteArray(Charsets.UTF_8),
-                    extraHeaders = extraHeaders,
-                )
-            } else {
-                McpHttpResponse(
-                    statusCode = 200,
-                    statusReason = "OK",
-                    contentType = CONTENT_TYPE_NDJSON,
-                    bodyBytes = (doneObj.toString() + "\n").toByteArray(Charsets.UTF_8),
-                    extraHeaders = extraHeaders,
-                )
-            }
         }
 
         val startMs = clockMs()
@@ -2362,10 +2365,11 @@ class McpLocalServerHandler(
                 }
             }
 
-            val lower = rawAssistantText.lowercase(Locale.ROOT)
+            // Scan rawAssistantText directly with ignoreCase=true (NEVER slice by indices from
+            // lowercase(Locale.ROOT), which expands length on chars like Turkish U+0130 'İ'!).
             val openTag = "<think>"
             val closeTag = "</think>"
-            val firstOpen = lower.indexOf(openTag)
+            val firstOpen = rawAssistantText.indexOf(openTag, 0, ignoreCase = true)
             if (firstOpen < 0) {
                 return ThinkingSplitResult(thinking = "", content = rawAssistantText, thinkingUnclosed = false)
             }
@@ -2375,7 +2379,7 @@ class McpLocalServerHandler(
             var cursor = 0
             var unclosed = false
             while (cursor < rawAssistantText.length) {
-                val openIdx = lower.indexOf(openTag, cursor)
+                val openIdx = rawAssistantText.indexOf(openTag, cursor, ignoreCase = true)
                 if (openIdx < 0) {
                     contentBuf.append(rawAssistantText, cursor, rawAssistantText.length)
                     break
@@ -2384,7 +2388,7 @@ class McpLocalServerHandler(
                     contentBuf.append(rawAssistantText, cursor, openIdx)
                 }
                 val innerStart = openIdx + openTag.length
-                val closeIdx = lower.indexOf(closeTag, innerStart)
+                val closeIdx = rawAssistantText.indexOf(closeTag, innerStart, ignoreCase = true)
                 if (closeIdx < 0) {
                     if (thinkingBuf.isNotEmpty()) thinkingBuf.append('\n')
                     thinkingBuf.append(rawAssistantText, innerStart, rawAssistantText.length)

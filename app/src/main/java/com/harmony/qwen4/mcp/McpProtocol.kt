@@ -1879,6 +1879,11 @@ class McpStreamableHttpClient(
                                 endpointFuture.completeExceptionally(t)
                             }
                         } else if (payload.startsWith("{")) {
+                            if (McpStreamableParser.exceedsJsonNestingDepth(payload)) {
+                                throw McpProtocolException(
+                                    "Legacy SSE JSON nesting depth exceeds ${McpStreamableParser.MAX_CLIENT_JSON_NESTING_DEPTH} limit",
+                                )
+                            }
                             runCatching { JSONObject(payload) }.getOrNull()?.let { obj ->
                                 val idObj = obj.opt("id")
                                 val idLong = when (idObj) {
@@ -3081,21 +3086,23 @@ class McpStreamableHttpClient(
          */
         fun resolveSameOriginEndpoint(baseUrl: String, candidateEndpoint: String): String {
             val base = baseUrl.trim().toHttpUrlOrNull()
-                ?: throw McpProtocolException("Invalid base MCP endpoint URL: $baseUrl")
+                ?: throw McpProtocolException("Invalid base MCP endpoint URL for host '${formatHostOnlyForError(baseUrl)}'")
             val raw = candidateEndpoint.trim()
             if (raw.isEmpty()) return base.toString()
             val resolved = base.resolve(raw)
-                ?: throw McpProtocolException("Rejected invalid MCP endpoint '$raw' advertised by $baseUrl")
+                ?: throw McpProtocolException("Rejected invalid MCP endpoint advertised by ${formatHostOnlyForError(baseUrl)}")
             val resolvedStr = resolved.toString()
             val formattedHost = if (base.host.contains(':')) "[${base.host}]" else base.host
             if (!isSameOrigin(base.toString(), resolvedStr)) {
                 throw McpProtocolException(
-                    "Blocked cross-origin MCP endpoint '$resolvedStr' (must match origin ${base.scheme}://$formattedHost:${base.port})",
+                    "Blocked cross-origin MCP endpoint '${formatHostOnlyForError(resolvedStr)}' (must match origin ${base.scheme}://$formattedHost:${base.port})",
                 )
             }
             val policyErr = McpPolicyFirewall.validateEndpointUrl(resolvedStr)
             if (policyErr != null) {
-                throw McpProtocolException("Blocked policy-violating MCP endpoint '$resolvedStr': $policyErr")
+                throw McpProtocolException(
+                    "Blocked policy-violating MCP endpoint '${formatHostOnlyForError(resolvedStr)}': $policyErr",
+                )
             }
             return resolvedStr
         }
@@ -3373,6 +3380,14 @@ class McpWebSocketRpcClient(
     }
 
     private fun handleIncomingMessage(ws: WebSocket, rawText: String) {
+        if (McpStreamableParser.exceedsJsonNestingDepth(rawText)) {
+            failAllPending(
+                McpProtocolException(
+                    "MCP WebSocket JSON nesting depth exceeds ${McpStreamableParser.MAX_CLIENT_JSON_NESTING_DEPTH} limit",
+                ),
+            )
+            return
+        }
         val obj = runCatching { JSONObject(rawText) }.getOrNull() ?: return
         // Server-initiated bidirectional JSON-RPC request (e.g. elicitation/create)
         val method = obj.optString("method", "").trim()
