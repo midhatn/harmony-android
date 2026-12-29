@@ -9766,6 +9766,111 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    /**
+     * Play 2026 mandatory offline in-app reporting for Live Voice replies: stores only a local
+     * SHA-256 fingerprint (zero disk write in Temporary/Incognito mode, zero network), and when
+     * [redactLocally] is checked immediately stops TTS, clears the live caption, and redacts any
+     * matching latest assistant message in the active chat.
+     */
+    fun flagVoiceReply(
+        spokenOrCaptionText: String,
+        category: String,
+        note: String,
+        redactLocally: Boolean,
+    ) {
+        val text = spokenOrCaptionText.trim()
+        if (text.isEmpty()) return
+        if (redactLocally) {
+            stopSpeaking()
+        }
+        val incognitoSnapshot = _ui.value.isIncognito
+        val matchingMsgId = _ui.value.messages.lastOrNull {
+            it.role == "assistant" && (it.content.trim() == text || it.content.contains(text))
+        }?.id
+        viewModelScope.launch(Dispatchers.IO) {
+            val total = if (incognitoSnapshot) {
+                // Zero-disk Incognito invariant (#206): never persist voice flag reports in Incognito!
+                _ui.value.flagCount
+            } else {
+                FlagReportStore.saveVoiceReport(
+                    storeFile = flagStoreFile,
+                    category = category,
+                    note = note,
+                    spokenOrCaptionText = text,
+                    modelProfile = _ui.value.telemetry.modelProfile.ifBlank { "cohere-supertonic3-voice" },
+                    redactLocally = redactLocally,
+                )
+                FlagReportStore.listReports(flagStoreFile).size
+            }
+            _ui.update { cur ->
+                cur.copy(
+                    flagCount = total,
+                    liveVoiceCaptionAssistant = if (redactLocally) "" else cur.liveVoiceCaptionAssistant,
+                    messages = if (matchingMsgId != null) {
+                        cur.messages.map { m ->
+                            if (m.id == matchingMsgId) {
+                                m.copy(
+                                    flagged = true,
+                                    redacted = redactLocally,
+                                    flagCategory = category,
+                                )
+                            } else {
+                                m
+                            }
+                        }
+                    } else {
+                        cur.messages
+                    },
+                )
+            }
+            val flaggedMsg = matchingMsgId?.let { id -> _ui.value.messages.firstOrNull { it.id == id } }
+            if (flaggedMsg != null && !incognitoSnapshot && !_ui.value.isIncognito) {
+                persistIncrementalTurn(
+                    _ui.value.activeConversationId,
+                    _ui.value.activeConversationTitle,
+                    listOf(flaggedMsg),
+                    _ui.value.messages,
+                )
+            }
+        }
+    }
+
+    /**
+     * Play 2026 mandatory offline in-app reporting for Waraqa/Nuqta OCR extracted text: stores only
+     * a local SHA-256 fingerprint (zero disk write in Temporary/Incognito mode, zero network), and
+     * immediately dismisses the OCR preview sheet when [redactLocally] is checked.
+     */
+    fun flagWaraqaOcrPreview(
+        category: String,
+        note: String,
+        redactLocally: Boolean,
+    ) {
+        val preview = _ui.value.waraqaOcrPreview ?: return
+        val extracted = preview.extractedText.trim()
+        val modelLabel = preview.badgeLabel.ifBlank { "waraqa-nuqta-ocr" }
+        val incognitoSnapshot = _ui.value.isIncognito
+        if (redactLocally) {
+            dismissWaraqaOcrPreview()
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val total = if (incognitoSnapshot) {
+                // Zero-disk Incognito invariant (#206): never persist OCR flag reports in Incognito!
+                _ui.value.flagCount
+            } else {
+                FlagReportStore.saveOcrReport(
+                    storeFile = flagStoreFile,
+                    category = category,
+                    note = note,
+                    extractedOcrText = extracted,
+                    modelProfile = modelLabel,
+                    redactLocally = redactLocally,
+                )
+                FlagReportStore.listReports(flagStoreFile).size
+            }
+            _ui.update { cur -> cur.copy(flagCount = total) }
+        }
+    }
+
     @Volatile
     private var pendingMingRiggingMode: Boolean = false
 

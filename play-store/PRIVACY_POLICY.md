@@ -1,9 +1,9 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Privacy Policy — Harmony: Offline Private AI
 
-**Effective Date:** December 14, 2026 (Updated for `v4.1.0`: December 28, 2026)
+**Effective Date:** December 14, 2026 (Updated for `v4.2`: December 29, 2026)
 **Package ID:** `com.harmony.qwen4`
-**Version:** `4.1.0` (`versionCode = 20`)
+**Version:** `4.2` (100% APK-only upgrade over `v4.1.0`; zero model weight re-downloads)
 **Source Repository:** https://github.com/midhatn/harmony-android
 **Canonical Live Privacy Policy URL:** `https://github.com/midhatn/harmony-android/blob/main/play-store/PRIVACY_POLICY.md` *(must remain publicly accessible with HTTP 200; if you enable GitHub Pages, you may alternatively point Play Console to your public GitHub Pages URL hosting this exact file).*
 
@@ -18,7 +18,7 @@ All of the following remain strictly inside Harmony's private Android app storag
 - **Photos, Generated Images & Cached Thumbnails:** Content-addressed JPEGs/PNGs (both user-attached photos and locally generated Harmony Image Studio outputs) are stored privately in `<filesDir>/media/` so attached and generated images survive app restarts. Temporary full-resolution camera captures written via `FileProvider` into `<cacheDir>/camera_captures/` are deleted immediately after encoding (`0 B` residual capture leak).
 - **On-Device Model Weights & Prefix Caches:** Bundled Day-One Waraqa v1 Arabic OCR weights (`assets/waraqa/waraqa_v1_q8.q4ocr`, `12.87 MiB`, extracted once into `<filesDir>/waraqa/`), user-downloaded open-weight model files (`.q4rm`, `.q4e2`, `.q4t`, `.q4d`, `.q4v`, `.q4vo`, `.q4qr`, `ple_warmseed_*.bin`, `.q4vp`, `.q4img` + `.q4img.json` + `.json` tokenizers, `.q4aud`, `.q4st`, plus optional legacy BYOM `.q4dy`/`.q4sc`/`.q4rf`/`.q4ocr`), and local KV prefix caches (`.q4pc`) are stored strictly inside private app storage (`filesDir` / `noBackupFilesDir`) and never backed up to cloud storage. Scanned PDFs, searchable Arabic PDF exports, and photographed pages processed via Waraqa or Nuqta OCR run 100% offline on-device and never leave your phone.
 - **Personalization, Preferences & Optional BYOK Keys:** Your selected Response Style, optional Custom Instructions, voice speed, API Hub / `@me` MCP settings, and feature consent flags are stored only on your device. If you optionally provide a personal Bring-Your-Own-Key (BYOK) Tavily API key (`tvly-...`), it is encrypted locally using Android Keystore (`AES/GCM/NoPadding`, 256-bit) inside `harmony_secrets.xml` and explicitly excluded from cloud backups and device transfers via `backup_rules.xml` and `data_extraction_rules.xml`.
-- **Flagged Output Reports:** When you flag an AI text reply or generated image in-app, Harmony stores only a local SHA-256 hash prefix, category, and optional note inside `<filesDir>/ai_flag_reports.json` — never transmitted off-device.
+- **Flagged Output Reports (All 4 Offline AI Pillars):** When you flag an AI text reply, generated image, Live Voice reply, or Waraqa/Nuqta OCR output in-app, Harmony operates 100% offline (`0` network calls) and stores only a local 16-hex SHA-256 hash prefix, modality (`chat` / `image` / `voice` / `ocr`), structured harm category, and optional note inside `<filesDir>/ai_flag_reports.json` — never transmitted off-device and never containing raw prompts, chats, photos, audio, or OCR text. Inside **Temporary / Incognito Chats**, flagging writes **zero bytes to disk** and applies local hiding/redaction strictly in volatile RAM. Optional sanitized metadata-only JSON export (`harmony_ai_flag_reports_v2`) occurs strictly if initiated by the user.
 
 ## 2. Optional Network Activity (Explicitly User-Initiated Only)
 Harmony stays **100% offline during normal local chat, vision, OCR, voice, and on-device image generation**. Network connections occur **only** when you explicitly initiate one of the following actions:

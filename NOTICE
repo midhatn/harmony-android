@@ -173,6 +173,12 @@ GPL, LGPL, AGPL, or proprietary tracking/ad/analytics SDKs.
          executed locally on ARM64 CPU via bare-metal `libharmony_ocr_engine.so`.
    - OvisOCR3 (AIDC-AI — Apache License, Version 2.0)
      * Role: Optional BYOM `Q4VO` document OCR compatibility via `libharmony_ocr_engine.so`.
+   - Ordinary Arabic Script Converter (`com.harmony.qwen4.ocr.OrdinaryArabicScriptConverter`)
+     * License:  Apache License, Version 2.0 (clean-room Kotlin `H2` specification inspired by
+                 `SalahAlHaismawi/nuqta-ocr#6`)
+     * Role:     Optional ordinary non-Quran Arabic Imla'i normalization preserving the Divine Name
+                 (`اللَّٰهِ`), genuine MSA maddah, alef-maqsura tanween, and Muqatta'at, strictly
+                 disabled on Sacred Quran Mushaf flows (`OcrScriptPolicy.SACRED_QURAN_UTHMANI_VERBATIM`).
 
 9. Offline Full-Duplex Bilingual Voice Pack (Option 2 — `MidhatN/Harmony-v4`)
    - Cohere Transcribe 2.0 (`CohereLabs/cohere-transcribe-2.0`)
@@ -308,9 +314,12 @@ Harmony gratefully honors its founding community contributor:
 
 - Hashem Alamoudi (@abualhesh — https://github.com/abualhesh)
   * Role:   Founding Community Security, Concurrency, DSP, JNI & Quantization Auditor
-  * Impact: 28 community issues across the Harmony ecosystem (16 in
+  * Impact: 54 community issues across the Harmony ecosystem (28 in
             midhatn/harmony-hexagon-v81, including the P0 Tier-2 FITQ live
-            correctness/performance fix #205, plus 12 in midhatn/harmony-android),
-            strengthening memory safety, lock ordering, JNI/CheckJNI stability,
-            SHA-256 verification, LAN MCP security, and Arabic RTL reliability.
+            correctness/performance fix #205 and v4.2 Gate-Zero DSP/VTCM/VAE/
+            OCR/AV-Video audits #294-#305, plus 26 in midhatn/harmony-android,
+            including v4.2 Gate-Zero security/network/office/voice/UI audits
+            #198-#211), strengthening memory safety, lock ordering, JNI/CheckJNI
+            stability, SHA-256 verification, LAN MCP security, and Arabic RTL
+            reliability.
   * Ledger: See CONTRIBUTORS.md in the repository root for the full issue roll.

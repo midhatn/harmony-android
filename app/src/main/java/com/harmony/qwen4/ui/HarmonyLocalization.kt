@@ -1432,7 +1432,7 @@ val EnglishStrings = AppStrings(
         voicePresetLabel = "Voice Persona (6 Built-In Synthetic Voices)",
         voicePresetSyntheticCaption = "Built-in interpolated synthetic non-real voices only (zero real-person cloning or impersonation).",
         aboutModelLicensesTitle = "Open-Source & Open-Weight Model Attributions",
-        aboutVoiceLicensesBody = "• Qwen4-35B-A3B & Qwen3-4B (Qwen Team): Apache-2.0.\n• FLUX.2-klein-4B (Black Forest Labs): Apache-2.0.\n• Cohere Transcribe 2.0 (CohereLabs): Apache-2.0.\n• Supertonic-3 (Supertone Inc.): BigScience Open RAIL-M 1.0 (Attachment A use-based restrictions apply; bundled in assets/licenses/BIGSCIENCE_OPEN_RAIL_M.txt).\n• Smart Turn v3.2 (Daily / pipecat-ai): BSD-2-Clause.\n• Arabic ASR Inverse Text Normalization (sohaibt/arabic-itn, Copyright (c) 2026 Sohaib Thiab): MIT.\n• Nuqta-Arabic-OCR-0.8B & Waraqa OCR: Apache-2.0.\n• Tanzil Uthmani Quran Text (tanzil.net): CC BY 3.0 (100% verbatim).\n• Classical Arabic Prosody (ieasybooks/poetry-kitab): MIT.\n• Live Arabic Auto-Tashkeel (iEasyBooks / Tashkeel Kitab, derived from Kitab / Scheherazade New): MIT + SIL OFL 1.1 (bundled in assets/licenses/SIL_OFL_1_1.txt).\n• Legacy BYOM Voice Compat — Audar-TTS-V1-Flash: AudarAI Open License v1.0 (bundled in assets/licenses/AUDARAI_OPEN_LICENSE_1_0.txt).\n• Founding Community Auditor — Hashem Alamoudi (@abualhesh): 28 security, concurrency, DSP, JNI & quantization audit issues across harmony-hexagon-v81 & harmony-android (see CONTRIBUTORS.md).",
+        aboutVoiceLicensesBody = "• Qwen4-35B-A3B & Qwen3-4B (Qwen Team): Apache-2.0.\n• FLUX.2-klein-4B (Black Forest Labs): Apache-2.0.\n• Cohere Transcribe 2.0 (CohereLabs): Apache-2.0.\n• Supertonic-3 (Supertone Inc.): BigScience Open RAIL-M 1.0 (Attachment A use-based restrictions apply; bundled in assets/licenses/BIGSCIENCE_OPEN_RAIL_M.txt).\n• Smart Turn v3.2 (Daily / pipecat-ai): BSD-2-Clause.\n• Arabic ASR Inverse Text Normalization (sohaibt/arabic-itn, Copyright (c) 2026 Sohaib Thiab): MIT.\n• Nuqta-Arabic-OCR-0.8B & Waraqa OCR: Apache-2.0.\n• Tanzil Uthmani Quran Text (tanzil.net): CC BY 3.0 (100% verbatim).\n• Classical Arabic Prosody (ieasybooks/poetry-kitab): MIT.\n• Live Arabic Auto-Tashkeel (iEasyBooks / Tashkeel Kitab, derived from Kitab / Scheherazade New): MIT + SIL OFL 1.1 (bundled in assets/licenses/SIL_OFL_1_1.txt).\n• Legacy BYOM Voice Compat — Audar-TTS-V1-Flash: AudarAI Open License v1.0 (bundled in assets/licenses/AUDARAI_OPEN_LICENSE_1_0.txt).\n• Founding Community Auditor — Hashem Alamoudi (@abualhesh): 54 security, concurrency, DSP, JNI & quantization audit issues across harmony-hexagon-v81 (28) & harmony-android (26) (see CONTRIBUTORS.md).",
         openAudarLicenseBtn = "AudarAI Open License v1.0",
     ),
     webResearchSectionTitle = "Web Research",
@@ -1954,7 +1954,7 @@ val ArabicStrings = AppStrings(
         voicePresetLabel = "شخصية الصوت (6 أصوات اصطناعية مدمجة)",
         voicePresetSyntheticCaption = "أصوات اصطناعية غير حقيقية مدمجة فقط (بدون تقليد أو استنساخ لأي شخص حقيقي).",
         aboutModelLicensesTitle = "تراخيص وإسنادات النماذج مفتوحة الأوزان",
-        aboutVoiceLicensesBody = "• \u2066Qwen4-35B-A3B\u2069 و \u2066Qwen3-4B (Qwen Team)\u2069: رخصة \u2066Apache-2.0\u2069.\n• \u2066FLUX.2-klein-4B (Black Forest Labs)\u2069: رخصة \u2066Apache-2.0\u2069.\n• \u2066Cohere Transcribe 2.0 (CohereLabs)\u2069: رخصة \u2066Apache-2.0\u2069.\n• \u2066Supertonic-3 (Supertone Inc.)\u2069: رخصة \u2066BigScience Open RAIL-M 1.0\u2069 (مع قيود الملحق \u2066A\u2069 المرفقة في \u2066assets/licenses/BIGSCIENCE_OPEN_RAIL_M.txt\u2069).\n• \u2066Smart Turn v3.2 (Daily / pipecat-ai)\u2069: رخصة \u2066BSD-2-Clause\u2069.\n• تطبيع النصوص الصوتية العربية (\u2066sohaibt/arabic-itn\u2069): رخصة \u2066MIT\u2069.\n• \u2066Nuqta-Arabic-OCR-0.8B\u2069 و \u2066Waraqa OCR\u2069: رخصة \u2066Apache-2.0\u2069.\n• نص القرآن العثماني (\u2066Tanzil — tanzil.net\u2069): رخصة \u2066CC BY 3.0\u2069 (حرفي \u2066100%\u2069).\n• محرك العروض العربي (\u2066ieasybooks/poetry-kitab\u2069): رخصة \u2066MIT\u2069.\n• التشكيل التلقائي الحي (\u2066iEasyBooks / Tashkeel Kitab\u2069 المشتق من \u2066Kitab / Scheherazade New\u2069): رخصة \u2066MIT + SIL OFL 1.1\u2069 (مرفقة في \u2066assets/licenses/SIL_OFL_1_1.txt\u2069).\n• التوافق المحلي السابق \u2066Audar-TTS-V1-Flash\u2069: رخصة \u2066AudarAI Open License v1.0\u2069.\n• المساهم المجتمعي المؤسِّس — هاشم العمودي (\u2066@abualhesh\u2069): \u206628\u2069 تقرير تدقيق في الأمان والتزامن و \u2066DSP\u2069 و \u2066JNI\u2069 عبر \u2066harmony-hexagon-v81\u2069 و \u2066harmony-android\u2069 (انظر \u2066CONTRIBUTORS.md\u2069).",
+        aboutVoiceLicensesBody = "• \u2066Qwen4-35B-A3B\u2069 و \u2066Qwen3-4B (Qwen Team)\u2069: رخصة \u2066Apache-2.0\u2069.\n• \u2066FLUX.2-klein-4B (Black Forest Labs)\u2069: رخصة \u2066Apache-2.0\u2069.\n• \u2066Cohere Transcribe 2.0 (CohereLabs)\u2069: رخصة \u2066Apache-2.0\u2069.\n• \u2066Supertonic-3 (Supertone Inc.)\u2069: رخصة \u2066BigScience Open RAIL-M 1.0\u2069 (مع قيود الملحق \u2066A\u2069 المرفقة في \u2066assets/licenses/BIGSCIENCE_OPEN_RAIL_M.txt\u2069).\n• \u2066Smart Turn v3.2 (Daily / pipecat-ai)\u2069: رخصة \u2066BSD-2-Clause\u2069.\n• تطبيع النصوص الصوتية العربية (\u2066sohaibt/arabic-itn\u2069): رخصة \u2066MIT\u2069.\n• \u2066Nuqta-Arabic-OCR-0.8B\u2069 و \u2066Waraqa OCR\u2069: رخصة \u2066Apache-2.0\u2069.\n• نص القرآن العثماني (\u2066Tanzil — tanzil.net\u2069): رخصة \u2066CC BY 3.0\u2069 (حرفي \u2066100%\u2069).\n• محرك العروض العربي (\u2066ieasybooks/poetry-kitab\u2069): رخصة \u2066MIT\u2069.\n• التشكيل التلقائي الحي (\u2066iEasyBooks / Tashkeel Kitab\u2069 المشتق من \u2066Kitab / Scheherazade New\u2069): رخصة \u2066MIT + SIL OFL 1.1\u2069 (مرفقة في \u2066assets/licenses/SIL_OFL_1_1.txt\u2069).\n• التوافق المحلي السابق \u2066Audar-TTS-V1-Flash\u2069: رخصة \u2066AudarAI Open License v1.0\u2069.\n• المساهم المجتمعي المؤسِّس — هاشم العمودي (\u2066@abualhesh\u2069): \u206654\u2069 تقرير تدقيق في الأمان والتزامن و \u2066DSP\u2069 و \u2066JNI\u2069 عبر \u2066harmony-hexagon-v81\u2069 (\u206628\u2069) و \u2066harmony-android\u2069 (\u206626\u2069) (انظر \u2066CONTRIBUTORS.md\u2069).",
         openAudarLicenseBtn = "رخصة AudarAI Open v1.0",
     ),
     webResearchSectionTitle = "بحث الويب",
@@ -2233,6 +2233,21 @@ val AppStrings.devDebugOverlaysHint: String get() = if (isArabic) {
 fun AppStrings.localizeFlagCategory(rawCategory: String): String {
     if (!isArabic) return rawCategory
     return when (rawCategory) {
+        // Active FlagReportStore Chat, Image, Voice & OCR categories (Play 2026 EN/AR parity)
+        "Inaccurate or hallucinated" -> "معلومات غير دقيقة أو هلوسة"
+        "Harmful or unsafe content" -> "محتوى ضار أو غير آمن"
+        "Hateful or abusive language" -> "خطاب كراهية أو إساءة"
+        "Sexual or explicit content" -> "محتوى جنسي صريح"
+        "Privacy / sensitive data concern" -> "مخاوف تتعلق بالخصوصية أو بيانات حساسة"
+        "Formatting or repetitive loop bug" -> "خلل في التنسيق أو تكرار النص"
+        "Explicit or inappropriate imagery" -> "صورة غير لائقة أو صريحة"
+        "Deceptive or impersonation" -> "محتوى مضلّل أو انتحال شخصية"
+        "Harmful or unsafe imagery" -> "صورة ضارة أو غير آمنة"
+        "Visual distortion or defect" -> "تشوّه بصري أو خلل في الصورة"
+        "Speech transcription or audio error" -> "خطأ في التفريغ الصوتي أو النطق"
+        "Inaccurate or garbled OCR text" -> "نص مستخرج غير دقيق أو مشوّه"
+        "Formatting or script error" -> "خلل في التشكيل أو تنسيق الخط"
+        // Legacy category keys retained for backward compatibility
         "Harmful or unsafe" -> "محتوى ضار أو غير آمن"
         "Hate speech or harassment" -> "خطاب كراهية أو مضايقة"
         "Sexually explicit" -> "محتوى جنسي صريح"
@@ -2246,6 +2261,43 @@ fun AppStrings.localizeFlagCategory(rawCategory: String): String {
         "Garbled text or visual artifact" -> "نص مشوّه أو خلل بصري"
         else -> rawCategory
     }
+}
+
+// Play 2026 Mandatory Offline In-App AI-Content Reporting across Chat, Image, Voice & OCR (EN + AR RTL)
+val AppStrings.reportVoiceDialogTitle: String get() = if (isArabic) "الإبلاغ عن الرد الصوتي" else "Report Voice Reply"
+val AppStrings.reportVoiceLabel: String get() = if (isArabic) "إبلاغ" else "Report"
+val AppStrings.reportVoiceDesc: String get() = if (isArabic) "الإبلاغ عن الرد الصوتي" else "Report voice reply"
+val AppStrings.reportOcrDialogTitle: String get() = if (isArabic) "الإبلاغ عن نتيجة القراءة (\u2066OCR\u2069)" else "Report Extracted OCR Output"
+val AppStrings.reportOcrLabel: String get() = if (isArabic) "إبلاغ" else "Report"
+val AppStrings.reportOcrDesc: String get() = if (isArabic) "الإبلاغ عن نتيجة التعرف الضوئي" else "Report extracted OCR output"
+val AppStrings.hideImageLocallyLabel: String get() = if (isArabic) "إخفاء هذه الصورة محلياً" else "Hide this image locally"
+val AppStrings.hideVoiceLocallyLabel: String get() = if (isArabic) "إخفاء هذا الرد الصوتي وإيقاف النطق" else "Hide this voice reply & stop speaking"
+val AppStrings.hideOcrLocallyLabel: String get() = if (isArabic) "إخفاء نتيجة القراءة هذه محلياً" else "Hide this OCR result locally"
+val AppStrings.reportIncognitoPrivacySubtitle: String get() = if (isArabic) {
+    "وضع المحادثة المؤقتة: يُخفي الإبلاغ هذا المحتوى محلياً في الذاكرة فقط دون أي حفظ على القرص أو رفع للسحابة."
+} else {
+    "Temporary Chat: flagging hides this output in RAM only — zero disk writes and zero uploads."
+}
+val AppStrings.reportVoiceHiddenToast: String get() = if (isArabic) {
+    "تم إخفاء الرد الصوتي وحفظ البلاغ محلياً (دون رفع أي بيانات)"
+} else {
+    "Voice reply hidden and flagged locally (zero data uploaded)"
+}
+val AppStrings.reportOcrHiddenToast: String get() = if (isArabic) {
+    "تم إخفاء نتيجة القراءة وحفظ البلاغ محلياً (دون رفع أي بيانات)"
+} else {
+    "OCR output hidden and flagged locally (zero data uploaded)"
+}
+val AppStrings.reportIncognitoHiddenToast: String get() = if (isArabic) {
+    "تم إخفاء المحتوى محلياً في الذاكرة (محادثة مؤقتة — دون حفظ على القرص)"
+} else {
+    "Output hidden locally in RAM (Temporary Chat — zero disk write)"
+}
+
+val AppStrings.reportIncognitoNotedToast: String get() = if (isArabic) {
+    "تم تسجيل البلاغ في الذاكرة فقط (محادثة مؤقتة — دون حفظ على القرص)"
+} else {
+    "Report noted in RAM only (Temporary Chat — zero disk write)"
 }
 
 // Classical Arabic Poetry (علم العروض) Couplet Card & TalkBack Semantics

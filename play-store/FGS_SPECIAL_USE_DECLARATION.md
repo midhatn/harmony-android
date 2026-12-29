@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# Google Play Foreground Service (`specialUse`) & User-Initiated Transfer Declaration — `v4.1.0`
+# Google Play Foreground Service (`specialUse`) & User-Initiated Transfer Declaration — `v4.2`
 
-Use these exact declarations and the demo video script in **Google Play Console -> App content -> Foreground service permissions** for **`com.harmony.qwen4` (`v4.1.0`, `versionCode = 20`)**.
+Use these exact declarations and the demo video script in **Google Play Console -> App content -> Foreground service permissions** for **`com.harmony.qwen4` (`v4.2`, 100% APK-only upgrade over `v4.1.0` with zero model weight re-downloads and `+0` new permissions)**.
 
 ---
 
@@ -12,10 +12,10 @@ Use these exact declarations and the demo video script in **Google Play Console 
    - **Type:** `android:foregroundServiceType="specialUse"`
    - **Manifest Subtype (`android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE` verbatim):**
      > `User-initiated on-device LLM inference and local image generation engine (Hexagon NPU and ARM64 CPU) serving a local loopback OpenAI-compatible API for Harmony chat and local developer tools`
-   - **Note on `:image` Subprocess (`HarmonyImageService`) & Foreground-Only Live Voice:** `:image` runs as a bound ephemeral service (`android:exported="false"`, `android:process=":image"`) exclusively coordinated by `:engine` under a single-accelerator lease; it declares **zero** extra FGS types or permissions. Likewise, `v4.1.0` Full-Duplex Live Voice (`RECORD_AUDIO` + `MODIFY_AUDIO_SETTINGS`, `PLAY_PERMS=12`, `FORBIDDEN_PERMS_COUNT=0`, powered by Option 2 Voice + AV Video Pack: Apache-2.0 `Cohere Transcribe 2.0 (2B)` + `Supertone/supertonic-3` + `Smart Turn v3.2` + `14.39 MiB` AV Video Pack) runs **strictly in the foreground** inside `LiveVoiceDialog` and releases `AudioRecord` + unmaps audio `.q4aud` weights (`0 MB` idle audio RAM) immediately on `ON_STOP`/screen lock/Hang Up — Harmony declares **ZERO `FOREGROUND_SERVICE_MICROPHONE`**.
+   - **Note on `:image` Subprocess (`HarmonyImageService`) & Foreground-Only Live Voice:** `:image` runs as a bound ephemeral service (`android:exported="false"`, `android:process=":image"`) exclusively coordinated by `:engine` under a single-accelerator lease; it declares **zero** extra FGS types or permissions. Likewise, `v4.2` Full-Duplex Live Voice (`RECORD_AUDIO` + `MODIFY_AUDIO_SETTINGS`, `PLAY_PERMS=12`, `FORBIDDEN_PERMS_COUNT=0`, powered by Option 2 Voice + AV Video Pack: Apache-2.0 `Cohere Transcribe 2.0 (2B)` + `Supertone/supertonic-3` + `Smart Turn v3.2` + `14.39 MiB` AV Video Pack) runs **strictly in the foreground** inside `LiveVoiceDialog` and releases `AudioRecord` + unmaps audio `.q4aud` weights (`0 MB` idle audio RAM) immediately on `ON_STOP`/screen lock/Hang Up — Harmony declares **ZERO `FOREGROUND_SERVICE_MICROPHONE`**.
 2. **Multi-GB Model Downloads (`RUN_USER_INITIATED_JOBS` / Android 14–16 UIDT — NOT `dataSync` FGS):**
    - **Service Component:** `com.harmony.qwen4.models.ModelTransferJobService` (`BIND_JOB_SERVICE`, `RUN_USER_INITIATED_JOBS`)
-   - **Why UIDT instead of `dataSync` FGS:** Resumable downloads of the **3-Option `v4.1.0` Catalog** (**`20.58 GiB`** Core AI + optional **`1.31 GiB`** Voice & AV Video Pack + optional **`4.35 GiB`** universal `FLUX.2-klein-4B` Image Generation) use Android's official **User-Initiated Data Transfer (`UIDT`)** job API (with pause/resume, SHA-256 verification, and Wi-Fi awareness) rather than `foregroundServiceType="dataSync"`, avoiding Android 15/16's 6-hour `dataSync` FGS OS timeout and keeping Harmony's declared FGS footprint minimal (only `specialUse`).
+   - **Why UIDT instead of `dataSync` FGS:** Resumable downloads of the unchanged **3-Option `MidhatN/Harmony-v4` Catalog** (**`20.58 GiB`** Core AI + optional **`1.31 GiB`** Voice & AV Video Pack + optional **`4.35 GiB`** universal `FLUX.2-klein-4B` Image Generation; zero weight re-downloads for existing `v4.1.0` users) use Android's official **User-Initiated Data Transfer (`UIDT`)** job API (with pause/resume, SHA-256 verification, and Wi-Fi awareness) rather than `foregroundServiceType="dataSync"`, avoiding Android 15/16's 6-hour `dataSync` FGS OS timeout and keeping Harmony's declared FGS footprint minimal (only `specialUse`).
 
 ---
 
@@ -28,7 +28,7 @@ Use these exact declarations and the demo video script in **Google Play Console 
 
 ---
 
-## 3. 45–60 Second Play Console Demo Video Script (Exact `v3.0.1` UI)
+## 3. 45–60 Second Play Console Demo Video Script (Exact `v4.2` UI)
 Record a single continuous screen recording (no cuts, MP4/WebM or unlisted YouTube link accepted by Play Console) on a physical Android phone:
 
 1. **0:00–0:08 — Open Harmony & Dedicated API Hub:** Launch **Harmony: Offline Private AI**, tap the **API Hub** icon (or open Drawer **≡ -> API Hub**). Show that the local server is **Stopped** by default and set to **USB Loopback (`127.0.0.1:8080/v1`)**.

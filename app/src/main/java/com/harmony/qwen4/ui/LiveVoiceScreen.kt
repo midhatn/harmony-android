@@ -46,6 +46,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ClosedCaption
+import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -104,6 +105,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.harmony.qwen4.data.FeatureConsentType
+import com.harmony.qwen4.data.FlagReportStore
 import com.harmony.qwen4.data.FullDuplexState
 import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.data.MediaEncoder
@@ -154,6 +156,8 @@ fun LiveVoiceDialog(
     var showFullDuplexMicConsentDialog by rememberSaveable { mutableStateOf(false) }
     var showMicPermanentDenialDialog by rememberSaveable { mutableStateOf(false) }
     var pendingMicSettingsReturn by rememberSaveable { mutableStateOf(false) }
+    var showVoiceFlagDialog by rememberSaveable { mutableStateOf(false) }
+    var pendingFlagVoiceText by rememberSaveable { mutableStateOf("") }
     var lastHandledSpeechNonce by remember { mutableIntStateOf(state.liveSpeechDoneNonce) }
     var lastHandledCaptureErrNonce by remember { mutableIntStateOf(state.fullDuplexSnapshot.captureErrorNonce) }
 
@@ -614,6 +618,32 @@ fun LiveVoiceDialog(
                             }
                         }
 
+                        // Play 2026 mandatory offline AI-content flag button stays reachable even when captions (CC) are hidden!
+                        if (!showCaptions && state.liveVoiceCaptionAssistant.isNotBlank()) {
+                            Surface(
+                                color = Color(0xFF14171F),
+                                shape = CircleShape,
+                                border = BorderStroke(1.dp, Color(0xFF3B4254)),
+                                onClick = {
+                                    pendingFlagVoiceText = state.liveVoiceCaptionAssistant
+                                    vm.stopSpeaking()
+                                    showVoiceFlagDialog = true
+                                },
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Flag,
+                                        contentDescription = strings.reportVoiceDesc,
+                                        tint = Color(0xFFCBD5E1),
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+
                         // Live Captions toggle (CC) — >= 48dp WCAG 2.2 touch target
                         Surface(
                             color = if (showCaptions) Color(0xFF1E293B) else Color(0xFF14171F),
@@ -1028,6 +1058,47 @@ fun LiveVoiceDialog(
                                         color = Color(0xFFF8FAFC),
                                         textAlign = TextAlign.Center,
                                     )
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                            .clip(RoundedCornerShape(50))
+                                            .semantics {
+                                                role = Role.Button
+                                                contentDescription = strings.reportVoiceDesc
+                                            }
+                                            .clickable(role = Role.Button) {
+                                                pendingFlagVoiceText = state.liveVoiceCaptionAssistant
+                                                vm.stopSpeaking()
+                                                showVoiceFlagDialog = true
+                                            },
+                                    ) {
+                                        Surface(
+                                            color = Color(0xFF14171F),
+                                            shape = RoundedCornerShape(50),
+                                            border = BorderStroke(1.dp, Color(0xFF3B4254)),
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Flag,
+                                                    contentDescription = null,
+                                                    tint = Color(0xFF94A3B8),
+                                                    modifier = Modifier.size(14.dp),
+                                                )
+                                                Text(
+                                                    text = strings.reportVoiceLabel,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = Color(0xFFCBD5E1),
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                )
+                                            }
+                                        }
+                                    }
                                 } else if (state.liveVoiceCaptionUser.isBlank()) {
                                     Text(
                                         text = strings.liveEmptyHint,
@@ -1189,6 +1260,47 @@ fun LiveVoiceDialog(
                                                 color = Color(0xFFF8FAFC),
                                                 textAlign = TextAlign.Center,
                                             )
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier
+                                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                                    .clip(RoundedCornerShape(50))
+                                                    .semantics {
+                                                        role = Role.Button
+                                                        contentDescription = strings.reportVoiceDesc
+                                                    }
+                                                    .clickable(role = Role.Button) {
+                                                        pendingFlagVoiceText = state.liveVoiceCaptionAssistant
+                                                        vm.stopSpeaking()
+                                                        showVoiceFlagDialog = true
+                                                    },
+                                            ) {
+                                                Surface(
+                                                    color = Color(0xFF14171F),
+                                                    shape = RoundedCornerShape(50),
+                                                    border = BorderStroke(1.dp, Color(0xFF3B4254)),
+                                                ) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.Flag,
+                                                            contentDescription = null,
+                                                            tint = Color(0xFF94A3B8),
+                                                            modifier = Modifier.size(14.dp),
+                                                        )
+                                                        Text(
+                                                            text = strings.reportVoiceLabel,
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = Color(0xFFCBD5E1),
+                                                            maxLines = 1,
+                                                            softWrap = false,
+                                                        )
+                                                    }
+                                                }
+                                            }
                                         } else if (state.liveVoiceCaptionUser.isBlank()) {
                                             Text(
                                                 text = strings.liveEmptyHint,
@@ -1297,6 +1409,31 @@ fun LiveVoiceDialog(
                 ) {
                     Text(strings.openAppSettingsBtn)
                 }
+            },
+        )
+    }
+
+    if (showVoiceFlagDialog && pendingFlagVoiceText.isNotBlank()) {
+        FlagOutputDialog(
+            modality = FlagReportStore.Modality.VOICE,
+            isIncognito = state.isIncognito,
+            onDismiss = {
+                showVoiceFlagDialog = false
+                pendingFlagVoiceText = ""
+            },
+            onSubmit = { category, note, redact ->
+                val targetText = pendingFlagVoiceText
+                showVoiceFlagDialog = false
+                pendingFlagVoiceText = ""
+                vm.flagVoiceReply(targetText, category, note, redact)
+                showDialogNotice(
+                    when {
+                        state.isIncognito && redact -> strings.reportIncognitoHiddenToast
+                        state.isIncognito -> strings.reportIncognitoNotedToast
+                        redact -> strings.reportVoiceHiddenToast
+                        else -> strings.flagSavedToast
+                    },
+                )
             },
         )
     }

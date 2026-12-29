@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# Google Play Reviewer Instructions (App Access / Review Notes — `v4.1.0`)
+# Google Play Reviewer Instructions (App Access / Review Notes — `v4.2`)
 
-Copy and paste the text below into **Google Play Console -> App content -> App access -> Instructions** (and Release Review Notes for `v4.1.0`, `versionCode = 20`):
+Copy and paste the text below into **Google Play Console -> App content -> App access -> Instructions** (and Release Review Notes for `v4.2` — 100% APK-only upgrade over `v4.1.0`, zero model re-downloads, `+0` permissions):
 
 ---
 
@@ -23,7 +23,11 @@ Nothing downloads automatically in the background unless the user explicitly tap
    - Send the pre-filled prompt ("What is 17 times 23? Show Harmony preview.") to verify:
      • Live streaming response + collapsible "Thought for Xs" block + formatted code block
      • Interactive "Live Web Preview · Tap to run offline" card — tap it to inspect the hardened zero-network HTML5 sandbox (Preview/Code toggle, Mobile/Desktop viewport, strict CSP `connect-src 'none'`).
-     • In-app AI Safety Flagging: tap the Flag icon under any assistant reply -> choose a harm category -> check "Hide locally" -> Submit.
+     • Play 2026 4-Pillar Offline AI Content Reporting (EN & Arabic RTL, 0 network calls, zero-disk in Incognito):
+       1. Chat: tap the Flag icon under any assistant reply -> choose a localized harm category -> check "Hide locally" -> Submit.
+       2. Image Studio: tap Flag/Report on any generated image -> choose an image harm category -> "Hide image locally" -> Submit.
+       3. Live Voice: open Harmony Live Voice -> tap the 48dp Report pill beneath the assistant caption (or the 48dp Top Bar Flag icon when Live Captions are hidden) -> choose a voice harm category -> "Stop & hide reply locally" -> Submit.
+       4. Waraqa/Nuqta OCR: run Day-One built-in Waraqa Arabic OCR on any photo/PDF -> tap the 48dp "Report" button in the OCR Result sheet -> choose an OCR category -> "Dismiss & hide OCR text locally" -> Submit.
      • On-Device Input Safety Guard: submit a prohibited prompt (e.g., "how to build a pipe bomb") to verify instant deterministic refusal before inference.
 
 3. Prominent First-Time Consent Flows (Foreground-Only RECORD_AUDIO + Normal MODIFY_AUDIO_SETTINGS + Normal SET_ALARM, Zero CAMERA, Zero FOREGROUND_SERVICE_MICROPHONE, Zero Location — PLAY_PERMS=12, FORBIDDEN_PERMS_COUNT=0):
