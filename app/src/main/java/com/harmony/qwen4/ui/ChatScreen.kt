@@ -4,13 +4,16 @@ package com.harmony.qwen4.ui
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipDescription
+import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
 import android.os.SystemClock
 import android.speech.RecognizerIntent
+import android.view.FrameMetrics
 import android.view.HapticFeedbackConstants
+import android.view.Window
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -151,6 +154,7 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -167,7 +171,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -551,22 +554,44 @@ fun ChatScreen(
         }
     }
 
-    // 2b. [D2-8] Lightweight throttled <=10 Hz UI frame-duration reporting into :app-scoped ADPF
-    //     session strictly during active streaming (0 wakeups when idle, 0 Main-thread Binder IPC).
-    LaunchedEffect(state.isGenerating) {
-        if (!state.isGenerating) return@LaunchedEffect
-        var prevFrameNs = 0L
-        var lastReportNs = 0L
-        while (true) {
-            val frameNs = withFrameNanos { it }
-            if (prevFrameNs > 0L && (frameNs - lastReportNs) >= AdpfWorkDurationController.STREAMING_UI_ADPF_REPORT_INTERVAL_NS) {
-                AdpfWorkDurationController.shared.reportUiFrameDurationAsync(
-                    frameStartNs = prevFrameNs,
-                    frameEndNs = frameNs,
-                )
-                lastReportNs = frameNs
+    // 2b. [D2-8] Real FrameMetrics ADPF reporting strictly during active streaming:
+    //     Window.OnFrameMetricsAvailableListener fires ONLY when Android actually renders a frame
+    //     (0 idle 120 Hz Choreographer wakeups during prefill/tool calls/collapsed <think>!),
+    //     delivers true TOTAL_DURATION & GPU_DURATION on a background HandlerThread, and rate-limits
+    //     PowerHAL Binder IPC to <= 10 Hz off the Main Thread.
+    DisposableEffect(state.isGenerating, context) {
+        if (!state.isGenerating) {
+            onDispose { }
+        } else {
+            val activityWindow = generateSequence(context) { (it as? ContextWrapper)?.baseContext }
+                .filterIsInstance<Activity>()
+                .firstOrNull()
+                ?.window
+            if (activityWindow == null) {
+                onDispose { }
+            } else {
+                val listener = Window.OnFrameMetricsAvailableListener { _, metrics, _ ->
+                    if (metrics != null) {
+                        val totalNs = metrics.getMetric(FrameMetrics.TOTAL_DURATION)
+                        val gpuNs = metrics.getMetric(FrameMetrics.GPU_DURATION)
+                        val startNs = metrics.getMetric(FrameMetrics.INTENDED_VSYNC_TIMESTAMP)
+                        AdpfWorkDurationController.shared.reportUiFrameMetricsAsync(
+                            totalDurationNs = totalNs,
+                            gpuDurationNs = gpuNs,
+                            workPeriodStartNs = startNs,
+                        )
+                    }
+                }
+                runCatching {
+                    activityWindow.addOnFrameMetricsAvailableListener(
+                        listener,
+                        AdpfWorkDurationController.frameMetricsHandler,
+                    )
+                }
+                onDispose {
+                    runCatching { activityWindow.removeOnFrameMetricsAvailableListener(listener) }
+                }
             }
-            prevFrameNs = frameNs
         }
     }
 

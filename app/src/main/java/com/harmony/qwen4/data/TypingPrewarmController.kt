@@ -72,6 +72,25 @@ object TypingStartPrefixPrewarmPolicy {
     const val DEFAULT_MIN_CHARS: Int = 3
     const val MIN_UNPLUGGED_BATTERY_PCT: Int = 15
 
+    /**
+     * Pure device/foreground/battery/thermal gate shared by both typing-start prefix pre-warm
+     * (warm engine) and cold `:engine` typing-start auto-wake (`[P0-1]`, stopped engine).
+     */
+    fun isDeviceReadyForTypingWake(
+        isUiForeground: Boolean,
+        isScreenInteractive: Boolean,
+        batteryPercent: Int = 100,
+        isCharging: Boolean = false,
+        isPowerSaveMode: Boolean = false,
+        thermalStatus: Int = PowerManager.THERMAL_STATUS_NONE,
+    ): Boolean {
+        if (!isUiForeground || !isScreenInteractive) return false
+        if (isPowerSaveMode) return false
+        if (!isCharging && batteryPercent in 0 until MIN_UNPLUGGED_BATTERY_PCT) return false
+        if (thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE) return false
+        return true
+    }
+
     fun shouldTrigger(
         enabled: Boolean,
         endpointMode: EndpointMode,
@@ -91,10 +110,17 @@ object TypingStartPrefixPrewarmPolicy {
         if (endpointMode != EndpointMode.LOCAL_NPU) return false
         if (!engineRunning || !modelLoaded) return false
         if (isGenerating) return false
-        if (!isUiForeground || !isScreenInteractive) return false
-        if (isPowerSaveMode) return false
-        if (!isCharging && batteryPercent in 0 until MIN_UNPLUGGED_BATTERY_PCT) return false
-        if (thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE) return false
+        if (!isDeviceReadyForTypingWake(
+                isUiForeground = isUiForeground,
+                isScreenInteractive = isScreenInteractive,
+                batteryPercent = batteryPercent,
+                isCharging = isCharging,
+                isPowerSaveMode = isPowerSaveMode,
+                thermalStatus = thermalStatus,
+            )
+        ) {
+            return false
+        }
         return draftText.trim().length >= minChars.coerceAtLeast(1)
     }
 

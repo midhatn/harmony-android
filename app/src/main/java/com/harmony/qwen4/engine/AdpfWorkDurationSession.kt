@@ -3,6 +3,8 @@ package com.harmony.qwen4.engine
 
 import android.content.Context
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.PerformanceHintManager
 import android.os.Process
 import android.os.SystemClock
@@ -366,20 +368,34 @@ class AdpfWorkDurationController(
         )
     }
 
+    @Volatile
+    private var lastUiMetricsEnqueueNs: Long = Long.MIN_VALUE
+
     /**
-     * Non-blocking UI frame duration reporter for active Compose streaming frames:
-     * validates & clamps the monotonic frame interval via [buildUiFrameWorkDurationSample] and
-     * dispatches the OS `reportActualWorkDuration` Binder IPC strictly on [adpfBinderExecutor]
-     * (never blocking the Main Thread; no-op when no ADPF session is active).
+     * Non-blocking real `FrameMetrics` ADPF reporter (`[D2-8]`): consumes actual rendered frame
+     * `TOTAL_DURATION` and `GPU_DURATION` from `Window.OnFrameMetricsAvailableListener` (ZERO
+     * idle Choreographer wakeups, real CPU/GPU work split instead of VSYNC period), rate-limits
+     * enqueueing to `<= 10 Hz` ([STREAMING_UI_ADPF_REPORT_INTERVAL_NS]), and dispatches PowerHAL
+     * Binder IPC strictly on [adpfBinderExecutor].
      */
-    fun reportUiFrameDurationAsync(
-        frameStartNs: Long,
-        frameEndNs: Long,
+    fun reportUiFrameMetricsAsync(
+        totalDurationNs: Long,
+        gpuDurationNs: Long = 0L,
+        workPeriodStartNs: Long = 0L,
     ): Boolean {
-        val sample = buildUiFrameWorkDurationSample(frameStartNs = frameStartNs, frameEndNs = frameEndNs)
-            ?: return false
         val hasActiveSession = synchronized(lock) { session != null }
         if (!hasActiveSession) return false
+        val nowNs = clockNs()
+        val prevNs = lastUiMetricsEnqueueNs
+        if (prevNs != Long.MIN_VALUE && nowNs >= prevNs && (nowNs - prevNs) < STREAMING_UI_ADPF_REPORT_INTERVAL_NS) {
+            return false
+        }
+        val sample = buildUiFrameMetricsWorkDurationSample(
+            totalDurationNs = totalDurationNs,
+            gpuDurationNs = gpuDurationNs,
+            workPeriodStartNs = workPeriodStartNs,
+        ) ?: return false
+        lastUiMetricsEnqueueNs = nowNs
         adpfBinderExecutor.execute {
             runCatching { reportWorkDuration(sample = sample, forceImmediate = false) }
         }
@@ -409,6 +425,7 @@ class AdpfWorkDurationController(
         lastReportedTotalNs = 0L
         lastReportedCpuNs = 0L
         lastReportedGpuNs = 0L
+        lastUiMetricsEnqueueNs = Long.MIN_VALUE
     }
 
     private fun computeEffectiveTidsLocked(): IntArray {
@@ -518,6 +535,15 @@ class AdpfWorkDurationController(
             Thread(r, "harmony-adpf-ipc").apply { isDaemon = true }
         }
 
+        /** Dedicated off-Main Handler for `Window.OnFrameMetricsAvailableListener` callbacks. */
+        val frameMetricsHandler: Handler by lazy {
+            val thread = HandlerThread("harmony-frame-metrics", Process.THREAD_PRIORITY_BACKGROUND).apply {
+                isDaemon = true
+                start()
+            }
+            Handler(thread.looper)
+        }
+
         /** Process-wide `:app` UI-frame ADPF controller (`33.3 ms` target, owned by `MainActivity`). */
         val shared: AdpfWorkDurationController = AdpfWorkDurationController()
 
@@ -529,27 +555,31 @@ class AdpfWorkDurationController(
             initialTargetWorkDurationNs = DEFAULT_PIPELINE_STAGE_TARGET_NS,
         )
 
-        const val MAX_UI_FRAME_SAMPLE_DURATION_NS: Long = 250_000_000L // Ignore >250 ms idle/background gaps
+        const val MAX_UI_FRAME_SAMPLE_DURATION_NS: Long = 250_000_000L // Ignore >250 ms outlier pauses
         const val STREAMING_UI_ADPF_REPORT_INTERVAL_NS: Long = 100_000_000L // <=10 Hz UI frame reports
 
         /**
-         * Pure JVM-testable UI frame duration sample builder for `:app` ADPF reporting during
-         * live token streaming: drops zero/negative deltas and pathological >250 ms resume gaps
-         * so Android EAS only receives clean active frame intervals.
+         * Pure JVM-testable `FrameMetrics` work duration sample builder for `:app` ADPF reporting:
+         * uses actual measured frame `totalDurationNs` and `gpuDurationNs` (deriving CPU duration
+         * as `(total - gpu).coerceAtLeast(1L)` when GPU < total, or pure GPU when GPU == total),
+         * rejecting non-positive durations and >250 ms pause outliers.
          */
-        fun buildUiFrameWorkDurationSample(
-            frameStartNs: Long,
-            frameEndNs: Long,
+        fun buildUiFrameMetricsWorkDurationSample(
+            totalDurationNs: Long,
+            gpuDurationNs: Long = 0L,
+            workPeriodStartNs: Long = 0L,
             maxSampleDurationNs: Long = MAX_UI_FRAME_SAMPLE_DURATION_NS,
         ): AdpfWorkDurationSample? {
-            if (frameStartNs <= 0L || frameEndNs <= frameStartNs) return null
-            val deltaNs = frameEndNs - frameStartNs
-            if (deltaNs > maxSampleDurationNs.coerceAtLeast(MIN_TARGET_WORK_DURATION_NS)) return null
+            if (totalDurationNs <= 0L) return null
+            if (totalDurationNs > maxSampleDurationNs.coerceAtLeast(MIN_TARGET_WORK_DURATION_NS)) return null
+            val clampedGpu = gpuDurationNs.coerceIn(0L, totalDurationNs)
+            val derivedCpu = (totalDurationNs - clampedGpu).coerceIn(0L, totalDurationNs)
+            if (derivedCpu <= 0L && clampedGpu <= 0L) return null
             return AdpfWorkDurationSample(
-                actualTotalDurationNs = deltaNs,
-                actualCpuDurationNs = deltaNs,
-                actualGpuDurationNs = 0L,
-                workPeriodStartTimestampNs = frameStartNs,
+                actualTotalDurationNs = totalDurationNs,
+                actualCpuDurationNs = derivedCpu,
+                actualGpuDurationNs = clampedGpu,
+                workPeriodStartTimestampNs = workPeriodStartNs.coerceAtLeast(0L),
             )
         }
 

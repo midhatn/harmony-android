@@ -1744,9 +1744,11 @@ class HarmonyEngineService : Service() {
         attached: Boolean = false,
         loadStage: String = "",
         error: String = "",
+        modelLoaded: Boolean = running && error.isBlank(),
     ) {
         val payload = JSONObject().apply {
             put("running", running)
+            put("model_loaded", modelLoaded)
             put("attached_external", attached)
             put("port", activePort)
             put("bind_host", activeBindHost)

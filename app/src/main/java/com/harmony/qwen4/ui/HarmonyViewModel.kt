@@ -1343,6 +1343,46 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
+    /**
+     * Dedicated off-Main battery/thermal/interactive check for cold `:engine` typing-start
+     * auto-wake (`[P0-1]`): evaluates hardware readiness without requiring `engineRunning && modelLoaded`.
+     */
+    private suspend fun isDeviceBatteryThermalReadyForColdWakeIo(): Boolean = withContext(Dispatchers.IO) {
+        if (!uiForeground.value) return@withContext false
+        val pm = runCatching {
+            appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        }.getOrNull()
+        val isScreenInteractive = runCatching { pm?.isInteractive ?: true }.getOrDefault(true)
+        val isPowerSave = runCatching { pm?.isPowerSaveMode ?: false }.getOrDefault(false)
+        val thermalBattery = runCatching {
+            ImageOrchestrator.readThermalAndBatterySnapshot(appContext)
+        }.getOrNull()
+        val batteryPct = thermalBattery?.batteryPercent ?: 100
+        val isCharging = thermalBattery?.isCharging ?: false
+        val thermalStatus = thermalBattery?.thermalStatus ?: PowerManager.THERMAL_STATUS_NONE
+        val s = _ui.value
+        TypingStartPrefixPrewarmPolicy.isDeviceReadyForTypingWake(
+            isUiForeground = uiForeground.value,
+            isScreenInteractive = isScreenInteractive,
+            batteryPercent = batteryPct,
+            isCharging = isCharging,
+            isPowerSaveMode = isPowerSave,
+            thermalStatus = thermalStatus,
+        ) && shouldAutoWakeColdEngineOnTyping(
+            isForeground = uiForeground.value,
+            typingPrewarmEnabled = s.typingPrewarmEnabled,
+            endpointMode = s.endpointMode,
+            engineRunning = s.telemetry.running,
+            engineStartOrRunning = engineStartOrRunning.get(),
+            userRequestedEngineStop = userRequestedEngineStop.get(),
+            isGenerating = s.isGenerating,
+            isImageHandoffActive = s.isImageHandoffActive,
+            isLiveVoiceActive = s.isLiveVoiceActive,
+            hasInstalledTrunk = hasInstalledCoreTrunk(s),
+            draftText = s.composerText,
+        )
+    }
+
     private val typingStartPrewarmer = TypingStartPrefixPrewarmer(
         scope = viewModelScope,
         debounceMs = TypingStartPrefixPrewarmPolicy.DEFAULT_DEBOUNCE_MS,
@@ -1818,7 +1858,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                 cur.telemetry.copy(
                                     running = true,
                                     attachedExternal = parsed.attachedExternal,
-                                    modelLoaded = parsed.modelLoaded || cur.telemetry.modelLoaded,
+                                    modelLoaded = parsed.modelLoaded || (cur.telemetry.running && cur.telemetry.modelLoaded),
                                     modelProfile = parsed.modelProfile.ifBlank { cur.telemetry.modelProfile },
                                     backend = if (parsed.backend.isNotBlank() && parsed.backend != "stopped") {
                                         parsed.backend
@@ -2992,6 +3032,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 userRequestedEngineStop = userRequestedEngineStop.get(),
                 isGenerating = s.isGenerating,
                 isImageHandoffActive = s.isImageHandoffActive,
+                isLiveVoiceActive = s.isLiveVoiceActive,
                 hasInstalledTrunk = hasInstalledCoreTrunk(s),
                 draftText = draftText,
             )
@@ -3006,7 +3047,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     if (cur.telemetry.running || cur.isGenerating || cur.isImageHandoffActive || !cur.typingPrewarmEnabled) {
                         return@launch
                     }
-                    if (!isDeviceReadyForTypingPrewarmIo()) return@launch
+                    if (!isDeviceBatteryThermalReadyForColdWakeIo()) return@launch
                     if (!uiForeground.value || userRequestedEngineStop.get() || engineStartOrRunning.get()) return@launch
                     autoStartColdEngineIfReady()
                 }
@@ -8264,11 +8305,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         if (!_ui.value.telemetry.running && !engineStartOrRunning.get()) {
                             startEngine()
                         }
-                        // [P0-1] + [D2-7]: reactive readiness await (<1 ms on broadcast, 50 ms fallback)
+                        // [P0-1] + [D2-7]: reactive readiness await (<1 ms on broadcast, 50 ms fallback,
+                        // short-circuiting early if startEngine() fails fatally or user tapped Stop!)
                         awaitEngineModelReady(
                             telemetryFlow = _ui.map { it.telemetry },
                             timeoutMs = 30_000L,
                             fallbackPollMs = ENGINE_READY_FALLBACK_POLL_MS,
+                            shouldAbort = {
+                                userRequestedEngineStop.get() ||
+                                    (!engineStartOrRunning.get() && !_ui.value.telemetry.running)
+                            },
                             probeHealth = { api.fetchHealth(state.port, endpoint.apiKey) },
                         )
                     }
@@ -9423,6 +9469,23 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                                 contentDelta = tail2.contentDelta,
                                                 forceImmediate = true,
                                             )
+                                        }
+                                        // Final flush cadence check ([D2-6] / [P2-C]) on post-tool stream completion
+                                        if (!loopTriggered && contentLoopGate.shouldCheck(now2, force = true)) {
+                                            val finalTrig2 = coalescer.withContentChars { RepetitionLoopBreaker.detect(it) }
+                                            if (finalTrig2 != null) {
+                                                loopTriggered = true
+                                                val trimmedBuf2 = StringBuilder(
+                                                    RepetitionLoopBreaker.stripTrailingLoop(coalescer.currentContentString(), finalTrig2),
+                                                )
+                                                val fenceCount2 = Regex("```").findAll(trimmedBuf2).count()
+                                                if (fenceCount2 % 2 == 1) {
+                                                    trimmedBuf2.append("\n```")
+                                                }
+                                                if (trimmedBuf2.isNotEmpty()) trimmedBuf2.append("\n\n")
+                                                trimmedBuf2.append("_[Auto-stopped: repetition loop detected (${finalTrig2.summary}) — tap Regenerate or switch Think mode]_")
+                                                coalescer.replaceContent(trimmedBuf2.toString(), forceFlush = true)
+                                            }
                                         }
                                         coalescer.flushNow(emitIfClean = true)
                                     }
@@ -10993,7 +11056,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
         _ui.update {
             it.copy(
-                telemetry = it.telemetry.copy(running = false, busy = false),
+                telemetry = it.telemetry.copy(running = false, busy = false, modelLoaded = false),
                 engineStatusBanner = stringsForLanguage(resolveIsArabic(it.appLanguage))
                     .bannerStoppingEngine,
             )
@@ -15843,13 +15906,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             isImageHandoffActive: Boolean,
             hasInstalledTrunk: Boolean,
             draftText: String,
+            isLiveVoiceActive: Boolean = false,
             minChars: Int = TypingStartPrefixPrewarmPolicy.DEFAULT_MIN_CHARS,
         ): Boolean {
             if (!isForeground || !typingPrewarmEnabled) return false
             if (endpointMode != EndpointMode.LOCAL_NPU) return false
             if (engineRunning || engineStartOrRunning) return false
             if (userRequestedEngineStop) return false
-            if (isGenerating || isImageHandoffActive) return false
+            if (isGenerating || isImageHandoffActive || isLiveVoiceActive) return false
             if (!hasInstalledTrunk) return false
             return draftText.trim().length >= minChars.coerceAtLeast(1)
         }
@@ -15858,12 +15922,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
          * Pure JVM-testable reactive `:engine` readiness await (`[P0-1]` / `[D2-7]`):
          * wakes immediately (< 1 ms) when [telemetryFlow] reports `running && modelLoaded` (e.g.
          * via `ACTION_ENGINE_STATE_BROADCAST`), backed by a fast [fallbackPollMs] (`50 ms`) health
-         * probe instead of blocking in a `500 ms` poll loop.
+         * probe instead of blocking in a `500 ms` poll loop, and short-circuits early when
+         * [shouldAbort] indicates fatal start failure or explicit user Stop (`[P2-B]`).
          */
         suspend fun awaitEngineModelReady(
             telemetryFlow: Flow<EngineTelemetry>,
             timeoutMs: Long = 30_000L,
             fallbackPollMs: Long = ENGINE_READY_FALLBACK_POLL_MS,
+            shouldAbort: () -> Boolean = { false },
             probeHealth: suspend () -> EngineTelemetry?,
         ): Boolean {
             val pollStepMs = fallbackPollMs.coerceAtLeast(10L)
@@ -15879,6 +15945,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             val h = runCatching { probeHealth() }.getOrNull()
                             if (h != null && h.running && h.modelLoaded) {
                                 ready.complete(true)
+                                break
+                            }
+                            if (shouldAbort()) {
+                                ready.complete(false)
                                 break
                             }
                             delay(pollStepMs)
