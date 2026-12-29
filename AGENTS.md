@@ -1,29 +1,65 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# AGENTS.md — Harmony Android Engineering & Play Compliance Rules (`v3.0.0`)
+# AGENTS.md — Harmony Android Engineering & AI Agent Rules (`v4.2.0`)
 
-## Connected Four-Repo Ecosystem
-1. **Android UI & Distribution (`midhatn/harmony-android`)** — this repository (`v3.0.0`, `versionCode = 16`, Apache-2.0). Pure Kotlin / Jetpack Compose / Gradle source only.
-2. **Bare-Metal Native & Hexagon Engine (`midhatn/harmony-hexagon-v81`)** — produces all `10` native `.so` binaries (`libharmony_engine.so`, `libharmony_image_engine.so`, `libharmony_ocr_engine.so`, `libharmony_reflex_engine.so`, `libharmony_audio_engine.so`, `libq4_dsp_skel.so` `v81`, `libq4_dsp_skel_v79.so` `v79`, `libq4_dsp_skel_v85.so` `v85`, `libq4_img_skel.so` `v81`, `libq4_img_skel_v79.so` `v79`) plus Day-One bundled `waraqa_v1_q8.q4ocr` (`Apache-2.0`).
-3. **Official Model Hub (`MidhatN/Qwen4-35B-A3B-HexagonV81`)** — single official Hugging Face catalog (`manifest.json` + `SHA256SUMS`) enforced across `ModelCatalog.kt`, `ImageModelCatalog.kt`, and `AudioModelCatalog.kt`.
-4. **Desktop / Server MCP Companion (`midhatn/harmony_mcp`)** — `v1.1.0` (`MIT`), zero-CGo Go companion pairing over LAN/Tailscale (`128-bit` Bearer + TLS TOFU `cert_sha256`) with Harmony Android's local `@me` 11-tool MCP server.
+Canonical Single Source of Truth for human contributors and AI coding agents working on **`midhatn/harmony-android`** (`v4.2.0`, `versionCode = 21`, Apache-2.0). See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full contributor guide.
 
-## Hard Invariants (Never Violate)
-1. **Zero Binary Blobs in Git:** Never commit `.so`, `.q4ocr`, `.apk`, `.aab`, `.jks`, `.keystore`, or `build/` directories. Pin all `11` engine/OCR artifacts exclusively in `ENGINE_VERSION.json` (mirrored identically to `app/src/main/assets/ENGINE_VERSION.json`) with exact SHA-256 digests and stage via `scripts/fetch_engine.{sh,ps1}`.
-2. **Google Play `play` Flavor Permission Bar (`com.harmony.qwen4` — `PLAY_PERMS = 12`, `FORBIDDEN_PERMS_COUNT = 0`):**
-   - **ALLOWED foreground-only audio & normal zero-prompt permissions:** runtime opt-in `RECORD_AUDIO` (strictly inside visible `LiveVoiceDialog` after prominent on-device disclosure, released immediately on `ON_STOP`/screen lock/Hang Up, with zero-permission `RecognizerIntent` fallback if declined), normal zero-prompt `MODIFY_AUDIO_SETTINGS` (for `MODE_IN_COMMUNICATION` hardware AEC/NS), and normal zero-prompt `com.android.alarm.permission.SET_ALARM` (for user-confirmed `AlarmClock` timer/alarm intents with `EXTRA_SKIP_UI = false`).
-   - **STRICTLY FORBIDDEN** in merged `playRelease` manifest: `FOREGROUND_SERVICE_MICROPHONE`, `FOREGROUND_SERVICE_MEDIA_PROJECTION`, `FOREGROUND_SERVICE_DATA_SYNC`, `CAMERA`, `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION`, `MANAGE_EXTERNAL_STORAGE`, `REQUEST_INSTALL_PACKAGES`, `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, `BIND_ACCESSIBILITY_SERVICE`, `BIND_NOTIFICATION_LISTENER_SERVICE`, `SYSTEM_ALERT_WINDOW`, `POST_PROMOTED_NOTIFICATIONS`, `QUERY_ALL_PACKAGES`, `com.termux.permission.RUN_COMMAND`, and `android:appCategory="game"`.
-   - Camera capture MUST use `TakePicture` + scoped `FileProvider` / system Photo Picker (zero `CAMERA` or storage permissions); QR scanning uses zero-`CAMERA` IPC `play-services-code-scanner`.
-   - Quick Settings tile MUST launch transparent `TileStartProxyActivity` via `startActivityAndCollapse(PendingIntent)` (never call `startForegroundService()` directly from `TileService.onClick()`).
-   - Large multi-GB downloads (`~39.4 GiB` All-In-One Q4 suite / `~49.3 GiB` I8 suite) MUST use `UserInitiatedDataTransferJob` (`setNotification(..., JOB_END_NOTIFICATION_POLICY_DETACH)`) as primary on API 34+ with `WorkManager` `setForeground()` fallback on API 31–33.
-3. **16 KB Page-Size Compliance (Android 15/16 Mandatory):**
-   - `packaging.jniLibs.useLegacyPackaging = false`, `androidResources.noCompress += listOf("so")`.
-   - Every packaged APK/AAB MUST pass `zipalign -c -P 16 4`, with all `5` ARM64 JNI `.so` libraries stored uncompressed at `16384`-byte aligned offsets, all `5` Hexagon DSP skeletons under `assets/hexagon/{v81,v79,v85}/` stored uncompressed, and ZERO EM_QDSP6 DSP skeletons inside `lib/`.
-4. **0.0% Decode Performance Drag & Clean Hardware-Lease Isolation:**
-   - Never run 120 Hz infinite `CircularProgressIndicator` animations during token streaming; keep SSE UI updates coalesced at `>= 40 ms` and haptics strictly transition-only.
-   - Keep `:engine` idle notification monitoring at `>= 30 s` diff-gated (1 s only when `busy == true`) and `PARTIAL_WAKE_LOCK` strictly busy-only.
-   - Coordinate `:engine` and ephemeral `:image` strictly through `HardwareLeaseScheduler` with `0 B` Incognito flash spill and `0 MB` idle audio RAM on Voice close.
-5. **Hygiene, Licensing & Attribution:**
-   - Every authored source, build, CI, and doc file MUST start with `SPDX-License-Identifier: Apache-2.0` and use LF (`\n`, `CRLF = 0`).
-   - Root `LICENSE` MUST remain verbatim canonical Apache-2.0 (`11,358 B`, `sha256=cfc7749b...`); keep `app/src/main/assets/licenses/AUDARAI_OPEN_LICENSE_1_0.txt` byte-identical across repos.
-   - Zero personal paths, hostnames, private RFC 1918 IPs, or literal secret tokens anywhere in source, tests, or commit messages (build synthetic redaction test tokens via runtime concatenation).
-   - Sign off all commits with DCO (`git commit -s`).
+## Commands First (Run Before Opening Any PR)
+
+```bash
+# Required dual-flavor unit tests, Play lintVital & merged Play Release manifest
+./gradlew :app:testPlayDebugUnitTest :app:testSideloadDebugUnitTest \
+  :app:lintVitalPlayRelease :app:processPlayReleaseMainManifest --no-daemon
+
+# Optional dual-flavor debug APK build (CI also checks zipalign -c -P 16 4)
+./gradlew :app:assemblePlayDebug :app:assembleSideloadDebug --no-daemon
+
+# Stage pinned native binaries from harmony-hexagon-v81 (NEVER commit binaries)
+./scripts/fetch_engine.sh          # Windows PowerShell: .\scripts\fetch_engine.ps1
+./build_apk.sh --cpu-ui-only       # Windows PowerShell: .\build_apk.ps1 -CpuUiOnly
+```
+
+## Architecture & Connected 4-Repo Ecosystem (`v4.2.0`)
+
+1. **`midhatn/harmony-android`** *(this repo)*: Pure Kotlin / Jetpack Compose Material 3 (`app/src/{main,play,sideload,test,testSideload,androidTest}`). Packages under `com.harmony.qwen4`: `agent`, `appfunctions`, `arabic`, `data`, `engine`, `image`, `mcp`, `models`, `ocr`, `office`, `quran`, `reflex`, `service`, `studio`, `ui`, `video`.
+2. **`midhatn/harmony-hexagon-v81`** (`v4.2.0`, `5de81ff`, Apache-2.0): Produces all `12` hardened native `.so` binaries (`6` ARM64 JNI: `libharmony_engine.so`, `libharmony_image_engine.so`, `libharmony_ocr_engine.so`, `libharmony_reflex_engine.so`, `libharmony_audio_engine.so`, `libharmony_av_video_engine.so`; `6` Hexagon `v81`/`v79`/`v85` DSP skeletons: `libq4_dsp_skel*.so` + `libq4_img_skel*.so`), bundled `waraqa_v1_q8.q4ocr`, and `6/6` native debug symbols — `14` SHA-256 pinned entries in `ENGINE_VERSION.json` (mirrored verbatim to `app/src/main/assets/ENGINE_VERSION.json`).
+3. **`MidhatN/Harmony-v4`** (Hugging Face): Official 3-Option model hub (`core/`, `voice/` + AV video, `image/`).
+4. **`midhatn/harmony_mcp`** (`MIT`): Zero-CGo Go desktop companion (TLS TOFU `cert_sha256` + 128-bit Bearer) pairing with Android's local `@me` 11-tool MCP server.
+
+## Hard Product, Play & Safety Invariants
+
+- **Play Flavor (`com.harmony.qwen4`):** Strictly `PLAY_PERMS = 12`, `FORBIDDEN_PERMS_COUNT = 0`, `appCategory != "game"`, `localeConfig=@xml/locales_config`, `extractNativeLibs=false`, `allowBackup=false`. Runtime `RECORD_AUDIO` is foreground-only inside visible `LiveVoiceDialog` (released immediately on `ON_STOP`/screen lock/Hang Up, zero `FOREGROUND_SERVICE_MICROPHONE`, zero-permission `RecognizerIntent` fallback). Camera uses `TakePicture`/Photo Picker; QR uses zero-`CAMERA` `play-services-code-scanner` (`playImplementation` only — zero GMS/MLKit in `sideload`). Quick Settings tile uses `TileStartProxyActivity` (`startActivityAndCollapse`). Multi-GB downloads use UIDT on API 34+ with WorkManager fallback on API 31–33.
+- **Forbidden Play Permissions:** Never add `FOREGROUND_SERVICE_MICROPHONE`, `FOREGROUND_SERVICE_MEDIA_PROJECTION`, `FOREGROUND_SERVICE_DATA_SYNC`, `CAMERA`, `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION`, `MANAGE_EXTERNAL_STORAGE`, `REQUEST_INSTALL_PACKAGES`, `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, `BIND_ACCESSIBILITY_SERVICE`, `BIND_NOTIFICATION_LISTENER_SERVICE`, `SYSTEM_ALERT_WINDOW`, `POST_PROMOTED_NOTIFICATIONS`, `QUERY_ALL_PACKAGES`, `READ_PHONE_STATE`, or `com.termux.permission.RUN_COMMAND`.
+- **16 KB `PT_LOAD` Alignment (Android 15/16 Mandatory):** Keep `useLegacyPackaging = false`, `noCompress += listOf("so", "q4ocr")`, `zipalign -c -P 16 4` green, all `6` ARM64 JNI `.so`s uncompressed at 16 KB offsets, and all `6` Hexagon DSP skeletons under `assets/hexagon/{v81,v79,v85}/` (zero EM_QDSP6 skeletons in `lib/`).
+- **Sacred Quran Uthmani Verbatim Isolation:** `QuranMushafPipeline`, `Tanzil HQUR`, and `SACRED_QURAN_UTHMANI_VERBATIM` flows MUST stay 100% isolated from ordinary Arabic ITN/script normalization (`OrdinaryArabicScriptConverter`, `ArabicAsrItn`, typography harmonizers) — zero mutation of Rasm, Divine Name, diacritics, or Waqf marks.
+- **3-Option Models + 5-Item Consumer Settings:** Keep onboarding and Models strictly 3-Option (`Harmony V8 Core`, `Voice Pack`, `Image Generation Pack`) and top-level consumer Settings to 5 items (power-user controls belong under Developer Options).
+- **0.0% Decode Drag & Hardware-Lease Isolation:** No 120 Hz infinite spinners during token decode; coalesce SSE UI updates (`>= 40 ms`); keep `:engine` idle notification polling `>= 30 s` diff-gated and `PARTIAL_WAKE_LOCK` busy-only; coordinate `:engine`/`:image`/voice via `HardwareLeaseScheduler` with `0 B` Incognito flash spill and `0 MB` idle audio RAM.
+
+## Three-Tier Boundaries
+
+### Always
+- Run `:app:testPlayDebugUnitTest`, `:app:testSideloadDebugUnitTest`, `:app:lintVitalPlayRelease`, and `:app:processPlayReleaseMainManifest` before asking for review.
+- Preserve all 3 branch-protected CI check names verbatim: `verify`, `Hygiene, ENGINE_VERSION Schema & Zero-Binary Gate`, and `Dual-Flavor Unit Tests, Play Lint & Merged Manifest Audit`.
+- Start every authored source, build, CI, script, and doc file with `SPDX-License-Identifier: Apache-2.0` and use LF-only line endings (`CRLF = 0`).
+- Keep root `LICENSE` verbatim Apache-2.0 and keep `app/src/main/assets/licenses/*` intact.
+- Add or update dual-flavor JVM unit tests for every bug fix or behavioral change.
+
+### Ask First
+- Adding or upgrading Gradle dependencies or GitHub Action versions (all actions MUST be pinned to full 40-hex commit SHAs).
+- Changing `ENGINE_VERSION.json` or JNI signatures (requires coordinated `midhatn/harmony-hexagon-v81` release/PR).
+- Modifying Play/Sideload manifest declarations, permissions, service types, or `play-store/` compliance docs.
+- Changing the 3-Option model catalog, 5-Item consumer Settings layout, or public MCP/OpenAI/Ollama API schemas.
+
+### Never
+- Commit `.so`, `.q4*`, `.apk`, `.aab`, `.jks`, `.keystore`, or `build/` artifacts (`TRACKED_BINARIES = 0`).
+- Copy, port, or vendor GPL, AGPL, LGPL, BUSL-1.1, MITNC-1.1, OOML, CC-BY-NC, or proprietary code/weights.
+- Commit personal workstation paths, hostnames, private RFC 1918 LAN IPs, device serials, or literal secret tokens (build synthetic redaction test fixtures via runtime concatenation).
+- Bypass `HarmonyBinaryValidator`, SSRF/CSRF guards, KV-AEAD crypto-shred, or Sacred Quran verbatim isolation.
+- Run `git push`, `gh pr create`, `gh issue create`, or post PR/issue comments/reviews without explicit human confirmation.
+
+## AI Coding Agent Rules
+
+1. **Human-in-the-Loop Accountability & Comprehension:** Every contributor using an AI coding agent owns 100% of every line in the PR and MUST be able to explain every change, invariant, and trade-off without consulting an AI.
+2. **No Autonomous / Unsupervised Submissions:** Agents MUST NEVER autonomously push branches, open PRs/issues, or submit unsolicited reviews without explicit human approval after human review of the diff.
+3. **Human-Only Legal DCO (`Signed-off-by:`):** Only a human may certify Developer Certificate of Origin sign-off (`git commit -s`). Disclose AI tooling with an `Assisted-by: <Tool / Model>` commit trailer and the PR template checkbox — never attribute AI tools in `Co-authored-by:`.
+4. **Scope & Verbatim Evidence Discipline:** Keep each PR scoped to one focused issue/change with zero drive-by refactors. Never guess, extrapolate, or fabricate test, lint, or benchmark outputs — report only exact commands run and verbatim observed results.
+5. **Strict License & Privacy Firewall:** Enforce Apache-2.0 SPDX headers, LF-only (`CRLF = 0`), zero copyleft/non-commercial/proprietary material, zero tracked binaries, and zero PII/paths/IPs/serials/tokens across code, tests, docs, and commit/PR text.
