@@ -31,6 +31,7 @@ import com.harmony.qwen4.data.IncomingIntentParser
 import com.harmony.qwen4.data.ParsedIncomingEntry
 import com.harmony.qwen4.data.StartupStageTimeline
 import com.harmony.qwen4.data.ThemeMode
+import com.harmony.qwen4.engine.AdpfWorkDurationController
 import com.harmony.qwen4.engine.HtpLifecycleGuardService
 import com.harmony.qwen4.ui.HarmonyApp
 import com.harmony.qwen4.ui.HarmonyTheme
@@ -94,6 +95,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        // M4 (:app-only ADPF): start/reuse PerformanceHintManager session strictly on :app TIDs
+        // (never :engine TIDs owned by native src/adpf_hint.c); +0 permissions, fail-safe on null HAL.
+        AdpfWorkDurationController.shared.startFromAndroid(this)
         vm.setUiForeground(true)
         val snap = vm.ui.value
         val localSessionActive = !snap.telemetry.attachedExternal &&
@@ -120,6 +124,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        AdpfWorkDurationController.shared.close()
         vm.setUiForeground(false)
         val snap = vm.ui.value
         val localSessionActive = !snap.telemetry.attachedExternal &&
@@ -132,6 +137,11 @@ class MainActivity : ComponentActivity() {
             headlessApiPersistence = snap.apiHubKeepAwake,
         )
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        AdpfWorkDurationController.shared.close()
+        super.onDestroy()
     }
 
     // TRIM_MEMORY_RUNNING_* levels are deprecated since API 34 (only UI_HIDDEN/BACKGROUND are
