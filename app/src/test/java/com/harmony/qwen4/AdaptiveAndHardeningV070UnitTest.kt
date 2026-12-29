@@ -228,9 +228,21 @@ class AdaptiveAndHardeningV070UnitTest {
 
         val ci = resolveRepoFile(".github/workflows/android-ci.yml").readText()
         assertTrue(ci.contains("contents: read"))
-        assertTrue(ci.contains(":app:testSideloadDebugUnitTest"))
-        assertTrue(ci.contains(":app:lintVitalPlayRelease"))
+        assertTrue(ci.contains(":app:assemblePlayDebug"))
+        assertTrue(ci.contains(":app:assembleSideloadDebug"))
+        assertTrue(ci.contains(":app:processPlayReleaseMainManifest"))
+        assertTrue(ci.contains("-c -P 16 4"))
         assertTrue(ci.contains("ENGINE_VERSION.json"))
+        assertTrue(ci.contains("\n  verify:\n"))
+
+        val ciVerify = resolveRepoFile(".github/workflows/ci-verify.yml").readText()
+        assertTrue(ciVerify.contains("contents: read"))
+        assertTrue(ciVerify.contains("Hygiene, ENGINE_VERSION Schema & Zero-Binary Gate"))
+        assertTrue(ciVerify.contains("Dual-Flavor Unit Tests, Play Lint & Merged Manifest Audit"))
+        assertTrue(ciVerify.contains(":app:testPlayDebugUnitTest"))
+        assertTrue(ciVerify.contains(":app:testSideloadDebugUnitTest"))
+        assertTrue(ciVerify.contains(":app:lintVitalPlayRelease"))
+        assertTrue(ciVerify.contains(":app:processPlayReleaseMainManifest"))
     }
 
     @Test

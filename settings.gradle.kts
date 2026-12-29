@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import java.io.File
+
 pluginManagement {
     repositories {
         google {
@@ -19,6 +21,17 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+    }
+}
+
+buildCache {
+    local {
+        System.getenv("HARMONY_GRADLE_BUILD_CACHE_DIR")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { dirPath ->
+                directory = File(dirPath)
+            }
     }
 }
 
