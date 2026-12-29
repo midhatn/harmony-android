@@ -218,7 +218,9 @@ class HtpLifecycleGuardController(
     fun onThermalStatusChanged(status: Int): HtpTeardownReceipt {
         val now = clockMs()
         val snap = npuLease.onThermalStatusChanged(status, nowMs = now)
-        sustainedHeadroomGuard.recordSample(headroom30s = null, thermalStatus = status, nowMs = now)
+        // Status-only update preserves any in-progress sustained-headroom streak and never bypasses
+        // a sustained-headroom re-arm latch when OS status transitions between NONE/LIGHT/MODERATE.
+        sustainedHeadroomGuard.recordThermalStatusOnly(thermalStatus = status, nowMs = now)
         if (!shouldPreemptUnloadForThermalStatus(status) && !snap.shouldPreemptUnload) {
             return HtpTeardownReceipt(
                 executed = false,

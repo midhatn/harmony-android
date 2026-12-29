@@ -145,14 +145,22 @@ class SustainedHeadroomGuard(
                 transientSuppressed = true
             }
         } else {
-            // Any cool or unavailable reading resets the uninterrupted high-headroom streak.
+            // Any cool or unavailable reading resets an unlatched high-headroom streak.
             firstHighAtMs = Long.MIN_VALUE
             consecutiveHigh = 0
             lastStreakDurationMs = 0L
 
             if (latchedSustained) {
                 val statusCooled = normalizedStatus < PowerManager.THERMAL_STATUS_SEVERE
-                val headroomCooled = validHeadroom == null || validHeadroom < effectiveRearm
+                // When latched via sustained headroom (!latchedOsCritical), require a genuine
+                // finite cool headroom reading (< effectiveRearm) to clear — rate-limited NaN/null
+                // polls MUST NOT defeat re-arm hysteresis! Only allow null headroom to clear an
+                // OS-CRITICAL latch (for devices without headroom sensors once OS status cools).
+                val headroomCooled = if (latchedOsCritical) {
+                    validHeadroom == null || validHeadroom < effectiveRearm
+                } else {
+                    validHeadroom != null && validHeadroom < effectiveRearm
+                }
                 if (statusCooled && headroomCooled) {
                     latchedSustained = false
                     latchedOsCritical = false
@@ -168,6 +176,58 @@ class SustainedHeadroomGuard(
             consecutiveHighReadings = consecutiveHigh,
             highStreakDurationMs = lastStreakDurationMs,
             lastHeadroom = validHeadroom,
+            lastThermalStatus = normalizedStatus,
+            cutoffHeadroom = effectiveCutoff,
+            rearmHeadroomThreshold = effectiveRearm,
+        )
+        lastState = state
+        state
+    }
+
+    /**
+     * Records an OS `PowerManager.OnThermalStatusChangedListener` status transition WITHOUT
+     * supplying a headroom sample.
+     *
+     * Unlike [recordSample], status-only callbacks NEVER wipe an in-progress high-headroom streak
+     * and NEVER clear a sustained-headroom latch (`!latchedOsCritical`). OS `THERMAL_STATUS_CRITICAL`
+     * still latches immediately (`0 ms`), and an OS-CRITICAL latch on devices without headroom
+     * telemetry clears cleanly once status cools below `THERMAL_STATUS_SEVERE` (provided the last
+     * known headroom, if any, is also below the re-arm threshold).
+     */
+    fun recordThermalStatusOnly(
+        thermalStatus: Int,
+        nowMs: Long = clockMs(),
+    ): SustainedHeadroomState = synchronized(lock) {
+        val knownStatus = ThermalCoolingHysteresis.isKnownAndroidThermalStatus(thermalStatus)
+        val normalizedStatus = if (knownStatus) thermalStatus else lastThermalStatus
+        val effectiveCutoff = lastState.cutoffHeadroom
+        val effectiveRearm = lastState.rearmHeadroomThreshold
+        lastThermalStatus = normalizedStatus
+
+        if (knownStatus && thermalStatus >= PowerManager.THERMAL_STATUS_CRITICAL) {
+            latchedSustained = true
+            latchedOsCritical = true
+        } else if (latchedSustained && latchedOsCritical && normalizedStatus < PowerManager.THERMAL_STATUS_SEVERE) {
+            val knownHr = lastHeadroom
+            if (knownHr == null || knownHr < effectiveRearm) {
+                latchedSustained = false
+                latchedOsCritical = false
+            }
+        }
+
+        val streakDuration = if (firstHighAtMs != Long.MIN_VALUE) {
+            (nowMs - firstHighAtMs).coerceAtLeast(lastStreakDurationMs)
+        } else {
+            lastStreakDurationMs
+        }
+        val state = SustainedHeadroomState(
+            sustainedCritical = latchedSustained,
+            transientSpikeSuppressed = !latchedSustained && consecutiveHigh > 0,
+            latchedByOsCritical = latchedOsCritical,
+            rearmPending = latchedSustained,
+            consecutiveHighReadings = consecutiveHigh,
+            highStreakDurationMs = streakDuration,
+            lastHeadroom = lastHeadroom,
             lastThermalStatus = normalizedStatus,
             cutoffHeadroom = effectiveCutoff,
             rearmHeadroomThreshold = effectiveRearm,

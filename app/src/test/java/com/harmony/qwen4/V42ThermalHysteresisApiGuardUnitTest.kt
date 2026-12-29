@@ -140,6 +140,27 @@ class V42ThermalHysteresisApiGuardUnitTest {
         assertEquals("thermal_rearm_hysteresis_cooldown", stillWarmGate.reason)
         assertTrue(stillWarmGate.state.sustainedCritical)
 
+        // 6b. Rate-limited Float.NaN / null headroom or status-only MODERATE callback MUST NOT defeat re-arm hysteresis!
+        nowMs += 2_000L
+        val nanAfterLatch = guard.evaluateStartOrRefuse(
+            headroom30s = Float.NaN,
+            thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
+        )
+        assertFalse("Rate-limited NaN headroom MUST NOT unlatch sustained-headroom cooldown", nanAfterLatch.allowed)
+        assertTrue(nanAfterLatch.state.sustainedCritical)
+
+        nowMs += 2_000L
+        val nullAfterLatch = guard.evaluateStartOrRefuse(
+            headroom30s = null,
+            thermalStatus = PowerManager.THERMAL_STATUS_LIGHT,
+        )
+        assertFalse("Null headroom MUST NOT unlatch sustained-headroom cooldown", nullAfterLatch.allowed)
+        assertTrue(nullAfterLatch.state.sustainedCritical)
+
+        nowMs += 2_000L
+        val statusOnlyAfterLatch = guard.recordThermalStatusOnly(PowerManager.THERMAL_STATUS_MODERATE, nowMs)
+        assertTrue("Status-only MODERATE callback MUST NOT unlatch sustained-headroom cooldown", statusOnlyAfterLatch.sustainedCritical)
+
         // 7. Cooling strictly below 0.92f (e.g. 0.90f) with status < SEVERE clears latch and allows start!
         nowMs += 5_000L
         val cooledGate = guard.evaluateStartOrRefuse(
@@ -247,19 +268,31 @@ class V42ThermalHysteresisApiGuardUnitTest {
         )
         htpCtrl.markSessionActive()
 
-        val r1 = htpCtrl.onHeadroomSampled(1.04f, PowerManager.THERMAL_STATUS_MODERATE)
+        val r1 = htpCtrl.onHeadroomSampled(1.04f, PowerManager.THERMAL_STATUS_LIGHT)
         assertFalse(r1.executed)
         assertEquals("transient_headroom_spike_debounced", r1.skippedReason)
         assertTrue("Transient spike must NOT revoke active NPU lease", lease.isOwnedBy(NpuTenant.LLM_ENGINE))
 
-        htpNowMs += 10_000L
+        // Interleaved OS thermal status transitions (LIGHT -> MODERATE) during warming MUST NOT wipe the streak!
+        htpNowMs += 5_000L
+        val osWarm = htpCtrl.onThermalStatusChanged(PowerManager.THERMAL_STATUS_MODERATE)
+        assertFalse(osWarm.executed)
+        assertEquals(1, htpCtrl.sustainedHeadroomState().consecutiveHighReadings)
+
+        htpNowMs += 5_000L
         val r2 = htpCtrl.onHeadroomSampled(1.05f, PowerManager.THERMAL_STATUS_MODERATE)
         assertFalse(r2.executed)
+        assertEquals(2, htpCtrl.sustainedHeadroomState().consecutiveHighReadings)
         assertTrue(stepsLog.isEmpty())
 
-        htpNowMs += 10_000L
+        // Another interleaved status callback before reading #3 still preserves streak
+        htpNowMs += 5_000L
+        assertFalse(htpCtrl.onThermalStatusChanged(PowerManager.THERMAL_STATUS_MODERATE).executed)
+        assertEquals(2, htpCtrl.sustainedHeadroomState().consecutiveHighReadings)
+
+        htpNowMs += 5_000L
         val r3 = htpCtrl.onHeadroomSampled(1.06f, PowerManager.THERMAL_STATUS_MODERATE)
-        assertTrue("3rd consecutive reading at 20 s MUST execute ordered CDSP teardown", r3.executed)
+        assertTrue("3rd consecutive reading at 20 s MUST execute ordered CDSP teardown despite interleaved OS callbacks", r3.executed)
         assertEquals(HtpTeardownTrigger.THERMAL_SUSTAINED_HEADROOM, r3.trigger)
         assertEquals(
             listOf(
@@ -272,8 +305,10 @@ class V42ThermalHysteresisApiGuardUnitTest {
         )
         assertTrue("NPU lease must be revoked after sustained thermal teardown", lease.isIdle())
 
-        // Start-or-refuse rejects immediate restart inside re-arm cooldown, then permits after cooling < 0.92f
+        // Interleaved OS status callback & NaN headroom after sustained latch MUST NOT bypass re-arm cooldown!
         htpNowMs += 2_000L
+        assertFalse(htpCtrl.onThermalStatusChanged(PowerManager.THERMAL_STATUS_MODERATE).executed)
+        assertFalse(htpCtrl.canStartEngineForThermal(Float.NaN, PowerManager.THERMAL_STATUS_MODERATE).allowed)
         assertFalse(htpCtrl.canStartEngineForThermal(0.95f, PowerManager.THERMAL_STATUS_MODERATE).allowed)
         htpNowMs += 5_000L
         assertTrue(htpCtrl.canStartEngineForThermal(0.85f, PowerManager.THERMAL_STATUS_LIGHT).allowed)

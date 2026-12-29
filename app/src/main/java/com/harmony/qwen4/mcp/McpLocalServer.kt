@@ -2349,6 +2349,8 @@ class McpLocalHttpServer(
                 // Client-disconnect EOF cancellation ([B3]): watch for TCP peer FIN/RST while long-running
                 // inference or tool work executes, cancelling the in-flight request coroutine promptly so
                 // abandoned generations never wedge the engine (with 15 ms arm delay -> 0 overhead on fast RPCs).
+                // Standard HTTP/1.1 clients (OkHttp/curl/Ollama/MCP) keep their write half open while
+                // awaiting the response; half-closed (shutdownOutput) clients are treated as disconnected.
                 val bodyText = String(bodyBytes, Charsets.UTF_8)
                 val workCompleted = AtomicBoolean(false)
                 val workJob = srvScope.async {
