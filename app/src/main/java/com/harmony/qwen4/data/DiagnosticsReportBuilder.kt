@@ -4,9 +4,13 @@ package com.harmony.qwen4.data
 import android.os.PowerManager
 import com.harmony.qwen4.engine.AceGspVerifier
 import com.harmony.qwen4.engine.AdaptiveSpecCounters
+import com.harmony.qwen4.engine.Android16RuntimeComplianceSnapshot
 import com.harmony.qwen4.engine.DeviceRamTier
 import com.harmony.qwen4.engine.FlashAdapterKvTelemetry
+import com.harmony.qwen4.engine.HorizonKvRefreshMode
+import com.harmony.qwen4.engine.KvAeadShredTelemetry
 import com.harmony.qwen4.engine.MoeCacheMode
+import com.harmony.qwen4.engine.Q4PerfFastPathTelemetry
 import com.harmony.qwen4.engine.SiliconSanityResult
 import com.harmony.qwen4.engine.VoiceNpuStatus
 import com.harmony.qwen4.engine.VoiceNpuStatusResolver
@@ -46,6 +50,10 @@ data class DiagnosticsSnapshot(
     val contextMaxTokens: Int = HarmonyPreferences.DEFAULT_MAX_CONTEXT,
     val flashAdapterKv: FlashAdapterKvTelemetry = FlashAdapterKvTelemetry(),
     val adaptiveSpec: AdaptiveSpecCounters = AdaptiveSpecCounters(),
+    val horizonKvRefreshMode: HorizonKvRefreshMode = HorizonKvRefreshMode.DEFAULT,
+    val kvAeadTelemetry: KvAeadShredTelemetry = KvAeadShredTelemetry(),
+    val q4Perf: Q4PerfFastPathTelemetry = Q4PerfFastPathTelemetry(),
+    val runtimeCompliance: Android16RuntimeComplianceSnapshot? = null,
     val extraNotes: List<String> = emptyList(),
 )
 
@@ -198,6 +206,15 @@ object DiagnosticsReportBuilder {
             )
             if (snapshot.adaptiveSpec.hasAnyActivity) {
                 appendLine("- **Adaptive Spec (v4.1):** ${snapshot.adaptiveSpec.formatDiagnostics()}")
+            }
+            appendLine(
+                "- **HorizonKV v0.5.1 + AEAD Shred (v4.2):** ${
+                    snapshot.kvAeadTelemetry.formatRedactedReportLine(snapshot.horizonKvRefreshMode)
+                }",
+            )
+            appendLine("- **Fast-Path Telemetry (`[q4:perf]`):** ${snapshot.q4Perf.formatRedactedReportLine()}")
+            snapshot.runtimeCompliance?.let { comp ->
+                appendLine("- **Android 16 16KB & Play Compliance:** ${comp.formatRedactedReportLine()}")
             }
             val notes = snapshot.extraNotes.map { it.trim() }.filter { it.isNotEmpty() }
             if (notes.isNotEmpty()) {

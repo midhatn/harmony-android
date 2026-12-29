@@ -177,6 +177,7 @@ data class EngineTelemetry(
     val fastRpcRttMs: Double = 0.0,
     val fastRpcP95Ms: Double = 0.0,
     val adpfActive: Boolean = false,
+    val q4Perf: Q4PerfFastPathTelemetry = Q4PerfFastPathTelemetry(),
 ) {
     val baseUrl: String
         get() = "http://127.0.0.1:$port/v1"
@@ -330,6 +331,7 @@ data class EngineTelemetry(
                     fastRpcRttMs = fastRpcRtt,
                     fastRpcP95Ms = fastRpcP95,
                     adpfActive = obj.optBoolean("adpf_active", false),
+                    q4Perf = Q4PerfFastPathTelemetry.fromJsonObject(obj),
                 )
             } catch (_: Throwable) {
                 EngineTelemetry(port = fallbackPort, bindHost = fallbackHost, errorMsg = "Malformed telemetry JSON")

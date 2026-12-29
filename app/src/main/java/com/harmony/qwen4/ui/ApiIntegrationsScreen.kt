@@ -142,6 +142,7 @@ import com.harmony.qwen4.engine.DeviceMemoryTierPolicy
 import com.harmony.qwen4.engine.EngineTelemetry
 import com.harmony.qwen4.engine.HarmonyApiTileService
 import com.harmony.qwen4.engine.HarmonyQuickTileService
+import com.harmony.qwen4.engine.HorizonKvRefreshMode
 import com.harmony.qwen4.engine.MoeCacheMode
 import com.harmony.qwen4.engine.VoiceNpuStatus
 import com.harmony.qwen4.models.ModelCatalog
@@ -3684,6 +3685,144 @@ fun DeveloperOptionsScreen(
 
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
+                            // Harmony v4.2: HorizonKV v0.5.1 Staggered QSA Refresh + Ephemeral AES-256-GCM AEAD + [q4:perf] Strict Gate
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = if (strings.isArabic) {
+                                        "سياسة تحديث HorizonKV v0.5.1 (متدرّج مع حارس انحراف cos≥0.55)"
+                                    } else {
+                                        "HorizonKV v0.5.1 Staggered Refresh (cos>=0.55 drift-guarded)"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = if (strings.isArabic) {
+                                        "الافتراضي R=8؛ خيار R=16 المحروس يقلّص ذروة القراءة المتزامنة إلى طبقة واحدة مع الحفاظ على دقة الاسترجاع."
+                                    } else {
+                                        "Default R=8; opt-in drift-guarded R=16 cuts peak concurrent QSA refreshes to 1/10 layers (-14.7% IOPS)."
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    listOf(
+                                        HorizonKvRefreshMode.CONSERVATIVE_R8 to (if (strings.isArabic) "R=8 (افتراضي)" else "R=8 (Default)"),
+                                        HorizonKvRefreshMode.STAGGERED_R16_DRIFT_GUARDED to (if (strings.isArabic) "R=16 (حارس cos≥0.55)" else "R=16 (cos>=0.55)"),
+                                        HorizonKvRefreshMode.STRICT_R1 to (if (strings.isArabic) "R=1 (صارم)" else "R=1 (Strict)"),
+                                    ).forEach { (mode, label) ->
+                                        FilterChip(
+                                            selected = state.horizonKvRefreshMode == mode,
+                                            onClick = {
+                                                vm.setHorizonKvRefreshMode(mode)
+                                                onToast("HorizonKV: $label")
+                                            },
+                                            label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                        )
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .toggleable(
+                                            value = state.kvAeadEncryptionEnabled,
+                                            role = Role.Switch,
+                                            onValueChange = { enabled ->
+                                                vm.setKvAeadEncryptionEnabled(enabled)
+                                                onToast(
+                                                    if (strings.isArabic) {
+                                                        "تشفير KV AEAD (AES-256-GCM): ${if (enabled) "مفعّل" else "معطّل"}"
+                                                    } else {
+                                                        "Ephemeral KV AEAD (AES-256-GCM): ${if (enabled) "ON" else "OFF"}"
+                                                    },
+                                                )
+                                            },
+                                        ),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .padding(end = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = if (strings.isArabic) {
+                                                "تشفير KV المؤقت (AES-256-GCM) وتمزيق صفري (0 ms)"
+                                            } else {
+                                                "Ephemeral KV AEAD (AES-256-GCM) & 0 ms Crypto-Shred"
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Text(
+                                            text = if (strings.isArabic) {
+                                                "يمسح مفاتيح الجلسة فوراً عند الخروج من المحادثة المؤقتة أو مسح المحادثات."
+                                            } else {
+                                                "Instant key erasure on Incognito exit and Clear All Chats (zero disk persistence)."
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = state.kvAeadEncryptionEnabled,
+                                        onCheckedChange = null,
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .toggleable(
+                                            value = state.strictFastPathEnabled,
+                                            role = Role.Switch,
+                                            onValueChange = { enabled ->
+                                                vm.setStrictFastPathEnabled(enabled)
+                                                onToast("HARMONY_STRICT_FASTPATH=${if (enabled) 1 else 0}")
+                                            },
+                                        ),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .padding(end = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = if (strings.isArabic) {
+                                                "بوابة المسار السريع الصارمة ([q4:perf] Strict)"
+                                            } else {
+                                                "Strict [q4:perf] Fast-Path Gate"
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Text(
+                                            text = if (strings.isArabic) {
+                                                "يرصد أي تراجع غير متوقع إلى المسار القياسي (HARMONY_STRICT_FASTPATH=1)."
+                                            } else {
+                                                "Flags unexpected scalar/DMA fallback in :engine telemetry (HARMONY_STRICT_FASTPATH=1)."
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    Switch(
+                                        checked = state.strictFastPathEnabled,
+                                        onCheckedChange = null,
+                                    )
+                                }
+                            }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
                             // RAM-Only Typing Pre-Warm (Wave-15B POST /api/prewarm, 0 B flash wear)
                             Row(
                                 modifier = Modifier
@@ -4558,6 +4697,38 @@ fun DeveloperOptionsScreen(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.secondary,
                                     )
+                                    Text(
+                                        text = "${if (strings.isArabic) "HorizonKV و AEAD" else "HorizonKV & AEAD"}: ${
+                                            state.kvAeadTelemetry.formatUiSummary(
+                                                refreshMode = state.horizonKvRefreshMode,
+                                                isArabic = strings.isArabic,
+                                            )
+                                        }",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Text(
+                                        text = "${if (strings.isArabic) "مسار [q4:perf]" else "[q4:perf] Fast-Path"}: ${
+                                            state.telemetry.q4Perf.formatUiSummary(isArabic = strings.isArabic)
+                                        }",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (state.telemetry.q4Perf.hasUnexpectedSlowPath) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            MaterialTheme.colorScheme.secondary
+                                        },
+                                    )
+                                    state.runtimeCompliance?.let { comp ->
+                                        Text(
+                                            text = comp.formatUiSummary(isArabic = strings.isArabic),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (comp.overallPass) {
+                                                MaterialTheme.colorScheme.secondary
+                                            } else {
+                                                MaterialTheme.colorScheme.error
+                                            },
+                                        )
+                                    }
                                 }
                             }
                             state.fastRpcProbe?.let { p ->
@@ -4611,6 +4782,24 @@ fun DeveloperOptionsScreen(
                                             strings.devDiagnosticsRunNpuProbeBtn
                                         },
                                     )
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        vm.refreshRuntimeComplianceCheck()
+                                        onToast(if (strings.isArabic) "تم تحديث فحص 16KB والأذونات" else "Refreshed 16KB & permissions check")
+                                    },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Text(if (strings.isArabic) "فحص 16KB" else "16KB Check")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        vm.triggerManualKvCryptoShred()
+                                        onToast(if (strings.isArabic) "تم التمزيق الصفري لمفاتيح KV (0 ms)" else "KV AEAD ephemeral key shredded (0 ms)")
+                                    },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Text(if (strings.isArabic) "تمزيق KV (0 ms)" else "Shred KV Key")
                                 }
                                 OutlinedButton(
                                     onClick = { copyWithToast(strings.devDiagnosticsCopyBtn, vm.buildPiiFreeDiagnostics()) },

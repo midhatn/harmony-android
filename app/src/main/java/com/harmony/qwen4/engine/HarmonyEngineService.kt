@@ -1738,6 +1738,9 @@ class HarmonyEngineService : Service() {
         val aceGspPath: String = "",
         val aceGspExpectedSha256: String = AceGspVerifier.EXPECTED_SHA256,
         val voiceHexagonNpuOffloadEnabled: Boolean = HarmonyPreferences.DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD,
+        val horizonKvRefreshMode: HorizonKvRefreshMode = HarmonyPreferences.DEFAULT_HORIZON_KV_REFRESH_MODE,
+        val kvAeadEncryptionEnabled: Boolean = HarmonyPreferences.DEFAULT_KV_AEAD_ENCRYPTION,
+        val strictFastPathEnabled: Boolean = HarmonyPreferences.DEFAULT_STRICT_FASTPATH,
     ) {
         companion object {
             fun fromIntent(intent: Intent?, context: Context): StartConfig {
@@ -1900,6 +1903,17 @@ class HarmonyEngineService : Service() {
                         EXTRA_VOICE_NPU_OFFLOAD,
                         HarmonyPreferences.DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD,
                     ) ?: HarmonyPreferences.DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD,
+                    horizonKvRefreshMode = HorizonKvRefreshMode.fromWire(
+                        intent?.getStringExtra(EXTRA_HORIZON_KV_REFRESH_MODE),
+                    ),
+                    kvAeadEncryptionEnabled = intent?.getBooleanExtra(
+                        EXTRA_KV_AEAD_ENCRYPTION,
+                        HarmonyPreferences.DEFAULT_KV_AEAD_ENCRYPTION,
+                    ) ?: HarmonyPreferences.DEFAULT_KV_AEAD_ENCRYPTION,
+                    strictFastPathEnabled = intent?.getBooleanExtra(
+                        EXTRA_STRICT_FASTPATH,
+                        HarmonyPreferences.DEFAULT_STRICT_FASTPATH,
+                    ) ?: HarmonyPreferences.DEFAULT_STRICT_FASTPATH,
                 )
             }
         }
@@ -1973,7 +1987,13 @@ class HarmonyEngineService : Service() {
         fun clearOrphanedSuspendState(cacheDir: File): Int {
             var removed = 0
             cacheDir.listFiles()?.forEach { f ->
-                if (f.isFile && f.name.startsWith(SUSPEND_STATE_FILENAME)) {
+                if (!f.isFile) return@forEach
+                val n = f.name
+                val isSuspendOrAeadTmp = n.startsWith(SUSPEND_STATE_FILENAME) ||
+                    n.endsWith(".q4state.dlog", ignoreCase = true) ||
+                    n.endsWith(".q4ae", ignoreCase = true) ||
+                    n.endsWith(".q4ph", ignoreCase = true)
+                if (isSuspendOrAeadTmp) {
                     if (runCatching { f.delete() }.getOrDefault(false)) removed++
                 }
             }
@@ -2062,6 +2082,9 @@ class HarmonyEngineService : Service() {
         const val EXTRA_ACE_COLD_MISS_SKIP = "extra_v41_ace_cold_miss_skip"
         const val EXTRA_ACE_GSP_PATH = "extra_v41_ace_gsp_path"
         const val EXTRA_VOICE_NPU_OFFLOAD = "extra_v41_voice_npu_offload"
+        const val EXTRA_HORIZON_KV_REFRESH_MODE = "extra_v42_horizon_kv_refresh_mode"
+        const val EXTRA_KV_AEAD_ENCRYPTION = "extra_v42_kv_aead_encryption"
+        const val EXTRA_STRICT_FASTPATH = "extra_v42_strict_fastpath"
         const val EXTRA_STATE_JSON = "extra_state_json"
         const val EXTRA_PROBE_JSON = "extra_probe_json"
 
@@ -2091,6 +2114,13 @@ class HarmonyEngineService : Service() {
         const val ENV_ACE_GSP_PATH = "Q4_ACE_GSP_PATH"
         const val ENV_ACE_GSP_SHA256 = "Q4_ACE_GSP_SHA256"
         const val ENV_VOICE_NPU_OFFLOAD = "HARMONY_VOICE_NPU_OFFLOAD"
+        // Harmony v4.2 Engine PR #307 (HorizonKV v0.5.1 + Ephemeral AEAD) & PR #309 ([q4:perf] strict gate)
+        const val ENV_HKV_REFRESH_INTERVAL = "Q4_HKV_REFRESH_INTERVAL"
+        const val ENV_HKV_STAGGER = "Q4_HKV_STAGGER"
+        const val ENV_HKV_DRIFT_TAU = "Q4_HKV_DRIFT_TAU"
+        const val ENV_HKV_ALLOW_RI16 = "Q4_HKV_ALLOW_RI16"
+        const val ENV_KV_AEAD = "Q4_KV_AEAD"
+        const val ENV_STRICT_FASTPATH = "HARMONY_STRICT_FASTPATH"
 
         /**
          * Pure deterministic V1.1 / v0.4.0 environment plan matching `src/android_jni.c` (0 JNI ABI breaks):
@@ -2216,6 +2246,12 @@ class HarmonyEngineService : Service() {
                 ENV_ACE_GSP_PATH to verifiedAcePath,
                 ENV_ACE_GSP_SHA256 to verifiedAceShaVal,
                 ENV_VOICE_NPU_OFFLOAD to voiceNpuEnvVal,
+                ENV_HKV_REFRESH_INTERVAL to cfg.horizonKvRefreshMode.refreshInterval.toString(),
+                ENV_HKV_STAGGER to "1",
+                ENV_HKV_DRIFT_TAU to String.format(java.util.Locale.US, "%.2f", cfg.horizonKvRefreshMode.driftCosTau),
+                ENV_HKV_ALLOW_RI16 to if (cfg.horizonKvRefreshMode.allowExtendedRi16) "1" else "0",
+                ENV_KV_AEAD to if (cfg.kvAeadEncryptionEnabled) "1" else "0",
+                ENV_STRICT_FASTPATH to if (cfg.strictFastPathEnabled) "1" else "0",
             )
         }
 
@@ -2411,6 +2447,9 @@ class HarmonyEngineService : Service() {
                 putExtra(EXTRA_ACE_COLD_MISS_SKIP, cfg.aceColdMissSkipEnabled)
                 putExtra(EXTRA_ACE_GSP_PATH, cfg.aceGspPath)
                 putExtra(EXTRA_VOICE_NPU_OFFLOAD, cfg.voiceHexagonNpuOffloadEnabled)
+                putExtra(EXTRA_HORIZON_KV_REFRESH_MODE, cfg.horizonKvRefreshMode.wire)
+                putExtra(EXTRA_KV_AEAD_ENCRYPTION, cfg.kvAeadEncryptionEnabled)
+                putExtra(EXTRA_STRICT_FASTPATH, cfg.strictFastPathEnabled)
             }
         }
 
