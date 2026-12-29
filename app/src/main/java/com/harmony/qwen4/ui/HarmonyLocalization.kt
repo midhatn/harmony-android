@@ -373,20 +373,23 @@ data class ImageGenStrings(
         isArabic: Boolean,
         maskedPct: Int,
         snapbackLocked: Boolean,
+        hasPaintedPixels: Boolean = maskedPct > 0,
     ): String {
         val clamped = maskedPct.coerceIn(0, 100)
-        val bgPct = 100 - clamped
+        val tinyMask = hasPaintedPixels && clamped == 0
+        val maskStr = if (tinyMask) "<1%" else "$clamped%"
+        val bgStr = if (tinyMask) ">99%" else "${100 - clamped}%"
         return if (isArabic) {
             if (snapbackLocked) {
-                "محدّد ${isolateLtr("$clamped%")} · خلفية مقفلة ${isolateLtr("$bgPct%")} (\u2066PSNR = ∞\u2069)"
+                "محدّد ${isolateLtr(maskStr)} · خلفية مقفلة ${isolateLtr(bgStr)} (\u2066PSNR = ∞\u2069)"
             } else {
-                "منطقة التعديل ${isolateLtr("$clamped%")}"
+                "منطقة التعديل ${isolateLtr(maskStr)}"
             }
         } else {
             if (snapbackLocked) {
-                "$clamped% masked · $bgPct% Snapback locked (PSNR = ∞)"
+                "$maskStr masked · $bgStr Snapback locked (PSNR = ∞)"
             } else {
-                "$clamped% edit area masked"
+                "$maskStr edit area masked"
             }
         }
     }

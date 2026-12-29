@@ -346,6 +346,13 @@ class HarmonyImageService : Service() {
                 var anySuccess = false
                 var lastErr = ""
 
+                data class RawSlotOutcome(
+                    val slotId: String,
+                    val outFile: File,
+                    val genRc: Int,
+                )
+                val rawSlotOutcomes = mutableListOf<RawSlotOutcome>()
+
                 for ((slotIdx, slot) in slots.withIndex()) {
                     if (cancelled.get()) break
                     val outFile = File(slot.outPath)
@@ -406,31 +413,63 @@ class HarmonyImageService : Service() {
                         runCatching { outFile.delete() }
                         break
                     }
+                    rawSlotOutcomes += RawSlotOutcome(slot.slotId, outFile, genRc)
+                }
 
-                    if (genRc == 0 && outFile.isFile && outFile.length() > 8L &&
-                        effectiveFlux2Config.snapbackBackgroundLock && effectiveFlux2Config.hasInpaintMask
+                // Release Hexagon VTCM / SMMU / Vulkan / DiT / VAE native allocations STRICTLY BEFORE
+                // decoding PNG Bitmaps for Kotlin Snapback verification or notifying `:engine` (`#225` #2)!
+                closeNativeIfOpened()
+
+                if (cancelled.get()) {
+                    for (raw in rawSlotOutcomes) runCatching { raw.outFile.delete() }
+                    cleanupWrittenSlotFiles(writtenSlotFiles)
+                    sendResult(
+                        replyTo = replyTo,
+                        success = false,
+                        outPngPath = "",
+                        errorMsg = "Cancelled",
+                        elapsedMs = SystemClock.elapsedRealtime() - t0,
+                        cancelled = true,
+                        batchResultsJson = outResults.toString(),
+                    )
+                    return@launch
+                }
+
+                for (raw in rawSlotOutcomes) {
+                    val outFile = raw.outFile
+                    val hasOutput = raw.genRc == 0 && outFile.isFile && outFile.length() > 8L
+                    // Defense-in-depth hard zero-mask Snapback lock ONLY (featherPx = 0 so native
+                    // inward feathering is never squared alpha -> alpha^2, `#225` #2), checking result!
+                    val snapbackOk = if (hasOutput &&
+                        effectiveFlux2Config.snapbackBackgroundLock &&
+                        effectiveFlux2Config.hasInpaintMask
                     ) {
-                        // Defense-in-depth Snapback zero-mask background lock (PSNR = +inf on mask==0)
                         Flux2SnapbackCompositor.applySnapbackLockToPngFile(
                             canvasFile = File(effectiveFlux2Config.canvasImagePath),
                             editedOutFile = outFile,
                             maskFile = File(effectiveFlux2Config.maskImagePath),
-                            featherPx = effectiveFlux2Config.maskFeatherPx,
+                            featherPx = 0,
                         )
+                    } else {
+                        true
                     }
 
-                    val okSlot = genRc == 0 && outFile.isFile && outFile.length() > 8L &&
+                    val okSlot = hasOutput && snapbackOk &&
                         PngProvenanceWriter.injectTrainedAlgorithmicMediaInPlace(
                             pngFile = outFile,
                             modelLabel = modelLabel,
                         )
                     if (!okSlot) {
                         runCatching { outFile.delete() }
-                        lastErr = HarmonyImageNative.nativeLoadError?.takeIf { it.isNotBlank() }
-                            ?: "Image generation failed for ${slot.slotId} (rc=$genRc)"
+                        lastErr = if (hasOutput && !snapbackOk) {
+                            "Failed verifying Snapback background pixel lock for ${raw.slotId}"
+                        } else {
+                            HarmonyImageNative.nativeLoadError?.takeIf { it.isNotBlank() }
+                                ?: "Image generation failed for ${raw.slotId} (rc=${raw.genRc})"
+                        }
                         outResults.put(
                             JSONObject().apply {
-                                put("slot_id", slot.slotId)
+                                put("slot_id", raw.slotId)
                                 put("success", false)
                                 put("error_msg", lastErr)
                             },
@@ -441,7 +480,7 @@ class HarmonyImageService : Service() {
                         if (firstOutPath.isBlank()) firstOutPath = outFile.absolutePath
                         outResults.put(
                             JSONObject().apply {
-                                put("slot_id", slot.slotId)
+                                put("slot_id", raw.slotId)
                                 put("success", true)
                                 put("out_png_path", outFile.absolutePath)
                             },
@@ -450,23 +489,6 @@ class HarmonyImageService : Service() {
                 }
 
                 val elapsed = SystemClock.elapsedRealtime() - t0
-                // Release Hexagon VTCM / SMMU / Vulkan native resources STRICTLY BEFORE notifying
-                // `:engine` via sendResult(...) so Qwen4 resume never races with live `:image` VTCM!
-                closeNativeIfOpened()
-                if (cancelled.get()) {
-                    // Clean up ALL previously written batch slot PNGs on cancellation (zero orphans!)
-                    cleanupWrittenSlotFiles(writtenSlotFiles)
-                    sendResult(
-                        replyTo = replyTo,
-                        success = false,
-                        outPngPath = "",
-                        errorMsg = "Cancelled",
-                        elapsedMs = elapsed,
-                        cancelled = true,
-                        batchResultsJson = outResults.toString(),
-                    )
-                    return@launch
-                }
 
                 sendResult(
                     replyTo = replyTo,

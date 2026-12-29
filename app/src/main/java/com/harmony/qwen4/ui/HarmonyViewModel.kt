@@ -10220,6 +10220,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         // Gate 2 Path-A-strict 8 GB unlock: guard `< 8 GB` cleanly with zero extra UI buttons!
         val imgCapability = leaseScheduler.checkImageGenerationCapability()
         if (!imgCapability.supported) {
+            cleanupStagedFlux2TempFiles(flux2StudioConfigOverride)
             val blockedMsg = ChatMessage(
                 id = assistantMsgId,
                 seq = userMsg.seq + 1,
@@ -10262,7 +10263,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 val mem = MemoryGuard.readPhysicalMemInfo(appContext).memAvailMb
                 Triple(packs, therm, mem)
             }
-            if (!isActive || chatSessionEpoch.get() != launchEpoch) return@launch
+            if (!isActive || chatSessionEpoch.get() != launchEpoch) {
+                cleanupStagedFlux2TempFiles(flux2StudioConfigOverride)
+                return@launch
+            }
 
             val (installedPack, _) = ImageModelCatalog.resolveEffectivePackForRun(
                 installedPacks = installedPacks,
@@ -10271,6 +10275,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 memAvailMb = memAvailMb,
             )
             if (installedPack == null) {
+                cleanupStagedFlux2TempFiles(flux2StudioConfigOverride)
                 val packPromptMsg = ChatMessage(
                     id = assistantMsgId,
                     seq = userMsg.seq + 1,
@@ -13463,16 +13468,36 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         _ui.update { it.copy(flux2DiffDiffusionEnabled = enabled) }
     }
 
+    private fun cleanupStagedFlux2TempFiles(cfg: com.harmony.qwen4.image.Flux2StudioConfig?) {
+        if (cfg == null) return
+        val tempDirs = listOf(
+            File(appContext.cacheDir, com.harmony.qwen4.image.Flux2InpaintCanvasPlanner.STAGING_SUBDIR),
+            MediaCache.incognitoGenDir(appContext),
+        )
+        val paths = listOf(cfg.canvasImagePath, cfg.maskImagePath).filter { it.isNotBlank() }
+        if (paths.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            for (p in paths) {
+                if (com.harmony.qwen4.image.Flux2SnapbackCompositor.isSafeConfinedImageFile(p, tempDirs)) {
+                    runCatching { File(p).delete() }
+                }
+            }
+        }
+    }
+
     /**
      * Stages a user-selected gallery photo (Android Photo Picker, `+0` storage permissions) into
-     * Harmony's confined media cache (or Incognito dir) so [Flux2InpaintEditorDialog] can paint a
-     * brush mask over any photo cleanly.
+     * Harmony's confined staging cache (or Incognito dir) with EXIF auto-rotation applied so
+     * [Flux2InpaintEditorDialog] displays upright portrait/landscape geometry (`#225` #1 & #6).
      */
     fun stagePickedPhotoForInpaint(uri: Uri, onReady: (String?) -> Unit) {
-        val isIncognito = _ui.value.isIncognito
+        val launchEpoch = chatSessionEpoch.get()
+        val incognitoSnapshot = _ui.value.isIncognito
         viewModelScope.launch(Dispatchers.IO) {
-            val ref = runCatching {
-                val bmp = decodeStudioBitmapFromUri(uri, maxSidePx = 1536) ?: return@runCatching null
+            val ref = try {
+                val bmp = decodeStudioBitmapFromUri(uri, maxSidePx = 1536) ?: return@launch withContext(Dispatchers.Main) {
+                    onReady(null)
+                }
                 val pngBytes = try {
                     java.io.ByteArrayOutputStream().use { bos ->
                         bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, bos)
@@ -13481,7 +13506,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 } finally {
                     bmp.recycle()
                 }
-                val stagingDir = if (isIncognito) {
+                val stagingDir = if (incognitoSnapshot) {
                     MediaCache.incognitoGenDir(appContext)
                 } else {
                     File(appContext.cacheDir, com.harmony.qwen4.image.Flux2InpaintCanvasPlanner.STAGING_SUBDIR).apply { mkdirs() }
@@ -13490,7 +13515,21 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     stagingDir = stagingDir,
                     rawPngBytes = pngBytes,
                 )
-            }.getOrNull()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }
+            val stillValid = isActive &&
+                chatSessionEpoch.get() == launchEpoch &&
+                _ui.value.isIncognito == incognitoSnapshot
+            if (!stillValid) {
+                if (ref != null) {
+                    com.harmony.qwen4.image.Flux2InpaintCanvasPlanner.deleteStagedCanvasIfTemporary(appContext, ref)
+                }
+                withContext(Dispatchers.Main) { onReady(null) }
+                return@launch
+            }
             withContext(Dispatchers.Main) {
                 onReady(ref)
             }
@@ -13540,7 +13579,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         )
         if (!imgSafety.allowed) {
             if (isTempStaged) {
-                com.harmony.qwen4.image.Flux2InpaintCanvasPlanner.deleteStagedCanvasIfTemporary(appContext, canvasMediaRef)
+                viewModelScope.launch(Dispatchers.IO) {
+                    com.harmony.qwen4.image.Flux2InpaintCanvasPlanner.deleteStagedCanvasIfTemporary(appContext, canvasMediaRef)
+                }
             }
             val safeRefusal = ChatMessage(
                 seq = nextSeq + 1,
@@ -13592,6 +13633,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 )
                 if (!okCanvas) {
                     runCatching { exactCanvasFile.delete() }
+                    if (isTempStaged) runCatching { sourceFile.delete() }
                     return@withContext null
                 }
 
@@ -13605,15 +13647,18 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 if (!okMask) {
                     runCatching { exactCanvasFile.delete() }
                     runCatching { maskFile.delete() }
+                    if (isTempStaged) runCatching { sourceFile.delete() }
                     return@withContext null
                 }
 
-                // For user gallery photos, NEVER stamp trainedAlgorithmicMedia XMP; persist as raw user photo
-                // ONLY in normal chat after Apply, and delete the temporary picker file immediately.
+                // Direct streaming file copy (ZERO ~65 MiB Base64 encode/decode churn, ZERO AI XMP stamp, `#225` #6).
                 val bubbleRef = if (isTempStaged) {
                     val savedRef = if (!incognito) {
-                        val b64 = android.util.Base64.encodeToString(sourceFile.readBytes(), android.util.Base64.NO_WRAP)
-                        MediaCache.saveDataUriToDisk(appContext, "data:image/png;base64,$b64").orEmpty()
+                        MediaCache.saveRawUserImageFileToDisk(
+                            context = appContext,
+                            sourceFile = sourceFile,
+                            extension = "png",
+                        ).orEmpty()
                     } else {
                         ""
                     }
@@ -13629,12 +13674,22 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     bubbleMediaRef = bubbleRef,
                 )
             }
-            if (!isActive || chatSessionEpoch.get() != launchEpoch || stagedAssets == null) return@launch
+            if (!isActive || chatSessionEpoch.get() != launchEpoch || stagedAssets == null) {
+                if (stagedAssets != null) {
+                    withContext(Dispatchers.IO) {
+                        runCatching { File(stagedAssets.canvasPngPath).delete() }
+                        runCatching { File(stagedAssets.maskPngPath).delete() }
+                    }
+                }
+                return@launch
+            }
 
+            val curUi = _ui.value
+            val postIoSeq = (curUi.messages.maxOfOrNull { it.seq } ?: -1) + 1
             val userMsg = initialUserMsg.copy(
+                seq = postIoSeq,
                 mediaRefs = if (stagedAssets.bubbleMediaRef.isNotBlank()) listOf(stagedAssets.bubbleMediaRef) else emptyList(),
             )
-            val curUi = _ui.value
             val flux2Config = com.harmony.qwen4.image.Flux2StudioConfig(
                 snapbackBackgroundLock = snapbackLock,
                 canvasImagePath = stagedAssets.canvasPngPath,
@@ -14762,6 +14817,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun decodeStudioBitmapFromUri(uri: Uri, maxSidePx: Int): Bitmap? = runCatching {
+        val orientation = MediaEncoder.readExifOrientationFromUri(appContext, uri)
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         appContext.contentResolver.openInputStream(uri)?.use { inp ->
             BitmapFactory.decodeStream(inp, null, bounds)
@@ -14777,9 +14833,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             inSampleSize = sample
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
-        appContext.contentResolver.openInputStream(uri)?.use { inp ->
+        val decoded = appContext.contentResolver.openInputStream(uri)?.use { inp ->
             BitmapFactory.decodeStream(inp, null, opts)
+        } ?: return@runCatching null
+        val oriented = MediaEncoder.applyExifOrientation(decoded, orientation)
+        if (oriented !== decoded && !decoded.isRecycled) {
+            runCatching { decoded.recycle() }
         }
+        oriented
     }.getOrNull()
 
     override fun onCleared() {
