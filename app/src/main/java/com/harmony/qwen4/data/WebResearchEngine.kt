@@ -135,6 +135,82 @@ data class ExtractedPage(
 )
 
 /**
+ * Clean-room recency window detected from bilingual EN + Arabic queries for backend search
+ * date-window injection (`df=d|w|m`, `tbs=qdr:d|w|m`, `time_range=day|week|month`).
+ */
+enum class WebSearchFreshnessWindow(
+    val ddgDfParam: String,
+    val googleTbsParam: String,
+    val searxngTimeRange: String,
+    val tavilyTimeRange: String,
+    val labelEn: String,
+) {
+    NONE("", "", "", "", ""),
+    DAY("d", "qdr:d", "day", "day", "past 24 hours"),
+    WEEK("w", "qdr:w", "week", "week", "past week"),
+    MONTH("m", "qdr:m", "month", "month", "past month"),
+}
+
+/**
+ * Bilingual EN + Arabic query recency classifier and post-truncation date guardrail builder.
+ * Only activates on explicit time-sensitive queries so evergreen knowledge lookups are never
+ * over-filtered.
+ */
+object WebSearchFreshness {
+    private val DAY_EN_RE = Regex(
+        """(?i)\b(?:today(?:'s)?|tonight|right\s+now|breaking(?:\s+news)?|live\s+(?:score|updates?|results?)|past\s+24\s+hours?|last\s+24\s+hours?|yesterday(?:'s)?)\b""",
+    )
+    private val DAY_AR_RE = Regex(
+        """(?:^|[\s،,.؟!])(?:اليوم|الآن|الان|الليلة|عاجل|أخبار\s+اليوم|اخبار\s+اليوم|آخر\s+الأخبار|اخر\s+الاخبار|أمس|امس|البارحة)(?:$|[\s،,.؟!])""",
+    )
+    private val WEEK_EN_RE = Regex(
+        """(?i)\b(?:this\s+week|past\s+week|last\s+week|latest|recent|recently|newest|current\s+news|news|headlines|trending)\b""",
+    )
+    private val WEEK_AR_RE = Regex(
+        """(?:^|[\s،,.؟!])(?:هذا\s+الأسبوع|هذا\s+الاسبوع|الأسبوع\s+الماضي|الاسبوع\s+الماضي|الأحدث|الاحدث|حديثا|حديثاً|مؤخرا|مؤخراً|أخبار|اخبار|مستجدات|عناوين\s+الأخبار|عناوين\s+الاخبار)(?:$|[\s،,.؟!])""",
+    )
+    private val MONTH_EN_RE = Regex(
+        """(?i)\b(?:this\s+month|past\s+month|last\s+month)\b""",
+    )
+    private val MONTH_AR_RE = Regex(
+        """(?:^|[\s،,.؟!])(?:هذا\s+الشهر|الشهر\s+الماضي)(?:$|[\s،,.؟!])""",
+    )
+    private val NEWS_INTENT_RE = Regex(
+        """(?i)\b(?:news|breaking|headlines|announcement|update|updates)\b|أخبار|اخبار|عاجل|مستجدات""",
+    )
+
+    fun detect(query: String): WebSearchFreshnessWindow {
+        val clean = query.trim()
+        if (clean.isEmpty()) return WebSearchFreshnessWindow.NONE
+        if (DAY_EN_RE.containsMatchIn(clean) || DAY_AR_RE.containsMatchIn(clean)) {
+            return WebSearchFreshnessWindow.DAY
+        }
+        if (WEEK_EN_RE.containsMatchIn(clean) || WEEK_AR_RE.containsMatchIn(clean)) {
+            return WebSearchFreshnessWindow.WEEK
+        }
+        if (MONTH_EN_RE.containsMatchIn(clean) || MONTH_AR_RE.containsMatchIn(clean)) {
+            return WebSearchFreshnessWindow.MONTH
+        }
+        return WebSearchFreshnessWindow.NONE
+    }
+
+    fun isNewsQuery(query: String): Boolean = NEWS_INTENT_RE.containsMatchIn(query)
+
+    /**
+     * Appended strictly AFTER retrieved web source truncation so stale search snippets are never
+     * misreported as breaking/today's news.
+     */
+    fun buildFreshnessGuardrail(
+        dateIso: String,
+        window: WebSearchFreshnessWindow,
+    ): String {
+        if (window == WebSearchFreshnessWindow.NONE) return ""
+        val cleanDate = dateIso.trim().ifBlank { "today" }
+        return "Freshness check: Today is $cleanDate (recency window: ${window.labelEn}). Verify publication dates in the retrieved sources and do not present older hits as today's news."
+    }
+}
+
+/**
  * Strictly opt-in zero-key open web research engine backed by existing OkHttp (zero new
  * Gradle dependencies, zero new Android manifest permissions, strict SSRF URL guard).
  */
@@ -1087,11 +1163,16 @@ object WebResearchEngine {
         maxResults: Int = 5,
         chunksPerSource: Int = 3,
         topic: String = "general",
+        timeRange: String = "",
     ): String {
         val depth = HarmonyPreferences.clampTavilySearchDepth(searchDepth)
         val safeTopic = when (topic.trim().lowercase()) {
             "news", "finance" -> topic.trim().lowercase()
             else -> "general"
+        }
+        val safeTimeRange = when (timeRange.trim().lowercase()) {
+            "day", "week", "month", "year" -> timeRange.trim().lowercase()
+            else -> ""
         }
         return JSONObject().apply {
             put("query", query.trim().take(400))
@@ -1099,6 +1180,9 @@ object WebResearchEngine {
             put("chunks_per_source", chunksPerSource.coerceIn(1, 3))
             put("max_results", maxResults.coerceIn(1, 10))
             put("topic", safeTopic)
+            if (safeTimeRange.isNotEmpty()) {
+                put("time_range", safeTimeRange)
+            }
             put("include_answer", false)
             put("include_raw_content", false)
         }.toString()
@@ -1110,12 +1194,16 @@ object WebResearchEngine {
         searchDepth: String = HarmonyPreferences.DEFAULT_TAVILY_SEARCH_DEPTH,
         maxResults: Int = 5,
         chunksPerSource: Int = 3,
+        topic: String = "general",
+        timeRange: String = "",
     ): Request {
         val payload = buildTavilySearchRequestJson(
             query = query,
             searchDepth = searchDepth,
             maxResults = maxResults,
             chunksPerSource = chunksPerSource,
+            topic = topic,
+            timeRange = timeRange,
         )
         return Request.Builder()
             .url(TAVILY_SEARCH_URL)
@@ -1299,12 +1387,20 @@ object WebResearchEngine {
         if (cleanQuery.isEmpty()) {
             return@withContext TavilySearchResponse(sources = emptyList(), httpCode = 200)
         }
+        val freshness = WebSearchFreshness.detect(cleanQuery)
+        val effectiveTopic = if (freshness != WebSearchFreshnessWindow.NONE && WebSearchFreshness.isNewsQuery(cleanQuery)) {
+            "news"
+        } else {
+            "general"
+        }
         val req = buildTavilySearchHttpRequest(
             query = cleanQuery,
             apiKey = cleanKey,
             searchDepth = searchDepth,
             maxResults = maxResults,
             chunksPerSource = chunksPerSource,
+            topic = effectiveTopic,
+            timeRange = freshness.tavilyTimeRange,
         )
         runCatching {
             client.newCall(req).execute().use { resp ->
@@ -1512,10 +1608,40 @@ object WebResearchEngine {
     fun isValidSearxngBaseUrl(rawUrl: String): Boolean = validateSearxngBaseUrlError(rawUrl) == null
 
     /**
-     * Normalizes a user-configured SearXNG base URL (e.g. `https://searx.example.org` or
-     * `https://searx.example.org/search`) into `<base>/search?q=<encoded>&format=json`.
+     * Builds the DuckDuckGo HTML Lite query URL, injecting `df=d|w|m` when a time-sensitive
+     * freshness window is detected (`[B6]`).
      */
-    fun normalizeSearxngSearchUrl(rawBaseUrl: String, encodedQuery: String): String? {
+    fun buildDuckDuckGoSearchUrl(
+        encodedQuery: String,
+        freshness: WebSearchFreshnessWindow = WebSearchFreshnessWindow.NONE,
+    ): String {
+        val base = "https://html.duckduckgo.com/html/?q=$encodedQuery"
+        return if (freshness.ddgDfParam.isNotEmpty()) "$base&df=${freshness.ddgDfParam}" else base
+    }
+
+    /**
+     * Appends Google-compatible `tbs=qdr:d|w|m` freshness window query parameter when [freshness]
+     * is active and `tbs=` is not already specified.
+     */
+    fun appendGoogleTbsParam(
+        url: String,
+        freshness: WebSearchFreshnessWindow,
+    ): String {
+        if (freshness.googleTbsParam.isEmpty() || url.contains("tbs=", ignoreCase = true)) return url
+        val sep = if (url.contains('?')) "&" else "?"
+        return "$url${sep}tbs=${freshness.googleTbsParam}"
+    }
+
+    /**
+     * Normalizes a user-configured SearXNG base URL (e.g. `https://searx.example.org` or
+     * `https://searx.example.org/search`) into `<base>/search?q=<encoded>&format=json`
+     * (plus `&time_range=day|week|month` when [freshness] is active).
+     */
+    fun normalizeSearxngSearchUrl(
+        rawBaseUrl: String,
+        encodedQuery: String,
+        freshness: WebSearchFreshnessWindow = WebSearchFreshnessWindow.NONE,
+    ): String? {
         if (!isValidSearxngBaseUrl(rawBaseUrl)) return null
         val trimmed = rawBaseUrl.trim().trimEnd('/')
         val baseWithPath = if (trimmed.contains("?")) {
@@ -1527,10 +1653,15 @@ object WebResearchEngine {
         }
         val sep = if (baseWithPath.contains('?')) "&" else "?"
         val hasFormat = baseWithPath.contains("format=json", ignoreCase = true)
-        return if (hasFormat) {
+        val withQuery = if (hasFormat) {
             "$baseWithPath${sep}q=$encodedQuery"
         } else {
             "$baseWithPath${sep}q=$encodedQuery&format=json"
+        }
+        return if (freshness.searxngTimeRange.isNotEmpty() && !withQuery.contains("time_range=", ignoreCase = true)) {
+            "$withQuery&time_range=${freshness.searxngTimeRange}"
+        } else {
+            withQuery
         }
     }
 
@@ -1665,7 +1796,8 @@ object WebResearchEngine {
         val cleanQuery = query.trim()
         if (cleanQuery.isEmpty()) return@withContext emptyList()
         val encoded = URLEncoder.encode(cleanQuery, StandardCharsets.UTF_8.name())
-        val searchUrl = normalizeSearxngSearchUrl(baseUrl, encoded) ?: return@withContext emptyList()
+        val freshness = WebSearchFreshness.detect(cleanQuery)
+        val searchUrl = normalizeSearxngSearchUrl(baseUrl, encoded, freshness = freshness) ?: return@withContext emptyList()
         val req = Request.Builder()
             .url(searchUrl)
             .header("User-Agent", USER_AGENT)
@@ -1816,11 +1948,12 @@ object WebResearchEngine {
         val cleanQuery = query.trim()
         if (cleanQuery.isEmpty()) return@withContext emptyList()
         val encoded = URLEncoder.encode(cleanQuery, StandardCharsets.UTF_8.name())
+        val freshness = WebSearchFreshness.detect(cleanQuery)
 
         val combined = coroutineScope {
             val jobs = mutableListOf(
                 async {
-                    val url = "https://html.duckduckgo.com/html/?q=$encoded"
+                    val url = buildDuckDuckGoSearchUrl(encoded, freshness)
                     val body = fetchBoundedText(url)?.second.orEmpty()
                     parseDuckDuckGoHtml(body, maxResults = maxResults)
                 },
@@ -1834,7 +1967,13 @@ object WebResearchEngine {
             if (customTrim.isNotEmpty() && isSafePublicHttpsUrl(customTrim)) {
                 jobs += async {
                     val sep = if (customTrim.contains('?')) "&" else "?"
-                    val url = "$customTrim${sep}q=$encoded&format=json"
+                    val baseUrl = "$customTrim${sep}q=$encoded&format=json"
+                    val withTimeRange = if (freshness.searxngTimeRange.isNotEmpty() && !baseUrl.contains("time_range=", ignoreCase = true)) {
+                        "$baseUrl&time_range=${freshness.searxngTimeRange}"
+                    } else {
+                        baseUrl
+                    }
+                    val url = appendGoogleTbsParam(withTimeRange, freshness)
                     val body = fetchBoundedText(url, bearerKey = customSearchKey)?.second.orEmpty()
                     parseSearxngJson(body, maxResults = maxResults)
                 }

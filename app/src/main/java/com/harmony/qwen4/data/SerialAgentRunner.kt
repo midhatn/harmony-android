@@ -211,6 +211,13 @@ object SerialAgentRunner {
                     appendLine()
                 }
             }
+            val freshnessNote = WebSearchFreshness.buildFreshnessGuardrail(
+                dateIso = dateIso,
+                window = WebSearchFreshness.detect(userPrompt),
+            )
+            if (freshnessNote.isNotEmpty()) {
+                appendLine(freshnessNote)
+            }
         }
 
         return listOf(

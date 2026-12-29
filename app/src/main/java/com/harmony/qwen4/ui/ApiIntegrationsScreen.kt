@@ -2518,6 +2518,15 @@ fun DeveloperOptionsScreen(
                                 ) {
                                     Text(stringResource(R.string.saf_workspace_clear_btn))
                                 }
+                                if (state.canUndoWorkspaceEdit) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            vm.undoLastSafWorkspaceEdit { _, msg -> onToast(msg) }
+                                        },
+                                    ) {
+                                        Text(stringResource(R.string.saf_workspace_undo_btn))
+                                    }
+                                }
                             }
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                                 OutlinedButton(
