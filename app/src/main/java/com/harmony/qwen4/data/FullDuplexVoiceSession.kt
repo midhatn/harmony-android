@@ -192,7 +192,6 @@ class FullDuplexVoiceSession(
         val turnGen: Long,
         val epoch: Long,
         val utteranceFrameCount: Int,
-        val framesSnapshot: Array<ShortArray>,
         val sampleRate: Int,
     )
 
@@ -217,8 +216,9 @@ class FullDuplexVoiceSession(
     private var lastSubmittedSmartTurnGen: Long = -1L
     private var lastSubmittedSmartTurnFrameCount: Int = -1
 
-    private val preRollFrames = ArrayDeque<ShortArray>(PRE_ROLL_FRAMES_CAP + 1)
-    private val capturedUtterance = ArrayList<ShortArray>(128)
+    private val preRollRing = PreRollPcmRingBuffer(PRE_ROLL_FRAMES_CAP, FRAME_SAMPLES_20MS)
+    private val capturedUtterance = ReusableShortPcmBuffer()
+    private var capturedFrameCount = 0
     private var consecutiveSpeechFrames = 0
     private var consecutiveSilenceFrames = 0
     private var tentativeSpeechFramesTotal = 0
@@ -304,8 +304,9 @@ class FullDuplexVoiceSession(
         isHeadsetRoute: Boolean = false,
     ) {
         synchronized(lock) {
-            preRollFrames.clear()
+            preRollRing.clear()
             capturedUtterance.clear()
+            capturedFrameCount = 0
             consecutiveSpeechFrames = 0
             consecutiveSilenceFrames = 0
             tentativeSpeechFramesTotal = 0
@@ -345,8 +346,9 @@ class FullDuplexVoiceSession(
             drainPendingTtsQueueLocked()
             resetSmartTurnTrackingLocked()
             playbackSink.flushImmediately()
-            preRollFrames.clear()
+            preRollRing.clear()
             capturedUtterance.clear()
+            capturedFrameCount = 0
             splitter.reset()
             _snapshot.value = _snapshot.value.copy(
                 state = FullDuplexState.FALLBACK_HALF_DUPLEX,
@@ -376,8 +378,9 @@ class FullDuplexVoiceSession(
                 drainPendingTtsQueueLocked()
                 resetSmartTurnTrackingLocked()
                 playbackSink.flushImmediately()
-                preRollFrames.clear()
+                preRollRing.clear()
                 capturedUtterance.clear()
+                capturedFrameCount = 0
                 splitter.reset()
                 _snapshot.value = _snapshot.value.copy(
                     state = FullDuplexState.FALLBACK_HALF_DUPLEX,
@@ -438,6 +441,7 @@ class FullDuplexVoiceSession(
                     splitter.reset()
                     spokenClausesCurrentTurn.clear()
                     capturedUtterance.clear()
+                    capturedFrameCount = 0
                     consecutiveSpeechFrames = 0
                     consecutiveSilenceFrames = 0
                     tentativeSpeechFramesTotal = 0
@@ -453,10 +457,11 @@ class FullDuplexVoiceSession(
                 }
 
                 FullDuplexState.USER_SPEAKING -> {
-                    if (capturedUtterance.isNotEmpty()) {
-                        val merged = flattenShortFrames(capturedUtterance)
+                    if (capturedUtterance.isNotEmpty) {
+                        val merged = capturedUtterance.copyExactToNewArray()
                         capturedUtterance.clear()
-                        preRollFrames.clear()
+                        capturedFrameCount = 0
+                        preRollRing.clear()
                         consecutiveSpeechFrames = 0
                         consecutiveSilenceFrames = 0
                         resetSmartTurnTrackingLocked()
@@ -502,11 +507,8 @@ class FullDuplexVoiceSession(
                 return
             }
 
-            // Keep rolling pre-roll buffer so speech onset syllables are never clipped
-            preRollFrames.addLast(pcm16.copyOf())
-            while (preRollFrames.size > PRE_ROLL_FRAMES_CAP) {
-                preRollFrames.removeFirst()
-            }
+            // Keep rolling pre-roll buffer in preallocated ring slots (zero per-frame heap allocation)
+            preRollRing.push(pcm16)
 
             when (curState) {
                 FullDuplexState.THINKING_AND_SPEAKING -> {
@@ -554,7 +556,8 @@ class FullDuplexVoiceSession(
                             splitter.reset()
                             spokenClausesCurrentTurn.clear()
                             capturedUtterance.clear()
-                            for (f in preRollFrames) capturedUtterance += f
+                            preRollRing.copyInto(capturedUtterance)
+                            capturedFrameCount = preRollRing.frameCount
                             consecutiveSilenceFrames = 0
                             tentativeSpeechFramesTotal = 0
                             smartTurnHoldExtraFrames = 0
@@ -602,7 +605,8 @@ class FullDuplexVoiceSession(
                         consecutiveSpeechFrames++
                         if (consecutiveSpeechFrames >= speechStartFrames) {
                             capturedUtterance.clear()
-                            for (f in preRollFrames) capturedUtterance += f
+                            preRollRing.copyInto(capturedUtterance)
+                            capturedFrameCount = preRollRing.frameCount
                             consecutiveSilenceFrames = 0
                             smartTurnHoldExtraFrames = 0
                             resetSmartTurnTrackingLocked()
@@ -621,7 +625,8 @@ class FullDuplexVoiceSession(
 
                 FullDuplexState.USER_SPEAKING -> {
                     val isSpeech = prob >= listeningVadThreshold
-                    capturedUtterance += pcm16.copyOf()
+                    capturedUtterance.append(pcm16)
+                    capturedFrameCount++
                     if (isSpeech) {
                         consecutiveSilenceFrames = 0
                         smartTurnHoldExtraFrames = 0
@@ -629,7 +634,7 @@ class FullDuplexVoiceSession(
                         consecutiveSilenceFrames++
                     }
                     // Adaptive endpointing + optional V8 Smart Turn v3 semantic EoT check (scored off-lock via refcounted borrow)
-                    val activeSpeechFrames = (capturedUtterance.size - consecutiveSilenceFrames).coerceAtLeast(0)
+                    val activeSpeechFrames = (capturedFrameCount - consecutiveSilenceFrames).coerceAtLeast(0)
                     val baseRequiredSilence = if (activeSpeechFrames < briefSpeechThresholdFrames) {
                         briefSpeechSilenceEndpointFrames
                     } else {
@@ -637,11 +642,12 @@ class FullDuplexVoiceSession(
                     }
                     val requiredSilence = minOf(maxUtteranceFrames, baseRequiredSilence + smartTurnHoldExtraFrames)
                     val shouldEndpointNow = consecutiveSilenceFrames >= requiredSilence ||
-                        capturedUtterance.size >= maxUtteranceFrames
+                        capturedFrameCount >= maxUtteranceFrames
                     if (shouldEndpointNow) {
-                        val merged = flattenShortFrames(capturedUtterance)
+                        val merged = capturedUtterance.copyExactToNewArray()
                         capturedUtterance.clear()
-                        preRollFrames.clear()
+                        capturedFrameCount = 0
+                        preRollRing.clear()
                         consecutiveSpeechFrames = 0
                         consecutiveSilenceFrames = 0
                         smartTurnHoldExtraFrames = 0
@@ -659,20 +665,19 @@ class FullDuplexVoiceSession(
                             consecutiveSilenceFrames % SMART_TURN_EVAL_STRIDE_FRAMES == 0 &&
                             activeSpeechFrames >= speechStartFrames
                         ) {
-                            val frameCount = capturedUtterance.size
+                            val frameCount = capturedFrameCount
                             if (activeSmartTurnTurnGen != lastSubmittedSmartTurnGen ||
                                 frameCount > lastSubmittedSmartTurnFrameCount
                             ) {
                                 lastSubmittedSmartTurnGen = activeSmartTurnTurnGen
                                 lastSubmittedSmartTurnFrameCount = frameCount
                                 ensureSmartTurnWorkerLocked()
-                                // Lightweight reference-array snapshot (< 5 us) — full PCM flatten
-                                // and Smart Turn v3.2 inference run strictly on the background worker!
+                                // O(1) metadata-only handoff (zero PCM/array copy on `harmony-fd-mic`);
+                                // the background worker slices only the trailing 8 s window Smart Turn inspects.
                                 smartTurnCandidate = SmartTurnRequest(
                                     turnGen = activeSmartTurnTurnGen,
                                     epoch = turnEpoch.get(),
                                     utteranceFrameCount = frameCount,
-                                    framesSnapshot = capturedUtterance.toTypedArray(),
                                     sampleRate = sampleRate,
                                 )
                             } else {
@@ -814,8 +819,9 @@ class FullDuplexVoiceSession(
             drainPendingTtsQueueLocked()
             resetSmartTurnTrackingLocked()
             playbackSink.flushImmediately()
-            preRollFrames.clear()
-            capturedUtterance.clear()
+            preRollRing.clear()
+            capturedUtterance.release()
+            capturedFrameCount = 0
             splitter.reset()
             spokenClausesCurrentTurn.clear()
             consecutiveSpeechFrames = 0
@@ -877,10 +883,10 @@ class FullDuplexVoiceSession(
      */
     internal fun requestSmartTurnEvalIfAdvanced(sampleRate: Int = CAPTURE_SAMPLE_RATE): Boolean {
         val req: SmartTurnRequest? = synchronized(lock) {
-            if (_snapshot.value.state != FullDuplexState.USER_SPEAKING || capturedUtterance.isEmpty()) {
+            if (_snapshot.value.state != FullDuplexState.USER_SPEAKING || capturedUtterance.isEmpty) {
                 return false
             }
-            val frameCount = capturedUtterance.size
+            val frameCount = capturedFrameCount
             if (activeSmartTurnTurnGen == lastSubmittedSmartTurnGen &&
                 frameCount <= lastSubmittedSmartTurnFrameCount
             ) {
@@ -894,7 +900,6 @@ class FullDuplexVoiceSession(
                 turnGen = activeSmartTurnTurnGen,
                 epoch = turnEpoch.get(),
                 utteranceFrameCount = frameCount,
-                framesSnapshot = capturedUtterance.toTypedArray(),
                 sampleRate = sampleRate,
             )
         }
@@ -937,7 +942,21 @@ class FullDuplexVoiceSession(
                             smartTurnSkippedRedundantCount.incrementAndGet()
                             continue
                         }
-                        val pcmSnapshot = flattenShortFramesArray(req.framesSnapshot)
+                        val maxTailSamples = (req.sampleRate.coerceAtLeast(8_000).toLong() * SMART_TURN_MAX_WINDOW_SEC.toLong())
+                            .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                        var snapFrameCount = req.utteranceFrameCount
+                        val pcmSnapshot = synchronized(lock) {
+                            if (req.epoch != turnEpoch.get() ||
+                                req.turnGen != activeSmartTurnTurnGen ||
+                                _snapshot.value.state != FullDuplexState.USER_SPEAKING ||
+                                capturedUtterance.isEmpty
+                            ) {
+                                null
+                            } else {
+                                snapFrameCount = maxOf(req.utteranceFrameCount, capturedFrameCount)
+                                capturedUtterance.copyTailSamples(maxTailSamples)
+                            }
+                        } ?: continue
                         var usedSmartTurn = false
                         val predicted = withSmartTurnHandle { stHandle ->
                             if (stHandle != 0L) {
@@ -950,7 +969,7 @@ class FullDuplexVoiceSession(
                             }
                         }
                         lastScoredTurnGen = req.turnGen
-                        lastScoredFrameCount = req.utteranceFrameCount
+                        lastScoredFrameCount = snapFrameCount
                         if (usedSmartTurn) {
                             applySmartTurnPrediction(req.epoch, req.sampleRate, predicted)
                         }
@@ -972,10 +991,11 @@ class FullDuplexVoiceSession(
             if (turnEpoch.get() == candidateEpoch && _snapshot.value.state == FullDuplexState.USER_SPEAKING) {
                 val validProb = predicted in 0f..1f
                 val nextProb = if (validProb) predicted else _snapshot.value.lastSmartTurnProb
-                if (validProb && predicted >= smartTurnThreshold && capturedUtterance.isNotEmpty()) {
-                    val merged = flattenShortFrames(capturedUtterance)
+                if (validProb && predicted >= smartTurnThreshold && capturedUtterance.isNotEmpty) {
+                    val merged = capturedUtterance.copyExactToNewArray()
                     capturedUtterance.clear()
-                    preRollFrames.clear()
+                    capturedFrameCount = 0
+                    preRollRing.clear()
                     consecutiveSpeechFrames = 0
                     consecutiveSilenceFrames = 0
                     smartTurnHoldExtraFrames = 0
@@ -1194,6 +1214,7 @@ class FullDuplexVoiceSession(
         const val SMART_TURN_MIN_SILENCE_FRAMES: Int = 10 // 200 ms pause before invoking Smart Turn v3
         const val SMART_TURN_EVAL_STRIDE_FRAMES: Int = 5 // Re-evaluate every 100 ms of pause
         const val SMART_TURN_HOLD_EXTRA_FRAMES: Int = 25 // +500 ms patience when Smart Turn predicts mid-thought pause
+        const val SMART_TURN_MAX_WINDOW_SEC: Int = 8 // Matches native SMART_TURN_MAX_WINDOW_SEC in q4_audio_jni.c
 
         const val DEFAULT_LISTENING_VAD_THRESHOLD: Float = 0.50f
         const val DEFAULT_SPEAKING_VAD_THRESHOLD: Float = 0.72f // Echo guard while speaking
@@ -1264,30 +1285,159 @@ class FullDuplexVoiceSession(
                 "[Assistant interrupted after saying: \"$clean\"]"
             }
         }
+    }
+}
 
-        private fun flattenShortFrames(frames: List<ShortArray>): ShortArray {
-            var total = 0
-            for (f in frames) total += f.size
-            val out = ShortArray(total)
-            var pos = 0
-            for (f in frames) {
-                System.arraycopy(f, 0, out, pos, f.size)
-                pos += f.size
-            }
-            return out
-        }
+/**
+ * Fixed-capacity circular pre-roll PCM16 ring buffer eliminating `50 Hz` `ShortArray.copyOf()`
+ * heap allocations on the `harmony-fd-mic` capture thread.
+ *
+ * Callers must synchronize access externally (owned by [FullDuplexVoiceSession]'s `lock`).
+ */
+internal class PreRollPcmRingBuffer(
+    val capacityFrames: Int = 22,
+    nominalFrameSamples: Int = FullDuplexVoiceSession.FRAME_SAMPLES_20MS,
+) {
+    private val safeCap = capacityFrames.coerceAtLeast(1)
+    private val slots: Array<ShortArray> = Array(safeCap) { ShortArray(nominalFrameSamples.coerceAtLeast(1)) }
+    private val lengths: IntArray = IntArray(safeCap)
+    private var head: Int = 0
+    private var count: Int = 0
+    private var totalSamples: Int = 0
 
-        private fun flattenShortFramesArray(frames: Array<ShortArray>): ShortArray {
-            var total = 0
-            for (f in frames) total += f.size
-            val out = ShortArray(total)
-            var pos = 0
-            for (f in frames) {
-                System.arraycopy(f, 0, out, pos, f.size)
-                pos += f.size
-            }
-            return out
+    val frameCount: Int
+        get() = count
+
+    val sizeSamples: Int
+        get() = totalSamples
+
+    fun push(frame: ShortArray) {
+        if (frame.isEmpty()) return
+        val idx = if (count == safeCap) {
+            val overwriteIdx = head
+            totalSamples -= lengths[overwriteIdx]
+            head = (head + 1) % safeCap
+            overwriteIdx
+        } else {
+            val writeIdx = (head + count) % safeCap
+            count++
+            writeIdx
         }
+        var slot = slots[idx]
+        if (slot.size < frame.size) {
+            slot = ShortArray(frame.size)
+            slots[idx] = slot
+        }
+        System.arraycopy(frame, 0, slot, 0, frame.size)
+        lengths[idx] = frame.size
+        totalSamples += frame.size
+    }
+
+    fun copyInto(destination: ReusableShortPcmBuffer) {
+        if (count == 0) return
+        destination.ensureAdditionalCapacity(totalSamples)
+        for (i in 0 until count) {
+            val idx = (head + i) % safeCap
+            val len = lengths[idx]
+            if (len > 0) {
+                destination.append(slots[idx], 0, len)
+            }
+        }
+    }
+
+    fun clear() {
+        head = 0
+        count = 0
+        totalSamples = 0
+    }
+}
+
+/**
+ * Reusable contiguous PCM16 utterance accumulator eliminating per-frame `ShortArray` allocations
+ * during `USER_SPEAKING` and full-list flattening churn on endpoint / Smart Turn tail snapshots.
+ *
+ * Automatically trims oversized backing arrays (> [maxRetainedCapacity]) on [clear] and resets
+ * backing storage to [initialCapacity] on [release].
+ *
+ * Callers must synchronize access externally (owned by [FullDuplexVoiceSession]'s `lock`).
+ */
+internal class ReusableShortPcmBuffer(
+    initialCapacity: Int = DEFAULT_INITIAL_CAPACITY,
+    maxRetainedCapacity: Int = DEFAULT_MAX_RETAINED_CAPACITY,
+) {
+    private val safeInitialCap = initialCapacity.coerceAtLeast(1)
+    private val safeMaxRetainedCap = maxRetainedCapacity.coerceAtLeast(safeInitialCap)
+    private var data: ShortArray = ShortArray(safeInitialCap)
+    private var length: Int = 0
+
+    var backingAllocationCount: Int = 1
+        private set
+
+    val size: Int
+        get() = length
+
+    val isEmpty: Boolean
+        get() = length == 0
+
+    val isNotEmpty: Boolean
+        get() = length > 0
+
+    val backingCapacity: Int
+        get() = data.size
+
+    fun ensureAdditionalCapacity(extra: Int) {
+        if (extra <= 0) return
+        val requiredLong = length.toLong() + extra.toLong()
+        require(requiredLong <= Int.MAX_VALUE.toLong()) { "PCM buffer overflow: $requiredLong samples" }
+        val required = requiredLong.toInt()
+        if (required <= data.size) return
+        var nextCap = data.size.coerceAtLeast(1)
+        while (nextCap < required) {
+            val doubled = nextCap.toLong() * 2L
+            nextCap = if (doubled > Int.MAX_VALUE.toLong()) required else doubled.toInt()
+        }
+        data = data.copyOf(nextCap)
+        backingAllocationCount++
+    }
+
+    fun append(src: ShortArray, offset: Int = 0, count: Int = src.size - offset) {
+        if (count <= 0) return
+        require(offset >= 0 && offset + count <= src.size) {
+            "Invalid PCM slice offset=$offset count=$count src.size=${src.size}"
+        }
+        ensureAdditionalCapacity(count)
+        System.arraycopy(src, offset, data, length, count)
+        length += count
+    }
+
+    fun copyExactToNewArray(): ShortArray =
+        if (length == 0) ShortArray(0) else data.copyOf(length)
+
+    fun copyTailSamples(maxSamples: Int): ShortArray {
+        if (length == 0 || maxSamples <= 0) return ShortArray(0)
+        val take = minOf(length, maxSamples)
+        return data.copyOfRange(length - take, length)
+    }
+
+    fun clear() {
+        length = 0
+        if (data.size > safeMaxRetainedCap) {
+            data = ShortArray(safeInitialCap)
+            backingAllocationCount++
+        }
+    }
+
+    fun release() {
+        length = 0
+        if (data.size != safeInitialCap) {
+            data = ShortArray(safeInitialCap)
+            backingAllocationCount++
+        }
+    }
+
+    companion object {
+        const val DEFAULT_INITIAL_CAPACITY: Int = FullDuplexVoiceSession.FRAME_SAMPLES_20MS * 128 // ~2.56 s (80 KiB)
+        const val DEFAULT_MAX_RETAINED_CAPACITY: Int = FullDuplexVoiceSession.CAPTURE_SAMPLE_RATE * 10 // 10 s (320 KiB)
     }
 }
 

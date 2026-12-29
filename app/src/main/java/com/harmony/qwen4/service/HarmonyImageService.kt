@@ -18,6 +18,7 @@ import com.harmony.qwen4.engine.DspSkelExtractor
 import com.harmony.qwen4.engine.ImageDitCacheMode
 import com.harmony.qwen4.engine.LiveMemorySnapshot
 import com.harmony.qwen4.engine.MemoryGuard
+import com.harmony.qwen4.engine.PrivateShaderCacheProvisioner
 import com.harmony.qwen4.image.Flux2InpaintCanvasPlanner
 import com.harmony.qwen4.image.Flux2SnapbackCompositor
 import com.harmony.qwen4.image.Flux2StudioConfig
@@ -311,6 +312,11 @@ class HarmonyImageService : Service() {
                     flux2Config
                 }
 
+                val privateOclCacheDir = if (effectiveEnableGpuVae) {
+                    PrivateShaderCacheProvisioner.provisionOpenClCacheDir(this@HarmonyImageService)
+                } else {
+                    null
+                }
                 applyImageRuntimeEnvironment(
                     ditCacheMb = effectiveDitCacheMb,
                     enableGpuVae = effectiveEnableGpuVae,
@@ -318,6 +324,7 @@ class HarmonyImageService : Service() {
                     width = effectiveW,
                     height = effectiveH,
                     memTotalMb = memTotalMb,
+                    oclCacheDir = privateOclCacheDir,
                 )
                 val skel = DspSkelExtractor.extractImageSkelIfNeeded(this@HarmonyImageService)
                 val dspDir = if (skel.skelPresent) skel.dspDirPath else ""
@@ -653,6 +660,7 @@ class HarmonyImageService : Service() {
          */
         const val ENV_IMG_DIT_CACHE_MB = "HARMONY_IMG_DIT_CACHE_MB"
         const val ENV_IMG_DISABLE_GPU_VAE = "HARMONY_IMG_DISABLE_GPU_VAE"
+        const val ENV_OCL_CACHE_DIR = "HARMONY_OCL_CACHE_DIR"
 
         /**
          * Enabled for `v4.0.0` (`ENGINE_VERSION.json` pinned to `16bea7a6c68d`, whose
@@ -730,6 +738,7 @@ class HarmonyImageService : Service() {
             width: Int = 1024,
             height: Int = 1024,
             memTotalMb: Long = 0L,
+            oclCacheDir: String? = null,
         ): Map<String, String?> {
             val effDitCacheMb = if (flux2Config?.stream2SlotEnabled == true) {
                 ImageDitCacheMode.PATH_A_STRICT.ditCacheMb
@@ -737,6 +746,14 @@ class HarmonyImageService : Service() {
                 ditCacheMb
             }
             val base = LinkedHashMap(buildImageRuntimeEnvPlan(effDitCacheMb, enableGpuVae))
+            val validOclDir = if (enableGpuVae && oclCacheDir != null) {
+                oclCacheDir.trim().takeIf { PrivateShaderCacheProvisioner.isSafePrivateDirectoryPath(it) }
+            } else {
+                null
+            }
+            // Always emit ENV_OCL_CACHE_DIR (non-null -> setenv, null -> unsetenv) so stale
+            // process env values can never survive across runs if provisioning fails or GPU VAE is disabled.
+            base[ENV_OCL_CACHE_DIR] = validOclDir
             val cfg = flux2Config ?: Flux2StudioConfig(
                 snapbackBackgroundLock = false,
                 denoiseStrength = 0.0f,
@@ -754,6 +771,7 @@ class HarmonyImageService : Service() {
             width: Int = 1024,
             height: Int = 1024,
             memTotalMb: Long = 0L,
+            oclCacheDir: String? = null,
         ) {
             val plan = buildImageRuntimeEnvPlan(
                 ditCacheMb = ditCacheMb,
@@ -762,6 +780,7 @@ class HarmonyImageService : Service() {
                 width = width,
                 height = height,
                 memTotalMb = memTotalMb,
+                oclCacheDir = oclCacheDir,
             )
             for ((k, v) in plan) {
                 runCatching {

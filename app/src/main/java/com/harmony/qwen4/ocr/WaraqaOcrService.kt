@@ -30,6 +30,42 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 
 /**
+ * Reusable exact-size RGBA `ByteArray` page scratch for sequential multi-page OCR (`recognizePdf`):
+ * avoids allocating and GC'ing a fresh `12–16 MiB` RGBA buffer on every page of a scanned PDF
+ * (cutting a 30-page PDF from ~480 MiB of RGBA byte churn down to a single 16 MiB allocation).
+ */
+internal class ReusableRgbaPageScratch {
+    private var buffer: ByteArray? = null
+    private var allocationCount: Int = 0
+
+    val backingAllocationCount: Int
+        get() = allocationCount
+
+    val retainedBytes: Int
+        get() = buffer?.size ?: 0
+
+    fun acquireExact(width: Int, height: Int): ByteArray {
+        val pixelCountLong = width.toLong() * height.toLong()
+        require(width > 0 && height > 0 && pixelCountLong <= WaraqaOcrSessionManager.MAX_OCR_IMAGE_PIXELS) {
+            "Bitmap dimensions out of safe OCR bounds (${width}x$height)"
+        }
+        val requiredBytes = (pixelCountLong * 4L).toInt()
+        val existing = buffer
+        if (existing != null && existing.size == requiredBytes) {
+            return existing
+        }
+        val fresh = ByteArray(requiredBytes)
+        buffer = fresh
+        allocationCount++
+        return fresh
+    }
+
+    fun clear() {
+        buffer = null
+    }
+}
+
+/**
  * Structured result of `waraqa#26` searchable stacked-diacritic Arabic PDF export (`AND-05`).
  */
 data class WaraqaPdfExportResult(
@@ -1710,6 +1746,9 @@ object WaraqaOcrService {
         }
 
         val dspDir = resolveHexagonDspLibDirIfIdle(context)
+        val rgbaScratch = ReusableRgbaPageScratch()
+        var reusableBitmap: Bitmap? = null
+        var reusableCanvas: Canvas? = null
         try {
             PdfRenderer(pfd).use { renderer ->
                 session.recognizeRgbaPages(
@@ -1725,14 +1764,29 @@ object WaraqaOcrService {
                             pageWidthPt = page.width,
                             pageHeightPt = page.height,
                         )
-                        val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                        try {
-                            Canvas(bmp).drawColor(Color.WHITE)
-                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                            Triple(bitmapToRgbaBytes(bmp), targetW, targetH)
-                        } finally {
-                            bmp.recycle()
+                        val existingBmp = reusableBitmap
+                        val bmp = if (existingBmp != null &&
+                            !existingBmp.isRecycled &&
+                            existingBmp.width == targetW &&
+                            existingBmp.height == targetH
+                        ) {
+                            existingBmp
+                        } else {
+                            if (existingBmp != null && !existingBmp.isRecycled) {
+                                existingBmp.recycle()
+                            }
+                            reusableBitmap = null
+                            reusableCanvas = null
+                            Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888).also { created ->
+                                reusableBitmap = created
+                                reusableCanvas = Canvas(created)
+                            }
                         }
+                        val canvas = reusableCanvas ?: Canvas(bmp).also { reusableCanvas = it }
+                        canvas.drawColor(Color.WHITE)
+                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        val reusedOut = rgbaScratch.acquireExact(targetW, targetH)
+                        Triple(bitmapToRgbaBytes(bmp, reusableOut = reusedOut), targetW, targetH)
                     }
                 }
             }
@@ -1758,6 +1812,13 @@ object WaraqaOcrService {
                 available = false,
                 error = "Could not render PDF for OCR: ${t.message ?: t.javaClass.simpleName}",
             )
+        } finally {
+            rgbaScratch.clear()
+            reusableCanvas = null
+            reusableBitmap?.let { bmp ->
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+            reusableBitmap = null
         }
     }
 
@@ -1899,14 +1960,22 @@ object WaraqaOcrService {
      * previous `16 MiB` `IntArray` + `16 MiB` `ByteArray` double-copy) and composites transparent
      * pixels onto opaque white in-place when `hasAlpha()` is true.
      */
-    private fun bitmapToRgbaBytes(bitmap: Bitmap): ByteArray {
+    private fun bitmapToRgbaBytes(
+        bitmap: Bitmap,
+        reusableOut: ByteArray? = null,
+    ): ByteArray {
         val w = bitmap.width
         val h = bitmap.height
         val pixelCountLong = w.toLong() * h.toLong()
         require(w > 0 && h > 0 && pixelCountLong <= WaraqaOcrSessionManager.MAX_OCR_IMAGE_PIXELS) {
             "Bitmap dimensions out of safe OCR bounds (${w}x$h)"
         }
-        val out = ByteArray((pixelCountLong * 4L).toInt())
+        val requiredBytes = (pixelCountLong * 4L).toInt()
+        val out = if (reusableOut != null && reusableOut.size == requiredBytes) {
+            reusableOut
+        } else {
+            ByteArray(requiredBytes)
+        }
         if (bitmap.config == Bitmap.Config.ARGB_8888) {
             bitmap.copyPixelsToBuffer(ByteBuffer.wrap(out))
             if (bitmap.hasAlpha()) {
