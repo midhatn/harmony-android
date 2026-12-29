@@ -741,5 +741,26 @@ class HtpLifecycleGuardService : Service() {
                 context.startService(intent)
             }
         }
+
+        /**
+         * Background-safe in-process runtime state update (`#223 item 4`): updates
+         * [HtpLifecycleGuardController.updateRuntimeState] directly when the guard service is live
+         * (zero background `startService()` calls) so finishing generation or image handoff while
+         * backgrounded immediately arms the 60 s idle HTP unload timer.
+         */
+        fun notifyRuntimeState(
+            @Suppress("UNUSED_PARAMETER") context: Context,
+            inferenceBusy: Boolean,
+            keepLoaded: Boolean,
+            headlessApiPersistence: Boolean,
+        ): Boolean {
+            val live = activeController ?: return false
+            if (!isGuardServiceRunning) return false
+            return live.updateRuntimeState(
+                inferenceBusy = inferenceBusy,
+                keepLoaded = keepLoaded,
+                headlessApiPersistence = headlessApiPersistence,
+            )
+        }
     }
 }

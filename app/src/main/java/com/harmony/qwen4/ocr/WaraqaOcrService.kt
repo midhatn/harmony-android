@@ -340,11 +340,13 @@ class WaraqaOcrSessionManager(
     private val clockMs: () -> Long = System::currentTimeMillis,
     val vlocrVerifyCache: VlocrPackVerifyCache = VlocrPackVerifyCache(),
     private val idleTimerScheduler: ((delayMs: Long, action: () -> Unit) -> () -> Unit)? = null,
+    private val npuLease: com.harmony.qwen4.engine.NdGuardNpuLease = com.harmony.qwen4.engine.NdGuardNpuLease.shared,
 ) {
     private val lock = Any()
     private var nativeHandle: Long = 0L
     private var loadedModelPath: String = ""
     private var loadedDspLibDir: String? = null
+    private var ocrHmxLeaseToken: com.harmony.qwen4.engine.NpuLeaseToken? = null
 
     // [P0-4] Warm V8 Q4VLOCR (Nuqta-0.8B) handle with idle-TTL auto-release timer
     private var vlocrHandle: Long = 0L
@@ -393,6 +395,12 @@ class WaraqaOcrSessionManager(
     val isHybridHmxActive: Boolean
         get() = synchronized(lock) { nativeHandle != 0L && !loadedDspLibDir.isNullOrBlank() }
 
+    val isOcrHmxLeaseHeld: Boolean
+        get() = synchronized(lock) {
+            val tok = ocrHmxLeaseToken
+            tok != null && npuLease.isTokenActive(tok)
+        }
+
     fun isReadyForModel(modelPath: String): Boolean = synchronized(lock) {
         nativeHandle != 0L && loadedModelPath == modelPath
     }
@@ -400,8 +408,18 @@ class WaraqaOcrSessionManager(
     internal fun resolveEffectiveDspLibDir(candidateDspLibDir: String?): String? {
         val cleaned = candidateDspLibDir?.trim().orEmpty()
         if (cleaned.isEmpty()) return null
-        if (!com.harmony.qwen4.engine.NdGuardNpuLease.shared.canAcquireSecondary()) return null
+        val alreadyOwns = ocrHmxLeaseToken?.let { npuLease.isTokenActive(it) } == true
+        if (!alreadyOwns && !npuLease.canAcquireSecondary()) return null
         return if (runCatching { isNpuIdleProvider() }.getOrDefault(false)) cleaned else null
+    }
+
+    private fun releaseOcrHmxLeaseLocked() {
+        val prev = ocrHmxLeaseToken
+        ocrHmxLeaseToken = null
+        if (prev != null) {
+            npuLease.release(prev)
+        }
+        npuLease.releaseIfOwnedBy(com.harmony.qwen4.engine.NpuTenant.OCR_HMX)
     }
 
     private fun formatUnavailableMessage(rawReason: String): String {
@@ -425,7 +443,9 @@ class WaraqaOcrSessionManager(
         }
         val desiredDspDir = resolveEffectiveDspLibDir(candidateDspLibDir)
         if (nativeHandle != 0L && loadedModelPath == modelPath && loadedDspLibDir == desiredDspDir) {
-            return nativeHandle to ""
+            if (desiredDspDir == null || ocrHmxLeaseToken?.let { npuLease.isTokenActive(it) } == true) {
+                return nativeHandle to ""
+            }
         }
         if (nativeHandle != 0L) {
             runCatching { backend.destroy(nativeHandle) }
@@ -433,18 +453,41 @@ class WaraqaOcrSessionManager(
             loadedModelPath = ""
             loadedDspLibDir = null
         }
+        if (desiredDspDir == null) {
+            releaseOcrHmxLeaseLocked()
+        }
         val safeThreads = numThreads.coerceIn(1, 8)
         var effectiveDspDir: String? = null
         var created = 0L
         if (desiredDspDir != null) {
-            created = runCatching {
-                backend.initEx(modelPath, safeThreads, desiredDspDir)
-            }.getOrDefault(0L)
-            if (created != 0L) {
-                effectiveDspDir = desiredDspDir
+            // Acquire single-owner NDGuard NpuTenant.OCR_HMX lease strictly BEFORE initEx so
+            // VOICE_NPU cannot co-reside, :engine LLM_ENGINE/IMAGE_DIT revokes OCR HMX cleanly,
+            // and HtpLifecycleGuardService sees active NPU ownership on swipe-away/THERMAL_CRITICAL (#223 item 2).
+            val acq = npuLease.tryAcquire(
+                tenant = com.harmony.qwen4.engine.NpuTenant.OCR_HMX,
+                allowSameTenantReacquire = true,
+                onRevoke = { releaseHmxIfActive() },
+            )
+            if (acq.granted && acq.token != null && npuLease.isTokenActive(acq.token)) {
+                ocrHmxLeaseToken = acq.token
+                created = runCatching {
+                    backend.initEx(modelPath, safeThreads, desiredDspDir)
+                }.getOrDefault(0L)
+                if (created != 0L && npuLease.isTokenActive(acq.token)) {
+                    effectiveDspDir = desiredDspDir
+                } else {
+                    if (created != 0L) {
+                        runCatching { backend.destroy(created) }
+                        created = 0L
+                    }
+                    releaseOcrHmxLeaseLocked()
+                }
+            } else {
+                releaseOcrHmxLeaseLocked()
             }
         }
         if (created == 0L) {
+            releaseOcrHmxLeaseLocked()
             created = try {
                 backend.init(modelPath, safeThreads)
             } catch (t: Throwable) {
@@ -732,6 +775,7 @@ class WaraqaOcrSessionManager(
         verifyCrc32: Boolean = false,
         expectedSha256: String = "",
         scriptPolicy: OcrScriptPolicy = OcrScriptPolicy.AS_WRITTEN,
+        isVerifiedSacredQuran: Boolean = false,
     ): WaraqaPageResult {
         if (!isValidRgbaBuffer(width, height, rgbaBytes.size)) {
             return WaraqaPageResult(
@@ -811,12 +855,13 @@ class WaraqaOcrSessionManager(
                 val parsed = WaraqaNativeBridge.parseRecognitionJson(rawJson)
                 if (parsed.isSuccess && scriptPolicy == OcrScriptPolicy.ORDINARY_BOOK_IMLAI) {
                     // Fail-closed Sacred Quran isolation: SACRED_QURAN_UTHMANI_VERBATIM & AS_WRITTEN
-                    // NEVER invoke OrdinaryArabicScriptConverter.toOrdinaryScript!
-                    val isQuran = QuranMushafPipeline.containsUthmaniQuranMarkers(parsed.text)
+                    // NEVER invoke OrdinaryArabicScriptConverter.toOrdinaryScript; ORDINARY_BOOK_IMLAI
+                    // converts stray Uthmani marks on ordinary printed books unless canonically
+                    // verified as Sacred Quran (`isVerifiedSacredQuran == true`) (#223 item 5).
                     val converted = OrdinaryArabicScriptConverter.convertIfPermitted(
                         text = parsed.text,
                         policy = scriptPolicy,
-                        isVerifiedSacredQuran = isQuran,
+                        isVerifiedSacredQuran = isVerifiedSacredQuran,
                     )
                     if (converted != parsed.text) parsed.copy(text = converted) else parsed
                 } else {
@@ -939,6 +984,10 @@ class WaraqaOcrSessionManager(
             loadedDspLibDir = null
             releasedAny = true
         }
+        if (ocrHmxLeaseToken != null || npuLease.isOwnedBy(com.harmony.qwen4.engine.NpuTenant.OCR_HMX)) {
+            releaseOcrHmxLeaseLocked()
+            releasedAny = true
+        }
         if (closeVlocrLocked()) {
             releasedAny = true
         }
@@ -960,6 +1009,7 @@ class WaraqaOcrSessionManager(
                 loadedModelPath = ""
                 loadedDspLibDir = null
             }
+            releaseOcrHmxLeaseLocked()
         }
     }
 
@@ -1718,7 +1768,22 @@ object WaraqaOcrService {
         outputPdfFile: File,
         jpegQuality: Int = 90,
     ): WaraqaPdfExportResult = withContext(Dispatchers.IO) {
-        val composited = AlphaWhiteCompositor.compositeBitmapOnWhiteIfAlpha(bitmap)
+        if (bitmap.isRecycled) {
+            return@withContext WaraqaPdfExportResult(
+                ok = false,
+                rc = WaraqaNativeBridge.RC_INVALID_ARGS,
+                error = "Source bitmap is recycled and cannot be exported to PDF",
+            )
+        }
+        val composited = runCatching {
+            AlphaWhiteCompositor.compositeBitmapOnWhiteIfAlpha(bitmap)
+        }.getOrElse { err ->
+            return@withContext WaraqaPdfExportResult(
+                ok = false,
+                rc = WaraqaNativeBridge.RC_INVALID_ARGS,
+                error = "Could not prepare bitmap for searchable PDF export: ${err.message ?: err.javaClass.simpleName}",
+            )
+        }
         val baos = ByteArrayOutputStream()
         val encoded = try {
             runCatching {

@@ -400,16 +400,22 @@ class OfflineAudioOrchestrator(
             forceCpuFallback = forceCpuFallback,
         )
         if (requested != VoiceNpuStatusResolver.ENV_ENABLED) {
+            val hadNpuLease = isVoiceNpuLeaseHeld()
             releaseVoiceNpuLeaseAndForceCpuEnv()
-        } else {
-            val canUseNpu = synchronized(voiceNpuLeaseLock) {
-                val cur = voiceNpuLeaseToken
-                (cur != null && npuLease.isTokenActive(cur)) || npuLease.canAcquireSecondary()
+            if (hadNpuLease) {
+                // Retire warm native CDSP audio/SmartTurn handles so g_aud_npu_reg.active is released
+                // immediately and subsequent turns re-open on CPU (#223 item 3).
+                retireNativeHandlesAfterNpuRevoke()
             }
-            envSetter(
-                HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD,
-                if (canUseNpu) VoiceNpuStatusResolver.ENV_ENABLED else VoiceNpuStatusResolver.ENV_CPU_ONLY,
-            )
+        } else {
+            synchronized(voiceNpuLeaseLock) {
+                val cur = voiceNpuLeaseToken
+                val canUseNpu = (cur != null && npuLease.isTokenActive(cur)) || npuLease.canAcquireSecondary()
+                envSetter(
+                    HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD,
+                    if (canUseNpu) VoiceNpuStatusResolver.ENV_ENABLED else VoiceNpuStatusResolver.ENV_CPU_ONLY,
+                )
+            }
         }
     }
 
@@ -420,11 +426,24 @@ class OfflineAudioOrchestrator(
         tok != null && npuLease.isTokenActive(tok)
     }
 
+    private fun retireNativeHandlesAfterNpuRevoke() {
+        // releaseNativeWeightsOnly() also invokes releaseSmartTurn() under smartTurnLock.
+        releaseNativeWeightsOnly()
+    }
+
     /**
      * Acquires single-owner [NpuTenant.VOICE_NPU] lease strictly BEFORE calling `nativeOpen` or
      * `nativeSmartTurnLoad` (`q4_audio_jni.c:q4_audio_npu_auto_acquire`). Forces
      * `HARMONY_VOICE_NPU_OFFLOAD=0` (ARM64 NEON CPU fallback) whenever another tenant owns HMX or
      * NDGuard risk is elevated/critical.
+     *
+     * Lock discipline (#223 item 3):
+     * - Calls `npuLease.tryAcquire(...)` outside `voiceNpuLeaseLock` so concurrent revocation callbacks
+     *   can never deadlock against `voiceNpuLeaseLock`.
+     * - Re-verifies `npuLease.isTokenActive(acq.token)` inside `voiceNpuLeaseLock` strictly before
+     *   calling `envSetter("1")` so an interleaved revocation can never be overwritten.
+     * - On revocation, retires warm audio + SmartTurn handles so native `g_aud_npu_reg.active`
+     *   releases Hexagon CDSP immediately instead of dispatching HMX concurrently with `:engine`.
      */
     private fun acquireVoiceNpuLeaseForNativeOpen(): Boolean {
         val requestedEnv = VoiceNpuStatusResolver.resolveEnvValue(
@@ -435,44 +454,66 @@ class OfflineAudioOrchestrator(
             releaseVoiceNpuLeaseAndForceCpuEnv()
             return false
         }
-        synchronized(voiceNpuLeaseLock) {
+        val alreadyActive = synchronized(voiceNpuLeaseLock) {
             val existing = voiceNpuLeaseToken
             if (existing != null && npuLease.isTokenActive(existing)) {
                 envSetter(HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD, VoiceNpuStatusResolver.ENV_ENABLED)
-                return true
+                true
+            } else {
+                false
             }
-            val acq = npuLease.tryAcquire(
-                tenant = NpuTenant.VOICE_NPU,
-                allowSameTenantReacquire = true,
-                onRevoke = {
-                    synchronized(voiceNpuLeaseLock) {
-                        voiceNpuLeaseToken = null
-                    }
-                    envSetter(HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD, VoiceNpuStatusResolver.ENV_CPU_ONLY)
-                },
-            )
-            if (acq.granted) {
-                voiceNpuLeaseToken = acq.token
-                envSetter(HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD, VoiceNpuStatusResolver.ENV_ENABLED)
-                return true
-            }
-            voiceNpuLeaseToken = null
-            envSetter(HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD, VoiceNpuStatusResolver.ENV_CPU_ONLY)
-            return false
         }
+        if (alreadyActive) return true
+
+        val acq = npuLease.tryAcquire(
+            tenant = NpuTenant.VOICE_NPU,
+            allowSameTenantReacquire = true,
+            onRevoke = {
+                synchronized(voiceNpuLeaseLock) {
+                    voiceNpuLeaseToken = null
+                    envSetter(HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD, VoiceNpuStatusResolver.ENV_CPU_ONLY)
+                }
+                retireNativeHandlesAfterNpuRevoke()
+            },
+        )
+        var tokenToReleaseOnAbort: NpuLeaseToken? = null
+        val grantedAndActive = synchronized(voiceNpuLeaseLock) {
+            val stillRequested = VoiceNpuStatusResolver.resolveEnvValue(
+                offloadEnabled = voiceHexagonNpuOffloadEnabled,
+                forceCpuFallback = voiceForceCpuFallback,
+            ) == VoiceNpuStatusResolver.ENV_ENABLED
+            val tok = acq.token
+            if (acq.granted && tok != null && stillRequested && npuLease.isTokenActive(tok)) {
+                voiceNpuLeaseToken = tok
+                envSetter(HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD, VoiceNpuStatusResolver.ENV_ENABLED)
+                true
+            } else {
+                if (acq.granted && tok != null) {
+                    tokenToReleaseOnAbort = tok
+                }
+                voiceNpuLeaseToken = null
+                envSetter(HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD, VoiceNpuStatusResolver.ENV_CPU_ONLY)
+                false
+            }
+        }
+        if (tokenToReleaseOnAbort != null) {
+            npuLease.release(tokenToReleaseOnAbort)
+        }
+        return grantedAndActive
     }
 
     private fun releaseVoiceNpuLeaseAndForceCpuEnv() {
         val tok = synchronized(voiceNpuLeaseLock) {
             val prev = voiceNpuLeaseToken
             voiceNpuLeaseToken = null
+            envSetter(HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD, VoiceNpuStatusResolver.ENV_CPU_ONLY)
             prev
         }
+        // Strictly token-fenced release: checks (leaseId, epoch) atomically so a stale or null
+        // token can NEVER wipe a newer concurrent VOICE_NPU lease (#3583 P1).
         if (tok != null) {
             npuLease.release(tok)
         }
-        npuLease.releaseIfOwnedBy(NpuTenant.VOICE_NPU)
-        envSetter(HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD, VoiceNpuStatusResolver.ENV_CPU_ONLY)
     }
 
     private fun hasAnyOpenNativeHandles(): Boolean {
@@ -483,8 +524,17 @@ class OfflineAudioOrchestrator(
     }
 
     private fun releaseVoiceNpuLeaseIfIdle() {
-        if (!hasAnyOpenNativeHandles()) {
-            releaseVoiceNpuLeaseAndForceCpuEnv()
+        // Atomic check-and-clear under voiceNpuLeaseLock + strictly token-fenced npuLease.release(tok)
+        // prevents a concurrent acquireVoiceNpuLeaseForNativeOpen() from being revoked mid-open (#223 item 3, #3583 P1).
+        val tokToRelease = synchronized(voiceNpuLeaseLock) {
+            if (hasAnyOpenNativeHandles()) return
+            val prev = voiceNpuLeaseToken
+            voiceNpuLeaseToken = null
+            envSetter(HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD, VoiceNpuStatusResolver.ENV_CPU_ONLY)
+            prev
+        }
+        if (tokToRelease != null) {
+            npuLease.release(tokToRelease)
         }
     }
 

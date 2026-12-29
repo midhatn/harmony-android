@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.os.Build
 
 /**
  * Clean-room alpha-to-white page compositor (`cactus#233`) preventing transparent PNGs/WebPs
@@ -97,14 +98,52 @@ object AlphaWhiteCompositor {
      *   bitmap in `finally {}` if `result !== src`.
      */
     fun compositeBitmapOnWhiteIfAlpha(src: Bitmap): Bitmap {
-        if (!src.hasAlpha() || src.width <= 0 || src.height <= 0) {
+        if (src.isRecycled || !src.hasAlpha() || src.width <= 0 || src.height <= 0) {
             return src
         }
-        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(out)
-        canvas.drawColor(Color.WHITE)
-        canvas.drawBitmap(src, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
-        out.setHasAlpha(false)
-        return out
+        val width = src.width
+        val height = src.height
+        val isHardware = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && src.config == Bitmap.Config.HARDWARE
+        var softwareCopy: Bitmap? = null
+        var out: Bitmap? = null
+        return try {
+            val readable = if (isHardware) {
+                val copied = src.copy(Bitmap.Config.ARGB_8888, false) ?: return src
+                softwareCopy = copied
+                copied
+            } else {
+                src
+            }
+            if (readable.isRecycled) return src
+
+            val target = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            out = target
+            if (!readable.isPremultiplied) {
+                // Canvas.drawBitmap throws RuntimeException on non-premultiplied bitmaps;
+                // composite straight-alpha pixels deterministically onto opaque white instead (#223 item 10).
+                val pixelCountLong = width.toLong() * height.toLong()
+                if (pixelCountLong <= 0L || pixelCountLong > Int.MAX_VALUE.toLong()) {
+                    target.recycle()
+                    out = null
+                    return src
+                }
+                val pixels = IntArray(pixelCountLong.toInt())
+                readable.getPixels(pixels, 0, width, 0, 0, width, height)
+                val composited = compositeArgbPixelsOnWhite(pixels, width, height)
+                target.setPixels(composited, 0, width, 0, 0, width, height)
+            } else {
+                val canvas = Canvas(target)
+                canvas.drawColor(Color.WHITE)
+                canvas.drawBitmap(readable, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
+            }
+            target.setHasAlpha(false)
+            out = null
+            target
+        } catch (_: Throwable) {
+            out?.let { if (!it.isRecycled) it.recycle() }
+            src
+        } finally {
+            softwareCopy?.let { if (!it.isRecycled) it.recycle() }
+        }
     }
 }

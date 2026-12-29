@@ -660,10 +660,11 @@ object MediaEncoder {
 
     suspend fun encodeBitmap(bitmap: Bitmap, label: String = "Photo", maxDim: Int = 1024): Result<MediaAttachment> =
         withContext(Dispatchers.IO) {
+            var scaled: Bitmap? = null
             try {
-                val scaled = scaleBitmap(bitmap, maxDim)
-                val uriStr = bitmapToJpegDataUri(scaled, quality = 86)
-                if (scaled !== bitmap) scaled.recycle()
+                val prepared = scaleBitmap(bitmap, maxDim)
+                scaled = prepared
+                val uriStr = bitmapToJpegDataUri(prepared, quality = 86)
                 Result.success(
                     MediaAttachment(
                         kind = MediaAttachment.Kind.IMAGE,
@@ -673,6 +674,11 @@ object MediaEncoder {
                 )
             } catch (t: Throwable) {
                 Result.failure(t)
+            } finally {
+                val s = scaled
+                if (s != null && s !== bitmap && !s.isRecycled) {
+                    s.recycle()
+                }
             }
         }
 

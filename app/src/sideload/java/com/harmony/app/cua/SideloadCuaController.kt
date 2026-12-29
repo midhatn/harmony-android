@@ -415,6 +415,20 @@ object SideloadCuaController {
                 }
                 return false
             }
+            // Re-verify kill-switch generation & ACTING phase strictly BEFORE dispatching any
+            // UI click/key onto the screen so a physical touch during blocking isBackendReady()
+            // aborts the step before driver.dispatchAction() executes (#223 item 8).
+            synchronized(lock) {
+                val cur = _uiState.value
+                if (stepGeneration != myStepGen ||
+                    !cur.developerOptionsEnabled ||
+                    !cur.userConsentGranted ||
+                    !cur.enabledByUser ||
+                    cur.pearlCursor.phase != PearlCursorPhase.ACTING
+                ) {
+                    return false
+                }
+            }
             val dispatched = runCatching { driver.dispatchAction(safeSummary, cx, cy) }.getOrDefault(false)
             if (!dispatched) {
                 synchronized(lock) {

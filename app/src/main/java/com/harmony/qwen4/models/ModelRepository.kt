@@ -293,6 +293,44 @@ class ModelRepository(private val context: Context) {
     }
 
     /**
+     * Sorts an entire pack download batch by priority BEFORE scheduling (#223 item 1 P0):
+     * expands missing companion manifests (`.q4sc.json`, `.q4img.json`, `.q4aud.json`),
+     * deduplicates by sanitized filename, puts small files (`<= 64 MiB`) and Core AI files
+     * ahead of multi-GB blobs, and schedules every prioritized job while foreground so
+     * Android 14–16 `JobScheduler` persists all pack transfers durably (falling back cleanly
+     * to WorkManager per item if UIDT is unavailable).
+     */
+    fun enqueueDownloadBatch(
+        artifacts: List<ModelArtifact>,
+        preferUidt: Boolean = true,
+        wifiOnly: Boolean = false,
+    ): List<String> {
+        if (artifacts.isEmpty()) return emptyList()
+        val expanded = ArrayList<ModelArtifact>(artifacts.size * 2)
+        for (art in artifacts) {
+            if (!ModelCatalog.isAllowedDownloadUrl(art.downloadUrl)) {
+                throw IllegalArgumentException("Untrusted URL rejected: ${art.downloadUrl}")
+            }
+            art.companionArtifact?.let { comp ->
+                val compDir = when (comp.role) {
+                    ModelRole.IMAGE_PACK -> ImageModelCatalog.imageModelsDir(context)
+                    ModelRole.AUDIO_PACK -> AudioModelCatalog.audioModelsDir(context).apply { mkdirs() }
+                    else -> modelsDir
+                }
+                val compDest = File(compDir, comp.filename)
+                if ((!compDest.isFile || compDest.length() <= 0L) && ModelCatalog.isAllowedDownloadUrl(comp.downloadUrl)) {
+                    expanded += comp
+                }
+            }
+            expanded += art
+        }
+        val ordered = prioritizeArtifactsForBatch(expanded)
+        return ordered.map { art ->
+            enqueueSingleDownload(art, preferUidt = preferUidt, wifiOnly = wifiOnly)
+        }
+    }
+
+    /**
      * Schedules download using Android 14–16 User-Initiated Data Transfer (`ModelTransferJobService`)
      * as PRIMARY on API 34+ (zero 10-minute WorkManager timeout, zero 6-hour `dataSync` cliff!),
      * with `WorkManager` `setForeground()` fallback on API 31–33.
@@ -366,7 +404,7 @@ class ModelRepository(private val context: Context) {
             wm.cancelUniqueWork("dl_$safeFile")
             wm.cancelAllWorkByTag("file:$safeFile")
         }
-        DownloadProgressBus.remove(safeFile)
+        DownloadProgressBus.removeForProfile(safeFile, safeProfile)
     }
 
     private fun buildWorkDownloadConstraints(wifiOnly: Boolean): Constraints {
@@ -1827,6 +1865,42 @@ class ModelRepository(private val context: Context) {
                 fileCount = entries.size,
                 totalBytes = entries.sumOf { it.length() },
             )
+        }
+
+        /**
+         * Pure-JVM batch priority sorter (#223 item 1 P0): deduplicates by sanitized filename
+         * and orders small companions/metadata (`<= 64 MiB`) first, then Core/required artifacts,
+         * then optional large blobs in ascending `sizeBytes` order so multi-GB trunk/Engram files
+         * never invert queue priority ahead of `.json` / `.q4t` / `.q4ep` / `.q4p` companions.
+         */
+        fun prioritizeArtifactsForBatch(artifacts: List<ModelArtifact>): List<ModelArtifact> {
+            if (artifacts.size <= 1) return artifacts
+            val dedup = LinkedHashMap<String, Pair<Int, ModelArtifact>>(artifacts.size)
+            artifacts.forEachIndexed { idx, art ->
+                val key = ModelCatalog.sanitizeFilename(art.filename)
+                if (key.isNotEmpty() && key !in dedup) {
+                    dedup[key] = idx to art
+                }
+            }
+            fun isCore(art: ModelArtifact): Boolean =
+                art.required || (art.role != ModelRole.IMAGE_PACK && art.role != ModelRole.AUDIO_PACK)
+
+            return dedup.values
+                .sortedWith(
+                    compareBy<Pair<Int, ModelArtifact>>(
+                        { (_, art) ->
+                            when {
+                                art.sizeBytes in 1L..ModelTransferJobService.SMALL_PRIORITY_MAX_BYTES -> 0
+                                isCore(art) -> 1
+                                else -> 2
+                            }
+                        },
+                        { (_, art) -> if (isCore(art)) 0 else 1 },
+                        { (_, art) -> if (art.sizeBytes > 0L) art.sizeBytes else Long.MAX_VALUE },
+                        { (idx, _) -> idx },
+                    ),
+                )
+                .map { it.second }
         }
 
         fun clearStateCacheDir(stateDir: File): Pair<Int, Long> {

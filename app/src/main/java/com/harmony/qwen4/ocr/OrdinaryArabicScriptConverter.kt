@@ -77,8 +77,8 @@ object OrdinaryArabicScriptConverter {
     )
 
     // Standalone hamza seating
-    private val HAMZA_ALEF_MADD_RE = Regex("(?<![\\u064A\\u0649][\\u064B-\\u0652]{0,3})\\u0621\\u064E?\\u0627(?=\\S)")
-    private val MEDIAL_HAMZA_KASRA_RE = Regex("(?<=\\S)\\u0621(?=\\u0650|\\u064A)")
+    private val HAMZA_ALEF_MADD_RE = Regex("(?<![\\u0627\\u0648\\u064A\\u0649][\\u064B-\\u0652]{0,3})\\u0621\\u064E?\\u0627(?=\\S)")
+    private val MEDIAL_HAMZA_KASRA_RE = Regex("(?<=\\S)\\u0621(?=\\u0650[\\u064B-\\u0652]*[\\u0621-\\u064A\\u0670\\u0671]|\\u064A)")
     private val MEDIAL_HAMZA_FATHA_RE = Regex("(?<=[\\u0621-\\u064A]\\u064E)\\u0621(?=\\u064E[\\u0621-\\u064A])")
     private val INITIAL_HAMZA_KASRA_RE = Regex("(?<!\\S)\\u0621(?=\\u0650)")
     private val INITIAL_HAMZA_FATHA_DAMMA_RE = Regex("(?<!\\S)\\u0621(?=[\\u064E\\u064F])")
@@ -86,6 +86,9 @@ object OrdinaryArabicScriptConverter {
     // Waw / alef-maqsura + dagger alef
     private val WAW_DAGGER_RE = Regex("\\u0648\\u0670(?:\\u0627\\u06DF)?")
     private val MAQSURA_DAGGER_MEDIAL_RE = Regex("\\u0649\\u0670(?=$MARK_OPT[\\u0621-\\u064A])")
+
+    // Small waw medial (ٱلْمَوْءُۥدَةُ -> الْمَوْءُودَةُ, يَسْتَوُۥنَ -> يَسْتَوُونَ; word-final رَبُّهُۥ stays droppable)
+    private val SMALL_WAW_MEDIAL_RE = Regex("\\u06E5(?=$MARK_OPT[\\u0621-\\u064A])")
 
     // Small yeh medial / post-kasra-yeh
     private val SMALL_YEH_RE = Regex("[\\u06E6\\u06E7](?=$MARK_OPT[\\u0621-\\u064A])|(?<=[\\u064A\\u0649]\\u0650)\\u06E6")
@@ -229,6 +232,7 @@ object OrdinaryArabicScriptConverter {
         s = WAW_DAGGER_RE.replace(s, "\u0627")
         s = MAQSURA_DAGGER_MEDIAL_RE.replace(s, "\u0627")
         s = s.replace("\u0649\u0670", "\u0649")
+        s = SMALL_WAW_MEDIAL_RE.replace(s, "\u0648")
         s = SMALL_YEH_RE.replace(s, "\u064A")
         if (s.indexOf('\u0649') >= 0) {
             s = DOTLESS_YEH_RE.replace(s, "\u064A")
@@ -256,8 +260,27 @@ object OrdinaryArabicScriptConverter {
             val trailingAlef = m.groups[5]?.value ?: ""
             val prevChar = prev[0]
             val allMarks = prevMarks + midMarks + afterMarks
+            val nextCharAfterMatch = if (m.range.last + 1 < input.length) input[m.range.last + 1] else '\u0000'
+            val hasTanweenFathatan = allMarks.indexOf('\u064B') >= 0 || nextCharAfterMatch == '\u064B'
+            val hasDamma = allMarks.indexOf('\u064F') >= 0 || allMarks.indexOf('\u064C') >= 0
+            val hasHamzaKasra = (midMarks + afterMarks).indexOf('\u0650') >= 0 ||
+                (midMarks + afterMarks).indexOf('\u064D') >= 0
+            val isProcliticBa = prevChar == '\u0628' && (
+                m.range.first == 0 ||
+                    (m.range.first == 1 && (input[0] == '\u0648' || input[0] == '\u0641')) ||
+                    (m.range.first == 2 && (input[0] == '\u0648' || input[0] == '\u0641') && input[1] == '\u064E')
+                )
+            val hasBlockingPrevKasra = (prevMarks.indexOf('\u0650') >= 0 || prevMarks.indexOf('\u064D') >= 0) &&
+                !isProcliticBa
 
-            if (trailingAlef.isNotEmpty() && prevChar != '\u064A' && prevChar != '\u0649') {
+            if (trailingAlef.isNotEmpty() &&
+                prevChar != '\u064A' &&
+                prevChar != '\u0649' &&
+                !hasTanweenFathatan &&
+                !hasDamma &&
+                !hasHamzaKasra &&
+                !hasBlockingPrevKasra
+            ) {
                 val keptAfter = afterMarks.replace("\u064E", "")
                 "$prev$prevMarks\u0622$keptAfter"
             } else {

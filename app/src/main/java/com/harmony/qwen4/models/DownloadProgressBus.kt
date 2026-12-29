@@ -51,6 +51,33 @@ object DownloadProgressBus {
         _transfers.update { it - filename }
     }
 
+    /**
+     * Profile-scoped removal (#223 item 7): when [profileId] is non-blank, removes [filename]
+     * ONLY if the tracked entry belongs to that exact BYOM [profileId], preserving any official
+     * catalog (`profileId == ""`) or sibling BYOM profile transfer sharing the same filename.
+     * When [exactMatchWhenBlank] is true and [profileId] is blank, only removes official
+     * (`profileId == ""`) entries so stopping an official job cannot clear a BYOM entry.
+     */
+    fun removeForProfile(
+        filename: String,
+        profileId: String,
+        exactMatchWhenBlank: Boolean = false,
+    ) {
+        val cleanProfile = profileId.trim()
+        if (cleanProfile.isEmpty() && !exactMatchWhenBlank) {
+            remove(filename)
+            return
+        }
+        _transfers.update { cur ->
+            val existing = cur[filename]
+            if (existing != null && existing.profileId == cleanProfile) {
+                cur - filename
+            } else {
+                cur
+            }
+        }
+    }
+
     fun clearAll() {
         _transfers.value = emptyMap()
     }

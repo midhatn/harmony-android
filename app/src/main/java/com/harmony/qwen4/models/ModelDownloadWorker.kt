@@ -16,10 +16,16 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PersistableBundle
 import androidx.core.app.NotificationCompat
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.Data
+import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkInfo
+import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.harmony.qwen4.R
@@ -38,8 +44,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
@@ -250,7 +259,7 @@ class ModelDownloadWorker(
                     )
                     Result.retry()
                 } else {
-                    DownloadProgressBus.remove(filename)
+                    DownloadProgressBus.removeForProfile(filename, byomProfileId, exactMatchWhenBlank = true)
                     Result.failure(errData)
                 }
             } else if (isRetryableDownloadError(result.error) && runAttemptCount < MAX_TRANSIENT_WORK_RETRIES) {
@@ -1313,7 +1322,7 @@ class ModelTransferJobService : JobService() {
         if (filename.isNotBlank()) {
             ModelDownloadWorker.notificationRateLimiter.clearJob(ModelDownloadWorker.notifIdFor(filename, byomProfileId))
             if (cancelledByApp) {
-                DownloadProgressBus.remove(filename)
+                DownloadProgressBus.removeForProfile(filename, byomProfileId, exactMatchWhenBlank = true)
             } else {
                 DownloadProgressBus.update(
                     DownloadTransferStatus(
@@ -1353,6 +1362,7 @@ class ModelTransferJobService : JobService() {
         const val MAX_CONCURRENT_TRANSFERS: Int = 2
         const val MAX_UIDT_TRANSIENT_RETRIES: Int = 3
         const val SMALL_PRIORITY_MAX_BYTES: Long = 64L * 1024L * 1024L
+        internal const val PENDING_QUEUE_FILENAME: String = "pending_uidt_queue.json"
         internal val transferSemaphore: Semaphore = Semaphore(MAX_CONCURRENT_TRANSFERS)
         internal val userCancelledJobIds: MutableSet<Int> = ConcurrentHashMap.newKeySet()
         internal val activeByomProfilesByFilename = ConcurrentHashMap<String, MutableSet<String>>()
@@ -1362,6 +1372,7 @@ class ModelTransferJobService : JobService() {
         private val enqueueSeqGen = AtomicLong(0L)
         internal val pendingTransferQueue = LinkedHashMap<Int, PendingUidtTransfer>()
         internal val scheduledActiveJobIds = LinkedHashSet<Int>()
+        private var queueHydratedFromDisk: Boolean = false
 
         private val corePackFilenames: Set<String> by lazy {
             HarmonyPackCatalog.CORE_PACK.artifacts.flatMap { art ->
@@ -1451,6 +1462,171 @@ class ModelTransferJobService : JobService() {
         internal fun resetQueueForTest() = synchronized(queueLock) {
             pendingTransferQueue.clear()
             scheduledActiveJobIds.clear()
+            queueHydratedFromDisk = false
+        }
+
+        internal data class QueuePumpSummary(
+            val promotedUidt: Int = 0,
+            val fellBackWorkManager: Int = 0,
+            val failedPermanent: Int = 0,
+        )
+
+        internal data class CancelPlan(
+            val jobIdsToCancel: Set<Int>,
+            val remainingTrackedProfiles: Set<String>,
+            val scopedProfileId: String,
+        )
+
+        internal fun computeCancelPlan(
+            filename: String,
+            profileId: String,
+            trackedByomProfiles: Set<String>,
+        ): CancelPlan {
+            val safeFile = ModelCatalog.sanitizeFilename(filename)
+            val safeProfile = CustomModelProfile.sanitizeProfileId(profileId)
+            return if (safeProfile.isNotBlank()) {
+                // Strict profile-scoped cancel (#223 item 7): NEVER touch official jobIdFor(safeFile)
+                // or sibling BYOM profiles sharing the same filename.
+                CancelPlan(
+                    jobIdsToCancel = setOf(jobIdFor("${safeProfile}_$safeFile")),
+                    remainingTrackedProfiles = trackedByomProfiles - safeProfile,
+                    scopedProfileId = safeProfile,
+                )
+            } else {
+                val ids = linkedSetOf(jobIdFor(safeFile))
+                trackedByomProfiles.forEach { tracked ->
+                    val cleanTracked = CustomModelProfile.sanitizeProfileId(tracked)
+                    if (cleanTracked.isNotBlank()) {
+                        ids += jobIdFor("${cleanTracked}_$safeFile")
+                    }
+                }
+                CancelPlan(
+                    jobIdsToCancel = ids,
+                    remainingTrackedProfiles = emptySet(),
+                    scopedProfileId = "",
+                )
+            }
+        }
+
+        private fun pendingQueueFile(context: Context): File? =
+            runCatching { File(context.noBackupFilesDir, PENDING_QUEUE_FILENAME) }.getOrNull()
+
+        internal fun serializePendingQueue(items: Collection<PendingUidtTransfer>): String {
+            val arr = JSONArray()
+            for (item in items) {
+                val obj = JSONObject().apply {
+                    put("jobId", item.jobId)
+                    put("url", item.url)
+                    put("mirrors", JSONArray(item.mirrors))
+                    put("filename", item.filename)
+                    put("sizeBytes", item.sizeBytes)
+                    put("sha256", item.sha256)
+                    put("destSubdir", item.destSubdir)
+                    put("expectedRole", item.expectedRole.wire)
+                    put("wifiOnly", item.wifiOnly)
+                    put("profileId", item.profileId)
+                    put("isCorePack", item.isCorePack)
+                    put("enqueuedSeq", item.enqueuedSeq)
+                }
+                arr.put(obj)
+            }
+            return arr.toString()
+        }
+
+        internal fun deserializePendingQueue(json: String): List<PendingUidtTransfer> {
+            val trimmed = json.trim()
+            if (trimmed.isEmpty()) return emptyList()
+            val arr = runCatching { JSONArray(trimmed) }.getOrNull() ?: return emptyList()
+            val out = ArrayList<PendingUidtTransfer>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val url = obj.optString("url", "").trim()
+                val filename = ModelCatalog.sanitizeFilename(obj.optString("filename", ""))
+                if (url.isEmpty() || filename.isEmpty()) continue
+                val mirrorsArr = obj.optJSONArray("mirrors")
+                val mirrors = buildList {
+                    if (mirrorsArr != null) {
+                        for (m in 0 until mirrorsArr.length()) {
+                            val v = mirrorsArr.optString(m, "").trim()
+                            if (v.isNotEmpty()) add(v)
+                        }
+                    }
+                }
+                val profileId = CustomModelProfile.sanitizeProfileId(obj.optString("profileId", ""))
+                val jobId = obj.optInt(
+                    "jobId",
+                    if (profileId.isNotBlank()) jobIdFor("${profileId}_$filename") else jobIdFor(filename),
+                )
+                val roleWire = obj.optString("expectedRole", "")
+                out += PendingUidtTransfer(
+                    jobId = jobId,
+                    url = url,
+                    mirrors = mirrors,
+                    filename = filename,
+                    sizeBytes = obj.optLong("sizeBytes", 0L).coerceAtLeast(0L),
+                    sha256 = obj.optString("sha256", ""),
+                    destSubdir = obj.optString("destSubdir", ""),
+                    expectedRole = ModelRole.fromWire(roleWire, filename),
+                    wifiOnly = obj.optBoolean("wifiOnly", false),
+                    profileId = profileId,
+                    isCorePack = obj.optBoolean("isCorePack", false),
+                    enqueuedSeq = obj.optLong("enqueuedSeq", 0L),
+                )
+            }
+            return out
+        }
+
+        internal fun savePendingQueueAtomic(file: File, items: Collection<PendingUidtTransfer>) {
+            runCatching {
+                file.parentFile?.mkdirs()
+                val tmp = File(file.parentFile, "${file.name}.tmp")
+                if (items.isEmpty()) {
+                    if (file.exists()) file.delete()
+                    if (tmp.exists()) tmp.delete()
+                    return
+                }
+                val payload = serializePendingQueue(items).toByteArray(Charsets.UTF_8)
+                FileOutputStream(tmp).use { fos ->
+                    fos.write(payload)
+                    fos.flush()
+                    runCatching { fos.fd.sync() }
+                }
+                if (!tmp.renameTo(file)) {
+                    if (file.exists()) file.delete()
+                    if (!tmp.renameTo(file)) {
+                        file.writeBytes(payload)
+                        tmp.delete()
+                    }
+                }
+            }
+        }
+
+        internal fun loadPendingQueueFromFile(file: File): List<PendingUidtTransfer> {
+            if (!file.isFile || file.length() <= 0L) return emptyList()
+            return runCatching {
+                deserializePendingQueue(file.readText(Charsets.UTF_8))
+            }.getOrDefault(emptyList())
+        }
+
+        private fun hydratePendingQueueLocked(queueFile: File?) {
+            if (queueFile == null || queueHydratedFromDisk) return
+            queueHydratedFromDisk = true
+            for (item in loadPendingQueueFromFile(queueFile)) {
+                if (item.jobId in userCancelledJobIds || item.jobId in scheduledActiveJobIds) continue
+                pendingTransferQueue.putIfAbsent(item.jobId, item)
+                if (item.profileId.isNotBlank()) {
+                    activeByomProfilesByFilename
+                        .computeIfAbsent(item.filename) { ConcurrentHashMap.newKeySet() }
+                        .add(item.profileId)
+                }
+            }
+        }
+
+        internal fun persistPendingTransferForTest(queueFile: File, req: PendingUidtTransfer) {
+            synchronized(queueLock) {
+                pendingTransferQueue[req.jobId] = req
+                savePendingQueueAtomic(queueFile, pendingTransferQueue.values)
+            }
         }
 
         internal fun buildUidtNetworkRequest(wifiOnly: Boolean): NetworkRequest {
@@ -1461,6 +1637,76 @@ class ModelTransferJobService : JobService() {
                 builder.addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             }
             return builder.build()
+        }
+
+        private fun buildWorkFallbackConstraints(wifiOnly: Boolean): Constraints {
+            if (!wifiOnly) {
+                return Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .build()
+            }
+            return Constraints.Builder()
+                .setRequiredNetworkRequest(
+                    buildUidtNetworkRequest(wifiOnly = true),
+                    NetworkType.CONNECTED,
+                )
+                .build()
+        }
+
+        private fun enqueueWorkManagerFallback(context: Context, req: PendingUidtTransfer): Boolean {
+            return runCatching {
+                val safeFile = ModelCatalog.sanitizeFilename(req.filename)
+                val safeProfile = CustomModelProfile.sanitizeProfileId(req.profileId)
+                val constraints = buildWorkFallbackConstraints(req.wifiOnly)
+                val inputData = if (safeProfile.isNotBlank()) {
+                    ModelDownloadWorker.clearUserCancelled(safeFile, safeProfile)
+                    ModelDownloadWorker.buildCustomInputData(
+                        url = req.url,
+                        filename = safeFile,
+                        profileId = safeProfile,
+                        expectedRole = req.expectedRole,
+                    )
+                } else {
+                    ModelDownloadWorker.clearUserCancelled(safeFile, "")
+                    workDataOf(
+                        ModelDownloadWorker.KEY_URL to req.url,
+                        ModelDownloadWorker.KEY_MIRRORS to req.mirrors.toTypedArray(),
+                        ModelDownloadWorker.KEY_FILENAME to safeFile,
+                        ModelDownloadWorker.KEY_SIZE_BYTES to req.sizeBytes,
+                        ModelDownloadWorker.KEY_SHA256 to req.sha256,
+                        ModelDownloadWorker.KEY_EXPECTED_ROLE to req.expectedRole.wire,
+                        ModelDownloadWorker.KEY_DEST_SUBDIR to req.destSubdir,
+                    )
+                }
+                val builder = OneTimeWorkRequestBuilder<ModelDownloadWorker>()
+                    .setConstraints(constraints)
+                    .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                    .setInputData(inputData)
+                    .addTag(ModelRepository.WORK_TAG_MODEL_DL)
+                val uniqueName = if (safeProfile.isNotBlank()) {
+                    builder.addTag("byom:${safeProfile}:$safeFile")
+                    "dl_byom_${safeProfile}_$safeFile"
+                } else {
+                    builder.addTag("file:$safeFile")
+                    "dl_$safeFile"
+                }
+                WorkManager.getInstance(context).enqueueUniqueWork(
+                    uniqueName,
+                    ExistingWorkPolicy.KEEP,
+                    builder.build(),
+                )
+                DownloadProgressBus.update(
+                    DownloadTransferStatus(
+                        filename = safeFile,
+                        state = "ENQUEUED",
+                        bytesTotal = req.sizeBytes,
+                        maxStreams = if (req.sizeBytes == 0L || req.sizeBytes >= 64L * 1024L * 1024L) 8 else 1,
+                        backend = "workmanager",
+                        profileId = safeProfile,
+                    ),
+                )
+                true
+            }.getOrDefault(false)
         }
 
         private fun submitToJobScheduler(context: Context, req: PendingUidtTransfer): Boolean {
@@ -1498,29 +1744,87 @@ class ModelTransferJobService : JobService() {
             scheduledActiveJobIds.retainAll { it in liveIds }
         }
 
-        private fun pumpTransferQueue(context: Context): Int {
-            var promoted = 0
+        internal fun pumpTransferQueueWithHooks(
+            queueFile: File?,
+            maxConcurrent: Int = MAX_CONCURRENT_TRANSFERS,
+            syncActiveSlots: () -> Unit = {},
+            submitUidt: (PendingUidtTransfer) -> Boolean,
+            fallbackWorkManager: (PendingUidtTransfer) -> Boolean,
+            onUnschedulableFailure: (PendingUidtTransfer, String) -> Unit = { req, err ->
+                DownloadProgressBus.update(
+                    DownloadTransferStatus(
+                        filename = req.filename,
+                        state = "FAILED",
+                        bytesTotal = req.sizeBytes,
+                        error = err,
+                        backend = "uidt",
+                        profileId = req.profileId,
+                    ),
+                )
+            },
+        ): QueuePumpSummary {
+            var promotedUidt = 0
+            var fellBackWorkManager = 0
+            var failedPermanent = 0
+            val unschedulable = ArrayList<Pair<PendingUidtTransfer, String>>()
             synchronized(queueLock) {
-                syncActiveSlotsWithScheduler(context)
-                while (scheduledActiveJobIds.size < MAX_CONCURRENT_TRANSFERS && pendingTransferQueue.isNotEmpty()) {
+                hydratePendingQueueLocked(queueFile)
+                syncActiveSlots()
+                while (scheduledActiveJobIds.size < maxConcurrent && pendingTransferQueue.isNotEmpty()) {
                     val next = prioritizePendingTransfers(pendingTransferQueue.values).firstOrNull() ?: break
                     pendingTransferQueue.remove(next.jobId)
                     if (next.jobId in scheduledActiveJobIds) continue
-                    val ok = runCatching { submitToJobScheduler(context, next) }.getOrDefault(false)
+                    val ok = runCatching { submitUidt(next) }.getOrDefault(false)
                     if (ok) {
                         userCancelledJobIds.remove(next.jobId)
                         scheduledActiveJobIds.add(next.jobId)
-                        promoted++
+                        promotedUidt++
+                    } else {
+                        // NEVER silently drop a queued pack file when UIDT rejects background scheduling
+                        // (#223 item 1 P0): hand off immediately to durable WorkManager, or fail explicitly!
+                        val wmOk = runCatching { fallbackWorkManager(next) }.getOrDefault(false)
+                        if (wmOk) {
+                            userCancelledJobIds.remove(next.jobId)
+                            fellBackWorkManager++
+                        } else {
+                            failedPermanent++
+                            unschedulable += next to "Background transfer scheduling failed (UIDT & WorkManager unavailable)."
+                        }
                     }
                 }
+                if (queueFile != null) {
+                    savePendingQueueAtomic(queueFile, pendingTransferQueue.values)
+                }
             }
-            return promoted
+            for ((req, err) in unschedulable) {
+                onUnschedulableFailure(req, err)
+            }
+            return QueuePumpSummary(
+                promotedUidt = promotedUidt,
+                fellBackWorkManager = fellBackWorkManager,
+                failedPermanent = failedPermanent,
+            )
+        }
+
+        private fun pumpTransferQueue(context: Context): Int {
+            val summary = pumpTransferQueueWithHooks(
+                queueFile = pendingQueueFile(context),
+                syncActiveSlots = { syncActiveSlotsWithScheduler(context) },
+                submitUidt = { req -> submitToJobScheduler(context, req) },
+                fallbackWorkManager = { req -> enqueueWorkManagerFallback(context, req) },
+            )
+            return summary.promotedUidt + summary.fellBackWorkManager
         }
 
         internal fun onUidtSlotReleased(context: Context, finishedJobId: Int) {
+            val queueFile = pendingQueueFile(context)
             synchronized(queueLock) {
+                hydratePendingQueueLocked(queueFile)
                 scheduledActiveJobIds.remove(finishedJobId)
                 pendingTransferQueue.remove(finishedJobId)
+                if (queueFile != null) {
+                    savePendingQueueAtomic(queueFile, pendingTransferQueue.values)
+                }
             }
             pumpTransferQueue(context)
         }
@@ -1544,7 +1848,7 @@ class ModelTransferJobService : JobService() {
         ): Boolean {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
             return try {
-                val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return false
+                context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return false
                 val safeFile = ModelCatalog.sanitizeFilename(artifact.filename)
                 val jobId = jobIdFor(safeFile)
                 val destSubdir = when (artifact.role) {
@@ -1566,26 +1870,32 @@ class ModelTransferJobService : JobService() {
                     isCorePack = destSubdir.isBlank() && (safeFile in corePackFilenames || artifact.required),
                     enqueuedSeq = enqueueSeqGen.incrementAndGet(),
                 )
+                val queueFile = pendingQueueFile(context)
                 var accepted = false
                 synchronized(queueLock) {
+                    hydratePendingQueueLocked(queueFile)
                     syncActiveSlotsWithScheduler(context)
                     if (jobId in scheduledActiveJobIds) {
                         accepted = true
-                    } else if (scheduledActiveJobIds.size < MAX_CONCURRENT_TRANSFERS && pendingTransferQueue.isEmpty()) {
+                    } else {
+                        // Submit directly to JobScheduler while foreground (#223 item 1 P0):
+                        // system_server persists ALL pack jobs across :app process death and
+                        // background transitions while transferSemaphore(2) caps active HTTP I/O.
+                        // If JobScheduler rejects (e.g. backgrounded), return false so
+                        // ModelRepository immediately falls back to durable WorkManager.
                         val ok = submitToJobScheduler(context, req)
                         if (ok) {
                             userCancelledJobIds.remove(jobId)
+                            pendingTransferQueue.remove(jobId)
                             scheduledActiveJobIds.add(jobId)
+                            if (queueFile != null) {
+                                savePendingQueueAtomic(queueFile, pendingTransferQueue.values)
+                            }
                             accepted = true
                         }
-                    } else {
-                        userCancelledJobIds.remove(jobId)
-                        pendingTransferQueue[jobId] = req
-                        accepted = true
                     }
                 }
                 if (accepted) {
-                    pumpTransferQueue(context)
                     DownloadProgressBus.update(
                         DownloadTransferStatus(
                             filename = artifact.filename,
@@ -1615,7 +1925,7 @@ class ModelTransferJobService : JobService() {
             val safeProfile = CustomModelProfile.sanitizeProfileId(profileId)
             if (safeProfile.isBlank()) return false
             return try {
-                val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return false
+                context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return false
                 val jobId = jobIdFor("${safeProfile}_$safeFile")
                 val req = PendingUidtTransfer(
                     jobId = jobId,
@@ -1631,26 +1941,27 @@ class ModelTransferJobService : JobService() {
                     isCorePack = false,
                     enqueuedSeq = enqueueSeqGen.incrementAndGet(),
                 )
+                val queueFile = pendingQueueFile(context)
                 var accepted = false
                 synchronized(queueLock) {
+                    hydratePendingQueueLocked(queueFile)
                     syncActiveSlotsWithScheduler(context)
                     if (jobId in scheduledActiveJobIds) {
                         accepted = true
-                    } else if (scheduledActiveJobIds.size < MAX_CONCURRENT_TRANSFERS && pendingTransferQueue.isEmpty()) {
+                    } else {
                         val ok = submitToJobScheduler(context, req)
                         if (ok) {
                             userCancelledJobIds.remove(jobId)
+                            pendingTransferQueue.remove(jobId)
                             scheduledActiveJobIds.add(jobId)
+                            if (queueFile != null) {
+                                savePendingQueueAtomic(queueFile, pendingTransferQueue.values)
+                            }
                             accepted = true
                         }
-                    } else {
-                        userCancelledJobIds.remove(jobId)
-                        pendingTransferQueue[jobId] = req
-                        accepted = true
                     }
                 }
                 if (accepted) {
-                    pumpTransferQueue(context)
                     activeByomProfilesByFilename
                         .computeIfAbsent(safeFile) { ConcurrentHashMap.newKeySet() }
                         .add(safeProfile)
@@ -1674,31 +1985,37 @@ class ModelTransferJobService : JobService() {
         fun cancelUserInitiatedTransfer(context: Context, filename: String, profileId: String = "") {
             val safeFile = ModelCatalog.sanitizeFilename(filename)
             val safeProfile = CustomModelProfile.sanitizeProfileId(profileId)
-            val idsToCancel = linkedSetOf<Int>()
-            idsToCancel += jobIdFor(safeFile)
-            if (safeProfile.isNotBlank()) {
-                idsToCancel += jobIdFor("${safeProfile}_$safeFile")
-            }
-            activeByomProfilesByFilename[safeFile]?.forEach { trackedProfile ->
-                idsToCancel += jobIdFor("${trackedProfile}_$safeFile")
-            }
-            if (safeProfile.isNotBlank()) {
-                activeByomProfilesByFilename[safeFile]?.remove(safeProfile)
+            val trackedProfiles = activeByomProfilesByFilename[safeFile]?.toSet().orEmpty()
+            val plan = computeCancelPlan(
+                filename = safeFile,
+                profileId = safeProfile,
+                trackedByomProfiles = trackedProfiles,
+            )
+            if (plan.scopedProfileId.isNotBlank()) {
+                activeByomProfilesByFilename[safeFile]?.let { set ->
+                    set.remove(plan.scopedProfileId)
+                    if (set.isEmpty()) activeByomProfilesByFilename.remove(safeFile, set)
+                }
             } else {
                 activeByomProfilesByFilename.remove(safeFile)
             }
-            idsToCancel.forEach { userCancelledJobIds.add(it) }
+            plan.jobIdsToCancel.forEach { userCancelledJobIds.add(it) }
+            val queueFile = pendingQueueFile(context)
             synchronized(queueLock) {
-                idsToCancel.forEach { id ->
+                hydratePendingQueueLocked(queueFile)
+                plan.jobIdsToCancel.forEach { id ->
                     pendingTransferQueue.remove(id)
                     scheduledActiveJobIds.remove(id)
+                }
+                if (queueFile != null) {
+                    savePendingQueueAtomic(queueFile, pendingTransferQueue.values)
                 }
             }
             runCatching {
                 val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
-                idsToCancel.forEach { scheduler?.cancel(it) }
+                plan.jobIdsToCancel.forEach { scheduler?.cancel(it) }
             }
-            DownloadProgressBus.remove(safeFile)
+            DownloadProgressBus.removeForProfile(safeFile, plan.scopedProfileId)
             pumpTransferQueue(context)
         }
     }
