@@ -46,8 +46,12 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class V421AndroidJniCacheAndPerfUnitTest {
 
+    // Use a workspace-local parent under `build/tmp` instead of `/tmp` because Linux CI runners
+    // back default JUnit TemporaryFolder with `/tmp`, which PrivateShaderCacheProvisioner must reject (#129)!
     @get:Rule
-    val tempFolder = TemporaryFolder()
+    val tempFolder: TemporaryFolder = TemporaryFolder(
+        File(System.getProperty("user.dir") ?: ".", "build/tmp/v421_shader_cache_unit_test").apply { mkdirs() },
+    )
 
     private fun resolveAppFile(relativePath: String): File {
         val direct = File(relativePath)
