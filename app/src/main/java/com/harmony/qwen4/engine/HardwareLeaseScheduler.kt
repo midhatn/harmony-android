@@ -17,6 +17,7 @@ import com.harmony.qwen4.ocr.WaraqaOcrService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -1082,6 +1083,10 @@ class HardwareLeaseScheduler(
     val thermalGate: EarnedRecoveryThermalGate = EarnedRecoveryThermalGate(clockMs = { clockNs() / 1_000_000L }),
     val stageEtaEstimator: StageEtaEstimator = StageEtaEstimator(clockMs = { clockNs() / 1_000_000L }),
     val regrowChurnGuard: ElasticRegrowChurnGuard = ElasticRegrowChurnGuard(clockMs = { clockNs() / 1_000_000L }),
+    val serenoPacer: SerenoThermalPacingController = SerenoThermalPacingController.shared,
+    val adpfController: AdpfWorkDurationController = AdpfWorkDurationController.shared,
+    private val fastRpcRttTracker: FastRpcRttTracker = FastRpcRttTracker.shared,
+    private val cooperativeYield: suspend (Long) -> Unit = { delay(it) },
 ) {
     private val leaseMutex = Mutex()
     private val cancelLock = Any()
@@ -1543,6 +1548,18 @@ class HardwareLeaseScheduler(
                     snapshot = thermalSnap,
                     retriesUsed = 0,
                 )
+                val fastRpcSnap = fastRpcRttTracker.snapshot(nowMs = nowMs)
+                val serenoDecision = serenoPacer.evaluate(
+                    thermalSnapshot = thermalSnap,
+                    fastRpcSnapshot = fastRpcSnap,
+                )
+                blackboard.extras[EXTRA_SERENO_PACING_DECISION] = serenoDecision
+                blackboard.extras[EXTRA_SERENO_BATCH_SCALE] = serenoDecision.recommendedBatchScale
+                blackboard.extras[EXTRA_SERENO_SPEC_MAX_K] = serenoDecision.recommendedSpeculativeMaxK
+                blackboard.extras[EXTRA_SERENO_MAX_IMAGE_DIM] = serenoDecision.recommendedMaxImageDim
+                blackboard.extras[EXTRA_SERENO_PREFER_EFFICIENCY] = serenoDecision.preferPowerEfficiency
+                adpfController.setPreferPowerEfficiency(serenoDecision.preferPowerEfficiency)
+
                 val gateDecision = if (stage.leaseReq == LeaseRequirement.EXCLUSIVE_EPHEMERAL) {
                     val sample = executor.resolveThermalGateSample(nowMs, thermalSnap)
                     thermalGate.evaluate(sample, nowMs = nowMs)
@@ -1550,7 +1567,10 @@ class HardwareLeaseScheduler(
                     ThermalGateDecision(allowHeavyStage = true)
                 }
 
-                if (thermalPolicy == ThermalRetryPolicy.DEFER_OVERHEATED || !gateDecision.allowHeavyStage) {
+                if (thermalPolicy == ThermalRetryPolicy.DEFER_OVERHEATED ||
+                    !gateDecision.allowHeavyStage ||
+                    serenoDecision.deferHeavyStage
+                ) {
                     if (stage.optionalSkippable) {
                         skippedIds += stage.stageId
                         upsertStep(
@@ -1572,7 +1592,9 @@ class HardwareLeaseScheduler(
                         leaseMachine.transitionTo(HardwareLeaseState.FAILED)
                         break
                     }
-                } else if (thermalPolicy == ThermalRetryPolicy.ALLOW_RENDER_NO_RETRY && stage.optionalSkippable) {
+                } else if ((thermalPolicy == ThermalRetryPolicy.ALLOW_RENDER_NO_RETRY || !serenoDecision.allowAutoRetry) &&
+                    stage.optionalSkippable
+                ) {
                     skippedIds += stage.stageId
                     upsertStep(
                         stage,
@@ -1596,7 +1618,8 @@ class HardwareLeaseScheduler(
                     break
                 }
 
-                val stageStartMs = clockNs() / 1_000_000L
+                val stageStartNs = clockNs()
+                val stageStartMs = stageStartNs / 1_000_000L
                 val stageEtaKey = etaKeyFor(stage, blackboard)
                 activeStageEtaKey = stageEtaKey
                 val initialEta = StageEtaEstimator.formatEtaLabel(
@@ -1734,10 +1757,17 @@ class HardwareLeaseScheduler(
                             blackboard.extras[EXTRA_IMAGE_ENABLE_GPU_VAE] = imgProfile.enableGpuVae
                             blackboard.extras[EXTRA_IMAGE_PATH_A_STRICT] = isPathAStrict
                             val rawJobs = stage.slotsProvider(blackboard).take(MAX_BATCHED_IMAGE_SLOTS)
-                            val jobs = if (isPathAStrict) {
+                            val tierClampedJobs = if (isPathAStrict) {
                                 rawJobs.map { j -> clampJobFor8GbPathAStrict(j, imgProfile.recommendedBaseResolution) }
                             } else {
                                 rawJobs
+                            }
+                            val jobs = if (serenoDecision.tier == SerenoPacingTier.THERMAL_STEP_DOWN &&
+                                serenoDecision.recommendedMaxImageDim >= 256
+                            ) {
+                                tierClampedJobs.map { j -> clampJobForSerenoMaxDim(j, serenoDecision.recommendedMaxImageDim) }
+                            } else {
+                                tierClampedJobs
                             }
                             if (jobs.isEmpty()) {
                                 StageDirective.Continue
@@ -1810,10 +1840,17 @@ class HardwareLeaseScheduler(
                             blackboard.extras[EXTRA_IMAGE_ENABLE_GPU_VAE] = imgProfile.enableGpuVae
                             blackboard.extras[EXTRA_IMAGE_PATH_A_STRICT] = isPathAStrict
                             val rawJob = stage.jobProvider(blackboard)
-                            val job = if (isPathAStrict) {
+                            val tierClampedJob = if (isPathAStrict) {
                                 clampJobFor8GbPathAStrict(rawJob, imgProfile.recommendedBaseResolution)
                             } else {
                                 rawJob
+                            }
+                            val job = if (serenoDecision.tier == SerenoPacingTier.THERMAL_STEP_DOWN &&
+                                serenoDecision.recommendedMaxImageDim >= 256
+                            ) {
+                                clampJobForSerenoMaxDim(tierClampedJob, serenoDecision.recommendedMaxImageDim)
+                            } else {
+                                tierClampedJob
                             }
                             activeWorkerSuffix = IMAGE_WORKER_SUFFIX
                             val jobKey = etaKeyFor(stage, blackboard, job)
@@ -1926,8 +1963,17 @@ class HardwareLeaseScheduler(
                     break
                 }
 
-                val stageEndMs = clockNs() / 1_000_000L
+                val stageEndNs = clockNs()
+                val stageEndMs = stageEndNs / 1_000_000L
                 val stageDurMs = (stageEndMs - stageStartMs).coerceAtLeast(1L)
+                val stageDurNs = (stageEndNs - stageStartNs).coerceAtLeast(1L)
+                val isGpuHeavyStage = stage is AgentStage.ImageT2iStage || stage is AgentStage.ImageEditStage
+                adpfController.reportStageDurationNs(
+                    stageStartNs = stageStartNs,
+                    stageEndNs = stageEndNs,
+                    cpuDurationNs = if (isGpuHeavyStage) (stageDurNs / 4L).coerceAtLeast(1L) else stageDurNs,
+                    gpuDurationNs = if (isGpuHeavyStage) stageDurNs else 0L,
+                )
                 when (directive) {
                     StageDirective.Continue -> {
                         activeStageEtaKey?.let { stageEtaEstimator.recordSuccess(it, stageDurMs, stageEndMs) }
@@ -1966,6 +2012,14 @@ class HardwareLeaseScheduler(
                         }
                         break
                     }
+                }
+                if (queue.isNotEmpty() &&
+                    !activeCancelled.get() &&
+                    !leaseMachine.isFaultLatched &&
+                    !budget.isExhausted() &&
+                    serenoDecision.yieldGapMs > 0L
+                ) {
+                    cooperativeYield(serenoDecision.yieldGapMs)
                 }
             }
         } catch (te: TimeoutCancellationException) {
@@ -2073,6 +2127,20 @@ class HardwareLeaseScheduler(
         if (max(job.width, job.height) <= 672) return job
         val (w, h) = ImageOrchestrator.dimensionsForAspectRatio(job.aspectRatio, baseRes = baseRes)
         return job.copy(width = w, height = h)
+    }
+
+    internal fun clampJobForSerenoMaxDim(
+        job: ImageRenderJob,
+        maxDim: Int,
+    ): ImageRenderJob {
+        if (maxDim < 256) return job
+        if (max(job.width, job.height) <= maxDim) return job
+        val (bucketW, bucketH) = ImageOrchestrator.dimensionsForAspectRatio(job.aspectRatio, baseRes = maxDim)
+        return if (max(bucketW, bucketH) < max(job.width, job.height)) {
+            job.copy(width = bucketW, height = bucketH)
+        } else {
+            job
+        }
     }
 
     private suspend fun runExclusiveEphemeral(
@@ -2224,6 +2292,11 @@ class HardwareLeaseScheduler(
         const val EXTRA_IMAGE_DIT_CACHE_MB: String = "imageDitCacheMb"
         const val EXTRA_IMAGE_ENABLE_GPU_VAE: String = "imageEnableGpuVae"
         const val EXTRA_IMAGE_PATH_A_STRICT: String = "imagePathAStrict"
+        const val EXTRA_SERENO_PACING_DECISION: String = "serenoPacingDecision"
+        const val EXTRA_SERENO_BATCH_SCALE: String = "serenoBatchScale"
+        const val EXTRA_SERENO_SPEC_MAX_K: String = "serenoSpeculativeMaxK"
+        const val EXTRA_SERENO_MAX_IMAGE_DIM: String = "serenoMaxImageDim"
+        const val EXTRA_SERENO_PREFER_EFFICIENCY: String = "serenoPreferPowerEfficiency"
         const val DEFAULT_IMAGE_PIPELINE_BUDGET_MS: Long = 120_000L
         const val MING_IMAGE_STAGE_TIMEOUT_MS: Long = 300_000L
         const val MING_IMAGE_PIPELINE_BUDGET_MS: Long = 360_000L
