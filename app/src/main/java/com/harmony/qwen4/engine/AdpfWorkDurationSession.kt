@@ -366,6 +366,26 @@ class AdpfWorkDurationController(
         )
     }
 
+    /**
+     * Non-blocking UI frame duration reporter for active Compose streaming frames:
+     * validates & clamps the monotonic frame interval via [buildUiFrameWorkDurationSample] and
+     * dispatches the OS `reportActualWorkDuration` Binder IPC strictly on [adpfBinderExecutor]
+     * (never blocking the Main Thread; no-op when no ADPF session is active).
+     */
+    fun reportUiFrameDurationAsync(
+        frameStartNs: Long,
+        frameEndNs: Long,
+    ): Boolean {
+        val sample = buildUiFrameWorkDurationSample(frameStartNs = frameStartNs, frameEndNs = frameEndNs)
+            ?: return false
+        val hasActiveSession = synchronized(lock) { session != null }
+        if (!hasActiveSession) return false
+        adpfBinderExecutor.execute {
+            runCatching { reportWorkDuration(sample = sample, forceImmediate = false) }
+        }
+        return true
+    }
+
     override fun close() = synchronized(lock) {
         val active = session
         session = null
@@ -508,6 +528,30 @@ class AdpfWorkDurationController(
         val pipelineShared: AdpfWorkDurationController = AdpfWorkDurationController(
             initialTargetWorkDurationNs = DEFAULT_PIPELINE_STAGE_TARGET_NS,
         )
+
+        const val MAX_UI_FRAME_SAMPLE_DURATION_NS: Long = 250_000_000L // Ignore >250 ms idle/background gaps
+        const val STREAMING_UI_ADPF_REPORT_INTERVAL_NS: Long = 100_000_000L // <=10 Hz UI frame reports
+
+        /**
+         * Pure JVM-testable UI frame duration sample builder for `:app` ADPF reporting during
+         * live token streaming: drops zero/negative deltas and pathological >250 ms resume gaps
+         * so Android EAS only receives clean active frame intervals.
+         */
+        fun buildUiFrameWorkDurationSample(
+            frameStartNs: Long,
+            frameEndNs: Long,
+            maxSampleDurationNs: Long = MAX_UI_FRAME_SAMPLE_DURATION_NS,
+        ): AdpfWorkDurationSample? {
+            if (frameStartNs <= 0L || frameEndNs <= frameStartNs) return null
+            val deltaNs = frameEndNs - frameStartNs
+            if (deltaNs > maxSampleDurationNs.coerceAtLeast(MIN_TARGET_WORK_DURATION_NS)) return null
+            return AdpfWorkDurationSample(
+                actualTotalDurationNs = deltaNs,
+                actualCpuDurationNs = deltaNs,
+                actualGpuDurationNs = 0L,
+                workPeriodStartTimestampNs = frameStartNs,
+            )
+        }
 
         fun clampTargetWorkDurationNs(rawNs: Long): Long =
             rawNs.coerceIn(MIN_TARGET_WORK_DURATION_NS, MAX_TARGET_WORK_DURATION_NS)

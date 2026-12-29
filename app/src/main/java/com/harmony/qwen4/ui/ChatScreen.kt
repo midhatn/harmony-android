@@ -55,6 +55,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -166,6 +167,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -250,6 +252,7 @@ import com.harmony.qwen4.data.ToolCallFormatter
 import com.harmony.qwen4.data.VoiceNoteSegmentSearch
 import com.harmony.qwen4.data.WebResearchEngine
 import com.harmony.qwen4.data.WebSource
+import com.harmony.qwen4.engine.AdpfWorkDurationController
 import com.harmony.qwen4.image.ArabicTypographyPreset
 import com.harmony.qwen4.models.HarmonyPackCatalog
 import com.harmony.qwen4.models.ImageModelCatalog
@@ -265,7 +268,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun ChatScreen(
     state: HarmonyUiState,
@@ -286,7 +289,10 @@ fun ChatScreen(
     val isDark = LocalHarmonyDarkTheme.current
     val adaptive = LocalHarmonyAdaptiveSpec.current
     val scope = rememberCoroutineScope()
-    val listState = rememberLazyListState()
+    // [P2-7] dp-bounded LazyLayoutCacheWindow pairs with Compose 1.10+ default PausableComposition
+    // for jank-free 120 Hz flings across flattened Markdown slices without excessive 8 GB RAM buffering.
+    val chatCacheWindow = remember { LazyLayoutCacheWindow(ahead = 240.dp, behind = 160.dp) }
+    val listState = rememberLazyListState(cacheWindow = chatCacheWindow)
     val composerFocusRequester = remember { FocusRequester() }
 
     var flaggingMessage by remember { mutableStateOf<ChatMessage?>(null) }
@@ -542,6 +548,25 @@ fun ChatScreen(
                 lastScrollMs = SystemClock.elapsedRealtime()
                 listState.scrollToItem((totalItems - 1).coerceAtLeast(0), scrollOffset = Int.MAX_VALUE)
             }
+        }
+    }
+
+    // 2b. [D2-8] Lightweight throttled <=10 Hz UI frame-duration reporting into :app-scoped ADPF
+    //     session strictly during active streaming (0 wakeups when idle, 0 Main-thread Binder IPC).
+    LaunchedEffect(state.isGenerating) {
+        if (!state.isGenerating) return@LaunchedEffect
+        var prevFrameNs = 0L
+        var lastReportNs = 0L
+        while (true) {
+            val frameNs = withFrameNanos { it }
+            if (prevFrameNs > 0L && (frameNs - lastReportNs) >= AdpfWorkDurationController.STREAMING_UI_ADPF_REPORT_INTERVAL_NS) {
+                AdpfWorkDurationController.shared.reportUiFrameDurationAsync(
+                    frameStartNs = prevFrameNs,
+                    frameEndNs = frameNs,
+                )
+                lastReportNs = frameNs
+            }
+            prevFrameNs = frameNs
         }
     }
 
@@ -5704,9 +5729,10 @@ private fun ChatMessageCard(
                         }
                     }
                 }
-                if (showPerformanceStats && msg.tokPerSec != null) {
+                val displayTokPerSec = liveStream?.tokPerSec ?: msg.tokPerSec
+                if (showPerformanceStats && displayTokPerSec != null && displayTokPerSec > 0.0) {
                     Text(
-                        text = isolateLtr(String.format(Locale.US, "%.1f tok/s", msg.tokPerSec)),
+                        text = isolateLtr(String.format(Locale.US, "%.1f tok/s", displayTokPerSec)),
                         style = MaterialTheme.typography.labelSmall.copy(textDirection = TextDirection.Ltr),
                         fontFamily = FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),

@@ -597,22 +597,41 @@ object MarkdownBlockWindowing {
     }
 }
 
+@Immutable
+data class StableMdBlockList(
+    val items: List<MdBlock> = emptyList(),
+)
+
+@Immutable
+data class IncrementalMdSnapshot(
+    val stableBlocks: StableMdBlockList = StableMdBlockList(),
+    val tailBlocks: StableMdBlockList = StableMdBlockList(),
+) {
+    val totalCount: Int
+        get() = stableBlocks.items.size + tailBlocks.items.size
+
+    val isEmpty: Boolean
+        get() = stableBlocks.items.isEmpty() && tailBlocks.items.isEmpty()
+}
+
 /**
  * Stateful O(tail) incremental Markdown block parser for 120 Hz live streaming:
  *
  * - Commits completed Markdown blocks into [stableBlocks] at hermetic block boundaries (blank
  *   lines outside fenced code blocks and closed ```` ``` ```` fences terminated by `\n`).
- * - Reuses exact referentially identical (`===`) [MdBlock] instances for all completed blocks so
- *   Compose skips recomposing and re-parsing completed paragraphs/code blocks/tables/lists above
- *   the active streaming tail!
+ * - Reuses exact referentially identical (`===`) [MdBlock] instances AND a referentially stable
+ *   [StableMdBlockList] wrapper for all completed blocks so Compose skips recomposing the entire
+ *   committed prefix in O(1) while only the active streaming tail recomposes!
  * - Structurally equivalent to [MarkdownParser.parse] on every prefix; transparently resets if the
  *   input string is edited or truncated non-monotonically.
  */
 class IncrementalMarkdownParser {
     private var lastRaw: String = ""
     private var lastResult: List<MdBlock> = emptyList()
+    private var lastSplit: IncrementalMdSnapshot = IncrementalMdSnapshot()
     private var stablePrefixEnd: Int = 0
     private val stableBlocks = ArrayList<MdBlock>()
+    private var stableWrapper: StableMdBlockList = StableMdBlockList()
 
     val stableBlockCount: Int
         get() = stableBlocks.size
@@ -623,8 +642,71 @@ class IncrementalMarkdownParser {
     fun reset() {
         lastRaw = ""
         lastResult = emptyList()
+        lastSplit = IncrementalMdSnapshot()
         stablePrefixEnd = 0
         stableBlocks.clear()
+        stableWrapper = StableMdBlockList()
+    }
+
+    /**
+     * Parses [raw] incrementally into an `@Immutable` [IncrementalMdSnapshot] splitting the
+     * frozen [IncrementalMdSnapshot.stableBlocks] prefix (referentially `===` across streaming
+     * frames until a new block commits!) from the live [IncrementalMdSnapshot.tailBlocks] suffix.
+     */
+    fun parseIncrementalSplit(raw: String): IncrementalMdSnapshot {
+        if (raw.isEmpty()) {
+            reset()
+            return lastSplit
+        }
+        if (raw == lastRaw && !lastSplit.isEmpty) {
+            return lastSplit
+        }
+        var stableChanged = false
+        if (stablePrefixEnd > 0 && !matchesStablePrefix(raw)) {
+            stablePrefixEnd = 0
+            stableBlocks.clear()
+            stableWrapper = StableMdBlockList()
+            stableChanged = true
+        }
+
+        val nextStableEnd = findSafeCommitEnd(raw, stablePrefixEnd)
+        if (nextStableEnd > stablePrefixEnd) {
+            val newlyCommitted = MarkdownParser.parse(raw.substring(stablePrefixEnd, nextStableEnd))
+            if (newlyCommitted.isNotEmpty()) {
+                stableBlocks.addAll(newlyCommitted)
+                stableChanged = true
+            }
+            stablePrefixEnd = nextStableEnd
+        }
+        if (stableChanged) {
+            stableWrapper = if (stableBlocks.isEmpty()) {
+                StableMdBlockList()
+            } else {
+                StableMdBlockList(ArrayList(stableBlocks))
+            }
+        }
+
+        val tailList = if (stablePrefixEnd < raw.length) {
+            MarkdownParser.parse(raw.substring(stablePrefixEnd))
+        } else {
+            emptyList()
+        }
+        val tailWrapper = if (tailList.isEmpty()) StableMdBlockList() else StableMdBlockList(tailList)
+        val split = IncrementalMdSnapshot(
+            stableBlocks = stableWrapper,
+            tailBlocks = tailWrapper,
+        )
+        lastRaw = raw
+        lastSplit = split
+        lastResult = when {
+            stableWrapper.items.isEmpty() -> tailList
+            tailList.isEmpty() -> stableWrapper.items
+            else -> ArrayList<MdBlock>(stableWrapper.items.size + tailList.size).apply {
+                addAll(stableWrapper.items)
+                addAll(tailList)
+            }
+        }
+        return split
     }
 
     fun parseIncremental(raw: String): List<MdBlock> {
@@ -635,37 +717,8 @@ class IncrementalMarkdownParser {
         if (raw == lastRaw && lastResult.isNotEmpty()) {
             return lastResult
         }
-        if (stablePrefixEnd > 0 && !matchesStablePrefix(raw)) {
-            stablePrefixEnd = 0
-            stableBlocks.clear()
-        }
-
-        val nextStableEnd = findSafeCommitEnd(raw, stablePrefixEnd)
-        if (nextStableEnd > stablePrefixEnd) {
-            val newlyCommitted = MarkdownParser.parse(raw.substring(stablePrefixEnd, nextStableEnd))
-            if (newlyCommitted.isNotEmpty()) {
-                stableBlocks.addAll(newlyCommitted)
-            }
-            stablePrefixEnd = nextStableEnd
-        }
-
-        val tailBlocks = if (stablePrefixEnd < raw.length) {
-            MarkdownParser.parse(raw.substring(stablePrefixEnd))
-        } else {
-            emptyList()
-        }
-
-        val combined = when {
-            stableBlocks.isEmpty() -> tailBlocks
-            tailBlocks.isEmpty() -> ArrayList(stableBlocks)
-            else -> ArrayList<MdBlock>(stableBlocks.size + tailBlocks.size).apply {
-                addAll(stableBlocks)
-                addAll(tailBlocks)
-            }
-        }
-        lastRaw = raw
-        lastResult = combined
-        return combined
+        parseIncrementalSplit(raw)
+        return lastResult
     }
 
     private fun matchesStablePrefix(raw: String): Boolean {
@@ -1117,42 +1170,81 @@ fun MarkdownMessageBody(
     }
     val incrementalParser = remember { IncrementalMarkdownParser() }
     val committed = split.committedMarkdown
-    val cachedNow = remember(committed) { MarkdownParser.getCachedOrNull(committed) }
+
+    // [P0-3] Gate completed-message LRU cache lookup & async produceState strictly on !isStreaming:
+    // keeps completedLookupKey == "" across every 41.6 Hz streaming frame so live streaming incurs
+    // 0 synchronized LRU hash lookups and 0 wasted Main-thread coroutine spawns/cancellations!
+    val completedLookupKey = if (isStreaming) "" else committed
+    val cachedNow = remember(completedLookupKey) {
+        if (completedLookupKey.isEmpty()) null else MarkdownParser.getCachedOrNull(completedLookupKey)
+    }
     val deferParse = !isStreaming &&
-        committed.length >= MarkdownBlockWindowing.LARGE_MESSAGE_ASYNC_PARSE_CHARS &&
+        completedLookupKey.length >= MarkdownBlockWindowing.LARGE_MESSAGE_ASYNC_PARSE_CHARS &&
         cachedNow == null
-    // Key produced blocks to the exact `committed` string so slot reuse / edit / post-stream
+    // Key produced blocks to the exact completed string so slot reuse / edit / post-stream
     // Quran canonicalization NEVER renders stale parsed blocks from an earlier message (#204).
     val asyncParsedPair by produceState<Pair<String, List<MdBlock>>?>(
-        initialValue = cachedNow?.let { committed to it },
-        key1 = committed,
+        initialValue = cachedNow?.let { completedLookupKey to it },
+        key1 = completedLookupKey,
         key2 = isStreaming,
     ) {
-        if (!isStreaming) {
-            val hit = MarkdownParser.getCachedOrNull(committed)
+        if (!isStreaming && completedLookupKey.isNotEmpty()) {
+            val hit = MarkdownParser.getCachedOrNull(completedLookupKey)
             if (hit != null) {
-                value = committed to hit
-            } else if (value?.first != committed) {
+                value = completedLookupKey to hit
+            } else if (value?.first != completedLookupKey) {
                 value = null
                 val parsed = withContext(Dispatchers.Default) {
-                    MarkdownParser.parseCached(committed)
+                    MarkdownParser.parseCached(completedLookupKey)
                 }
-                value = committed to parsed
+                value = completedLookupKey to parsed
             }
         }
     }
-    val matchedAsyncBlocks = asyncParsedPair?.takeIf { it.first == committed }?.second
-    val blocks: List<MdBlock>? = remember(committed, isStreaming, cachedNow, matchedAsyncBlocks) {
-        if (isStreaming) {
-            incrementalParser.parseIncremental(committed)
-        } else {
-            incrementalParser.reset()
-            cachedNow ?: matchedAsyncBlocks ?: if (!deferParse) MarkdownParser.parseCached(committed) else null
+
+    if (isStreaming) {
+        val streamingSplit = remember(committed) {
+            incrementalParser.parseIncrementalSplit(committed)
         }
+        Column(
+            modifier = modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (streamingSplit.stableBlocks.items.isNotEmpty()) {
+                // O(1) Compose skip: stableBlocks keeps exact === identity until a new block commits!
+                StableMarkdownBlocksSection(
+                    stableBlocks = streamingSplit.stableBlocks,
+                    onCopyCode = onCopyCode,
+                    onPreviewArtifact = onPreviewArtifact,
+                    onShareArtifact = onShareArtifact,
+                )
+            }
+            if (streamingSplit.tailBlocks.items.isNotEmpty()) {
+                MarkdownBlocksSliceBody(
+                    blocks = streamingSplit.tailBlocks.items,
+                    blockIndexOffset = streamingSplit.stableBlocks.items.size,
+                    totalBlockCount = streamingSplit.totalCount,
+                    isStreaming = true,
+                    trailingTableLine = split.trailingTableLine,
+                    showStreamingCursor = false,
+                    onCopyCode = onCopyCode,
+                    onPreviewArtifact = onPreviewArtifact,
+                    onShareArtifact = onShareArtifact,
+                )
+            }
+            SlowBlinkCursorDot(modifier = Modifier.padding(top = 2.dp))
+        }
+        return
+    }
+
+    val matchedAsyncBlocks = asyncParsedPair?.takeIf { it.first == completedLookupKey }?.second
+    val blocks: List<MdBlock>? = remember(completedLookupKey, cachedNow, matchedAsyncBlocks, deferParse) {
+        incrementalParser.reset()
+        cachedNow ?: matchedAsyncBlocks ?: if (!deferParse) MarkdownParser.parseCached(completedLookupKey) else null
     }
     if (blocks == null) {
         // 1-frame lightweight preview while Dispatchers.Default parses a huge uncached message ([P1-1])
-        val previewSnippet = remember(committed) { committed.take(600) }
+        val previewSnippet = remember(completedLookupKey) { completedLookupKey.take(600) }
         val previewDir = remember(previewSnippet) {
             if (isRtlContent(previewSnippet)) LayoutDirection.Rtl else LayoutDirection.Ltr
         }
@@ -1165,22 +1257,22 @@ fun MarkdownMessageBody(
         }
         return
     }
-    val blockArtifacts = remember(blocks, isStreaming) {
-        if (isStreaming) emptyMap() else ArtifactExtractor.mapBlocksToArtifacts(blocks)
+    val blockArtifacts = remember(blocks) {
+        ArtifactExtractor.mapBlocksToArtifacts(blocks)
     }
     // Frame-paced progressive reveal for huge unflattened completed messages so Frame 1 never
     // measures dozens of Markdown blocks synchronously on the Main thread ([P1-1]).
-    var revealedBlocks by remember(committed, isStreaming) {
+    var revealedBlocks by remember(completedLookupKey) {
         mutableIntStateOf(
-            if (isStreaming || blocks.size <= MarkdownBlockWindowing.INITIAL_SYNC_BLOCKS_CAP) {
+            if (blocks.size <= MarkdownBlockWindowing.INITIAL_SYNC_BLOCKS_CAP) {
                 blocks.size
             } else {
                 MarkdownBlockWindowing.INITIAL_SYNC_BLOCKS_CAP
             },
         )
     }
-    LaunchedEffect(committed, isStreaming, blocks.size) {
-        if (!isStreaming && revealedBlocks < blocks.size) {
+    LaunchedEffect(completedLookupKey, blocks.size) {
+        if (revealedBlocks < blocks.size) {
             var cur = revealedBlocks
             while (cur < blocks.size) {
                 withFrameNanos { }
@@ -1192,7 +1284,7 @@ fun MarkdownMessageBody(
     val visibleCount = MarkdownBlockWindowing.computeVisibleBlockCount(
         totalBlocks = blocks.size,
         revealedBlocks = revealedBlocks,
-        isStreaming = isStreaming,
+        isStreaming = false,
     )
     val visibleSlice = if (visibleCount >= blocks.size) blocks else blocks.subList(0, visibleCount)
 
@@ -1201,12 +1293,36 @@ fun MarkdownMessageBody(
         blockIndexOffset = 0,
         totalBlockCount = blocks.size,
         blockArtifacts = blockArtifacts,
-        isStreaming = isStreaming,
-        trailingTableLine = split.trailingTableLine,
+        isStreaming = false,
+        trailingTableLine = "",
         onCopyCode = onCopyCode,
         onPreviewArtifact = onPreviewArtifact,
         onShareArtifact = onShareArtifact,
         modifier = modifier,
+    )
+}
+
+/**
+ * Skippable `@Immutable`-backed container for frozen committed Markdown blocks above the active
+ * streaming tail (`[P0-3]`): Compose skips the entire completed prefix in O(1) while the tail grows.
+ */
+@Composable
+private fun StableMarkdownBlocksSection(
+    stableBlocks: StableMdBlockList,
+    onCopyCode: (String) -> Unit,
+    onPreviewArtifact: ((WebArtifact) -> Unit)?,
+    onShareArtifact: ((WebArtifact) -> Unit)?,
+) {
+    MarkdownBlocksSliceBody(
+        blocks = stableBlocks.items,
+        blockIndexOffset = 0,
+        totalBlockCount = stableBlocks.items.size,
+        isStreaming = false,
+        trailingTableLine = "",
+        showStreamingCursor = false,
+        onCopyCode = onCopyCode,
+        onPreviewArtifact = onPreviewArtifact,
+        onShareArtifact = onShareArtifact,
     )
 }
 
@@ -1224,13 +1340,13 @@ fun MarkdownBlocksSliceBody(
     blockArtifacts: Map<Int, WebArtifact> = emptyMap(),
     isStreaming: Boolean = false,
     trailingTableLine: String = "",
+    showStreamingCursor: Boolean = isStreaming,
     onCopyCode: (String) -> Unit,
     onPreviewArtifact: ((WebArtifact) -> Unit)? = null,
     onShareArtifact: ((WebArtifact) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val isDark = LocalHarmonyDarkTheme.current
-    val strings = LocalAppStrings.current
     val inlineBg = MaterialTheme.colorScheme.surfaceVariant
     val inlineFg = MaterialTheme.colorScheme.primary
     val codeBg = if (isDark) Color(0xFF060608) else Color(0xFFF1F5F9)
@@ -1257,498 +1373,20 @@ fun MarkdownBlocksSliceBody(
                     }
 
                     is MdBlock.CodeBlock -> {
-                        val isPreviewableBlock = onPreviewArtifact != null && ArtifactExtractor.isPreviewableLanguage(block.lang)
-                        val streamingArtifact = isPreviewableBlock && isTail && !block.closed
-                        val resolvedArtifact = if (isPreviewableBlock && !streamingArtifact) {
-                            blockArtifacts[idx] ?: remember(block.lang, block.code) {
-                                ArtifactExtractor.fromSingleCodeBlock(block.lang, block.code)
-                            }
-                        } else {
-                            null
-                        }
-
-                        if (streamingArtifact) {
-                            val (normLang, fileHint) = ArtifactExtractor.parseFenceHeader(block.lang)
-                            val buildingLabel = fileHint.ifBlank { normLang.uppercase().ifBlank { "HTML" } }
-                            val lineCount = block.code.count { it == '\n' } + 1
-                            Surface(
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
-                                shape = RoundedCornerShape(16.dp),
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    ) {
-                                        Surface(
-                                            color = MaterialTheme.colorScheme.primaryContainer,
-                                            shape = CircleShape,
-                                            modifier = Modifier.size(32.dp),
-                                        ) {
-                                            Box(contentAlignment = Alignment.Center) {
-                                                Icon(
-                                                    Icons.Default.Description,
-                                                    contentDescription = null,
-                                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                    modifier = Modifier.size(17.dp),
-                                                )
-                                            }
-                                        }
-                                        Column(
-                                            modifier = Modifier.weight(1f),
-                                        ) {
-                                            Text(
-                                                text = "${strings.artifactBuildingPrefix} $buildingLabel…",
-                                                style = MaterialTheme.typography.labelLarge,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = MaterialTheme.colorScheme.onSurface,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                                            )
-                                            Text(
-                                                text = strings.linesCountLabel(lineCount),
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                        }
-                                    }
-                                    CalmStreamingArtifactBar()
-                                }
-                            }
-                        } else if (resolvedArtifact != null && onPreviewArtifact != null) {
-                            // Claude Artifacts / Gemini Canvas collapsed tappable card (zero raw HTML wall!)
-                            var showInlineCode by remember(idx, block.code.hashCode()) { mutableStateOf(false) }
-                            Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Surface(
-                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f),
-                                    shape = RoundedCornerShape(16.dp),
-                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.42f)),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(16.dp))
-                                        .clickable(onClickLabel = strings.openPreviewLabel) { onPreviewArtifact(resolvedArtifact) },
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 11.dp),
-                                        verticalArrangement = Arrangement.spacedBy(9.dp),
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        ) {
-                                            Surface(
-                                                color = MaterialTheme.colorScheme.primary,
-                                                shape = CircleShape,
-                                                modifier = Modifier.size(34.dp),
-                                            ) {
-                                                Box(contentAlignment = Alignment.Center) {
-                                                    Icon(
-                                                        imageVector = if (resolvedArtifact.supportsRichPreview) {
-                                                            Icons.Default.PlayArrow
-                                                        } else {
-                                                            Icons.Default.Description
-                                                        },
-                                                        contentDescription = null,
-                                                        tint = MaterialTheme.colorScheme.onPrimary,
-                                                        modifier = Modifier.size(18.dp),
-                                                    )
-                                                }
-                                            }
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                ) {
-                                                    Text(
-                                                        text = strings.localizedArtifactTitle(resolvedArtifact.title, resolvedArtifact.kind),
-                                                        style = MaterialTheme.typography.labelLarge,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        color = MaterialTheme.colorScheme.onSurface,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                        modifier = Modifier.weight(1f, fill = false),
-                                                    )
-                                                    Surface(
-                                                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
-                                                        shape = RoundedCornerShape(6.dp),
-                                                    ) {
-                                                        Text(
-                                                            text = resolvedArtifact.formatBadge,
-                                                            style = MaterialTheme.typography.labelSmall,
-                                                            fontSize = 10.sp,
-                                                            fontWeight = FontWeight.SemiBold,
-                                                            color = MaterialTheme.colorScheme.primary,
-                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                                        )
-                                                    }
-                                                }
-                                                Text(
-                                                    text = "${resolvedArtifact.resolvedFileName} · ${strings.artifactTapToPreview}",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                            }
-                                        }
-                                        FlowRow(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                                        ) {
-                                            Surface(
-                                                color = MaterialTheme.colorScheme.primary,
-                                                shape = RoundedCornerShape(10.dp),
-                                                onClick = { onPreviewArtifact(resolvedArtifact) },
-                                                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                                ) {
-                                                    Icon(
-                                                        Icons.Default.PlayArrow,
-                                                        contentDescription = null,
-                                                        tint = MaterialTheme.colorScheme.onPrimary,
-                                                        modifier = Modifier.size(14.dp),
-                                                    )
-                                                    Text(
-                                                        text = strings.previewPillLabel,
-                                                        fontSize = 11.5.sp,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        color = MaterialTheme.colorScheme.onPrimary,
-                                                        maxLines = 1,
-                                                        softWrap = false,
-                                                    )
-                                                }
-                                            }
-                                            if (onShareArtifact != null) {
-                                                Surface(
-                                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
-                                                    shape = RoundedCornerShape(10.dp),
-                                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                                                    onClick = { onShareArtifact(resolvedArtifact) },
-                                                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
-                                                ) {
-                                                    Row(
-                                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                                    ) {
-                                                        Icon(
-                                                            Icons.Default.Share,
-                                                            contentDescription = null,
-                                                            tint = MaterialTheme.colorScheme.onSurface,
-                                                            modifier = Modifier.size(13.dp),
-                                                        )
-                                                        Text(
-                                                            text = strings.artifactShareLabel,
-                                                            fontSize = 11.5.sp,
-                                                            fontWeight = FontWeight.Medium,
-                                                            color = MaterialTheme.colorScheme.onSurface,
-                                                            maxLines = 1,
-                                                            softWrap = false,
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                            Surface(
-                                                color = if (showInlineCode) {
-                                                    MaterialTheme.colorScheme.primaryContainer
-                                                } else {
-                                                    MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)
-                                                },
-                                                shape = RoundedCornerShape(10.dp),
-                                                border = BorderStroke(
-                                                    1.dp,
-                                                    if (showInlineCode) {
-                                                        MaterialTheme.colorScheme.primary
-                                                    } else {
-                                                        MaterialTheme.colorScheme.outline
-                                                    },
-                                                ),
-                                                onClick = { showInlineCode = !showInlineCode },
-                                                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                                ) {
-                                                    Icon(
-                                                        Icons.Default.Code,
-                                                        contentDescription = null,
-                                                        tint = if (showInlineCode) {
-                                                            MaterialTheme.colorScheme.onPrimaryContainer
-                                                        } else {
-                                                            MaterialTheme.colorScheme.onSurface
-                                                        },
-                                                        modifier = Modifier.size(13.dp),
-                                                    )
-                                                    Text(
-                                                        text = strings.codeTabLabel,
-                                                        fontSize = 11.5.sp,
-                                                        fontWeight = FontWeight.Medium,
-                                                        color = if (showInlineCode) {
-                                                            MaterialTheme.colorScheme.onPrimaryContainer
-                                                        } else {
-                                                            MaterialTheme.colorScheme.onSurface
-                                                        },
-                                                        maxLines = 1,
-                                                        softWrap = false,
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if (showInlineCode) {
-                                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                                        Surface(
-                                            color = codeBg,
-                                            shape = RoundedCornerShape(10.dp),
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp)),
-                                        ) {
-                                            Column(modifier = Modifier.padding(10.dp)) {
-                                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    Text(
-                                                        text = resolvedArtifact.resolvedFileName,
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = codeLangFg,
-                                                        fontFamily = FontFamily.Monospace,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                        modifier = Modifier.weight(1f),
-                                                    )
-                                                    TextButton(onClick = { onCopyCode(block.code) }) {
-                                                        Icon(
-                                                            Icons.Default.ContentCopy,
-                                                            contentDescription = null,
-                                                            modifier = Modifier.size(14.dp),
-                                                        )
-                                                        Spacer(Modifier.width(4.dp))
-                                                        Text(strings.copyLabel, fontSize = 11.sp)
-                                                    }
-                                                }
-                                                val inlineScroll = rememberScrollState()
-                                                val displayCode = remember(block.code) { isolateArabicCommentsInCode(block.code) }
-                                                Box(modifier = Modifier.fillMaxWidth()) {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .fillMaxWidth()
-                                                            .horizontalScroll(inlineScroll),
-                                                    ) {
-                                                        Text(
-                                                            text = displayCode,
-                                                            fontFamily = FontFamily.Monospace,
-                                                            fontSize = 12.sp,
-                                                            lineHeight = 17.sp,
-                                                            style = TextStyle(textDirection = TextDirection.Ltr),
-                                                            softWrap = false,
-                                                            color = codeFg,
-                                                        )
-                                                    }
-                                                    if (inlineScroll.canScrollForward) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .matchParentSize()
-                                                                .drawBehind {
-                                                                    val fadeW = 24.dp.toPx().coerceAtMost(size.width)
-                                                                    val startX = size.width - fadeW
-                                                                    drawRect(
-                                                                        brush = Brush.horizontalGradient(
-                                                                            colors = listOf(Color.Transparent, codeBg),
-                                                                            startX = startX,
-                                                                            endX = size.width,
-                                                                        ),
-                                                                        topLeft = Offset(startX, 0f),
-                                                                        size = Size(fadeW, size.height),
-                                                                    )
-                                                                },
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            // Standard non-artifact code blocks ALWAYS render strictly LTR even inside Arabic RTL layout
-                            var wrapCode by remember(idx, block.code.hashCode()) { mutableStateOf(false) }
-                            val codeScroll = rememberScrollState()
-                            val isUnifiedDiff = remember(block.lang, block.code) {
-                                DiffBlockClassifier.isDiffBlock(block.lang, block.code)
-                            }
-                            val diffStats = remember(isUnifiedDiff, block.code) {
-                                if (isUnifiedDiff) DiffBlockClassifier.computeDiffStats(block.code) else null
-                            }
-                            val displayCode = remember(block.code) { isolateArabicCommentsInCode(block.code) }
-                            val diffLines = remember(isUnifiedDiff, displayCode) {
-                                if (isUnifiedDiff) displayCode.lines() else emptyList()
-                            }
-                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                                Surface(
-                                    color = codeBg,
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp)),
-                                ) {
-                                    Column(modifier = Modifier.padding(10.dp)) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        ) {
-                                            Text(
-                                                text = block.lang.ifBlank { if (isUnifiedDiff) "diff" else "code" },
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = codeLangFg,
-                                                fontFamily = FontFamily.Monospace,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f),
-                                            )
-                                            if (diffStats != null && (diffStats.first > 0 || diffStats.second > 0)) {
-                                                val addColors = DiffBlockClassifier.colorsFor(DiffLineKind.ADDED, isDark)
-                                                val remColors = DiffBlockClassifier.colorsFor(DiffLineKind.REMOVED, isDark)
-                                                Row(
-                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                ) {
-                                                    Surface(
-                                                        color = addColors.background,
-                                                        shape = RoundedCornerShape(6.dp),
-                                                    ) {
-                                                        Text(
-                                                            text = "+${diffStats.first}",
-                                                            fontFamily = FontFamily.Monospace,
-                                                            fontSize = 10.5.sp,
-                                                            fontWeight = FontWeight.SemiBold,
-                                                            color = addColors.foreground,
-                                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
-                                                        )
-                                                    }
-                                                    Surface(
-                                                        color = remColors.background,
-                                                        shape = RoundedCornerShape(6.dp),
-                                                    ) {
-                                                        Text(
-                                                            text = "−${diffStats.second}",
-                                                            fontFamily = FontFamily.Monospace,
-                                                            fontSize = 10.5.sp,
-                                                            fontWeight = FontWeight.SemiBold,
-                                                            color = remColors.foreground,
-                                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                            TextButton(onClick = { wrapCode = !wrapCode }) {
-                                                Text(
-                                                    text = if (wrapCode) {
-                                                        if (strings.isArabic) "تمرير" else "Scroll"
-                                                    } else {
-                                                        if (strings.isArabic) "التفاف" else "Wrap"
-                                                    },
-                                                    fontSize = 11.sp,
-                                                )
-                                            }
-                                            TextButton(onClick = { onCopyCode(block.code) }) {
-                                                Icon(
-                                                    Icons.Default.ContentCopy,
-                                                    contentDescription = null,
-                                                    modifier = Modifier.size(14.dp),
-                                                )
-                                                Spacer(Modifier.width(4.dp))
-                                                Text(strings.copyLabel, fontSize = 11.sp)
-                                            }
-                                        }
-                                        Box(modifier = Modifier.fillMaxWidth()) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .then(
-                                                        if (wrapCode) Modifier else Modifier.horizontalScroll(codeScroll),
-                                                    ),
-                                            ) {
-                                                if (isUnifiedDiff && diffLines.isNotEmpty()) {
-                                                    Column(
-                                                        modifier = if (wrapCode) {
-                                                            Modifier.fillMaxWidth()
-                                                        } else {
-                                                            Modifier.width(IntrinsicSize.Max)
-                                                        },
-                                                    ) {
-                                                        diffLines.forEach { rawLine ->
-                                                            val kind = DiffBlockClassifier.classifyLine(rawLine)
-                                                            val tint = DiffBlockClassifier.colorsFor(kind, isDark)
-                                                            Text(
-                                                                text = rawLine.ifEmpty { " " },
-                                                                fontFamily = FontFamily.Monospace,
-                                                                fontSize = 12.sp,
-                                                                lineHeight = 18.sp,
-                                                                fontWeight = if (kind == DiffLineKind.HUNK_HEADER) FontWeight.SemiBold else FontWeight.Normal,
-                                                                style = TextStyle(textDirection = TextDirection.Ltr),
-                                                                softWrap = wrapCode,
-                                                                color = tint.foreground,
-                                                                modifier = Modifier
-                                                                    .fillMaxWidth()
-                                                                    .background(tint.background)
-                                                                    .padding(horizontal = 4.dp, vertical = 0.5.dp),
-                                                            )
-                                                        }
-                                                    }
-                                                } else {
-                                                    Text(
-                                                        text = displayCode,
-                                                        fontFamily = FontFamily.Monospace,
-                                                        fontSize = 12.sp,
-                                                        lineHeight = 17.sp,
-                                                        style = TextStyle(textDirection = TextDirection.Ltr),
-                                                        softWrap = wrapCode,
-                                                        color = codeFg,
-                                                    )
-                                                }
-                                            }
-                                            if (!wrapCode && codeScroll.canScrollForward) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .matchParentSize()
-                                                        .drawBehind {
-                                                            val fadeW = 28.dp.toPx().coerceAtMost(size.width)
-                                                            val startX = size.width - fadeW
-                                                            drawRect(
-                                                                brush = Brush.horizontalGradient(
-                                                                    colors = listOf(Color.Transparent, codeBg),
-                                                                    startX = startX,
-                                                                    endX = size.width,
-                                                                ),
-                                                                topLeft = Offset(startX, 0f),
-                                                                size = Size(fadeW, size.height),
-                                                            )
-                                                        },
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        MdCodeBlock(
+                            block = block,
+                            idx = idx,
+                            isTail = isTail,
+                            isDark = isDark,
+                            codeBg = codeBg,
+                            codeFg = codeFg,
+                            codeLangFg = codeLangFg,
+                            precomputedArtifact = blockArtifacts[idx],
+                            onCopyCode = onCopyCode,
+                            onPreviewArtifact = onPreviewArtifact,
+                            onShareArtifact = onShareArtifact,
+                        )
                     }
-
                     is MdBlock.BulletList -> {
                         MdBulletListBlock(
                             block = block,
@@ -1809,8 +1447,521 @@ fun MarkdownBlocksSliceBody(
                 }
             }
         }
-        if (isStreaming) {
+        if (showStreamingCursor) {
             SlowBlinkCursorDot(modifier = Modifier.padding(top = 2.dp))
+        }
+    }
+}
+
+/**
+ * Skippable `@Composable` code / artifact / unified-diff block (`[P0-3]`): extracted out of
+ * [MarkdownBlocksSliceBody]'s loop so completed code blocks skip recomposition cleanly under
+ * Compose Strong Skipping during 41.6 Hz streaming.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MdCodeBlock(
+    block: MdBlock.CodeBlock,
+    idx: Int,
+    isTail: Boolean,
+    isDark: Boolean,
+    codeBg: Color,
+    codeFg: Color,
+    codeLangFg: Color,
+    precomputedArtifact: WebArtifact?,
+    onCopyCode: (String) -> Unit,
+    onPreviewArtifact: ((WebArtifact) -> Unit)?,
+    onShareArtifact: ((WebArtifact) -> Unit)?,
+) {
+    val strings = LocalAppStrings.current
+    val isPreviewableBlock = onPreviewArtifact != null && ArtifactExtractor.isPreviewableLanguage(block.lang)
+    val streamingArtifact = isPreviewableBlock && isTail && !block.closed
+    val resolvedArtifact = if (isPreviewableBlock && !streamingArtifact) {
+        precomputedArtifact ?: remember(block.lang, block.code) {
+            ArtifactExtractor.fromSingleCodeBlock(block.lang, block.code)
+        }
+    } else {
+        null
+    }
+
+    if (streamingArtifact) {
+        val (normLang, fileHint) = ArtifactExtractor.parseFenceHeader(block.lang)
+        val buildingLabel = fileHint.ifBlank { normLang.uppercase().ifBlank { "HTML" } }
+        val lineCount = block.code.count { it == '\n' } + 1
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = CircleShape,
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                Icons.Default.Description,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(17.dp),
+                            )
+                        }
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            text = "${strings.artifactBuildingPrefix} $buildingLabel…",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                        Text(
+                            text = strings.linesCountLabel(lineCount),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                CalmStreamingArtifactBar()
+            }
+        }
+    } else if (resolvedArtifact != null && onPreviewArtifact != null) {
+        // Claude Artifacts / Gemini Canvas collapsed tappable card (zero raw HTML wall!)
+        var showInlineCode by remember(idx, block.code.hashCode()) { mutableStateOf(false) }
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f),
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.42f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable(onClickLabel = strings.openPreviewLabel) { onPreviewArtifact(resolvedArtifact) },
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 11.dp),
+                    verticalArrangement = Arrangement.spacedBy(9.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primary,
+                            shape = CircleShape,
+                            modifier = Modifier.size(34.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = if (resolvedArtifact.supportsRichPreview) {
+                                        Icons.Default.PlayArrow
+                                    } else {
+                                        Icons.Default.Description
+                                    },
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = strings.localizedArtifactTitle(resolvedArtifact.title, resolvedArtifact.kind),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                                    shape = RoundedCornerShape(6.dp),
+                                ) {
+                                    Text(
+                                        text = resolvedArtifact.formatBadge,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "${resolvedArtifact.resolvedFileName} · ${strings.artifactTapToPreview}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primary,
+                            shape = RoundedCornerShape(10.dp),
+                            onClick = { onPreviewArtifact(resolvedArtifact) },
+                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    Icons.Default.PlayArrow,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = strings.previewPillLabel,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
+                        if (onShareArtifact != null) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                onClick = { onShareArtifact(resolvedArtifact) },
+                                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Default.Share,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                    Text(
+                                        text = strings.artifactShareLabel,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
+                        }
+                        Surface(
+                            color = if (showInlineCode) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (showInlineCode) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.outline
+                                },
+                            ),
+                            onClick = { showInlineCode = !showInlineCode },
+                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    Icons.Default.Code,
+                                    contentDescription = null,
+                                    tint = if (showInlineCode) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = strings.codeTabLabel,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (showInlineCode) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (showInlineCode) {
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    Surface(
+                        color = codeBg,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp)),
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = resolvedArtifact.resolvedFileName,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = codeLangFg,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(onClick = { onCopyCode(block.code) }) {
+                                    Icon(
+                                        Icons.Default.ContentCopy,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(strings.copyLabel, fontSize = 11.sp)
+                                }
+                            }
+                            val inlineScroll = rememberScrollState()
+                            val displayCode = remember(block.code) { isolateArabicCommentsInCode(block.code) }
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(inlineScroll),
+                                ) {
+                                    Text(
+                                        text = displayCode,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 12.sp,
+                                        lineHeight = 17.sp,
+                                        style = TextStyle(textDirection = TextDirection.Ltr),
+                                        softWrap = false,
+                                        color = codeFg,
+                                    )
+                                }
+                                if (inlineScroll.canScrollForward) {
+                                    Box(
+                                        modifier = Modifier
+                                            .matchParentSize()
+                                            .drawBehind {
+                                                val fadeW = 24.dp.toPx().coerceAtMost(size.width)
+                                                val startX = size.width - fadeW
+                                                drawRect(
+                                                    brush = Brush.horizontalGradient(
+                                                        colors = listOf(Color.Transparent, codeBg),
+                                                        startX = startX,
+                                                        endX = size.width,
+                                                    ),
+                                                    topLeft = Offset(startX, 0f),
+                                                    size = Size(fadeW, size.height),
+                                                )
+                                            },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // Standard non-artifact code blocks ALWAYS render strictly LTR even inside Arabic RTL layout
+        var wrapCode by remember(idx, block.code.hashCode()) { mutableStateOf(false) }
+        val codeScroll = rememberScrollState()
+        val isUnifiedDiff = remember(block.lang, block.code) {
+            DiffBlockClassifier.isDiffBlock(block.lang, block.code)
+        }
+        val diffStats = remember(isUnifiedDiff, block.code) {
+            if (isUnifiedDiff) DiffBlockClassifier.computeDiffStats(block.code) else null
+        }
+        val displayCode = remember(block.code) { isolateArabicCommentsInCode(block.code) }
+        val diffLines = remember(isUnifiedDiff, displayCode) {
+            if (isUnifiedDiff) displayCode.lines() else emptyList()
+        }
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            Surface(
+                color = codeBg,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp)),
+            ) {
+                Column(modifier = Modifier.padding(10.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = block.lang.ifBlank { if (isUnifiedDiff) "diff" else "code" },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = codeLangFg,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (diffStats != null && (diffStats.first > 0 || diffStats.second > 0)) {
+                            val addColors = DiffBlockClassifier.colorsFor(DiffLineKind.ADDED, isDark)
+                            val remColors = DiffBlockClassifier.colorsFor(DiffLineKind.REMOVED, isDark)
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Surface(
+                                    color = addColors.background,
+                                    shape = RoundedCornerShape(6.dp),
+                                ) {
+                                    Text(
+                                        text = "+${diffStats.first}",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = addColors.foreground,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                                    )
+                                }
+                                Surface(
+                                    color = remColors.background,
+                                    shape = RoundedCornerShape(6.dp),
+                                ) {
+                                    Text(
+                                        text = "−${diffStats.second}",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = remColors.foreground,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+                        }
+                        TextButton(onClick = { wrapCode = !wrapCode }) {
+                            Text(
+                                text = if (wrapCode) {
+                                    if (strings.isArabic) "تمرير" else "Scroll"
+                                } else {
+                                    if (strings.isArabic) "التفاف" else "Wrap"
+                                },
+                                fontSize = 11.sp,
+                            )
+                        }
+                        TextButton(onClick = { onCopyCode(block.code) }) {
+                            Icon(
+                                Icons.Default.ContentCopy,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(strings.copyLabel, fontSize = 11.sp)
+                        }
+                    }
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(
+                                    if (wrapCode) Modifier else Modifier.horizontalScroll(codeScroll),
+                                ),
+                        ) {
+                            if (isUnifiedDiff && diffLines.isNotEmpty()) {
+                                Column(
+                                    modifier = if (wrapCode) {
+                                        Modifier.fillMaxWidth()
+                                    } else {
+                                        Modifier.width(IntrinsicSize.Max)
+                                    },
+                                ) {
+                                    diffLines.forEach { rawLine ->
+                                        val kind = DiffBlockClassifier.classifyLine(rawLine)
+                                        val tint = DiffBlockClassifier.colorsFor(kind, isDark)
+                                        Text(
+                                            text = rawLine.ifEmpty { " " },
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 12.sp,
+                                            lineHeight = 18.sp,
+                                            fontWeight = if (kind == DiffLineKind.HUNK_HEADER) FontWeight.SemiBold else FontWeight.Normal,
+                                            style = TextStyle(textDirection = TextDirection.Ltr),
+                                            softWrap = wrapCode,
+                                            color = tint.foreground,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(tint.background)
+                                                .padding(horizontal = 4.dp, vertical = 0.5.dp),
+                                        )
+                                    }
+                                }
+                            } else {
+                                Text(
+                                    text = displayCode,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp,
+                                    style = TextStyle(textDirection = TextDirection.Ltr),
+                                    softWrap = wrapCode,
+                                    color = codeFg,
+                                )
+                            }
+                        }
+                        if (!wrapCode && codeScroll.canScrollForward) {
+                            Box(
+                                modifier = Modifier
+                                    .matchParentSize()
+                                    .drawBehind {
+                                        val fadeW = 28.dp.toPx().coerceAtMost(size.width)
+                                        val startX = size.width - fadeW
+                                        drawRect(
+                                            brush = Brush.horizontalGradient(
+                                                colors = listOf(Color.Transparent, codeBg),
+                                                startX = startX,
+                                                endX = size.width,
+                                            ),
+                                            topLeft = Offset(startX, 0f),
+                                            size = Size(fadeW, size.height),
+                                        )
+                                    },
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

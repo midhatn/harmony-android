@@ -321,7 +321,18 @@ data class EngineTelemetry(
     companion object {
         fun fromJson(json: String, fallbackPort: Int = 8080, fallbackHost: String = "127.0.0.1"): EngineTelemetry {
             return try {
-                val obj = JSONObject(json)
+                fromJsonObject(JSONObject(json), fallbackPort = fallbackPort, fallbackHost = fallbackHost)
+            } catch (_: Throwable) {
+                EngineTelemetry(port = fallbackPort, bindHost = fallbackHost, errorMsg = "Malformed telemetry JSON")
+            }
+        }
+
+        fun fromJsonObject(
+            obj: JSONObject,
+            fallbackPort: Int = 8080,
+            fallbackHost: String = "127.0.0.1",
+        ): EngineTelemetry {
+            return try {
                 val statusOk = obj.optString("status", "") == "ok"
                 val running = obj.optBoolean("running", statusOk)
                 val backend = obj.optString("backend", if (running) "cpu-ref" else "stopped")

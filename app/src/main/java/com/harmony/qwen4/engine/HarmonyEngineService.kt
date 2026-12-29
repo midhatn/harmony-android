@@ -169,11 +169,13 @@ class HarmonyEngineService : Service() {
     private var lastNotifText: String = ""
     private var lastNotifProgress: AgentNotificationProgress? = null
 
-    private val healthClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(400, TimeUnit.MILLISECONDS)
-        .readTimeout(400, TimeUnit.MILLISECONDS)
-        .writeTimeout(400, TimeUnit.MILLISECONDS)
-        .build()
+    private val healthClient: OkHttpClient by lazy {
+        HarmonyApiClient.sharedBaseOkHttpClient.newBuilder()
+            .connectTimeout(400, TimeUnit.MILLISECONDS)
+            .readTimeout(400, TimeUnit.MILLISECONDS)
+            .writeTimeout(400, TimeUnit.MILLISECONDS)
+            .build()
+    }
 
     private val localTrimClient = HarmonyApiClient()
 

@@ -4,11 +4,14 @@ package com.harmony.qwen4.data
 import android.os.PowerManager
 import android.os.SystemClock
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.security.MessageDigest
 import java.util.Locale
 
@@ -123,6 +126,7 @@ class TypingStartPrefixPrewarmer(
     val debounceMs: Long = TypingStartPrefixPrewarmPolicy.DEFAULT_DEBOUNCE_MS,
     val minIntervalMs: Long = TypingStartPrefixPrewarmPolicy.DEFAULT_RATE_LIMIT_MS,
     private val clockMs: () -> Long = { monotonicClockMs() },
+    private val computeDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val dispatch: suspend (TypingPrewarmSnapshot) -> PrewarmResult,
     private val onResult: (PrewarmResult) -> Unit = {},
 ) {
@@ -164,8 +168,6 @@ class TypingStartPrefixPrewarmer(
         var prevJob: Job? = null
         var newJob: Job? = null
         synchronized(lock) {
-            // Once the debounce has fired and the lightweight prefix wake ping is in flight,
-            // continued eligible typing MUST NOT cancel it and burn the 30 s rate-limit window.
             if (eligible && dispatchedInFlight && activeJob?.isActive == true) {
                 return
             }
@@ -214,6 +216,79 @@ class TypingStartPrefixPrewarmer(
         newJob?.start()
     }
 
+    /**
+     * Zero-Main-Thread-work variant: runs ONLY O(1) eligibility + cancellation on the caller
+     * thread, and defers [buildSnapshot] (conversation compaction & lightweight prefix slicing)
+     * strictly onto [dispatcher] AFTER [debounceMs] expires.
+     */
+    fun onTypingChangedDeferred(
+        eligible: Boolean,
+        dispatcher: CoroutineDispatcher = computeDispatcher,
+        buildSnapshot: (suspend () -> TypingPrewarmSnapshot?)?,
+    ) {
+        var prevJob: Job? = null
+        var newJob: Job? = null
+        synchronized(lock) {
+            // Once the debounce has fired and the lightweight prefix wake ping is in flight,
+            // continued eligible typing MUST NOT cancel it and burn the 30 s rate-limit window.
+            if (eligible && dispatchedInFlight && activeJob?.isActive == true) {
+                return
+            }
+            prevJob = activeJob
+            activeJob = null
+            dispatchedInFlight = false
+            if (eligible && buildSnapshot != null && remainingCooldownMsLocked(clockMs()) <= 0L) {
+                lateinit var selfJob: Job
+                selfJob = scope.launch(start = CoroutineStart.LAZY) {
+                    try {
+                        delay(debounceMs.coerceAtLeast(0L))
+                        val prevFiredAt = synchronized(lock) {
+                            val nowAtFire = clockMs()
+                            if (activeJob !== selfJob || remainingCooldownMsLocked(nowAtFire) > 0L) {
+                                null
+                            } else {
+                                val prior = lastFiredAtMs
+                                lastFiredAtMs = nowAtFire
+                                dispatchedInFlight = true
+                                prior
+                            }
+                        } ?: return@launch
+                        val rawSnap = withContext(dispatcher) { buildSnapshot() }
+                        val pingSnap = rawSnap?.let {
+                            TypingStartPrefixPrewarmPolicy.toLightweightPrefixPingSnapshot(it)
+                        }
+                        if (pingSnap == null || (pingSnap.messages.isEmpty() && pingSnap.draftText.isBlank())) {
+                            synchronized(lock) {
+                                if (activeJob === selfJob) {
+                                    lastFiredAtMs = prevFiredAt
+                                    dispatchedInFlight = false
+                                }
+                            }
+                            return@launch
+                        }
+                        val res = dispatch(pingSnap)
+                        onResult(res)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        // Strictly silent best-effort CDSP/prefix wake ping
+                    } finally {
+                        synchronized(lock) {
+                            if (activeJob === selfJob) {
+                                activeJob = null
+                                dispatchedInFlight = false
+                            }
+                        }
+                    }
+                }
+                activeJob = selfJob
+                newJob = selfJob
+            }
+        }
+        prevJob?.cancel()
+        newJob?.start()
+    }
+
     fun cancelActive(resetRateLimit: Boolean = false) {
         val toCancel = synchronized(lock) {
             val prev = activeJob
@@ -238,10 +313,12 @@ class TypingStartPrefixPrewarmer(
 class TypingPrewarmController(
     private val scope: CoroutineScope,
     private val debounceMs: Long = HarmonyPreferences.TYPING_PREWARM_DEBOUNCE_MS,
+    private val computeDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val dispatch: suspend (TypingPrewarmSnapshot) -> PrewarmResult,
     private val onResult: (PrewarmResult) -> Unit = {},
 ) {
     private var activeJob: Job? = null
+    @Volatile
     private var lastCompletedFingerprint: String? = null
 
     val isActiveOrPending: Boolean
@@ -261,6 +338,43 @@ class TypingPrewarmController(
         activeJob = scope.launch {
             delay(debounceMs)
             try {
+                val res = dispatch(snapshot)
+                if (res.isSuccess) {
+                    lastCompletedFingerprint = fp
+                }
+                onResult(res)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Strictly silent: typing pre-warm is best-effort and must never toast errors
+            }
+        }
+    }
+
+    /**
+     * Zero-Main-Thread-work variant (`[P0-2]`): cancels any prior timer in O(1) on Main, waits
+     * strictly until [debounceMs] expires, and executes BOTH [buildSnapshot] (history compaction
+     * & memory retrieval) AND SHA-256 [computeFingerprint] off-Main on [dispatcher].
+     */
+    fun onDraftChangedDeferred(
+        eligible: Boolean,
+        dispatcher: CoroutineDispatcher = computeDispatcher,
+        buildSnapshot: (suspend () -> TypingPrewarmSnapshot?)?,
+    ) {
+        activeJob?.cancel()
+        activeJob = null
+        if (!eligible || buildSnapshot == null) return
+
+        activeJob = scope.launch {
+            delay(debounceMs)
+            try {
+                val computed = withContext(dispatcher) {
+                    val snap = buildSnapshot() ?: return@withContext null
+                    val fp = computeFingerprint(snap)
+                    snap to fp
+                } ?: return@launch
+                val (snapshot, fp) = computed
+                if (fp == lastCompletedFingerprint) return@launch
                 val res = dispatch(snapshot)
                 if (res.isSuccess) {
                     lastCompletedFingerprint = fp

@@ -24,6 +24,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okio.BufferedSource
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -597,20 +598,20 @@ class HarmonyApiClient {
                         emit(ChatStreamEvent.Error("Empty response stream"))
                         return@flow
                     }
-                    BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8)).use { reader ->
-                        readSseStream(
-                            reader = reader,
-                            port = endpoint.localPort,
-                            onEventObserved = { sawAnyStreamEvent = true },
-                            emitEvent = { ev ->
-                                if (isLocalNpu && !ndGuardTurnRecorded && ev is ChatStreamEvent.UsageUpdate && ev.promptTokens > 0) {
-                                    NdGuardNpuLease.shared.recordInferenceTurn(ev.promptTokens)
-                                    ndGuardTurnRecorded = true
-                                }
-                                emit(ev)
-                            },
-                        )
-                    }
+                    // Zero-lock bulk Okio BufferedSource SSE reader ([P0-4] / [D2-6]): avoids
+                    // InputStreamReader + BufferedReader double buffering & per-char synchronized read().
+                    readSseStream(
+                        source = body.source(),
+                        port = endpoint.localPort,
+                        onEventObserved = { sawAnyStreamEvent = true },
+                        emitEvent = { ev ->
+                            if (isLocalNpu && !ndGuardTurnRecorded && ev is ChatStreamEvent.UsageUpdate && ev.promptTokens > 0) {
+                                NdGuardNpuLease.shared.recordInferenceTurn(ev.promptTokens)
+                                ndGuardTurnRecorded = true
+                            }
+                            emit(ev)
+                        },
+                    )
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
@@ -748,6 +749,67 @@ class HarmonyApiClient {
                 }
             }
             return out.toString(Charsets.UTF_8.name())
+        }
+
+        private const val LF_BYTE: Byte = '\n'.code.toByte()
+        private const val CR_BYTE: Byte = '\r'.code.toByte()
+
+        /**
+         * Zero-lock bulk Okio `BufferedSource` bounded UTF-8 SSE line reader (`[P0-4]` / `[D2-6]`):
+         * - Scans directly over Okio's internal byte segments without `InputStreamReader` or
+         *   `synchronized BufferedReader.read()` per-character locks (~200+ locks/token eliminated).
+         * - Preserves exact multi-byte UTF-8 / Arabic / emoji integrity across arbitrary TCP chunks.
+         * - Strictly enforces bounded memory (`<= maxChars * 4 + 1` UTF-8 bytes) and exact UTF-16
+         *   `maxChars` length cap against adversarial infinite lines without `\n`.
+         * - Handles `\n`, `\r\n`, standalone `\r`, and EOF without trailing newline identically.
+         */
+        internal fun readBoundedUtf8Line(
+            source: BufferedSource,
+            maxChars: Int = MAX_SSE_LINE_CHARS,
+        ): String? {
+            if (source.exhausted()) return null
+            val safeMaxChars = maxChars.coerceAtLeast(0)
+            val maxUtf8Bytes = safeMaxChars.toLong() * 4L + 1L
+            var scanned = 0L
+            while (true) {
+                val buf = source.buffer
+                val buffered = buf.size
+                if (buffered > scanned) {
+                    val lfIdx = buf.indexOf(LF_BYTE, scanned)
+                    val crIdx = buf.indexOf(CR_BYTE, scanned)
+                    val breakIdx = when {
+                        lfIdx >= 0L && crIdx >= 0L -> minOf(lfIdx, crIdx)
+                        lfIdx >= 0L -> lfIdx
+                        crIdx >= 0L -> crIdx
+                        else -> -1L
+                    }
+                    if (breakIdx >= 0L) {
+                        if (breakIdx > maxUtf8Bytes) {
+                            throw IOException("SSE line exceeded maximum allowed length ($safeMaxChars chars)")
+                        }
+                        val line = source.readUtf8(breakIdx)
+                        val brk = source.readByte()
+                        if (brk == CR_BYTE && source.request(1L) && source.buffer[0] == LF_BYTE) {
+                            source.skip(1L)
+                        }
+                        if (line.length > safeMaxChars) {
+                            throw IOException("SSE line exceeded maximum allowed length ($safeMaxChars chars)")
+                        }
+                        return line
+                    }
+                    scanned = buffered
+                }
+                if (scanned > maxUtf8Bytes) {
+                    throw IOException("SSE line exceeded maximum allowed length ($safeMaxChars chars)")
+                }
+                if (!source.request(scanned + 1L)) {
+                    val tail = source.readUtf8()
+                    if (tail.length > safeMaxChars) {
+                        throw IOException("SSE line exceeded maximum allowed length ($safeMaxChars chars)")
+                    }
+                    return tail
+                }
+            }
         }
 
         internal fun readBoundedLine(
@@ -1131,6 +1193,21 @@ class HarmonyApiClient {
             }
         }
 
+        internal suspend fun readSseStream(
+            source: BufferedSource,
+            port: Int,
+            onEventObserved: () -> Unit = {},
+            maxLineChars: Int = MAX_SSE_LINE_CHARS,
+            emitEvent: suspend (ChatStreamEvent) -> Unit,
+        ) {
+            readSseStreamLines(
+                nextLine = { readBoundedUtf8Line(source, maxLineChars) },
+                port = port,
+                onEventObserved = onEventObserved,
+                emitEvent = emitEvent,
+            )
+        }
+
         /**
          * Honest SSE stream reader (`[P1-2]` / `#209`): parses each bounded SSE line in a single
          * pass, surfaces mid-stream SSE `"error"` events immediately instead of persisting partial
@@ -1144,11 +1221,25 @@ class HarmonyApiClient {
             maxLineChars: Int = MAX_SSE_LINE_CHARS,
             emitEvent: suspend (ChatStreamEvent) -> Unit,
         ) {
+            readSseStreamLines(
+                nextLine = { readBoundedLine(reader, maxLineChars) },
+                port = port,
+                onEventObserved = onEventObserved,
+                emitEvent = emitEvent,
+            )
+        }
+
+        private suspend inline fun readSseStreamLines(
+            nextLine: () -> String?,
+            port: Int,
+            onEventObserved: () -> Unit,
+            emitEvent: suspend (ChatStreamEvent) -> Unit,
+        ) {
             var sawDoneMarker = false
             var sawFinishReason = false
             var sawAnyChunk = false
             while (true) {
-                val line = readBoundedLine(reader, maxLineChars) ?: break
+                val line = nextLine() ?: break
                 val (events, lineHasFinishReason) = parseSseLineWithMeta(line, port)
                 if (lineHasFinishReason) {
                     sawFinishReason = true
@@ -1192,6 +1283,157 @@ class HarmonyApiClient {
         fun parseSseLine(rawLine: String, port: Int = 8080): List<ChatStreamEvent> =
             parseSseLineWithMeta(rawLine, port).first
 
+        /**
+         * Fast-path zero-`JSONObject` SSE delta extractor for the 99% common token chunk
+         * (`"choices":[{"index":0,"delta":{"content":"..."},"finish_reason":null}]`).
+         * Strictly fail-safe: falls back to full `JSONObject(payload)` whenever `"error"`,
+         * `"tool_calls"`, `"timings"`, `"usage"`, non-null `"finish_reason"`, or any unexpected
+         * JSON structure appears.
+         */
+        internal fun tryParseFastDeltaOnly(payload: String): List<ChatStreamEvent>? {
+            if (payload.length < 24 || payload[0] != '{') return null
+            if (
+                payload.indexOf("\"error\"") >= 0 ||
+                payload.indexOf("\"tool_calls\"") >= 0 ||
+                payload.indexOf("\"timings\"") >= 0 ||
+                payload.indexOf("\"usage\"") >= 0
+            ) {
+                return null
+            }
+            val finishIdx = payload.indexOf("\"finish_reason\"")
+            if (finishIdx >= 0) {
+                if (payload.indexOf("\"finish_reason\"", finishIdx + 15) >= 0) return null
+                var p = finishIdx + 15
+                val n = payload.length
+                while (p < n && payload[p].isWhitespace()) p++
+                if (p >= n || payload[p] != ':') return null
+                p++
+                while (p < n && payload[p].isWhitespace()) p++
+                if (!payload.regionMatches(p, "null", 0, 4)) return null
+            }
+            val deltaKeyIdx = payload.indexOf("\"delta\"")
+            if (deltaKeyIdx < 0) return null
+            var i = deltaKeyIdx + 7
+            val n = payload.length
+            while (i < n && payload[i].isWhitespace()) i++
+            if (i >= n || payload[i] != ':') return null
+            i++
+            while (i < n && payload[i].isWhitespace()) i++
+            if (i >= n || payload[i] != '{') return null
+            i++ // enter delta object
+
+            var reasoning: String? = null
+            var content: String? = null
+            while (i < n) {
+                while (i < n && (payload[i].isWhitespace() || payload[i] == ',')) i++
+                if (i >= n) return null
+                if (payload[i] == '}') {
+                    // Ensure no second choice or second delta object exists in payload
+                    if (payload.indexOf("\"delta\"", i + 1) >= 0) return null
+                    if (reasoning == null && content == null) return emptyList()
+                    val out = ArrayList<ChatStreamEvent>(2)
+                    if (!reasoning.isNullOrEmpty()) out += ChatStreamEvent.ReasoningDelta(reasoning)
+                    if (!content.isNullOrEmpty()) out += ChatStreamEvent.ContentDelta(content)
+                    return out
+                }
+                if (payload[i] != '"') return null
+                val keyRes = parseJsonStringToken(payload, i) ?: return null
+                val key = keyRes.first
+                i = keyRes.second
+                while (i < n && payload[i].isWhitespace()) i++
+                if (i >= n || payload[i] != ':') return null
+                i++
+                while (i < n && payload[i].isWhitespace()) i++
+                if (i >= n) return null
+                when {
+                    payload[i] == '"' -> {
+                        val valRes = parseJsonStringToken(payload, i) ?: return null
+                        val strVal = valRes.first
+                        i = valRes.second
+                        when (key) {
+                            "content" -> content = strVal
+                            "reasoning_content" -> reasoning = strVal
+                            "role" -> Unit
+                            else -> return null
+                        }
+                    }
+                    payload.regionMatches(i, "null", 0, 4) -> {
+                        i += 4
+                    }
+                    else -> return null
+                }
+            }
+            return null
+        }
+
+        private fun parseJsonStringToken(src: String, openQuoteIdx: Int): Pair<String, Int>? {
+            val n = src.length
+            if (openQuoteIdx >= n || src[openQuoteIdx] != '"') return null
+            var i = openQuoteIdx + 1
+            // Fast path: unescaped ASCII/UTF-8 string slice with zero StringBuilder allocation
+            while (i < n) {
+                val ch = src[i]
+                if (ch == '"') {
+                    return src.substring(openQuoteIdx + 1, i) to (i + 1)
+                }
+                if (ch == '\\' || ch.code < 0x20) {
+                    break
+                }
+                i++
+            }
+            if (i >= n) return null
+            val sb = StringBuilder(i - openQuoteIdx + 16)
+            if (i > openQuoteIdx + 1) {
+                sb.append(src, openQuoteIdx + 1, i)
+            }
+            while (i < n) {
+                val ch = src[i]
+                if (ch == '"') {
+                    return sb.toString() to (i + 1)
+                }
+                if (ch == '\\') {
+                    if (i + 1 >= n) return null
+                    when (val esc = src[i + 1]) {
+                        '"' -> { sb.append('"'); i += 2 }
+                        '\\' -> { sb.append('\\'); i += 2 }
+                        '/' -> { sb.append('/'); i += 2 }
+                        'b' -> { sb.append('\b'); i += 2 }
+                        'f' -> { sb.append('\u000C'); i += 2 }
+                        'n' -> { sb.append('\n'); i += 2 }
+                        'r' -> { sb.append('\r'); i += 2 }
+                        't' -> { sb.append('\t'); i += 2 }
+                        'u' -> {
+                            if (i + 5 >= n) return null
+                            val hex = parseHex4(src, i + 2)
+                            if (hex < 0) return null
+                            sb.append(hex.toChar())
+                            i += 6
+                        }
+                        else -> return null
+                    }
+                } else {
+                    if (ch.code < 0x20) return null
+                    sb.append(ch)
+                    i++
+                }
+            }
+            return null
+        }
+
+        private fun parseHex4(src: String, start: Int): Int {
+            var acc = 0
+            for (k in 0 until 4) {
+                val d = when (val c = src[start + k]) {
+                    in '0'..'9' -> c - '0'
+                    in 'a'..'f' -> c - 'a' + 10
+                    in 'A'..'F' -> c - 'A' + 10
+                    else -> return -1
+                }
+                acc = (acc shl 4) or d
+            }
+            return acc
+        }
+
         internal fun parseSseLineWithMeta(
             rawLine: String,
             port: Int = 8080,
@@ -1201,6 +1443,10 @@ class HarmonyApiClient {
             val payload = line.removePrefix("data:").trim()
             if (payload.isEmpty()) return emptyList<ChatStreamEvent>() to false
             if (payload == "[DONE]") return listOf(ChatStreamEvent.Done) to false
+
+            tryParseFastDeltaOnly(payload)?.let { fastEvents ->
+                return fastEvents to false
+            }
 
             val events = mutableListOf<ChatStreamEvent>()
             var lineHasFinishReason = false
@@ -1272,7 +1518,7 @@ class HarmonyApiClient {
             val timings = obj.optJSONObject("timings")
             if (timings != null) {
                 events += ChatStreamEvent.TelemetryUpdate(
-                    EngineTelemetry.fromJson(timings.toString(), fallbackPort = port),
+                    EngineTelemetry.fromJsonObject(timings, fallbackPort = port),
                 )
             }
 
