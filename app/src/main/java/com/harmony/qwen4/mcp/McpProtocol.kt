@@ -3427,8 +3427,9 @@ class McpWebSocketRpcClient(
     }
 
     private fun failAllPending(err: Throwable) {
-        val keys = pending.keys.toList()
-        for (k in keys) {
+        val it = pending.keys.iterator()
+        while (it.hasNext()) {
+            val k = it.next()
             pending.remove(k)?.completeExceptionally(err)
         }
     }
