@@ -221,8 +221,6 @@ jobs:
     name: Play Flavor JVM Unit Tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      HARMONY_GRADLE_BUILD_CACHE_DIR: ${{ runner.temp }}/gradle-build-cache
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -247,6 +245,8 @@ jobs:
         run: chmod +x ./gradlew
 
       - name: Run Play flavor JVM unit tests
+        env:
+          HARMONY_GRADLE_BUILD_CACHE_DIR: ${{ runner.temp }}/gradle-build-cache
         run: |
           ./gradlew \
             :app:testPlayDebugUnitTest \
@@ -299,7 +299,7 @@ jobs:
       - name: Bound Gradle build cache size
         run: |
           set -euo pipefail
-          CACHE_DIR="${HARMONY_GRADLE_BUILD_CACHE_DIR}"
+          CACHE_DIR="${RUNNER_TEMP}/gradle-build-cache"
           if [[ -d "$CACHE_DIR" ]]; then
             SIZE_KB="$(du -sk "$CACHE_DIR" | awk '{print $1}')"
             if (( SIZE_KB > 358400 )); then
@@ -312,8 +312,6 @@ jobs:
     name: Sideload Flavor JVM Unit Tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      HARMONY_GRADLE_BUILD_CACHE_DIR: ${{ runner.temp }}/gradle-build-cache
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -338,6 +336,8 @@ jobs:
         run: chmod +x ./gradlew
 
       - name: Run Sideload flavor JVM unit tests
+        env:
+          HARMONY_GRADLE_BUILD_CACHE_DIR: ${{ runner.temp }}/gradle-build-cache
         run: |
           ./gradlew \
             :app:testSideloadDebugUnitTest \
@@ -390,7 +390,7 @@ jobs:
       - name: Bound Gradle build cache size
         run: |
           set -euo pipefail
-          CACHE_DIR="${HARMONY_GRADLE_BUILD_CACHE_DIR}"
+          CACHE_DIR="${RUNNER_TEMP}/gradle-build-cache"
           if [[ -d "$CACHE_DIR" ]]; then
             SIZE_KB="$(du -sk "$CACHE_DIR" | awk '{print $1}')"
             if (( SIZE_KB > 358400 )); then
@@ -403,8 +403,6 @@ jobs:
     name: Play Release LintVital & Merged Manifest Audit
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      HARMONY_GRADLE_BUILD_CACHE_DIR: ${{ runner.temp }}/gradle-build-cache
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -429,6 +427,8 @@ jobs:
         run: chmod +x ./gradlew
 
       - name: Run Play lintVital & merge Play Release manifest
+        env:
+          HARMONY_GRADLE_BUILD_CACHE_DIR: ${{ runner.temp }}/gradle-build-cache
         run: |
           ./gradlew \
             :app:lintVitalPlayRelease \
@@ -528,7 +528,7 @@ jobs:
       - name: Bound Gradle build cache size
         run: |
           set -euo pipefail
-          CACHE_DIR="${HARMONY_GRADLE_BUILD_CACHE_DIR}"
+          CACHE_DIR="${RUNNER_TEMP}/gradle-build-cache"
           if [[ -d "$CACHE_DIR" ]]; then
             SIZE_KB="$(du -sk "$CACHE_DIR" | awk '{print $1}')"
             if (( SIZE_KB > 358400 )); then
