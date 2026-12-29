@@ -738,7 +738,13 @@ object ImageOrchestrator {
                                 scene
                             }
                             bb.scenePrompt = MingPromptEnhancer.applyTransparentRgbaPrefix(baseScene, transparentRgba)
-                            bb.aspectRatio = aspect
+                            // Preserve exact canvas/mask bucket aspect ratio for FLUX.2 brush inpaint so
+                            // Engine q4_img_runtime.c always receives cw == mw == dec_w and ch == mh == dec_h.
+                            val hasLockedInpaintMask = (bb.extras["flux2StudioConfig"] as? com.harmony.qwen4.image.Flux2StudioConfig)
+                                ?.hasInpaintMask == true
+                            if (!hasLockedInpaintMask) {
+                                bb.aspectRatio = aspect
+                            }
                             StageDirective.Continue
                         }
                     }
@@ -754,11 +760,13 @@ object ImageOrchestrator {
             useOriginalReference: Boolean = false,
         ): ImageRenderJob {
             val (w, h) = dimensionsForAspectRatio(bb.aspectRatio)
+            val flux2Cfg = bb.extras["flux2StudioConfig"] as? com.harmony.qwen4.image.Flux2StudioConfig
             val ref = if (editMode) {
                 if (useOriginalReference && bb.referenceImagePath.isNotBlank()) {
                     bb.referenceImagePath
                 } else {
-                    bb.renderedSlots["slot_1"]?.outPngPath?.ifBlank { bb.referenceImagePath } ?: bb.referenceImagePath
+                    bb.renderedSlots["slot_1"]?.outPngPath?.ifBlank { bb.referenceImagePath }
+                        ?: bb.referenceImagePath.ifBlank { flux2Cfg?.canvasImagePath.orEmpty() }
                 }
             } else {
                 ""
@@ -772,6 +780,7 @@ object ImageOrchestrator {
                 width = w,
                 height = h,
                 steps = defaultSteps,
+                flux2StudioConfig = flux2Cfg,
             )
         }
 

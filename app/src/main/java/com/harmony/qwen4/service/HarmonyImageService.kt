@@ -18,6 +18,9 @@ import com.harmony.qwen4.engine.DspSkelExtractor
 import com.harmony.qwen4.engine.ImageDitCacheMode
 import com.harmony.qwen4.engine.LiveMemorySnapshot
 import com.harmony.qwen4.engine.MemoryGuard
+import com.harmony.qwen4.image.Flux2InpaintCanvasPlanner
+import com.harmony.qwen4.image.Flux2SnapbackCompositor
+import com.harmony.qwen4.image.Flux2StudioConfig
 import com.harmony.qwen4.models.HarmonyBinaryValidator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -122,6 +125,7 @@ class HarmonyImageService : Service() {
         activeJob = scope.launch {
             val t0 = SystemClock.elapsedRealtime()
             val writtenSlotFiles = mutableListOf<File>()
+            val serviceRescaledTempFiles = mutableListOf<File>()
             try {
                 val ditPath = args.getString(KEY_DIT_PATH).orEmpty()
                 val tePath = args.getString(KEY_TE_PATH).orEmpty()
@@ -139,11 +143,75 @@ class HarmonyImageService : Service() {
                 val layerCount = args.getInt(KEY_LAYER_COUNT, 1).coerceIn(1, 8)
                 val requestedDitCacheMb = args.getInt(KEY_DIT_CACHE_MB, 0)
                 val requestedEnableGpuVae = args.getBoolean(KEY_ENABLE_GPU_VAE, true)
+                val rawFlux2Config = Flux2StudioConfig(
+                    snapbackBackgroundLock = args.getBoolean(KEY_SNAPBACK_LOCK, Flux2StudioConfig.DEFAULT_SNAPBACK_LOCK),
+                    canvasImagePath = args.getString(KEY_CANVAS_IMAGE_PATH).orEmpty(),
+                    maskImagePath = args.getString(KEY_MASK_IMAGE_PATH).orEmpty(),
+                    denoiseStrength = args.getFloat(KEY_DENOISE_STRENGTH, 0.0f),
+                    diffDiffusion = args.getBoolean(KEY_DIFF_DIFFUSION, false),
+                    maskFeatherPx = args.getInt(KEY_MASK_FEATHER_PX, 0),
+                    facefixEnabled = args.getBoolean(KEY_FACEFIX, false),
+                    facefixDenoise = args.getFloat(KEY_FACEFIX_DENOISE, 0.0f),
+                    stream2SlotEnabled = args.getBoolean(KEY_STREAM_2SLOT, false),
+                    vaeTiledBpbEnabled = args.getBoolean(KEY_VAE_TILED_BPB, false),
+                    vaeTilePx = args.getInt(KEY_VAE_TILE_PX, Flux2StudioConfig.DEFAULT_VAE_TILE_PX),
+                )
+                val flux2ValidationErr = rawFlux2Config.validate()
+                if (flux2ValidationErr != null) {
+                    sendResult(
+                        replyTo = replyTo,
+                        success = false,
+                        outPngPath = "",
+                        errorMsg = flux2ValidationErr,
+                        elapsedMs = SystemClock.elapsedRealtime() - t0,
+                    )
+                    return@launch
+                }
+                val allowedCanvasDirs = listOf(cacheDir, noBackupFilesDir, File(filesDir, "media"))
+                val confinedCanvas = rawFlux2Config.canvasImagePath.takeIf {
+                    it.isNotBlank() && Flux2SnapbackCompositor.isSafeConfinedImageFile(it, allowedCanvasDirs)
+                }.orEmpty()
+                if (rawFlux2Config.canvasImagePath.isNotBlank() && confinedCanvas.isBlank()) {
+                    sendResult(
+                        replyTo = replyTo,
+                        success = false,
+                        outPngPath = "",
+                        errorMsg = "Rejected --canvas path outside confined app-private image directories.",
+                        elapsedMs = SystemClock.elapsedRealtime() - t0,
+                    )
+                    return@launch
+                }
+                val confinedMask = if (confinedCanvas.isNotBlank()) {
+                    rawFlux2Config.maskImagePath.takeIf {
+                        it.isNotBlank() && Flux2SnapbackCompositor.isSafeConfinedImageFile(it, allowedCanvasDirs)
+                    }.orEmpty()
+                } else {
+                    ""
+                }
+                if (rawFlux2Config.maskImagePath.isNotBlank() && confinedMask.isBlank()) {
+                    sendResult(
+                        replyTo = replyTo,
+                        success = false,
+                        outPngPath = "",
+                        errorMsg = "Rejected --mask path outside confined app-private image directories.",
+                        elapsedMs = SystemClock.elapsedRealtime() - t0,
+                    )
+                    return@launch
+                }
+                val flux2Config = rawFlux2Config.copy(
+                    canvasImagePath = confinedCanvas,
+                    maskImagePath = confinedMask,
+                )
                 val memTotalMb = runCatching {
                     MemoryGuard.readPhysicalMemInfo(this@HarmonyImageService).memTotalMb
                 }.getOrDefault(0L)
+                val baseDitCacheMb = if (flux2Config.stream2SlotEnabled) {
+                    ImageDitCacheMode.PATH_A_STRICT.ditCacheMb
+                } else {
+                    requestedDitCacheMb
+                }
                 val effectiveDitCacheMb = resolveEffectiveDitCacheMb(
-                    requestedDitCacheMb = requestedDitCacheMb,
+                    requestedDitCacheMb = baseDitCacheMb,
                     memTotalMb = memTotalMb,
                 )
                 val effectiveEnableGpuVae = if (effectiveDitCacheMb < 0) true else requestedEnableGpuVae
@@ -220,9 +288,36 @@ class HarmonyImageService : Service() {
                     }
                 }
 
+                val effectiveW = slots.firstOrNull()?.width ?: width
+                val effectiveH = slots.firstOrNull()?.height ?: height
+                val effectiveFlux2Config = if (flux2Config.hasInpaintMask) {
+                    Flux2InpaintCanvasPlanner.adaptCanvasAndMaskToSlotDimensions(
+                        config = flux2Config,
+                        slotWidth = effectiveW,
+                        slotHeight = effectiveH,
+                        tempDir = File(cacheDir, Flux2InpaintCanvasPlanner.STAGING_SUBDIR),
+                        onCreatedTempFile = { serviceRescaledTempFiles += it },
+                    ) ?: run {
+                        sendResult(
+                            replyTo = replyTo,
+                            success = false,
+                            outPngPath = "",
+                            errorMsg = "Could not adapt FLUX.2 canvas/mask to ${effectiveW}x${effectiveH}.",
+                            elapsedMs = SystemClock.elapsedRealtime() - t0,
+                        )
+                        return@launch
+                    }
+                } else {
+                    flux2Config
+                }
+
                 applyImageRuntimeEnvironment(
                     ditCacheMb = effectiveDitCacheMb,
                     enableGpuVae = effectiveEnableGpuVae,
+                    flux2Config = effectiveFlux2Config,
+                    width = effectiveW,
+                    height = effectiveH,
+                    memTotalMb = memTotalMb,
                 )
                 val skel = DspSkelExtractor.extractImageSkelIfNeeded(this@HarmonyImageService)
                 val dspDir = if (skel.skelPresent) skel.dspDirPath else ""
@@ -312,6 +407,18 @@ class HarmonyImageService : Service() {
                         break
                     }
 
+                    if (genRc == 0 && outFile.isFile && outFile.length() > 8L &&
+                        effectiveFlux2Config.snapbackBackgroundLock && effectiveFlux2Config.hasInpaintMask
+                    ) {
+                        // Defense-in-depth Snapback zero-mask background lock (PSNR = +inf on mask==0)
+                        Flux2SnapbackCompositor.applySnapbackLockToPngFile(
+                            canvasFile = File(effectiveFlux2Config.canvasImagePath),
+                            editedOutFile = outFile,
+                            maskFile = File(effectiveFlux2Config.maskImagePath),
+                            featherPx = effectiveFlux2Config.maskFeatherPx,
+                        )
+                    }
+
                     val okSlot = genRc == 0 && outFile.isFile && outFile.length() > 8L &&
                         PngProvenanceWriter.injectTrainedAlgorithmicMediaInPlace(
                             pngFile = outFile,
@@ -393,6 +500,9 @@ class HarmonyImageService : Service() {
                 )
             } finally {
                 closeNativeIfOpened()
+                for (f in serviceRescaledTempFiles) {
+                    runCatching { if (f.isFile) f.delete() }
+                }
                 // Only self-kill if this job is still the active generation owner!
                 if (activeGenerationId.compareAndSet(myGenId, 0L)) {
                     scheduleSelfKill(delayMs = 75L)
@@ -499,6 +609,17 @@ class HarmonyImageService : Service() {
         const val KEY_LAYER_COUNT = "layer_count"
         const val KEY_DIT_CACHE_MB = "dit_cache_mb"
         const val KEY_ENABLE_GPU_VAE = "enable_gpu_vae"
+        const val KEY_CANVAS_IMAGE_PATH = "flux2_canvas_image_path"
+        const val KEY_MASK_IMAGE_PATH = "flux2_mask_image_path"
+        const val KEY_SNAPBACK_LOCK = "flux2_snapback_lock"
+        const val KEY_DENOISE_STRENGTH = "flux2_denoise_strength"
+        const val KEY_DIFF_DIFFUSION = "flux2_diff_diffusion"
+        const val KEY_MASK_FEATHER_PX = "flux2_mask_feather_px"
+        const val KEY_FACEFIX = "flux2_facefix"
+        const val KEY_FACEFIX_DENOISE = "flux2_facefix_denoise"
+        const val KEY_STREAM_2SLOT = "flux2_stream_2slot"
+        const val KEY_VAE_TILED_BPB = "flux2_vae_tiled_bpb"
+        const val KEY_VAE_TILE_PX = "flux2_vae_tile_px"
         const val KEY_STEP = "step"
 
         /**
@@ -575,8 +696,51 @@ class HarmonyImageService : Service() {
             ENV_IMG_DISABLE_GPU_VAE to if (enableGpuVae) null else "1",
         )
 
-        private fun applyImageRuntimeEnvironment(ditCacheMb: Int, enableGpuVae: Boolean) {
-            val plan = buildImageRuntimeEnvPlan(ditCacheMb = ditCacheMb, enableGpuVae = enableGpuVae)
+        /**
+         * Complete `v4.2` FLUX.2 `:image` runtime environment-variable plan combining base memory
+         * controls with Track 4.2-8C/8F/8G overrides (zero JNI ABI breaks). When `--stream-2slot`
+         * is enabled, automatically enforces `HARMONY_IMG_DIT_CACHE_MB="-1"` (`0/N` resident).
+         */
+        fun buildImageRuntimeEnvPlan(
+            ditCacheMb: Int,
+            enableGpuVae: Boolean = true,
+            flux2Config: Flux2StudioConfig?,
+            width: Int = 1024,
+            height: Int = 1024,
+            memTotalMb: Long = 0L,
+        ): Map<String, String?> {
+            val effDitCacheMb = if (flux2Config?.stream2SlotEnabled == true) {
+                ImageDitCacheMode.PATH_A_STRICT.ditCacheMb
+            } else {
+                ditCacheMb
+            }
+            val base = LinkedHashMap(buildImageRuntimeEnvPlan(effDitCacheMb, enableGpuVae))
+            val cfg = flux2Config ?: Flux2StudioConfig(
+                snapbackBackgroundLock = false,
+                denoiseStrength = 0.0f,
+                maskFeatherPx = 0,
+                facefixDenoise = 0.0f,
+            )
+            base.putAll(cfg.buildRuntimeEnvPlan(width = width, height = height, memTotalMb = memTotalMb))
+            return base
+        }
+
+        private fun applyImageRuntimeEnvironment(
+            ditCacheMb: Int,
+            enableGpuVae: Boolean,
+            flux2Config: Flux2StudioConfig? = null,
+            width: Int = 1024,
+            height: Int = 1024,
+            memTotalMb: Long = 0L,
+        ) {
+            val plan = buildImageRuntimeEnvPlan(
+                ditCacheMb = ditCacheMb,
+                enableGpuVae = enableGpuVae,
+                flux2Config = flux2Config,
+                width = width,
+                height = height,
+                memTotalMb = memTotalMb,
+            )
             for ((k, v) in plan) {
                 runCatching {
                     if (v != null) Os.setenv(k, v, true) else Os.unsetenv(k)

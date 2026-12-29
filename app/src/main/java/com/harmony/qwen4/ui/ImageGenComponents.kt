@@ -31,6 +31,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
@@ -319,6 +320,7 @@ fun GeneratedImageResultCard(
     onSaveToGallery: () -> Unit,
     onShareImage: () -> Unit,
     onEditFix: () -> Unit,
+    onBrushInpaint: (() -> Unit)? = null,
     onAdjustArabicTypography: ((text: String, preset: ArabicTypographyPreset, dxNorm: Float, dyNorm: Float) -> Unit)? = null,
     onReportImage: () -> Unit,
     modifier: Modifier = Modifier,
@@ -446,6 +448,16 @@ fun GeneratedImageResultCard(
                     Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
                     Text(ig.editFixLabel, style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+                if (onBrushInpaint != null) {
+                    TextButton(
+                        onClick = onBrushInpaint,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        Icon(Icons.Default.Brush, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(ig.flux2InpaintActionLabel, style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
                 }
                 TextButton(
                     onClick = onReportImage,

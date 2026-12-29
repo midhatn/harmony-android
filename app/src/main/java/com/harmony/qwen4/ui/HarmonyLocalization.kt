@@ -338,7 +338,58 @@ data class ImageGenStrings(
     val mingPromptEnhanceSubtitle: String,
     val transparentRgbaTitle: String,
     val transparentRgbaSubtitle: String,
+    // v4.2 FLUX.2 Mobile Image Studio (Snapback Inpaint, Facefix, 2-Slot Streaming, Tiled VAE)
+    val flux2InpaintActionLabel: String,
+    val flux2InpaintTitle: String,
+    val flux2InpaintSubtitle: String,
+    val flux2InpaintCanvasDesc: String,
+    val flux2BrushLabel: String,
+    val flux2EraserLabel: String,
+    val flux2UndoLabel: String,
+    val flux2ClearMaskLabel: String,
+    val flux2BrushSizeLabel: String,
+    val flux2InpaintPromptLabel: String,
+    val flux2InpaintPromptHint: String,
+    val flux2SnapbackTitle: String,
+    val flux2SnapbackSubtitle: String,
+    val flux2DenoiseLabel: String,
+    val flux2FeatherLabel: String,
+    val flux2FacefixChipLabel: String,
+    val flux2DiffDiffusionChipLabel: String,
+    val flux2ApplyInpaintBtn: String,
+    val flux2InpaintStartedToast: String,
+    val flux2DevSectionTitle: String,
+    val flux2FacefixTitle: String,
+    val flux2FacefixSubtitle: String,
+    val flux2Stream2SlotTitle: String,
+    val flux2Stream2SlotSubtitle: String,
+    val flux2VaeTiledBpbTitle: String,
+    val flux2VaeTiledBpbSubtitle: String,
+    val flux2VaeTilePxLabel: String,
+    val flux2DiffDiffusionTitle: String,
+    val flux2DiffDiffusionSubtitle: String,
 ) {
+    fun flux2MaskCoverageBadge(
+        isArabic: Boolean,
+        maskedPct: Int,
+        snapbackLocked: Boolean,
+    ): String {
+        val clamped = maskedPct.coerceIn(0, 100)
+        val bgPct = 100 - clamped
+        return if (isArabic) {
+            if (snapbackLocked) {
+                "محدّد ${isolateLtr("$clamped%")} · خلفية مقفلة ${isolateLtr("$bgPct%")} (\u2066PSNR = ∞\u2069)"
+            } else {
+                "منطقة التعديل ${isolateLtr("$clamped%")}"
+            }
+        } else {
+            if (snapbackLocked) {
+                "$clamped% masked · $bgPct% Snapback locked (PSNR = ∞)"
+            } else {
+                "$clamped% edit area masked"
+            }
+        }
+    }
     fun onboardingDownloadCta(
         isArabic: Boolean,
         includeImagePack: Boolean,
@@ -1292,6 +1343,35 @@ val EnglishStrings = AppStrings(
         mingPromptEnhanceSubtitle = "Expands short prompts into structured Image Generation layout instructions for FLUX.2 using on-device Qwen4 before rendering (falls back gracefully if Qwen4 is stopped).",
         transparentRgbaTitle = "Transparent PNG (RGBA)",
         transparentRgbaSubtitle = "Generates isolated 4-channel transparent RGBA cutouts for local Image Generation (FLUX.2 and compatible local packs).",
+        flux2InpaintActionLabel = "Inpaint",
+        flux2InpaintTitle = "FLUX.2 Brush Inpaint",
+        flux2InpaintSubtitle = "Paint only what you want to change. Unpainted pixels stay locked.",
+        flux2InpaintCanvasDesc = "Interactive brush-mask inpaint canvas",
+        flux2BrushLabel = "Brush",
+        flux2EraserLabel = "Eraser",
+        flux2UndoLabel = "Undo",
+        flux2ClearMaskLabel = "Clear",
+        flux2BrushSizeLabel = "Brush size",
+        flux2InpaintPromptLabel = "Describe the change inside the painted area",
+        flux2InpaintPromptHint = "e.g., replace jacket with a dark wool coat",
+        flux2SnapbackTitle = "Snapback Background Lock",
+        flux2SnapbackSubtitle = "Locks 100% of unpainted pixels bit-exact (PSNR = ∞) with inward raised-cosine feathering.",
+        flux2DenoiseLabel = "Edit strength (--denoise)",
+        flux2FeatherLabel = "Mask edge feather (--mask-feather)",
+        flux2FacefixChipLabel = "Face Refine",
+        flux2DiffDiffusionChipLabel = "Diff. Diffusion",
+        flux2ApplyInpaintBtn = "Apply Inpaint",
+        flux2InpaintStartedToast = "FLUX.2 brush inpaint started",
+        flux2DevSectionTitle = "FLUX.2 v4.2 Engine Controls",
+        flux2FacefixTitle = "Face-Crop Refine (--facefix)",
+        flux2FacefixSubtitle = "Refines detected faces locally while preserving outside pixels bit-exact (PSNR = ∞).",
+        flux2Stream2SlotTitle = "2-Slot Overlapped Streaming (--stream-2slot)",
+        flux2Stream2SlotSubtitle = "Forces strict 0/N resident 2-slot DiT streaming (<= 220 MiB HWM); automatic on 8 GB phones.",
+        flux2VaeTiledBpbTitle = "Streaming Tiled VAE (--vae-tiled-bpb)",
+        flux2VaeTiledBpbSubtitle = "Rolling row-strip VAE decode cuts peak scratch RAM 55–75% at 0-LSB parity (auto > 512px on low RAM).",
+        flux2VaeTilePxLabel = "VAE tile size (--vae-tile-px)",
+        flux2DiffDiffusionTitle = "Differential Diffusion (--diff-diffusion)",
+        flux2DiffDiffusionSubtitle = "Uses continuous per-pixel strength gating for smoother feathered inpaint transitions.",
     ),
     mcp = McpStrings(
         sectionTitle = "MCP Servers (PC Control & Tools)",
@@ -1814,6 +1894,35 @@ val ArabicStrings = AppStrings(
         mingPromptEnhanceSubtitle = "يوسّع الأوامر القصيرة تلقائياً إلى وصف منظّم لتوليد الصور عبر \u2066FLUX.2\u2069 باستخدام \u2066Qwen4\u2069 المحلي قبل التوليد (ويعود للأمر الأصلي تلقائياً إذا كان \u2066Qwen4\u2069 متوقفاً).",
         transparentRgbaTitle = "صورة PNG شفافة (RGBA)",
         transparentRgbaSubtitle = "توليد عنصر معزول بخلفية شفافة من 4 قنوات \u2066RGBA\u2069 لتوليد الصور محلياً (\u2066FLUX.2\u2069 والحزم المحلية المتوافقة).",
+        flux2InpaintActionLabel = "تعديل بالفرشاة",
+        flux2InpaintTitle = "تعديل \u2066FLUX.2\u2069 بالفرشاة",
+        flux2InpaintSubtitle = "لوّن المنطقة المطلوب تعديلها فقط، وتبقى بكسلات الخلفية مقفلة بدقة تامة.",
+        flux2InpaintCanvasDesc = "لوحة تحديد قناع التعديل بالفرشاة",
+        flux2BrushLabel = "فرشاة",
+        flux2EraserLabel = "ممحاة",
+        flux2UndoLabel = "تراجع",
+        flux2ClearMaskLabel = "مسح",
+        flux2BrushSizeLabel = "حجم الفرشاة",
+        flux2InpaintPromptLabel = "صف التعديل داخل المنطقة الملوّنة",
+        flux2InpaintPromptHint = "مثال: استبدل السترة بمعطف صوفي داكن",
+        flux2SnapbackTitle = "قفل الخلفية (\u2066Snapback\u2069)",
+        flux2SnapbackSubtitle = "يحافظ على \u2066100%\u2069 من بكسلات الخلفية مطابقةً تماماً (\u2066PSNR = ∞\u2069) مع تنعيم الحواف.",
+        flux2DenoiseLabel = "قوة التعديل (\u2066--denoise\u2069)",
+        flux2FeatherLabel = "تنعيم حافة القناع (\u2066--mask-feather\u2069)",
+        flux2FacefixChipLabel = "تحسين الوجه",
+        flux2DiffDiffusionChipLabel = "انتشار متدرّج",
+        flux2ApplyInpaintBtn = "تطبيق التعديل",
+        flux2InpaintStartedToast = "بدأ تعديل \u2066FLUX.2\u2069 بالفرشاة",
+        flux2DevSectionTitle = "عناصر تحكم محرك \u2066FLUX.2 v4.2\u2069",
+        flux2FacefixTitle = "تحسين ملامح الوجه (\u2066--facefix\u2069)",
+        flux2FacefixSubtitle = "يحسّن الوجوه محلياً مع الحفاظ على باقي الصورة مطابقةً تماماً (\u2066PSNR = ∞\u2069).",
+        flux2Stream2SlotTitle = "بث مزدوج متداخل (\u2066--stream-2slot\u2069)",
+        flux2Stream2SlotSubtitle = "يفرض البث الثنائي \u20660/N\u2069 بسقف ذاكرة \u2066<= 220 MiB\u2069 (تلقائي على هواتف \u20668 GB\u2069).",
+        flux2VaeTiledBpbTitle = "فك تشفير \u2066VAE\u2069 مجزّأ متدفق (\u2066--vae-tiled-bpb\u2069)",
+        flux2VaeTiledBpbSubtitle = "يقلّص ذاكرة \u2066VAE\u2069 بنسبة \u206655–75%\u2069 بدقة \u20660-LSB\u2069 (تلقائي فوق \u2066512px\u2069 على الذاكرة المحدودة).",
+        flux2VaeTilePxLabel = "حجم قطعة \u2066VAE\u2069 (\u2066--vae-tile-px\u2069)",
+        flux2DiffDiffusionTitle = "الانتشار المتدرّج (\u2066--diff-diffusion\u2069)",
+        flux2DiffDiffusionSubtitle = "يستخدم تدرّج قوة مستمر لكل بكسل لانتقالات تعديل أكثر سلاسة.",
     ),
     mcp = McpStrings(
         sectionTitle = "خوادم \u2066MCP\u2069 (التحكم بالحاسوب والأدوات)",

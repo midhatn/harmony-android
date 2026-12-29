@@ -2885,6 +2885,186 @@ fun DeveloperOptionsScreen(
                                 )
                             }
 
+                            // v4.2 FLUX.2 Mobile Image Studio Engine Controls (Snapback, --facefix, --stream-2slot, --vae-tiled-bpb, --diff-diffusion)
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            Text(
+                                text = ig.flux2DevSectionTitle,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.flux2SnapbackLockEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { vm.setFlux2SnapbackLockEnabled(it) },
+                                    ),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = ig.flux2SnapbackTitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = ig.flux2SnapbackSubtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = state.flux2SnapbackLockEnabled,
+                                    onCheckedChange = null,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.flux2FacefixEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { vm.setFlux2FacefixEnabled(it) },
+                                    ),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = ig.flux2FacefixTitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = ig.flux2FacefixSubtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = state.flux2FacefixEnabled,
+                                    onCheckedChange = null,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.flux2Stream2SlotEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { vm.setFlux2Stream2SlotEnabled(it) },
+                                    ),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = ig.flux2Stream2SlotTitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = ig.flux2Stream2SlotSubtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = state.flux2Stream2SlotEnabled,
+                                    onCheckedChange = null,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.flux2VaeTiledBpbEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { vm.setFlux2VaeTiledBpbEnabled(it) },
+                                    ),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = ig.flux2VaeTiledBpbTitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = ig.flux2VaeTiledBpbSubtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = state.flux2VaeTiledBpbEnabled,
+                                    onCheckedChange = null,
+                                )
+                            }
+                            if (state.flux2VaeTiledBpbEnabled) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Text(
+                                        text = ig.flux2VaeTilePxLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    FlowRow(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        listOf(0, 256, 384, 512).forEach { tilePx ->
+                                            val chipLabel = if (tilePx == 0) {
+                                                if (strings.isArabic) "تلقائي" else "Auto"
+                                            } else {
+                                                isolateLtr("$tilePx px")
+                                            }
+                                            FilterChip(
+                                                selected = state.flux2VaeTilePx == tilePx,
+                                                onClick = { vm.setFlux2VaeTilePx(tilePx) },
+                                                label = { Text(chipLabel, maxLines = 1, softWrap = false) },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.flux2DiffDiffusionEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { vm.setFlux2DiffDiffusionEnabled(it) },
+                                    ),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = ig.flux2DiffDiffusionTitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = ig.flux2DiffDiffusionSubtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = state.flux2DiffDiffusionEnabled,
+                                    onCheckedChange = null,
+                                )
+                            }
+
                             // v4.1 Live Arabic Auto-Tashkeel (TashkeelKitab-Harmony · Off / Internal ss01 / Full)
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                             Column(

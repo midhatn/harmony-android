@@ -525,6 +525,12 @@ data class HarmonyUiState(
     val tashkeelStatusMessage: String = "",
     val mingPromptEnhanceEnabled: Boolean = HarmonyPreferences.DEFAULT_MING_PROMPT_ENHANCE,
     val imageTransparentRgbaEnabled: Boolean = HarmonyPreferences.DEFAULT_IMAGE_TRANSPARENT_RGBA,
+    val flux2SnapbackLockEnabled: Boolean = HarmonyPreferences.DEFAULT_FLUX2_SNAPBACK_LOCK,
+    val flux2FacefixEnabled: Boolean = HarmonyPreferences.DEFAULT_FLUX2_FACEFIX,
+    val flux2Stream2SlotEnabled: Boolean = HarmonyPreferences.DEFAULT_FLUX2_STREAM_2SLOT,
+    val flux2VaeTiledBpbEnabled: Boolean = HarmonyPreferences.DEFAULT_FLUX2_VAE_TILED_BPB,
+    val flux2VaeTilePx: Int = HarmonyPreferences.DEFAULT_FLUX2_VAE_TILE_PX,
+    val flux2DiffDiffusionEnabled: Boolean = HarmonyPreferences.DEFAULT_FLUX2_DIFF_DIFFUSION,
     val visionFreedNotice: Boolean = false,
     val pendingPhotoQaShortcut: Boolean = false,
     val isGenerating: Boolean = false,
@@ -1037,6 +1043,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 autoTashkeelPalette = TashkeelPaletteChoice.fromWire(prefs.autoTashkeelPaletteWire),
                 mingPromptEnhanceEnabled = prefs.mingPromptEnhanceEnabled,
                 imageTransparentRgbaEnabled = prefs.imageTransparentRgbaEnabled,
+                flux2SnapbackLockEnabled = prefs.flux2SnapbackLockEnabled,
+                flux2FacefixEnabled = prefs.flux2FacefixEnabled,
+                flux2Stream2SlotEnabled = prefs.flux2Stream2SlotEnabled,
+                flux2VaeTiledBpbEnabled = prefs.flux2VaeTiledBpbEnabled,
+                flux2VaeTilePx = prefs.flux2VaeTilePx,
+                flux2DiffDiffusionEnabled = prefs.flux2DiffDiffusionEnabled,
                 contextMaxTokens = prefs.maxContext,
                 port = prefs.port,
                 localApiServerEnabled = prefs.localApiServerEnabled,
@@ -1501,11 +1513,34 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
             val wantRgba = (blackboard.extras["transparentRgba"] as? Boolean)
                 ?: _ui.value.imageTransparentRgbaEnabled
+            val uiSnap = _ui.value
+            val effectiveFlux2Config = (firstJob.flux2StudioConfig
+                ?: (blackboard.extras["flux2StudioConfig"] as? com.harmony.qwen4.image.Flux2StudioConfig))
+                ?: com.harmony.qwen4.image.Flux2StudioConfig(
+                    snapbackBackgroundLock = uiSnap.flux2SnapbackLockEnabled,
+                    denoiseStrength = 0.0f,
+                    diffDiffusion = uiSnap.flux2DiffDiffusionEnabled,
+                    maskFeatherPx = 0,
+                    facefixEnabled = uiSnap.flux2FacefixEnabled,
+                    facefixDenoise = if (uiSnap.flux2FacefixEnabled) com.harmony.qwen4.image.Flux2StudioConfig.DEFAULT_FACEFIX_DENOISE else 0.0f,
+                    stream2SlotEnabled = uiSnap.flux2Stream2SlotEnabled,
+                    vaeTiledBpbEnabled = uiSnap.flux2VaeTiledBpbEnabled,
+                    vaeTilePx = uiSnap.flux2VaeTilePx,
+                )
             val imgProfile = DeviceMemoryTierPolicy.resolveImageGenExecutionProfile(readLiveMemorySnapshot())
-            val effectiveDitCacheMb = (blackboard.extras[HardwareLeaseScheduler.EXTRA_IMAGE_DIT_CACHE_MB] as? Int)
+            val baseDitCacheMb = (blackboard.extras[HardwareLeaseScheduler.EXTRA_IMAGE_DIT_CACHE_MB] as? Int)
                 ?: imgProfile.ditCacheMb
-            val effectiveEnableGpuVae = (blackboard.extras[HardwareLeaseScheduler.EXTRA_IMAGE_ENABLE_GPU_VAE] as? Boolean)
-                ?: imgProfile.enableGpuVae
+            val effectiveDitCacheMb = if (effectiveFlux2Config.stream2SlotEnabled) {
+                com.harmony.qwen4.engine.ImageDitCacheMode.PATH_A_STRICT.ditCacheMb
+            } else {
+                baseDitCacheMb
+            }
+            val effectiveEnableGpuVae = if (effectiveDitCacheMb < 0) {
+                true
+            } else {
+                (blackboard.extras[HardwareLeaseScheduler.EXTRA_IMAGE_ENABLE_GPU_VAE] as? Boolean)
+                    ?: imgProfile.enableGpuVae
+            }
             val effectiveRequiredMb = HarmonyImageService.resolveEffectiveImageRequiredMb(
                 requestedRequiredMb = pack.requiredRamMb,
                 isImageWorker = true,
@@ -1533,6 +1568,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 isIncognito = blackboard.isIncognito,
                 ditCacheMb = effectiveDitCacheMb,
                 enableGpuVae = effectiveEnableGpuVae,
+                flux2Config = effectiveFlux2Config,
             ).apply {
                 putExtra(HarmonyEngineService.EXTRA_IMAGE_BATCH_JSON, batchArr.toString())
                 putExtra(HarmonyEngineService.EXTRA_IMAGE_OUTPUT_RGBA, wantRgba)
@@ -9952,6 +9988,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         enableMingPromptEnhanceOverride: Boolean? = null,
         qualityMode: String? = null,
         transparentRgbaOverride: Boolean? = null,
+        flux2StudioConfigOverride: com.harmony.qwen4.image.Flux2StudioConfig? = null,
     ) {
         val isArUi = resolveIsArabic(_ui.value.appLanguage)
         val strings = stringsForLanguage(isArUi)
@@ -10101,6 +10138,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 extras["preferredImagePackId"] = installedPack.packId
                 if (!qualityMode.isNullOrBlank()) extras["qualityMode"] = qualityMode
                 if (isMingRiggingRun) extras["mingLayerRiggingMode"] = true
+                if (flux2StudioConfigOverride != null) extras["flux2StudioConfig"] = flux2StudioConfigOverride
             }
 
             val stages = ImageOrchestrator.buildImageStudioPipeline(
@@ -10317,6 +10355,19 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     (blackboard.extras["arabicRefCardPath"] as? String)
                         ?.takeIf { it.isNotBlank() }
                         ?.let { runCatching { File(it).delete() } }
+                    (blackboard.extras["flux2StudioConfig"] as? com.harmony.qwen4.image.Flux2StudioConfig)?.let { cfg ->
+                        val tempDirs = listOf(
+                            File(appContext.cacheDir, com.harmony.qwen4.image.Flux2InpaintCanvasPlanner.STAGING_SUBDIR),
+                            MediaCache.incognitoGenDir(appContext),
+                        )
+                        for (p in listOf(cfg.canvasImagePath, cfg.maskImagePath)) {
+                            if (p.isNotBlank() &&
+                                com.harmony.qwen4.image.Flux2SnapbackCompositor.isSafeConfinedImageFile(p, tempDirs)
+                            ) {
+                                runCatching { File(p).delete() }
+                            }
+                        }
+                    }
                     blackboard.clearSensitiveData()
                     if (chatSessionEpoch.get() == launchEpoch) {
                         _ui.update { cur ->
@@ -13133,6 +13184,241 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     fun setImageTransparentRgbaEnabled(enabled: Boolean) {
         prefs.imageTransparentRgbaEnabled = enabled
         _ui.update { it.copy(imageTransparentRgbaEnabled = enabled) }
+    }
+
+    fun setFlux2SnapbackLockEnabled(enabled: Boolean) {
+        prefs.flux2SnapbackLockEnabled = enabled
+        _ui.update { it.copy(flux2SnapbackLockEnabled = enabled) }
+    }
+
+    fun setFlux2FacefixEnabled(enabled: Boolean) {
+        prefs.flux2FacefixEnabled = enabled
+        _ui.update { it.copy(flux2FacefixEnabled = enabled) }
+    }
+
+    fun setFlux2Stream2SlotEnabled(enabled: Boolean) {
+        prefs.flux2Stream2SlotEnabled = enabled
+        _ui.update { it.copy(flux2Stream2SlotEnabled = enabled) }
+    }
+
+    fun setFlux2VaeTiledBpbEnabled(enabled: Boolean) {
+        prefs.flux2VaeTiledBpbEnabled = enabled
+        _ui.update { it.copy(flux2VaeTiledBpbEnabled = enabled) }
+    }
+
+    fun setFlux2VaeTilePx(tilePx: Int) {
+        val clamped = com.harmony.qwen4.image.Flux2StudioConfig.clampVaeTilePx(tilePx)
+        prefs.flux2VaeTilePx = clamped
+        _ui.update { it.copy(flux2VaeTilePx = clamped) }
+    }
+
+    fun setFlux2DiffDiffusionEnabled(enabled: Boolean) {
+        prefs.flux2DiffDiffusionEnabled = enabled
+        _ui.update { it.copy(flux2DiffDiffusionEnabled = enabled) }
+    }
+
+    /**
+     * Stages a user-selected gallery photo (Android Photo Picker, `+0` storage permissions) into
+     * Harmony's confined media cache (or Incognito dir) so [Flux2InpaintEditorDialog] can paint a
+     * brush mask over any photo cleanly.
+     */
+    fun stagePickedPhotoForInpaint(uri: Uri, onReady: (String?) -> Unit) {
+        val isIncognito = _ui.value.isIncognito
+        viewModelScope.launch(Dispatchers.IO) {
+            val ref = runCatching {
+                val bmp = decodeStudioBitmapFromUri(uri, maxSidePx = 1536) ?: return@runCatching null
+                val pngBytes = try {
+                    java.io.ByteArrayOutputStream().use { bos ->
+                        bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, bos)
+                        bos.toByteArray()
+                    }
+                } finally {
+                    bmp.recycle()
+                }
+                val stagingDir = if (isIncognito) {
+                    MediaCache.incognitoGenDir(appContext)
+                } else {
+                    File(appContext.cacheDir, com.harmony.qwen4.image.Flux2InpaintCanvasPlanner.STAGING_SUBDIR).apply { mkdirs() }
+                }
+                com.harmony.qwen4.image.Flux2InpaintCanvasPlanner.stageRawUserPhotoBytesToStagingDir(
+                    stagingDir = stagingDir,
+                    rawPngBytes = pngBytes,
+                )
+            }.getOrNull()
+            withContext(Dispatchers.Main) {
+                onReady(ref)
+            }
+        }
+    }
+
+    /**
+     * Launches a clean-room `v4.2` FLUX.2 brush-mask inpainting run (`--canvas`, `--mask`,
+     * `--denoise`, `--mask-feather`, Snapback lock, `--diff-diffusion`, `--facefix`,
+     * `--stream-2slot`, `--vae-tiled-bpb`) strictly through `ContentSafetyFilter` and the
+     * unified `HardwareLeaseScheduler` pipeline.
+     */
+    fun startFlux2BrushInpaint(
+        canvasMediaRef: String,
+        prompt: String,
+        strokes: List<com.harmony.qwen4.image.Flux2BrushStroke>,
+        canvasWidth: Int,
+        canvasHeight: Int,
+        denoiseStrength: Float,
+        maskFeatherPx: Int,
+        snapbackLock: Boolean,
+        diffDiffusion: Boolean,
+        facefixEnabled: Boolean,
+    ) {
+        val cleanPrompt = prompt.trim()
+        if (cleanPrompt.isEmpty() || strokes.isEmpty()) return
+        val state = _ui.value
+        val isArUi = resolveIsArabic(state.appLanguage)
+        val incognito = state.isIncognito
+        val isTempStaged = com.harmony.qwen4.image.Flux2InpaintCanvasPlanner.isStagedCanvasRef(canvasMediaRef)
+        val convId = state.activeConversationId.ifBlank { UUID.randomUUID().toString() }
+        val convTitle = state.activeConversationTitle.ifBlank {
+            if (incognito) "Temporary Chat" else cleanPrompt.take(40)
+        }
+        val nextSeq = (state.messages.maxOfOrNull { it.seq } ?: -1) + 1
+        val initialUserMsg = ChatMessage(
+            seq = nextSeq,
+            role = "user",
+            content = cleanPrompt,
+            mediaRefs = if (isTempStaged) emptyList() else listOf(canvasMediaRef),
+        )
+
+        val imgSafety = ContentSafetyFilter.evaluateImageRequest(
+            rawUserPrompt = cleanPrompt,
+            isPhotoEdit = true,
+            isArabicUi = isArUi,
+        )
+        if (!imgSafety.allowed) {
+            if (isTempStaged) {
+                com.harmony.qwen4.image.Flux2InpaintCanvasPlanner.deleteStagedCanvasIfTemporary(appContext, canvasMediaRef)
+            }
+            val safeRefusal = ChatMessage(
+                seq = nextSeq + 1,
+                role = "assistant",
+                content = imgSafety.refusalMessage,
+                hasAnswerStarted = true,
+            )
+            val updatedHistory = state.messages + initialUserMsg + safeRefusal
+            _ui.update {
+                it.copy(
+                    activeConversationId = convId,
+                    activeConversationTitle = convTitle,
+                    messages = updatedHistory,
+                    totalMessagesCount = maxOf(it.totalMessagesCount + 2, updatedHistory.size),
+                    isGenerating = false,
+                )
+            }
+            persistIncrementalTurn(convId, convTitle, listOf(initialUserMsg, safeRefusal), updatedHistory, clearDraft = false, memorySnapshotToSave = null)
+            return
+        }
+
+        val targetSpec = com.harmony.qwen4.image.Flux2InpaintCanvasPlanner.resolveTargetSpec(canvasWidth, canvasHeight)
+        val launchEpoch = chatSessionEpoch.get()
+        viewModelScope.launch {
+            data class StagedInpaintAssets(
+                val canvasPngPath: String,
+                val maskPngPath: String,
+                val bubbleMediaRef: String,
+            )
+            val stagedAssets = withContext(Dispatchers.IO) {
+                val sourceFile = if (isTempStaged) {
+                    com.harmony.qwen4.image.Flux2InpaintCanvasPlanner.resolveStagedCanvasFile(appContext, canvasMediaRef)
+                } else {
+                    MediaCache.resolveFullFile(appContext, canvasMediaRef)
+                }?.takeIf { it.isFile } ?: return@withContext null
+
+                val outDir = if (incognito) {
+                    MediaCache.incognitoGenDir(appContext)
+                } else {
+                    File(appContext.cacheDir, com.harmony.qwen4.image.Flux2InpaintCanvasPlanner.STAGING_SUBDIR).apply { mkdirs() }
+                }
+                val ts = System.currentTimeMillis()
+                val exactCanvasFile = File(outDir, "flux2_canvas_$ts.png")
+                val okCanvas = com.harmony.qwen4.image.Flux2InpaintCanvasPlanner.stageCanvasAsExactPng(
+                    sourceFile = sourceFile,
+                    targetWidth = targetSpec.targetWidth,
+                    targetHeight = targetSpec.targetHeight,
+                    outPngFile = exactCanvasFile,
+                )
+                if (!okCanvas) {
+                    runCatching { exactCanvasFile.delete() }
+                    return@withContext null
+                }
+
+                val maskFile = File(outDir, "flux2_mask_$ts.png")
+                val okMask = com.harmony.qwen4.image.Flux2MaskRasterizer.writeMaskPngFile(
+                    strokes = strokes,
+                    width = targetSpec.targetWidth,
+                    height = targetSpec.targetHeight,
+                    outFile = maskFile,
+                )
+                if (!okMask) {
+                    runCatching { exactCanvasFile.delete() }
+                    runCatching { maskFile.delete() }
+                    return@withContext null
+                }
+
+                // For user gallery photos, NEVER stamp trainedAlgorithmicMedia XMP; persist as raw user photo
+                // ONLY in normal chat after Apply, and delete the temporary picker file immediately.
+                val bubbleRef = if (isTempStaged) {
+                    val savedRef = if (!incognito) {
+                        val b64 = android.util.Base64.encodeToString(sourceFile.readBytes(), android.util.Base64.NO_WRAP)
+                        MediaCache.saveDataUriToDisk(appContext, "data:image/png;base64,$b64").orEmpty()
+                    } else {
+                        ""
+                    }
+                    runCatching { sourceFile.delete() }
+                    savedRef
+                } else {
+                    canvasMediaRef
+                }
+
+                StagedInpaintAssets(
+                    canvasPngPath = exactCanvasFile.absolutePath,
+                    maskPngPath = maskFile.absolutePath,
+                    bubbleMediaRef = bubbleRef,
+                )
+            }
+            if (!isActive || chatSessionEpoch.get() != launchEpoch || stagedAssets == null) return@launch
+
+            val userMsg = initialUserMsg.copy(
+                mediaRefs = if (stagedAssets.bubbleMediaRef.isNotBlank()) listOf(stagedAssets.bubbleMediaRef) else emptyList(),
+            )
+            val curUi = _ui.value
+            val flux2Config = com.harmony.qwen4.image.Flux2StudioConfig(
+                snapbackBackgroundLock = snapbackLock,
+                canvasImagePath = stagedAssets.canvasPngPath,
+                maskImagePath = stagedAssets.maskPngPath,
+                denoiseStrength = com.harmony.qwen4.image.Flux2StudioConfig.clampDenoise(denoiseStrength),
+                diffDiffusion = diffDiffusion,
+                maskFeatherPx = com.harmony.qwen4.image.Flux2StudioConfig.clampFeatherPx(maskFeatherPx),
+                facefixEnabled = facefixEnabled,
+                facefixDenoise = if (facefixEnabled) com.harmony.qwen4.image.Flux2StudioConfig.DEFAULT_FACEFIX_DENOISE else 0.0f,
+                stream2SlotEnabled = curUi.flux2Stream2SlotEnabled,
+                vaeTiledBpbEnabled = curUi.flux2VaeTiledBpbEnabled,
+                vaeTilePx = curUi.flux2VaeTilePx,
+            )
+            startConversationalImageGeneration(
+                convId = convId,
+                convTitle = convTitle,
+                sessionMemorySnapshot = curUi.activeMemorySnapshot,
+                snapshotToPersist = null,
+                priorMessages = curUi.messages,
+                userMsg = userMsg,
+                rawPrompt = cleanPrompt,
+                aspectRatio = targetSpec.aspectRatio,
+                referenceMediaRef = stagedAssets.bubbleMediaRef,
+                isPhotoEdit = true,
+                isIncognito = incognito,
+                clearComposer = false,
+                clearPendingAttachments = false,
+                flux2StudioConfigOverride = flux2Config,
+            )
+        }
     }
 
     /**

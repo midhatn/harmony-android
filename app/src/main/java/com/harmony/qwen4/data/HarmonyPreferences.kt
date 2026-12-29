@@ -256,6 +256,35 @@ class HarmonyPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_IMAGE_TRANSPARENT_RGBA, DEFAULT_IMAGE_TRANSPARENT_RGBA)
         set(value) = prefs.edit().putBoolean(KEY_IMAGE_TRANSPARENT_RGBA, value).apply()
 
+    var flux2SnapbackLockEnabled: Boolean
+        get() = prefs.getBoolean(KEY_FLUX2_SNAPBACK_LOCK, DEFAULT_FLUX2_SNAPBACK_LOCK)
+        set(value) = prefs.edit().putBoolean(KEY_FLUX2_SNAPBACK_LOCK, value).apply()
+
+    var flux2FacefixEnabled: Boolean
+        get() = prefs.getBoolean(KEY_FLUX2_FACEFIX, DEFAULT_FLUX2_FACEFIX)
+        set(value) = prefs.edit().putBoolean(KEY_FLUX2_FACEFIX, value).apply()
+
+    var flux2Stream2SlotEnabled: Boolean
+        get() = prefs.getBoolean(KEY_FLUX2_STREAM_2SLOT, DEFAULT_FLUX2_STREAM_2SLOT)
+        set(value) = prefs.edit().putBoolean(KEY_FLUX2_STREAM_2SLOT, value).apply()
+
+    var flux2VaeTiledBpbEnabled: Boolean
+        get() = prefs.getBoolean(KEY_FLUX2_VAE_TILED_BPB, DEFAULT_FLUX2_VAE_TILED_BPB)
+        set(value) = prefs.edit().putBoolean(KEY_FLUX2_VAE_TILED_BPB, value).apply()
+
+    var flux2VaeTilePx: Int
+        get() = com.harmony.qwen4.image.Flux2StudioConfig.clampVaeTilePx(
+            prefs.getInt(KEY_FLUX2_VAE_TILE_PX, DEFAULT_FLUX2_VAE_TILE_PX),
+        )
+        set(value) = prefs.edit().putInt(
+            KEY_FLUX2_VAE_TILE_PX,
+            com.harmony.qwen4.image.Flux2StudioConfig.clampVaeTilePx(value),
+        ).apply()
+
+    var flux2DiffDiffusionEnabled: Boolean
+        get() = prefs.getBoolean(KEY_FLUX2_DIFF_DIFFUSION, DEFAULT_FLUX2_DIFF_DIFFUSION)
+        set(value) = prefs.edit().putBoolean(KEY_FLUX2_DIFF_DIFFUSION, value).apply()
+
     var agentRestartRecoveryEnabled: Boolean
         get() = prefs.getBoolean(
             AgentRecoverySettings.PREF_KEY_AGENT_RESTART_RECOVERY,
@@ -560,6 +589,12 @@ class HarmonyPreferences(context: Context) {
             com.harmony.qwen4.arabic.TashkeelPaletteChoice.AUTO
         const val DEFAULT_MING_PROMPT_ENHANCE = true
         const val DEFAULT_IMAGE_TRANSPARENT_RGBA = false
+        const val DEFAULT_FLUX2_SNAPBACK_LOCK = true
+        const val DEFAULT_FLUX2_FACEFIX = false
+        const val DEFAULT_FLUX2_STREAM_2SLOT = false
+        const val DEFAULT_FLUX2_VAE_TILED_BPB = false
+        const val DEFAULT_FLUX2_VAE_TILE_PX = 0
+        const val DEFAULT_FLUX2_DIFF_DIFFUSION = false
         const val DEFAULT_SUPERTONIC3_STEPS = 5
         const val HQ_SUPERTONIC3_STEPS = 8
         const val DEFAULT_V8_REFLEX_FASTPATH = true
@@ -701,6 +736,12 @@ class HarmonyPreferences(context: Context) {
         private const val KEY_AUTO_TASHKEEL_PALETTE = "v41_auto_tashkeel_palette"
         private const val KEY_MING_PROMPT_ENHANCE = "ming_prompt_enhance"
         private const val KEY_IMAGE_TRANSPARENT_RGBA = "image_transparent_rgba"
+        private const val KEY_FLUX2_SNAPBACK_LOCK = "v42_flux2_snapback_lock"
+        private const val KEY_FLUX2_FACEFIX = "v42_flux2_facefix"
+        private const val KEY_FLUX2_STREAM_2SLOT = "v42_flux2_stream_2slot"
+        private const val KEY_FLUX2_VAE_TILED_BPB = "v42_flux2_vae_tiled_bpb"
+        private const val KEY_FLUX2_VAE_TILE_PX = "v42_flux2_vae_tile_px"
+        private const val KEY_FLUX2_DIFF_DIFFUSION = "v42_flux2_diff_diffusion"
         private const val KEY_ACTIVE_CONV_ID = "active_conversation_id"
         private const val KEY_SWIFT_OVERLAY_ENABLED = "swift_overlay_enabled"
         private const val KEY_PREFIX_CACHE_RAM_SLOTS = "prefix_cache_ram_slots"
