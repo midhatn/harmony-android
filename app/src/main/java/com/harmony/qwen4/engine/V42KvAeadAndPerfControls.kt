@@ -16,9 +16,12 @@ import java.security.SecureRandom
 import java.util.Arrays
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
+import java.util.zip.ZipEntry
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+
+private fun ltrIso(token: String): String = "\u2066$token\u2069"
 
 /**
  * Harmony v4.2 HorizonKV v0.5.1 Staggered QSA Refresh Policy mapped 1:1 to merged Engine PR `#307`
@@ -84,6 +87,10 @@ object KvAeadContainerConstants {
     const val TAG_BYTES: Int = 16
     const val TAG_BITS: Int = TAG_BYTES * 8
     const val HEADER_BYTES: Int = 64
+    /** NIST SP 800-38D single-key invocation cap matching native `Q4_AEAD_MAX_NONCE_COUNT`. */
+    const val MAX_NONCE_COUNT: Long = 0xFFFFFFFFL
+    const val MIN_ARTIFACT_KIND: Short = 1
+    const val MAX_ARTIFACT_KIND: Short = 5
 
     const val MAGIC_Q4AE: Int = 0x45413451 // "Q4AE" LE — AES-256-GCM at-rest container
     const val MAGIC_Q4DL: Int = 0x4C443451 // "Q4DL" LE — .q4state.dlog append-only delta log
@@ -105,14 +112,16 @@ data class KvAeadShredTelemetry(
     val lastShredReason: String = "none",
     val lastPurgedFiles: Int = 0,
     val lastPurgedBytes: Long = 0L,
+    val nativeEngineSyncStatus: String = "not_running",
+    val nativeEngineShredConfirmed: Boolean = false,
 ) {
     fun formatRedactedReportLine(refreshMode: HorizonKvRefreshMode): String {
         val aeadLabel = if (aeadEnabled) "ON (AES-256-GCM ephemeral, Q4AE v1)" else "OFF"
         val shredPart = if (totalShredEvents > 0L) {
             val us = (lastShredElapsedNs.coerceAtLeast(0L) / 1000L)
-            " | shreds=$totalShredEvents (last=${us}us, reason=$lastShredReason, purged=${lastPurgedFiles}f)"
+            " | shreds=$totalShredEvents (last=${us}us, reason=$lastShredReason, purged=${lastPurgedFiles}f, engine=$nativeEngineSyncStatus)"
         } else {
-            " | shreds=0 (0 ms crypto-shred armed)"
+            " | shreds=0 (0 ms crypto-shred armed, engine=$nativeEngineSyncStatus)"
         }
         return "Refresh=${refreshMode.diagnosticLabel} | AEAD=$aeadLabel | epoch=$sessionEpoch$shredPart"
     }
@@ -124,13 +133,28 @@ data class KvAeadShredTelemetry(
             HorizonKvRefreshMode.STRICT_R1 -> "R=1"
         }
         val aeadTxt = if (aeadEnabled) "AES-256-GCM" else if (isArabic) "معطّل" else "OFF"
+        val engineSuffix = when (nativeEngineSyncStatus) {
+            "shredded" -> if (isArabic) " · المحرك: مؤكد" else " · engine: shredded"
+            "aead_disabled" -> if (isArabic) " · المحرك: AEAD معطّل" else " · engine: AEAD OFF"
+            "http_failed" -> if (isArabic) " · المحرك: تعذر المزامنة" else " · engine: sync failed"
+            else -> ""
+        }
         val shredTxt = if (totalShredEvents > 0L) {
             val us = (lastShredElapsedNs.coerceAtLeast(0L) / 1000L)
-            if (isArabic) "تمزيق صفري: $totalShredEvents (${us}µs)" else "Shreds: $totalShredEvents (${us}µs)"
+            if (isArabic) {
+                "تمزيق صفري: ${ltrIso(totalShredEvents.toString())} (${ltrIso("${us}µs")})$engineSuffix"
+            } else {
+                "Shreds: $totalShredEvents (${us}µs)$engineSuffix"
+            }
         } else {
-            if (isArabic) "جاهز للتمزيق الفوري (0 ms)" else "0 ms shred armed"
+            if (isArabic) "جاهز للتمزيق الفوري (${ltrIso("0 ms")})" else "0 ms shred armed"
         }
-        return "$rLabel · AEAD $aeadTxt · $shredTxt"
+        return if (isArabic) {
+            val aeadPart = if (aeadEnabled) "${ltrIso("AEAD")} ${ltrIso(aeadTxt)}" else "${ltrIso("AEAD")} $aeadTxt"
+            "${ltrIso(rLabel)} · $aeadPart · $shredTxt"
+        } else {
+            "$rLabel · AEAD $aeadTxt · $shredTxt"
+        }
     }
 }
 
@@ -198,11 +222,14 @@ class KvAeadSessionCryptoShredder(
         generationId: Long = 0L,
         callerAad: ByteArray = ByteArray(0),
     ): ByteArray? = synchronized(lock) {
-        if (shredded || nonceCounter < 0L || nonceCounter == Long.MAX_VALUE) return null
+        if (shredded || nonceCounter < 0L || nonceCounter >= KvAeadContainerConstants.MAX_NONCE_COUNT) return null
+        if (artifactKind !in KvAeadContainerConstants.MIN_ARTIFACT_KIND..KvAeadContainerConstants.MAX_ARTIFACT_KIND) return null
+        if (generationId < 0L) return null
         val counter = nonceCounter++
         val nonce = ByteArray(KvAeadContainerConstants.NONCE_BYTES)
         System.arraycopy(nonceSalt, 0, nonce, 0, 4)
-        ByteBuffer.wrap(nonce, 4, 8).order(ByteOrder.LITTLE_ENDIAN).putLong(counter)
+        // Exact wire parity with native src/q4_kv_aead.c (aead_wr_be64): big-endian 64-bit counter in nonce[4..11]
+        ByteBuffer.wrap(nonce, 4, 8).order(ByteOrder.BIG_ENDIAN).putLong(counter)
 
         val header = ByteArray(KvAeadContainerConstants.HEADER_BYTES)
         val hb = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
@@ -235,20 +262,31 @@ class KvAeadSessionCryptoShredder(
 
     /**
      * Authenticates & decrypts a `Q4AE` v1 container created by the active unshredded session.
-     * Fails closed (`null`) on shredded session, epoch mismatch, corrupt header, or GCM tag tamper.
+     * Fails closed (`null`) on shredded session, epoch/flags/kind/generation mismatch, corrupt
+     * header, or GCM tag tamper.
      */
     fun openContainer(
         container: ByteArray,
         callerAad: ByteArray = ByteArray(0),
+        expectedArtifactKind: Short? = null,
+        expectedGenerationId: Long? = null,
     ): ByteArray? = synchronized(lock) {
         if (shredded || container.size < KvAeadContainerConstants.HEADER_BYTES) return null
         val hb = ByteBuffer.wrap(container, 0, KvAeadContainerConstants.HEADER_BYTES).order(ByteOrder.LITTLE_ENDIAN)
         val magic = hb.getInt(0)
         val version = hb.getShort(4)
+        val artifactKind = hb.getShort(6)
+        val flags = hb.getInt(8)
         val aadLen = hb.getInt(12)
+        val generationId = hb.getLong(16)
         val ptLen = hb.getLong(24)
         val fileEpoch = hb.getInt(44)
         if (magic != KvAeadContainerConstants.MAGIC_Q4AE || version != KvAeadContainerConstants.FILE_VERSION) return null
+        if (flags != 0) return null
+        if (artifactKind !in KvAeadContainerConstants.MIN_ARTIFACT_KIND..KvAeadContainerConstants.MAX_ARTIFACT_KIND) return null
+        if (expectedArtifactKind != null && artifactKind != expectedArtifactKind) return null
+        if (generationId < 0L) return null
+        if (expectedGenerationId != null && generationId != expectedGenerationId) return null
         if (aadLen != callerAad.size) return null
         if (fileEpoch != (sessionEpoch and 0xFFFFFFFFL).toInt()) return null
         val ctLen = container.size - KvAeadContainerConstants.HEADER_BYTES
@@ -315,7 +353,10 @@ class KvAeadSessionCryptoShredder(
                 val isEphemeralKv = n.startsWith(HarmonyEngineService.SUSPEND_STATE_FILENAME) ||
                     n.endsWith(".q4ae", ignoreCase = true) ||
                     n.endsWith(".q4state.dlog", ignoreCase = true) ||
-                    n.endsWith(".q4ph", ignoreCase = true)
+                    n.endsWith(".q4ph", ignoreCase = true) ||
+                    n.contains(".q4ae.tmp", ignoreCase = true) ||
+                    n.contains(".q4state.dlog.tmp", ignoreCase = true) ||
+                    n.contains(".q4ph.tmp", ignoreCase = true)
                 if (isEphemeralKv) {
                     val sz = f.length()
                     if (runCatching { f.delete() }.getOrDefault(false)) {
@@ -412,7 +453,7 @@ data class Q4PerfFastPathTelemetry(
     fun formatUiSummary(isArabic: Boolean): String {
         if (!hasLiveMetrics) {
             return if (isArabic) {
-                "في وضع الاستعداد · بانتظار ملخص [q4:perf] من المحرك"
+                "في وضع الاستعداد · بانتظار ملخص ${ltrIso("[q4:perf]")} من المحرك"
             } else {
                 "Standby · awaiting [q4:perf] summary from :engine"
             }
@@ -424,13 +465,13 @@ data class Q4PerfFastPathTelemetry(
             val degraded = unexpectedOffPaths.joinToString(", ") { "${it.first}(${it.second})" }
                 .ifEmpty { "anomalies=$totalAnomalies" }
             if (isArabic) {
-                "تحذير مسار بطيء ($p): $on/$total نشط · $degraded"
+                "تحذير مسار بطيء (${ltrIso(p)}): ${ltrIso("$on/$total")} نشط · ${ltrIso(degraded)}"
             } else {
                 "Slow-path warning ($p): $on/$total ON · $degraded"
             }
         } else {
             if (isArabic) {
-                "مسارات سريعة ($p): $on/$total نشط · 0 تراجع غير متوقع"
+                "مسارات سريعة (${ltrIso(p)}): ${ltrIso("$on/$total")} نشط · 0 تراجع غير متوقع"
             } else {
                 "Fast paths ($p): $on/$total ON · 0 unexpected slow-paths"
             }
@@ -490,8 +531,8 @@ data class Q4PerfFastPathTelemetry(
                     "strict" -> strict = v == "1" || v.equals("true", ignoreCase = true)
                     "scalar_fb", "scalar_fallbacks" -> scalarFb = v.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
                     "tile32_fb", "tile32_scalar_fallbacks" -> tile32Fb = v.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
-                    "rot_in_rej", "rot_in_rejects" -> rotRej = v.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
-                    "dmabuf_sync_fb", "dmabuf_sync_fallbacks" -> dmabufFb = v.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+                    "rot_in_rej", "rot_in_reject", "rot_in_rejects" -> rotRej = v.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+                    "dmabuf_sync_fb", "dmabuf_sync_fallback", "dmabuf_sync_fallbacks" -> dmabufFb = v.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
                     else -> if (k in KNOWN_PATHS) {
                         paths[k] = v.take(40)
                     }
@@ -511,42 +552,68 @@ data class Q4PerfFastPathTelemetry(
         }
 
         /**
-         * Parses optional `"q4_perf"` JSON object or `"q4_perf_line"` string from `/health` telemetry.
+         * Parses optional `"q4_perf"` JSON object and/or `"q4_perf_line"` string from `/health`
+         * telemetry, merging both so structured anomaly counters from `"q4_perf"` are never
+         * discarded when `"q4_perf_line"` is also present.
          */
         fun fromJsonObject(root: JSONObject): Q4PerfFastPathTelemetry {
             val line = root.optString("q4_perf_line", "").trim()
-            if (line.isNotEmpty()) {
-                parseLogLine(line)?.let { return it }
+            val lineParsed = if (line.isNotEmpty()) parseLogLine(line) else null
+            val nested = root.optJSONObject("q4_perf")
+            if (nested == null) {
+                return lineParsed ?: Q4PerfFastPathTelemetry()
             }
-            val nested = root.optJSONObject("q4_perf") ?: return Q4PerfFastPathTelemetry()
             val nestedLine = nested.optString("line", "").trim()
-            if (nestedLine.isNotEmpty()) {
-                parseLogLine(nestedLine)?.let { return it }
-            }
-            val paths = LinkedHashMap<String, String>()
+            val nestedLineParsed = if (nestedLine.isNotEmpty()) parseLogLine(nestedLine) else null
+            val nestedPaths = LinkedHashMap<String, String>()
             val pathsObj = nested.optJSONObject("paths")
             if (pathsObj != null) {
                 for (k in KNOWN_PATHS) {
                     if (pathsObj.has(k) && !pathsObj.isNull(k)) {
-                        paths[k] = pathsObj.optString(k, "").trim().take(40)
+                        nestedPaths[k] = pathsObj.optString(k, "").trim().take(40)
                     }
                 }
             } else {
                 for (k in KNOWN_PATHS) {
                     if (nested.has(k) && !nested.isNull(k)) {
-                        paths[k] = nested.optString(k, "").trim().take(40)
+                        nestedPaths[k] = nested.optString(k, "").trim().take(40)
                     }
                 }
             }
+            val mergedPaths = LinkedHashMap<String, String>()
+            nestedLineParsed?.let { mergedPaths.putAll(it.pathStates) }
+            mergedPaths.putAll(nestedPaths)
+            lineParsed?.let { mergedPaths.putAll(it.pathStates) }
+
+            val nestedPillar = nested.optString("pillar", "").trim().lowercase(Locale.ROOT).take(16)
+            val mergedPillar = (lineParsed?.pillar?.ifBlank { null })
+                ?: nestedPillar.ifBlank { null }
+                ?: nestedLineParsed?.pillar.orEmpty()
+
+            val nestedScalar = nested.optLong("scalar_fallbacks", nested.optLong("scalar_fb", 0L)).coerceAtLeast(0L)
+            val nestedTile32 = nested.optLong("tile32_scalar_fallbacks", nested.optLong("tile32_fb", 0L)).coerceAtLeast(0L)
+            val nestedRotRej = nested.optLong(
+                "rot_in_rejects",
+                nested.optLong("rot_in_reject", nested.optLong("rot_in_rej", 0L)),
+            ).coerceAtLeast(0L)
+            val nestedDmabuf = nested.optLong(
+                "dmabuf_sync_fallbacks",
+                nested.optLong("dmabuf_sync_fallback", nested.optLong("dmabuf_sync_fb", 0L)),
+            ).coerceAtLeast(0L)
+
             return Q4PerfFastPathTelemetry(
-                pillar = nested.optString("pillar", "").trim().lowercase(Locale.ROOT).take(16),
-                pathStates = paths,
-                strictFastPath = nested.optBoolean("strict", nested.optBoolean("strict_fastpath", false)),
-                hasWarnPrefix = nested.optBoolean("warn", nested.optBoolean("has_unexpected_slowpath", false)),
-                scalarFallbacks = nested.optLong("scalar_fallbacks", nested.optLong("scalar_fb", 0L)).coerceAtLeast(0L),
-                tile32ScalarFallbacks = nested.optLong("tile32_scalar_fallbacks", nested.optLong("tile32_fb", 0L)).coerceAtLeast(0L),
-                rotInRejects = nested.optLong("rot_in_rejects", nested.optLong("rot_in_rej", 0L)).coerceAtLeast(0L),
-                dmabufSyncFallbacks = nested.optLong("dmabuf_sync_fallbacks", nested.optLong("dmabuf_sync_fb", 0L)).coerceAtLeast(0L),
+                pillar = mergedPillar,
+                pathStates = mergedPaths,
+                strictFastPath = (lineParsed?.strictFastPath == true) ||
+                    (nestedLineParsed?.strictFastPath == true) ||
+                    nested.optBoolean("strict", nested.optBoolean("strict_fastpath", false)),
+                hasWarnPrefix = (lineParsed?.hasWarnPrefix == true) ||
+                    (nestedLineParsed?.hasWarnPrefix == true) ||
+                    nested.optBoolean("warn", nested.optBoolean("has_unexpected_slowpath", false)),
+                scalarFallbacks = maxOf(lineParsed?.scalarFallbacks ?: 0L, nestedLineParsed?.scalarFallbacks ?: 0L, nestedScalar),
+                tile32ScalarFallbacks = maxOf(lineParsed?.tile32ScalarFallbacks ?: 0L, nestedLineParsed?.tile32ScalarFallbacks ?: 0L, nestedTile32),
+                rotInRejects = maxOf(lineParsed?.rotInRejects ?: 0L, nestedLineParsed?.rotInRejects ?: 0L, nestedRotRej),
+                dmabufSyncFallbacks = maxOf(lineParsed?.dmabufSyncFallbacks ?: 0L, nestedLineParsed?.dmabufSyncFallbacks ?: 0L, nestedDmabuf),
             )
         }
     }
@@ -566,9 +633,11 @@ data class Android16RuntimeComplianceSnapshot(
     val requestedPermissionsCount: Int = 0,
     val maxPlayPermissionsCap: Int = Android16RuntimeComplianceProbe.MAX_PLAY_PERMISSIONS,
     val forbiddenPermissionsFound: List<String> = emptyList(),
+    val inspectedFromApk: Boolean = false,
 ) {
+    /** Fail-closed: requires at least 1 inspected native `.so` (`0/0` NEVER vacuously passes!). */
     val allNativeLibs16KbAligned: Boolean
-        get() = misalignedLibNames.isEmpty() && aligned16KbLibs == totalNativeLibs
+        get() = totalNativeLibs > 0 && misalignedLibNames.isEmpty() && aligned16KbLibs == totalNativeLibs
 
     val permissionsCompliant: Boolean
         get() = if (isPlayFlavor) {
@@ -582,10 +651,11 @@ data class Android16RuntimeComplianceSnapshot(
 
     fun formatRedactedReportLine(): String {
         val pageKb = (kernelPageSizeBytes.coerceAtLeast(0L) / 1024L)
-        val elfStatus = if (allNativeLibs16KbAligned) {
-            "PASS ($aligned16KbLibs/$totalNativeLibs PT_LOAD>=16KB)"
-        } else {
-            "FAIL ($aligned16KbLibs/$totalNativeLibs, bad=${misalignedLibNames.joinToString(",")})"
+        val sourceTag = if (inspectedFromApk) "apk" else "dir"
+        val elfStatus = when {
+            totalNativeLibs <= 0 -> "FAIL (0/0 native libs found)"
+            allNativeLibs16KbAligned -> "PASS ($aligned16KbLibs/$totalNativeLibs PT_LOAD>=16KB, src=$sourceTag)"
+            else -> "FAIL ($aligned16KbLibs/$totalNativeLibs, src=$sourceTag, bad=${misalignedLibNames.joinToString(",")})"
         }
         val permStatus = if (isPlayFlavor) {
             val tag = if (permissionsCompliant) "PASS" else "FAIL"
@@ -600,7 +670,7 @@ data class Android16RuntimeComplianceSnapshot(
         val pageKb = (kernelPageSizeBytes.coerceAtLeast(0L) / 1024L)
         val okBadge = if (overallPass) "PASS" else "WARN"
         return if (isArabic) {
-            "توافق Android 16 ($okBadge): صفحة ${pageKb}KB · مكتبات 16KB ($aligned16KbLibs/$totalNativeLibs) · أذونات $requestedPermissionsCount (محظور=${forbiddenPermissionsFound.size})"
+            "توافق ${ltrIso("Android 16")} (${ltrIso(okBadge)}): صفحة ${ltrIso("${pageKb}KB")} · مكتبات ${ltrIso("16KB")} (${ltrIso("$aligned16KbLibs/$totalNativeLibs")}) · أذونات ${ltrIso(requestedPermissionsCount.toString())} (محظور=${ltrIso(forbiddenPermissionsFound.size.toString())})"
         } else {
             "Android 16 Check ($okBadge): ${pageKb}KB page · 16KB ELF ($aligned16KbLibs/$totalNativeLibs) · perms=$requestedPermissionsCount (forbidden=${forbiddenPermissionsFound.size})"
         }
@@ -610,8 +680,10 @@ data class Android16RuntimeComplianceSnapshot(
 /**
  * Clean-room runtime diagnostic probe checking:
  * 1. Process kernel page size (`Os.sysconf(_SC_PAGESIZE)` -> `4096 B` or `16384 B`).
- * 2. Every ELF64 `.so` in `applicationInfo.nativeLibraryDir` has every `PT_LOAD` segment aligned
- *    to `>= 16 KB` (`0x4000`) and a multiple of `0x4000` (Android 15/16 Play Store mandate).
+ * 2. Every ELF64 `.so` in `applicationInfo.nativeLibraryDir` OR (when `extractNativeLibs="false"` /
+ *    `useLegacyPackaging = false` leaves `nativeLibraryDir` empty) inside `sourceDir` +
+ *    `splitSourceDirs` APKs (`lib/<abi>/<name>.so` uncompressed `STORED`, ZIP data offset `% 16384 == 0`,
+ *    and every ELF64 `PT_LOAD` `p_align` power-of-2 `>= 16 KB` with `(p_offset % 16KB) == (p_vaddr % 16KB)`).
  * 3. Live requested permissions against Harmony's exact Google Play ceiling (`PLAY_PERMS <= 12`,
  *    `FORBIDDEN_PERMS == 0` matching `.github/workflows/android-ci.yml`).
  */
@@ -619,7 +691,11 @@ object Android16RuntimeComplianceProbe {
     const val PAGE_SIZE_16KB: Long = 16_384L
     const val MAX_PLAY_PERMISSIONS: Int = 12
     private const val ELF_PT_LOAD: Int = 1
-    private const val MAX_ELF_HEADER_INSPECT_BYTES: Int = 64 * 1024
+    private const val MAX_PHDR_COUNT: Int = 512
+    private const val MAX_PHDR_TABLE_BYTES: Int = 256 * 1024
+    private const val ZIP_EOCD_SIG: Int = 0x06054b50
+    private const val ZIP_CD_SIG: Int = 0x02014b50
+    private const val ZIP_LFH_SIG: Int = 0x04034b50
 
     /**
      * Exact 15 banned Google Play permissions audited in `.github/workflows/android-ci.yml`.
@@ -648,9 +724,72 @@ object Android16RuntimeComplianceProbe {
         val ptLoadAlignments: List<Long>,
     )
 
+    private data class Elf64PhdrMeta(
+        val ePhoff: Long,
+        val ePhentsize: Int,
+        val ePhnum: Int,
+        val tableBytes: Int,
+    )
+
+    private fun isPowerOfTwo(v: Long): Boolean = v > 0L && (v and (v - 1L)) == 0L
+
+    private fun parseElf64HeaderMeta(ehdrBytes: ByteArray): Elf64PhdrMeta? {
+        if (ehdrBytes.size < 64) return null
+        val isElf = ehdrBytes[0] == 0x7F.toByte() &&
+            ehdrBytes[1] == 'E'.code.toByte() &&
+            ehdrBytes[2] == 'L'.code.toByte() &&
+            ehdrBytes[3] == 'F'.code.toByte()
+        if (!isElf || ehdrBytes[4] != 2.toByte() || ehdrBytes[5] != 1.toByte()) return null
+        val bb = ByteBuffer.wrap(ehdrBytes, 0, 64).order(ByteOrder.LITTLE_ENDIAN)
+        val ePhoff = bb.getLong(32)
+        val ePhentsize = bb.getShort(54).toInt() and 0xFFFF
+        val ePhnum = bb.getShort(56).toInt() and 0xFFFF
+        if (ePhoff < 0L || ePhentsize < 56 || ePhnum <= 0 || ePhnum > MAX_PHDR_COUNT) return null
+        val tableBytesLong = ePhentsize.toLong() * ePhnum.toLong()
+        if (tableBytesLong <= 0L || tableBytesLong > MAX_PHDR_TABLE_BYTES.toLong()) return null
+        return Elf64PhdrMeta(
+            ePhoff = ePhoff,
+            ePhentsize = ePhentsize,
+            ePhnum = ePhnum,
+            tableBytes = tableBytesLong.toInt(),
+        )
+    }
+
+    private fun inspectElf64ProgramHeaders(
+        phdrBytes: ByteArray,
+        ePhentsize: Int,
+        ePhnum: Int,
+    ): ElfAlignmentResult {
+        val needed = ePhentsize.toLong() * ePhnum.toLong()
+        if (phdrBytes.size.toLong() < needed) {
+            return ElfAlignmentResult(isElf64 = true, aligned16Kb = false, ptLoadAlignments = emptyList())
+        }
+        val bb = ByteBuffer.wrap(phdrBytes).order(ByteOrder.LITTLE_ENDIAN)
+        val aligns = ArrayList<Long>(ePhnum)
+        var allCongruent = true
+        val pageMask = PAGE_SIZE_16KB - 1L
+        for (i in 0 until ePhnum) {
+            val off = i * ePhentsize
+            val pType = bb.getInt(off)
+            if (pType == ELF_PT_LOAD) {
+                val pOffset = bb.getLong(off + 8)
+                val pVaddr = bb.getLong(off + 16)
+                val pAlign = bb.getLong(off + 48)
+                aligns += pAlign
+                if ((pOffset and pageMask) != (pVaddr and pageMask)) {
+                    allCongruent = false
+                }
+            }
+        }
+        val ok = aligns.isNotEmpty() &&
+            allCongruent &&
+            aligns.all { it >= PAGE_SIZE_16KB && isPowerOfTwo(it) }
+        return ElfAlignmentResult(isElf64 = true, aligned16Kb = ok, ptLoadAlignments = aligns)
+    }
+
     /**
-     * Pure JVM ELF64 `PT_LOAD` `p_align` parser verifying every loadable segment is `>= 0x4000`
-     * and an exact multiple of `0x4000` (`16 KB`).
+     * Pure JVM ELF64 `PT_LOAD` parser verifying every loadable segment has power-of-2
+     * `p_align >= 0x4000` (`16 KB`) AND `(p_offset % 0x4000) == (p_vaddr % 0x4000)`.
      */
     fun inspectElf64PageAlignment(headerBytes: ByteArray): ElfAlignmentResult {
         if (headerBytes.size < 64) {
@@ -660,63 +799,202 @@ object Android16RuntimeComplianceProbe {
             headerBytes[1] == 'E'.code.toByte() &&
             headerBytes[2] == 'L'.code.toByte() &&
             headerBytes[3] == 'F'.code.toByte()
-        val isClass64 = headerBytes[4] == 2.toByte()
-        val isLittleEndian = headerBytes[5] == 1.toByte()
-        if (!isElf || !isClass64 || !isLittleEndian) {
+        if (!isElf || headerBytes[4] != 2.toByte() || headerBytes[5] != 1.toByte()) {
             return ElfAlignmentResult(isElf64 = false, aligned16Kb = false, ptLoadAlignments = emptyList())
         }
-        val bb = ByteBuffer.wrap(headerBytes).order(ByteOrder.LITTLE_ENDIAN)
-        val ePhoff = bb.getLong(32)
-        val ePhentsize = bb.getShort(54).toInt() and 0xFFFF
-        val ePhnum = bb.getShort(56).toInt() and 0xFFFF
-        if (ePhoff < 0L || ePhentsize < 56 || ePhnum <= 0 || ePhnum > 512) {
+        val meta = parseElf64HeaderMeta(headerBytes)
+            ?: return ElfAlignmentResult(isElf64 = true, aligned16Kb = false, ptLoadAlignments = emptyList())
+        if (meta.ePhoff > headerBytes.size.toLong() || meta.ePhoff > headerBytes.size.toLong() - meta.tableBytes.toLong()) {
             return ElfAlignmentResult(isElf64 = true, aligned16Kb = false, ptLoadAlignments = emptyList())
         }
-        val tableEnd = ePhoff + ePhentsize.toLong() * ePhnum.toLong()
-        if (tableEnd > headerBytes.size.toLong()) {
-            return ElfAlignmentResult(isElf64 = true, aligned16Kb = false, ptLoadAlignments = emptyList())
-        }
-        val aligns = ArrayList<Long>(ePhnum)
-        for (i in 0 until ePhnum) {
-            val off = (ePhoff + i.toLong() * ePhentsize.toLong()).toInt()
-            val pType = bb.getInt(off)
-            if (pType == ELF_PT_LOAD) {
-                val pAlign = bb.getLong(off + 48)
-                aligns += pAlign
-            }
-        }
-        val ok = aligns.isNotEmpty() && aligns.all { it >= PAGE_SIZE_16KB && (it % PAGE_SIZE_16KB == 0L) }
-        return ElfAlignmentResult(isElf64 = true, aligned16Kb = ok, ptLoadAlignments = aligns)
+        val phdrSlice = headerBytes.copyOfRange(meta.ePhoff.toInt(), meta.ePhoff.toInt() + meta.tableBytes)
+        return inspectElf64ProgramHeaders(phdrSlice, meta.ePhentsize, meta.ePhnum)
     }
 
+    private fun inspectElfFromRaf(raf: RandomAccessFile, baseOffset: Long, regionLength: Long): ElfAlignmentResult {
+        if (baseOffset < 0L || regionLength < 64L || baseOffset > raf.length() - 64L) {
+            return ElfAlignmentResult(isElf64 = false, aligned16Kb = false, ptLoadAlignments = emptyList())
+        }
+        val ehdr = ByteArray(64)
+        raf.seek(baseOffset)
+        raf.readFully(ehdr)
+        val isElf = ehdr[0] == 0x7F.toByte() &&
+            ehdr[1] == 'E'.code.toByte() &&
+            ehdr[2] == 'L'.code.toByte() &&
+            ehdr[3] == 'F'.code.toByte()
+        if (!isElf || ehdr[4] != 2.toByte() || ehdr[5] != 1.toByte()) {
+            return ElfAlignmentResult(isElf64 = false, aligned16Kb = false, ptLoadAlignments = emptyList())
+        }
+        val meta = parseElf64HeaderMeta(ehdr)
+            ?: return ElfAlignmentResult(isElf64 = true, aligned16Kb = false, ptLoadAlignments = emptyList())
+        if (meta.ePhoff > regionLength - meta.tableBytes.toLong()) {
+            return ElfAlignmentResult(isElf64 = true, aligned16Kb = false, ptLoadAlignments = emptyList())
+        }
+        val phdrPos = baseOffset + meta.ePhoff
+        if (phdrPos < baseOffset || phdrPos > raf.length() - meta.tableBytes.toLong()) {
+            return ElfAlignmentResult(isElf64 = true, aligned16Kb = false, ptLoadAlignments = emptyList())
+        }
+        val phdrs = ByteArray(meta.tableBytes)
+        raf.seek(phdrPos)
+        raf.readFully(phdrs)
+        return inspectElf64ProgramHeaders(phdrs, meta.ePhentsize, meta.ePhnum)
+    }
+
+    /**
+     * Seeks directly to `e_phoff` (never truncating at 64 KiB) to validate ELF64 `PT_LOAD`
+     * power-of-2 `>= 16 KB` alignment and offset/vaddr congruence.
+     */
     fun inspectElfFile(soFile: File): ElfAlignmentResult {
-        if (!soFile.isFile || !soFile.canRead()) {
+        if (!soFile.isFile || !soFile.canRead() || soFile.length() < 64L) {
             return ElfAlignmentResult(isElf64 = false, aligned16Kb = false, ptLoadAlignments = emptyList())
         }
-        val toRead = minOf(soFile.length(), MAX_ELF_HEADER_INSPECT_BYTES.toLong()).toInt()
-        if (toRead < 64) {
-            return ElfAlignmentResult(isElf64 = false, aligned16Kb = false, ptLoadAlignments = emptyList())
-        }
-        val bytes = ByteArray(toRead)
         return runCatching {
-            RandomAccessFile(soFile, "r").use { raf -> raf.readFully(bytes) }
-            inspectElf64PageAlignment(bytes)
+            RandomAccessFile(soFile, "r").use { raf ->
+                inspectElfFromRaf(raf, baseOffset = 0L, regionLength = raf.length())
+            }
         }.getOrElse {
             ElfAlignmentResult(isElf64 = false, aligned16Kb = false, ptLoadAlignments = emptyList())
         }
     }
 
+    private data class ApkSoEntryResult(
+        val libName: String,
+        val aligned16Kb: Boolean,
+    )
+
     /**
-     * Pure JVM directory + permission evaluator for deterministic unit testing and live Android execution.
+     * Inspects `lib/<abi>/<name>.so` directly inside APK/split-APK ZIP archives when
+     * `extractNativeLibs="false"` (`useLegacyPackaging = false`) leaves `nativeLibraryDir` empty.
+     * Verifies BOTH uncompressed `STORED` 16 KB ZIP data-offset alignment (`dataOffset % 16384 == 0`)
+     * AND ELF64 `PT_LOAD` 16 KB alignment + congruence.
+     */
+    private fun inspectApkArchiveNativeLibs(
+        apkFile: File,
+        preferredAbis: List<String>,
+    ): List<ApkSoEntryResult> {
+        if (!apkFile.isFile || !apkFile.canRead() || apkFile.length() < 22L) return emptyList()
+        return runCatching {
+            RandomAccessFile(apkFile, "r").use { raf ->
+                val fileLen = raf.length()
+                val tailLen = minOf(fileLen, 65_535L + 22L).toInt()
+                val tailStart = fileLen - tailLen
+                val tail = ByteArray(tailLen)
+                raf.seek(tailStart)
+                raf.readFully(tail)
+                val tailBb = ByteBuffer.wrap(tail).order(ByteOrder.LITTLE_ENDIAN)
+
+                var eocdIdx = -1
+                for (i in tailLen - 22 downTo 0) {
+                    if (tailBb.getInt(i) == ZIP_EOCD_SIG) {
+                        val commentLen = tailBb.getShort(i + 20).toInt() and 0xFFFF
+                        if (i + 22 + commentLen == tailLen) {
+                            eocdIdx = i
+                            break
+                        }
+                    }
+                }
+                if (eocdIdx < 0) return@use emptyList()
+
+                val cdEntries = tailBb.getShort(eocdIdx + 10).toInt() and 0xFFFF
+                val cdSize = tailBb.getInt(eocdIdx + 12).toLong() and 0xFFFFFFFFL
+                val cdOffset = tailBb.getInt(eocdIdx + 16).toLong() and 0xFFFFFFFFL
+                if (cdEntries <= 0 || cdSize <= 0L || cdSize > 32L * 1024L * 1024L ||
+                    cdOffset < 0L || cdOffset + cdSize > fileLen
+                ) {
+                    return@use emptyList()
+                }
+
+                val cdBuf = ByteArray(cdSize.toInt())
+                raf.seek(cdOffset)
+                raf.readFully(cdBuf)
+                val cdBb = ByteBuffer.wrap(cdBuf).order(ByteOrder.LITTLE_ENDIAN)
+
+                data class RawZipSo(
+                    val abi: String,
+                    val libName: String,
+                    val method: Int,
+                    val uncompSize: Long,
+                    val localHeaderOffset: Long,
+                )
+
+                val discovered = mutableListOf<RawZipSo>()
+                var pos = 0
+                var seen = 0
+                while (seen < cdEntries && pos + 46 <= cdBuf.size) {
+                    if (cdBb.getInt(pos) != ZIP_CD_SIG) break
+                    val method = cdBb.getShort(pos + 10).toInt() and 0xFFFF
+                    val uncompSize = cdBb.getInt(pos + 24).toLong() and 0xFFFFFFFFL
+                    val fnameLen = cdBb.getShort(pos + 28).toInt() and 0xFFFF
+                    val extraLen = cdBb.getShort(pos + 30).toInt() and 0xFFFF
+                    val commentLen = cdBb.getShort(pos + 32).toInt() and 0xFFFF
+                    val localHdrOff = cdBb.getInt(pos + 42).toLong() and 0xFFFFFFFFL
+                    val nextPos = pos + 46 + fnameLen + extraLen + commentLen
+                    if (nextPos > cdBuf.size) break
+                    val entryName = String(cdBuf, pos + 46, fnameLen, Charsets.UTF_8)
+                    if (entryName.startsWith("lib/") && entryName.endsWith(".so", ignoreCase = true)) {
+                        val parts = entryName.split('/')
+                        if (parts.size == 3 && parts[1].isNotEmpty() && parts[2].isNotEmpty()) {
+                            discovered += RawZipSo(
+                                abi = parts[1],
+                                libName = parts[2],
+                                method = method,
+                                uncompSize = uncompSize,
+                                localHeaderOffset = localHdrOff,
+                            )
+                        }
+                    }
+                    pos = nextPos
+                    seen++
+                }
+                if (discovered.isEmpty()) return@use emptyList()
+
+                val targetAbi = preferredAbis.firstOrNull { abi -> discovered.any { it.abi == abi } }
+                    ?: discovered.first().abi
+                val lfh = ByteArray(30)
+                val lfhBb = ByteBuffer.wrap(lfh).order(ByteOrder.LITTLE_ENDIAN)
+                discovered
+                    .filter { it.abi == targetAbi }
+                    .sortedBy { it.libName }
+                    .map { item ->
+                        if (item.method != ZipEntry.STORED) {
+                            return@map ApkSoEntryResult(libName = item.libName, aligned16Kb = false)
+                        }
+                        if (item.localHeaderOffset < 0L || item.localHeaderOffset > fileLen - 30L) {
+                            return@map ApkSoEntryResult(libName = item.libName, aligned16Kb = false)
+                        }
+                        raf.seek(item.localHeaderOffset)
+                        raf.readFully(lfh)
+                        if (lfhBb.getInt(0) != ZIP_LFH_SIG) {
+                            return@map ApkSoEntryResult(libName = item.libName, aligned16Kb = false)
+                        }
+                        val lfNameLen = lfhBb.getShort(26).toInt() and 0xFFFF
+                        val lfExtraLen = lfhBb.getShort(28).toInt() and 0xFFFF
+                        val dataOffset = item.localHeaderOffset + 30L + lfNameLen.toLong() + lfExtraLen.toLong()
+                        val zipAligned = (dataOffset % PAGE_SIZE_16KB == 0L)
+                        val elfRes = inspectElfFromRaf(raf, baseOffset = dataOffset, regionLength = item.uncompSize)
+                        ApkSoEntryResult(
+                            libName = item.libName,
+                            aligned16Kb = zipAligned && elfRes.aligned16Kb,
+                        )
+                    }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    /**
+     * Pure JVM directory/APK + permission evaluator for deterministic unit testing and live Android execution.
      */
     fun evaluate(
         kernelPageSizeBytes: Long,
         nativeLibDir: File?,
         requestedPermissions: Collection<String>,
         isPlayFlavor: Boolean,
+        apkFiles: Collection<File> = emptyList(),
+        preferredAbis: List<String> = listOf("arm64-v8a"),
     ): Android16RuntimeComplianceSnapshot {
         var totalSo = 0
         var alignedSo = 0
+        var fromApk = false
         val badNames = mutableListOf<String>()
         if (nativeLibDir != null && nativeLibDir.isDirectory) {
             nativeLibDir.listFiles().orEmpty()
@@ -732,6 +1010,25 @@ object Android16RuntimeComplianceProbe {
                     }
                 }
         }
+        // When extractNativeLibs="false" (useLegacyPackaging = false), nativeLibraryDir has 0 .so
+        // files: inspect uncompressed 16 KB-aligned lib/<abi>/*.so directly inside source/split APKs.
+        if (totalSo == 0 && apkFiles.isNotEmpty()) {
+            val seenNames = LinkedHashSet<String>()
+            val effectiveAbis = preferredAbis.filter { it.isNotBlank() }.ifEmpty { listOf("arm64-v8a") }
+            for (apk in apkFiles.distinctBy { it.absolutePath }) {
+                val apkEntries = inspectApkArchiveNativeLibs(apk, effectiveAbis)
+                for (entry in apkEntries) {
+                    if (!seenNames.add(entry.libName)) continue
+                    fromApk = true
+                    totalSo++
+                    if (entry.aligned16Kb) {
+                        alignedSo++
+                    } else {
+                        badNames += entry.libName.take(48)
+                    }
+                }
+            }
+        }
         val distinctPerms = requestedPermissions.map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
         val forbidden = distinctPerms.filter { it in FORBIDDEN_PLAY_PERMISSIONS }
         return Android16RuntimeComplianceSnapshot(
@@ -743,6 +1040,7 @@ object Android16RuntimeComplianceProbe {
             requestedPermissionsCount = distinctPerms.size,
             maxPlayPermissionsCap = MAX_PLAY_PERMISSIONS,
             forbiddenPermissionsFound = forbidden,
+            inspectedFromApk = fromApk,
         )
     }
 
@@ -754,9 +1052,15 @@ object Android16RuntimeComplianceProbe {
         isPlayFlavor: Boolean,
     ): Android16RuntimeComplianceSnapshot {
         val pageSize = runCatching { Os.sysconf(OsConstants._SC_PAGESIZE) }.getOrDefault(4096L)
-        val nativeDir = runCatching {
-            context.applicationInfo.nativeLibraryDir?.takeIf { it.isNotBlank() }?.let(::File)
-        }.getOrNull()
+        val appInfo = runCatching { context.applicationInfo }.getOrNull()
+        val nativeDir = appInfo?.nativeLibraryDir?.takeIf { it.isNotBlank() }?.let(::File)
+        val apkFiles = buildList {
+            appInfo?.sourceDir?.takeIf { it.isNotBlank() }?.let { add(File(it)) }
+            appInfo?.splitSourceDirs?.forEach { splitPath ->
+                if (!splitPath.isNullOrBlank()) add(File(splitPath))
+            }
+        }
+        val supportedAbis = runCatching { Build.SUPPORTED_ABIS?.toList().orEmpty() }.getOrDefault(emptyList())
         val perms: List<String> = runCatching {
             val pm = context.packageManager
             val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -775,6 +1079,8 @@ object Android16RuntimeComplianceProbe {
             nativeLibDir = nativeDir,
             requestedPermissions = perms,
             isPlayFlavor = isPlayFlavor,
+            apkFiles = apkFiles,
+            preferredAbis = supportedAbis.ifEmpty { listOf("arm64-v8a") },
         )
     }
 }

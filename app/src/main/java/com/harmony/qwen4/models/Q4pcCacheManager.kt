@@ -274,6 +274,7 @@ object Q4pcCacheManager {
         totalStorageBytes: Long = 256L * 1024L * 1024L * 1024L,
         nowMs: Long = System.currentTimeMillis(),
         pinnedSlotPrefix: String = "l0_sticky",
+        activeSessionEpoch: Long? = null,
     ): MaintenanceReport {
         val budget = resolveBudget(
             prefEnabled = true,
@@ -330,9 +331,22 @@ object Q4pcCacheManager {
             }
 
             // Trunk fingerprint mismatch & corrupt/truncated header purge (V4 -> V5-A upgrade auto-reclaim).
-            // Preserve valid PR #307 AEAD / Delta-Log / Phase-Manifest containers (Q4AE / Q4DL / Q4PH).
-            if (isAeadOrDeltaOrPhaseMagic(f)) {
+            // Validate PR #307 AEAD / Delta-Log / Phase-Manifest headers strictly:
+            // - Prior-process ephemeral `.q4ae` files are permanently undecryptable -> purge immediately.
+            // - 4-byte truncated/corrupt files are NEVER preserved.
+            if (isValidRetainableV42Artifact(f, activeSessionEpoch)) {
                 survivors += f
+                continue
+            }
+            if (name.endsWith(".q4ae", ignoreCase = true) ||
+                name.endsWith(".q4state.dlog", ignoreCase = true) ||
+                name.endsWith(".q4ph", ignoreCase = true)
+            ) {
+                val sz = f.length()
+                if (f.delete()) {
+                    deletedFpMismatch++
+                    bytesFreed += sz
+                }
                 continue
             }
             val fileFp = readModelFpSha256Hex(f)
@@ -496,22 +510,50 @@ object Q4pcCacheManager {
         return removed to freed
     }
 
-    private fun isAeadOrDeltaOrPhaseMagic(file: File): Boolean {
-        if (!file.isFile || file.length() < 4L) return false
+    private fun isValidRetainableV42Artifact(file: File, activeSessionEpoch: Long?): Boolean {
+        if (!file.isFile) return false
+        val len = file.length()
+        if (len < 16L) return false
         return runCatching {
-            val buf = ByteArray(4)
+            val headLen = minOf(len, 64L).toInt()
+            val buf = ByteArray(headLen)
             RandomAccessFile(file, "r").use { it.readFully(buf) }
-            val magic = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN).getInt(0)
-            magic == MAGIC_Q4AE || magic == MAGIC_Q4DL || magic == MAGIC_Q4PH
+            val bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN)
+            val magic = bb.getInt(0)
+            when (magic) {
+                MAGIC_Q4AE -> {
+                    // Ephemeral Q4AE containers require a complete 64-byte v1 header AND an active
+                    // matching in-process session epoch; prior-process `.q4ae` files are permanently
+                    // undecryptable and MUST be purged on cold start/maintenance.
+                    if (activeSessionEpoch == null || len < 64L || headLen < 64) return@runCatching false
+                    val version = bb.getShort(4)
+                    val artifactKind = bb.getShort(6)
+                    val flags = bb.getInt(8)
+                    val aadLen = bb.getInt(12)
+                    val generationId = bb.getLong(16)
+                    val ptLen = bb.getLong(24)
+                    val fileEpoch = bb.getInt(44)
+                    version == 1.toShort() &&
+                        artifactKind in 1..5 &&
+                        flags == 0 &&
+                        aadLen >= 0 &&
+                        generationId >= 0L &&
+                        ptLen >= 0L &&
+                        64L + ptLen == len &&
+                        fileEpoch == (activeSessionEpoch and 0xFFFFFFFFL).toInt()
+                }
+                MAGIC_Q4DL, MAGIC_Q4PH -> {
+                    // Reject 4-byte corrupt stubs; require at least 16 bytes for delta-log / phase header.
+                    len >= 16L
+                }
+                else -> false
+            }
         }.getOrDefault(false)
     }
 
-    private fun isOrphanTempName(name: String): Boolean =
+    internal fun isOrphanTempName(name: String): Boolean =
         name.endsWith(".tmp", ignoreCase = true) ||
-            name.contains(".q4state.tmp", ignoreCase = true) ||
-            name.contains(".q4pc.tmp", ignoreCase = true) ||
-            name.contains(".q4ks.tmp", ignoreCase = true) ||
-            name.contains(".q4ae.tmp", ignoreCase = true)
+            name.contains(".tmp.", ignoreCase = true)
 
     private fun isStateSnapshotName(name: String): Boolean =
         name.endsWith(".q4state", ignoreCase = true) ||

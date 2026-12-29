@@ -136,6 +136,7 @@ class InMemoryDocumentChunkIndex(
             docs: List<DocumentChunk>,
             rawQuery: String,
             limit: Int = 12,
+            diversifyAcrossDocs: Boolean = true,
         ): List<ScoredDocumentChunk> {
             if (docs.isEmpty()) return emptyList()
             val safeLimit = limit.coerceIn(1, 50)
@@ -209,10 +210,66 @@ class InMemoryDocumentChunkIndex(
                 }
             }
 
-            return scored
-                .sortedWith(compareByDescending<ScoredDocumentChunk> { it.score }.thenBy { it.chunk.chunkIndex })
-                .take(safeLimit)
+            val sorted = scored.sortedWith(
+                compareByDescending<ScoredDocumentChunk> { it.score }.thenBy { it.chunk.chunkIndex },
+            )
+            return if (diversifyAcrossDocs) {
+                DocumentChunkDiversifier.diversify(sorted, safeLimit)
+            } else {
+                sorted.take(safeLimit)
+            }
         }
+    }
+}
+
+/**
+ * Clean-room multi-document BM25 diversifier preventing a single large PDF from crowding out
+ * smaller attached documents during multi-document RAG retrieval:
+ * - Single-document candidate lists (`<= 1` distinct `docId`) pass through unchanged (`take(limit)`).
+ * - Multi-document lists first pick the highest-scoring chunk from each distinct document
+ *   (ordered by descending relevance score), then fill any remaining slots with the top remaining
+ *   chunks globally.
+ */
+object DocumentChunkDiversifier {
+
+    fun diversify(
+        ranked: List<ScoredDocumentChunk>,
+        limit: Int,
+    ): List<ScoredDocumentChunk> {
+        val safeLimit = limit.coerceAtLeast(0)
+        if (ranked.isEmpty() || safeLimit == 0) return emptyList()
+        val ordered = ranked.sortedWith(
+            compareByDescending<ScoredDocumentChunk> { it.score }.thenBy { it.chunk.chunkIndex },
+        )
+        val distinctDocs = ordered.asSequence().map { it.chunk.docId }.distinct().take(2).count()
+        if (distinctDocs <= 1) {
+            return ordered.take(safeLimit)
+        }
+
+        val chosen = ArrayList<ScoredDocumentChunk>(minOf(safeLimit, ordered.size))
+        val chosenIds = HashSet<String>(safeLimit * 2)
+        val seenDocIds = HashSet<String>()
+
+        // Pass 1: Top chunk per distinct attached document (breadth-first multi-doc coverage)
+        for (hit in ordered) {
+            if (chosen.size >= safeLimit) break
+            if (seenDocIds.add(hit.chunk.docId)) {
+                chosen += hit
+                chosenIds += hit.chunk.id
+            }
+        }
+
+        // Pass 2: Fill remaining slots by global relevance score
+        if (chosen.size < safeLimit) {
+            for (hit in ordered) {
+                if (chosen.size >= safeLimit) break
+                if (hit.chunk.id !in chosenIds) {
+                    chosen += hit
+                    chosenIds += hit.chunk.id
+                }
+            }
+        }
+        return chosen
     }
 }
 
@@ -420,12 +477,17 @@ object DocumentPromptComposer {
     ): String {
         if (userPrompt.isBlank() || !backend.hasDocumentChunks(convId)) return ""
         val ftsQuery = ArabicTextNormalizer.buildFtsOrQuery(userPrompt)
-        val hits = backend.searchDocumentChunks(convId, ftsQuery, userPrompt, limit = maxChunks + alreadyInjectedIds.size + 4)
-            .map { it.chunk }
-            .filter { it.id !in alreadyInjectedIds }
-            .take(maxChunks)
+        val fetchLimit = maxOf(maxChunks * 3, maxChunks + alreadyInjectedIds.size + 6).coerceAtMost(50)
+        val filteredScored = backend.searchDocumentChunks(convId, ftsQuery, userPrompt, limit = fetchLimit)
+            .filter { it.chunk.id !in alreadyInjectedIds }
+        val hits = DocumentChunkDiversifier.diversify(filteredScored, maxChunks).map { it.chunk }
         if (hits.isEmpty()) return ""
-        val docName = hits.first().docName
+        val distinctNames = hits.map { it.docName }.distinct()
+        val docName = if (distinctNames.size == 1) {
+            distinctNames.first()
+        } else {
+            distinctNames.joinToString(" + ").take(120)
+        }
         return formatChunksBlock(docName = docName, outline = "", chunks = hits, maxTokens = maxTokens)
     }
 

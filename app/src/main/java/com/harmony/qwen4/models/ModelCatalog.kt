@@ -161,6 +161,7 @@ data class ModelArtifact(
 object ModelCatalog {
     const val HF_REPO_ID = "MidhatN/Harmony-v4"
     const val HF_BASE_URL = "https://huggingface.co/MidhatN/Harmony-v4/resolve/main/"
+    const val HF_MIRROR_BASE_URL = "https://hf-mirror.com/MidhatN/Harmony-v4/resolve/main/"
     const val MANIFEST_URL = "${HF_BASE_URL}manifest.json"
     const val SHA256SUMS_URL = "${HF_BASE_URL}manifests/SHA256SUMS.json"
     const val GITHUB_REPO_URL = "https://github.com/midhatn/harmony-hexagon-v81"
@@ -517,9 +518,23 @@ object ModelCatalog {
 
     private val ALLOWED_HTTPS_PREFIXES: List<String> = listOf(
         HF_BASE_URL,
+        HF_MIRROR_BASE_URL,
         "https://github.com/midhatn/harmony-hexagon-v81/releases/download/",
         "https://github.com/midhatn/harmony-android/releases/download/",
     )
+
+    /**
+     * Derives the official `hf-mirror.com` failover URL for an official `MidhatN/Harmony-v4`
+     * Hugging Face download URL (`null` for non-HF or disallowed URLs). All bytes downloaded from
+     * any mirror remain strictly verified against Harmony's pinned 64-hex SHA-256.
+     */
+    fun deriveHfMirrorUrl(url: String): String? {
+        val trimmed = url.trim()
+        if (!trimmed.startsWith(HF_BASE_URL)) return null
+        val rel = trimmed.removePrefix(HF_BASE_URL)
+        val candidate = "$HF_MIRROR_BASE_URL$rel"
+        return candidate.takeIf { isAllowedDownloadUrl(it) }
+    }
 
     fun isAllowedDownloadUrl(url: String): Boolean {
         if (!url.startsWith("https://")) return false

@@ -189,12 +189,12 @@ class V42AdpfSerenoLiveWiringUnitTest {
     fun mainActivityEngineServiceAndThermalCacheWireAdpfSerenoAndFiveReadingFieldsLive() {
         val mainActivitySrc = resolveAppFile("src/main/java/com/harmony/qwen4/MainActivity.kt").readText(Charsets.UTF_8)
         assertTrue(
-            "MainActivity.onStart must start :app-scoped ADPF session",
-            mainActivitySrc.contains("AdpfWorkDurationController.shared.startFromAndroid(this)"),
+            "MainActivity.onStart must start :app-scoped ADPF session off the Main Thread",
+            mainActivitySrc.contains("AdpfWorkDurationController.shared.startFromAndroidAsync(this)"),
         )
         assertTrue(
-            "MainActivity.onStop/onDestroy must close :app-scoped ADPF session",
-            mainActivitySrc.contains("AdpfWorkDurationController.shared.close()"),
+            "MainActivity.onStop/onDestroy must close :app-scoped ADPF session off the Main Thread",
+            mainActivitySrc.contains("AdpfWorkDurationController.shared.closeAsync()"),
         )
 
         val engineSvcSrc = resolveAppFile("src/main/java/com/harmony/qwen4/engine/HarmonyEngineService.kt").readText(Charsets.UTF_8)
@@ -203,8 +203,11 @@ class V42AdpfSerenoLiveWiringUnitTest {
             engineSvcSrc.contains("AdpfWorkDurationController.shared.startFromAndroid"),
         )
         assertTrue(
-            "HarmonyEngineService must forward SERENO effective thermal status to HarmonyNative.safeSetThermalStatus",
-            engineSvcSrc.contains("forwardSerenoEffectiveThermalStatus(postThermal, force = true)") &&
+            "HarmonyEngineService must serialize thermal forwarding under thermalForwardLock, dispatch listener off Main Thread, and forward overrideRawThermalStatus",
+            engineSvcSrc.contains("synchronized(thermalForwardLock)") &&
+                engineSvcSrc.contains("pm.addThermalStatusListener(executor, listener)") &&
+                engineSvcSrc.contains("overrideRawThermalStatus = rawThermalStatus") &&
+                engineSvcSrc.contains("forwardSerenoEffectiveThermalStatus(postThermal, force = true)") &&
                 engineSvcSrc.contains("forwardSerenoEffectiveThermalStatus(status, force = true)") &&
                 engineSvcSrc.contains("forwardSerenoEffectiveThermalStatus(pollRawThermal, force = false)") &&
                 engineSvcSrc.contains("resolveSerenoEffectiveEngineThermalStatus(") &&

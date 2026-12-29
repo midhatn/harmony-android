@@ -109,6 +109,7 @@
     <string name="saf_workspace_pick_btn">Choose Folder</string>
     <string name="saf_workspace_change_btn">Change Folder</string>
     <string name="saf_workspace_clear_btn">Disconnect</string>
+    <string name="saf_workspace_undo_btn">Undo Last Edit</string>
     <string name="saf_workspace_empty">No workspace folder connected</string>
     <string name="saf_workspace_selected_prefix">Folder: %1$s</string>
     <string name="saf_workspace_saved_toast">Workspace folder connected</string>

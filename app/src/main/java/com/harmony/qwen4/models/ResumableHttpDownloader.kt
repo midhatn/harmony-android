@@ -247,32 +247,48 @@ object ResumableHttpDownloader {
         useParallelPool: Boolean,
         network: Network?,
         allowLoopback: Boolean,
+        readTimeoutMsOverride: Long = 0L,
+        callTimeoutMsOverride: Long = 0L,
     ): OkHttpClient {
-        if (network == null) {
-            return when {
+        val baseClient = if (network == null) {
+            when {
                 useParallelPool && allowLoopback -> defaultLoopbackParallelClient
                 useParallelPool -> defaultPublicParallelClient
                 allowLoopback -> defaultLoopbackNoRedirectClient
                 else -> defaultPublicNoRedirectClient
             }
-        }
-        return synchronized(scopedClientLock) {
-            val cache = if (useParallelPool) networkParallelClients else networkNoRedirectClients
-            val base = if (useParallelPool) parallelClient else noRedirectClient
-            val pair = cache.getOrPut(network) {
-                val sf = runCatching { network.socketFactory }.getOrNull()
-                val pub = base.newBuilder().apply {
-                    if (sf != null) socketFactory(sf)
-                    dns(buildValidatedDns(network, allowLoopback = false))
-                }.build()
-                val loop = base.newBuilder().apply {
-                    if (sf != null) socketFactory(sf)
-                    dns(buildValidatedDns(network, allowLoopback = true))
-                }.build()
-                pub to loop
+        } else {
+            synchronized(scopedClientLock) {
+                val cache = if (useParallelPool) networkParallelClients else networkNoRedirectClients
+                val base = if (useParallelPool) parallelClient else noRedirectClient
+                val pair = cache.getOrPut(network) {
+                    val sf = runCatching { network.socketFactory }.getOrNull()
+                    val pub = base.newBuilder().apply {
+                        if (sf != null) socketFactory(sf)
+                        dns(buildValidatedDns(network, allowLoopback = false))
+                    }.build()
+                    val loop = base.newBuilder().apply {
+                        if (sf != null) socketFactory(sf)
+                        dns(buildValidatedDns(network, allowLoopback = true))
+                    }.build()
+                    pub to loop
+                }
+                if (allowLoopback) pair.second else pair.first
             }
-            if (allowLoopback) pair.second else pair.first
         }
+        if (readTimeoutMsOverride <= 0L && callTimeoutMsOverride <= 0L) return baseClient
+        return baseClient.newBuilder().apply {
+            if (readTimeoutMsOverride > 0L) {
+                val boundedRead = readTimeoutMsOverride.coerceIn(200L, 60_000L)
+                readTimeout(boundedRead, TimeUnit.MILLISECONDS)
+                if (boundedRead < baseClient.connectTimeoutMillis.toLong()) {
+                    connectTimeout(boundedRead, TimeUnit.MILLISECONDS)
+                }
+            }
+            if (callTimeoutMsOverride > 0L) {
+                callTimeout(callTimeoutMsOverride.coerceIn(200L, 60_000L), TimeUnit.MILLISECONDS)
+            }
+        }.build()
     }
 
     private fun executeWithValidatedRedirects(
@@ -280,6 +296,7 @@ object ResumableHttpDownloader {
         initialUrl: String,
         allowLoopback: Boolean,
         networkProvider: (() -> Network?)?,
+        readTimeoutMsOverride: Long = 0L,
         buildRequest: (String) -> Request,
     ): Response {
         var curUrl = initialUrl
@@ -291,6 +308,7 @@ object ResumableHttpDownloader {
                 useParallelPool = useParallelPool,
                 network = networkProvider?.invoke(),
                 allowLoopback = allowLoopback,
+                readTimeoutMsOverride = readTimeoutMsOverride,
             )
             val resp = client.newCall(buildRequest(curUrl)).execute()
             if (resp.code in listOf(301, 302, 303, 307, 308)) {
@@ -528,6 +546,7 @@ object ResumableHttpDownloader {
         sourceUrl: String,
         allowLoopback: Boolean = isInitialLoopbackUrl(sourceUrl),
         networkProvider: (() -> Network?)? = null,
+        probeTimeoutMs: Long = 0L,
     ): ResolvedEndpoint? {
         var curUrl = sourceUrl
         for (hop in 0 until MAX_REDIRECT_HOPS) {
@@ -538,6 +557,8 @@ object ResumableHttpDownloader {
                 useParallelPool = false,
                 network = networkProvider?.invoke(),
                 allowLoopback = allowLoopback,
+                readTimeoutMsOverride = probeTimeoutMs,
+                callTimeoutMsOverride = probeTimeoutMs,
             )
             val req = Request.Builder()
                 .url(curUrl)
@@ -593,8 +614,16 @@ object ResumableHttpDownloader {
         customExpectedRole: ModelRole? = null,
         networkProvider: (() -> Network?)? = null,
         requireExpectedSha256: Boolean = false,
+        enableAutoMirrorFailover: Boolean = true,
+        mirrorCoordinator: MirrorProbeCoordinator = MirrorProbeCoordinator.shared,
+        stallTimeoutMs: Long = DownloadStallWatchdog.DEFAULT_STALL_TIMEOUT_MS,
     ): Result {
-        val allUrls = (listOf(url) + mirrors).distinct()
+        val autoMirrors = if (enableAutoMirrorFailover) {
+            listOfNotNull(ModelCatalog.deriveHfMirrorUrl(url))
+        } else {
+            emptyList()
+        }
+        val allUrls = (listOf(url) + mirrors + autoMirrors).distinct()
         val allowedUrls = allUrls.filter { u ->
             ModelCatalog.isAllowedDownloadUrl(u) ||
                 (allowCustomValidatedUrl &&
@@ -625,32 +654,92 @@ object ResumableHttpDownloader {
             }
         }
 
-        var lastError = "Download failed"
-        for (candidateUrl in allowedUrls) {
+        return TargetFileDownloadGuard.withFileLock(destFile) {
             if (isCancelled()) {
-                return Result(false, destFile, error = "Download paused/cancelled")
+                return@withFileLock Result(false, destFile, error = "Download paused/cancelled")
             }
-            val allowLoopback = allowLoopbackForTest || isInitialLoopbackUrl(candidateUrl)
-            val attempt = downloadFromSingleSource(
-                sourceUrl = candidateUrl,
-                destFile = destFile,
-                expectedSizeBytes = expectedSizeBytes,
-                expectedSha256 = expectedSha256,
-                isCancelled = isCancelled,
-                onProgress = onProgress,
-                maxStreams = maxStreams,
-                chunkSizeBytes = chunkSizeBytes,
-                parallelThresholdBytes = parallelThresholdBytes,
-                allowLoopback = allowLoopback,
-                networkProvider = networkProvider,
-                requireExpectedSha256 = requireExpectedSha256,
-            )
-            if (attempt.success || isCancelled()) {
-                return attempt
+            val preResolvedByUrl = HashMap<String, ResolvedEndpoint>()
+            val orderedUrls = if (allowedUrls.size > 1 && enableAutoMirrorFailover) {
+                val outcomes = mirrorCoordinator.orderMirrorsWithOutcomesBlocking(allowedUrls) { cand ->
+                    val allowLoop = allowLoopbackForTest || isInitialLoopbackUrl(cand)
+                    val t0 = System.currentTimeMillis()
+                    val resolved = runCatching {
+                        resolveEndpointOnce(
+                            sourceUrl = cand,
+                            allowLoopback = allowLoop,
+                            networkProvider = networkProvider,
+                            probeTimeoutMs = MirrorProbeCoordinator.DEFAULT_PROBE_TIMEOUT_MS,
+                        )
+                    }.getOrNull()
+                    val dt = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                    val host = runCatching { URI(cand).host.orEmpty() }.getOrDefault("")
+                    if (resolved != null) {
+                        MirrorProbeOutcome(
+                            url = cand,
+                            host = host,
+                            reachable = true,
+                            acceptsRanges = resolved.acceptsRanges,
+                            totalBytes = resolved.totalBytes,
+                            latencyMs = dt,
+                            resolvedEndpoint = resolved,
+                        )
+                    } else {
+                        MirrorProbeOutcome(
+                            url = cand,
+                            host = host,
+                            reachable = false,
+                            latencyMs = dt,
+                            error = "Probe unreachable",
+                        )
+                    }
+                }
+                for (o in outcomes) {
+                    if (o.resolvedEndpoint != null) {
+                        preResolvedByUrl[o.url] = o.resolvedEndpoint
+                    }
+                }
+                outcomes.map { it.url }
+            } else {
+                allowedUrls
             }
-            lastError = attempt.error
+
+            var lastError = "Download failed"
+            for (idx in orderedUrls.indices) {
+                val candidateUrl = orderedUrls[idx]
+                if (isCancelled()) {
+                    return@withFileLock Result(false, destFile, error = "Download paused/cancelled")
+                }
+                val allowLoopback = allowLoopbackForTest || isInitialLoopbackUrl(candidateUrl)
+                val hasAlternateMirror = idx < orderedUrls.lastIndex
+                val attempt = downloadFromSingleSource(
+                    sourceUrl = candidateUrl,
+                    destFile = destFile,
+                    expectedSizeBytes = expectedSizeBytes,
+                    expectedSha256 = expectedSha256,
+                    isCancelled = isCancelled,
+                    onProgress = onProgress,
+                    maxStreams = maxStreams,
+                    chunkSizeBytes = chunkSizeBytes,
+                    parallelThresholdBytes = parallelThresholdBytes,
+                    allowLoopback = allowLoopback,
+                    networkProvider = networkProvider,
+                    requireExpectedSha256 = requireExpectedSha256,
+                    stallTimeoutMs = stallTimeoutMs,
+                    hasAlternateMirror = hasAlternateMirror,
+                    // Reuse pre-resolved endpoint only for the immediate primary mirror (idx == 0);
+                    // fallback mirrors triggered minutes later always resolve fresh signed CDN URLs.
+                    preResolvedEndpoint = if (idx == 0) preResolvedByUrl[candidateUrl] else null,
+                )
+                if (attempt.success || isCancelled()) {
+                    return@withFileLock attempt
+                }
+                if (hasAlternateMirror) {
+                    mirrorCoordinator.recordMirrorFailure(candidateUrl)
+                }
+                lastError = attempt.error
+            }
+            Result(success = false, destFile = destFile, error = lastError)
         }
-        return Result(success = false, destFile = destFile, error = lastError)
     }
 
     private fun downloadFromSingleSource(
@@ -666,17 +755,21 @@ object ResumableHttpDownloader {
         allowLoopback: Boolean,
         networkProvider: (() -> Network?)?,
         requireExpectedSha256: Boolean,
+        stallTimeoutMs: Long = DownloadStallWatchdog.DEFAULT_STALL_TIMEOUT_MS,
+        hasAlternateMirror: Boolean = false,
+        preResolvedEndpoint: ResolvedEndpoint? = null,
     ): Result {
         val parent = destFile.parentFile ?: return Result(false, destFile, error = "Invalid target path")
         parent.mkdirs()
         val partFile = File(parent, "${destFile.name}.part")
         val metaFile = File(parent, "${destFile.name}.part.meta")
 
-        val resolved = runCatching {
+        val resolved = preResolvedEndpoint ?: runCatching {
             resolveEndpointOnce(
                 sourceUrl = sourceUrl,
                 allowLoopback = allowLoopback,
                 networkProvider = networkProvider,
+                probeTimeoutMs = if (hasAlternateMirror) stallTimeoutMs.coerceIn(1_000L, 10_000L) else 0L,
             )
         }.getOrNull()
             ?: return Result(
@@ -710,6 +803,8 @@ object ResumableHttpDownloader {
                 allowLoopback = allowLoopback,
                 networkProvider = networkProvider,
                 requireExpectedSha256 = requireExpectedSha256,
+                stallTimeoutMs = stallTimeoutMs,
+                hasAlternateMirror = hasAlternateMirror,
             )
         }
 
@@ -731,6 +826,8 @@ object ResumableHttpDownloader {
             allowLoopback = allowLoopback,
             networkProvider = networkProvider,
             requireExpectedSha256 = requireExpectedSha256,
+            stallTimeoutMs = stallTimeoutMs,
+            hasAlternateMirror = hasAlternateMirror,
         )
     }
 
@@ -749,6 +846,8 @@ object ResumableHttpDownloader {
         allowLoopback: Boolean,
         networkProvider: (() -> Network?)?,
         requireExpectedSha256: Boolean,
+        stallTimeoutMs: Long = DownloadStallWatchdog.DEFAULT_STALL_TIMEOUT_MS,
+        hasAlternateMirror: Boolean = false,
     ): Result {
         val parent = destFile.parentFile ?: return Result(false, destFile, error = "Invalid parent dir")
         val chunks = computeChunkRanges(totalBytes, chunkSizeBytes)
@@ -812,6 +911,11 @@ object ResumableHttpDownloader {
         }
 
         val totalWrittenBytes = AtomicLong(alreadyDoneBytes)
+        val stallWatchdog = DownloadStallWatchdog(
+            stallTimeoutMs = stallTimeoutMs,
+            initialBytes = alreadyDoneBytes,
+        )
+        val readTimeoutForMirror = if (hasAlternateMirror && stallTimeoutMs > 0L) stallTimeoutMs else 0L
         val activeWorkers = AtomicInteger(0)
         val downloadedChunkCount = AtomicInteger(0)
         val fatalError = AtomicReference<String?>(null)
@@ -912,6 +1016,7 @@ object ResumableHttpDownloader {
                                                 initialUrl = targetUrl,
                                                 allowLoopback = allowLoopback,
                                                 networkProvider = networkProvider,
+                                                readTimeoutMsOverride = readTimeoutForMirror,
                                             ) { hopUrl ->
                                                 Request.Builder()
                                                     .url(hopUrl)
@@ -975,7 +1080,8 @@ object ResumableHttpDownloader {
                                                         }
                                                         remaining -= n
                                                         chunkBytesCommitted += n
-                                                        totalWrittenBytes.addAndGet(n.toLong())
+                                                        val newTotal = totalWrittenBytes.addAndGet(n.toLong())
+                                                        stallWatchdog.onProgress(newTotal)
                                                         emitProgress(force = false)
                                                     }
                                                 }
@@ -1004,6 +1110,19 @@ object ResumableHttpDownloader {
                                             if (chunkBytesCommitted > 0L && !chunkOk) {
                                                 totalWrittenBytes.addAndGet(-chunkBytesCommitted)
                                                 chunkBytesCommitted = 0L
+                                            }
+                                            val isStallTimeout = t is java.net.SocketTimeoutException &&
+                                                hasAlternateMirror &&
+                                                stallTimeoutMs > 0L &&
+                                                (stallWatchdog.isStalled(totalWrittenBytes.get()) ||
+                                                    stallWatchdog.stalledDurationMs(totalWrittenBytes.get()) >= (stallTimeoutMs * 8L) / 10L)
+                                            if (isStallTimeout && !isCancelled()) {
+                                                fatalError.compareAndSet(
+                                                    null,
+                                                    "Mirror stalled on chunk ${chunk.index} after ${stallTimeoutMs}ms — failing over to next mirror",
+                                                )
+                                                synchronized(queueLock) { queueLock.notifyAll() }
+                                                break
                                             }
                                             if (attempts >= 5 && !isCancelled()) {
                                                 fatalError.compareAndSet(null, "Chunk ${chunk.index} failed: ${t.message}")
@@ -1119,6 +1238,8 @@ object ResumableHttpDownloader {
         allowLoopback: Boolean,
         networkProvider: (() -> Network?)?,
         requireExpectedSha256: Boolean,
+        stallTimeoutMs: Long = DownloadStallWatchdog.DEFAULT_STALL_TIMEOUT_MS,
+        hasAlternateMirror: Boolean = false,
     ): Result {
         val parent = destFile.parentFile ?: return Result(false, destFile, error = "Invalid target path")
         var existingBytes = if (partFile.isFile) partFile.length() else 0L
@@ -1131,6 +1252,11 @@ object ResumableHttpDownloader {
             return Result(false, destFile, error = "Insufficient free F2FS storage for ${destFile.name}.")
         }
 
+        val stallWatchdog = DownloadStallWatchdog(
+            stallTimeoutMs = stallTimeoutMs,
+            initialBytes = existingBytes,
+        )
+        val readTimeoutForMirror = if (hasAlternateMirror && stallTimeoutMs > 0L) stallTimeoutMs else 0L
         var allow416Reset = true
         var networkAttempts = 0
         while (true) {
@@ -1151,6 +1277,7 @@ object ResumableHttpDownloader {
                     initialUrl = sourceUrl,
                     allowLoopback = allowLoopback,
                     networkProvider = networkProvider,
+                    readTimeoutMsOverride = readTimeoutForMirror,
                 ) { hopUrl ->
                     val reqBuilder = Request.Builder()
                         .url(hopUrl)
@@ -1258,6 +1385,7 @@ object ResumableHttpDownloader {
                                         written += read
                                         bytesReadThisReq += read
                                         val now = System.currentTimeMillis()
+                                        stallWatchdog.onProgress(written, now)
                                         if (now - lastEmitMs >= 350L) {
                                             val dtMs = (now - lastEmitMs).coerceAtLeast(1L)
                                             val bps = ((written - lastEmitBytes) * 1000L) / dtMs
@@ -1315,6 +1443,19 @@ object ResumableHttpDownloader {
             } catch (t: Throwable) {
                 if (isCancelled()) {
                     return Result(false, destFile, error = "Download paused/cancelled", usedUrl = sourceUrl)
+                }
+                val partNow = if (partFile.isFile) partFile.length() else existingBytes
+                val stalledOnRead = t is java.net.SocketTimeoutException &&
+                    hasAlternateMirror &&
+                    stallTimeoutMs > 0L
+                if (stalledOnRead) {
+                    // Preserve flushed .part bytes on disk and fail over immediately to the next mirror for Range resume!
+                    return Result(
+                        false,
+                        destFile,
+                        error = "Mirror stalled after ${stallTimeoutMs}ms at $partNow B — switching mirror",
+                        usedUrl = sourceUrl,
+                    )
                 }
                 transientRetryError = "Network error: ${t.message ?: t::class.java.simpleName}"
             }

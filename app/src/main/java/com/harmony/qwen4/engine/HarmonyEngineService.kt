@@ -60,6 +60,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -126,9 +128,12 @@ class HarmonyEngineService : Service() {
     private var lastWakeLockInGrace: Boolean = false
     private var wifiLock: WifiManager.WifiLock? = null
     private var thermalListener: PowerManager.OnThermalStatusChangedListener? = null
+    private var thermalListenerExecutor: ExecutorService? = null
 
     @Volatile
     private var activeNpuLeaseToken: NpuLeaseToken? = null
+
+    private val thermalForwardLock = Any()
 
     @Volatile
     private var lastForwardedEngineThermalStatus: Int = Int.MIN_VALUE
@@ -913,9 +918,12 @@ class HarmonyEngineService : Service() {
     private fun forwardSerenoEffectiveThermalStatus(
         rawThermalStatus: Int,
         force: Boolean = false,
-    ): Int {
+    ): Int = synchronized(thermalForwardLock) {
         val effective = runCatching {
-            val thermalSnap = ThermalTelemetryCache.shared.readFromAndroid(this)
+            val thermalSnap = ThermalTelemetryCache.shared.readFromAndroid(
+                context = this,
+                overrideRawThermalStatus = rawThermalStatus,
+            )
             val fastRpcSnap = FastRpcRttTracker.shared.snapshot()
             resolveSerenoEffectiveEngineThermalStatus(
                 rawThermalStatus = rawThermalStatus,
@@ -930,12 +938,16 @@ class HarmonyEngineService : Service() {
             lastForwardedEngineThermalStatus = effective
             HarmonyNative.safeSetThermalStatus(effective)
         }
-        return effective
+        effective
     }
 
     private fun registerThermalListener() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+        val executor = thermalListenerExecutor?.takeIf { !it.isShutdown }
+            ?: Executors.newSingleThreadExecutor { r ->
+                Thread(r, "harmony-thermal-cb").apply { isDaemon = true }
+            }.also { thermalListenerExecutor = it }
         val listener = PowerManager.OnThermalStatusChangedListener { status ->
             forwardSerenoEffectiveThermalStatus(status, force = true)
             val snap = NdGuardNpuLease.shared.onThermalStatusChanged(status)
@@ -952,21 +964,28 @@ class HarmonyEngineService : Service() {
         }
         thermalListener = listener
         try {
-            pm.addThermalStatusListener(listener)
+            // 2-arg API 29+ overload keeps thermal callbacks + Binder IPC off :engine Main Thread!
+            pm.addThermalStatusListener(executor, listener)
         } catch (_: Throwable) {
             // Ignore on emulators lacking thermal HAL
         }
     }
 
     private fun unregisterThermalListener() {
-        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-        val listener = thermalListener ?: return
-        try {
-            pm.removeThermalStatusListener(listener)
-        } catch (_: Throwable) {
-            // Ignore
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val listener = thermalListener
+        if (pm != null && listener != null) {
+            try {
+                pm.removeThermalStatusListener(listener)
+            } catch (_: Throwable) {
+                // Ignore
+            }
         }
         thermalListener = null
+        thermalListenerExecutor?.let { exec ->
+            runCatching { exec.shutdownNow() }
+        }
+        thermalListenerExecutor = null
     }
 
     private fun probeLoopbackHealth(port: Int): EngineTelemetry? {
@@ -1627,7 +1646,9 @@ class HarmonyEngineService : Service() {
         }
         NdGuardNpuLease.shared.preemptAndRevoke("engine_destroyed")
         activeNpuLeaseToken = null
-        lastForwardedEngineThermalStatus = Int.MIN_VALUE
+        synchronized(thermalForwardLock) {
+            lastForwardedEngineThermalStatus = Int.MIN_VALUE
+        }
         releaseWakeLock()
         releaseWifiLock()
         // Notify :app that :engine stopped cleanly (including STOP_SERVICE_DIRECT 60 s idle teardown)

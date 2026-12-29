@@ -217,6 +217,7 @@ class ThermalTelemetryCache(
         thresholdsProvider: () -> Map<Int, Float>? = { null },
         computeHeadroomProvider: () -> ComputeHeadroomReading? = { null },
         fastRpcProvider: () -> FastRpcRttSnapshot? = { null },
+        overrideRawThermalStatus: Int? = null,
     ): CachedThermalReading {
         val base = synchronized(lock) {
             val nowMs = clockMs()
@@ -228,11 +229,18 @@ class ThermalTelemetryCache(
                 thresholdsLoaded = true
             }
 
-            // 2. Keep currentThermalStatus live (<= 1,500 ms freshness), independent of 11 s headroom TTL
+            // 2. Keep currentThermalStatus live (<= 1,500 ms freshness), independent of 11 s headroom TTL.
+            // Live OnThermalStatusChangedListener overrides bypass the 1,500 ms TTL immediately so
+            // escalations (e.g. NONE -> MODERATE) latch 30 s cooling hysteresis without dropping!
             val statusStale = lastStatusAtMs == Long.MIN_VALUE ||
                 nowMs < lastStatusAtMs ||
                 (nowMs - lastStatusAtMs) >= statusTtlMs
-            if (statusStale) {
+            if (overrideRawThermalStatus != null &&
+                ThermalCoolingHysteresis.isKnownAndroidThermalStatus(overrideRawThermalStatus)
+            ) {
+                cachedStatus = overrideRawThermalStatus
+                lastStatusAtMs = nowMs
+            } else if (statusStale) {
                 val rawStatus = runCatching { statusProvider() }.getOrDefault(cachedStatus)
                 if (ThermalCoolingHysteresis.isKnownAndroidThermalStatus(rawStatus)) {
                     cachedStatus = rawStatus
@@ -322,8 +330,13 @@ class ThermalTelemetryCache(
     /**
      * Reads cached thermal telemetry + live Android battery status into a [ThermalAndBatterySnapshot].
      * Never collapses unavailable/`NaN` headroom into `0.0f`.
+     * Pass [overrideRawThermalStatus] from `OnThermalStatusChangedListener` to bypass the 1,500 ms
+     * status TTL and immediately latch cooling hysteresis on live escalations.
      */
-    fun readFromAndroid(context: Context): ThermalAndBatterySnapshot {
+    fun readFromAndroid(
+        context: Context,
+        overrideRawThermalStatus: Int? = null,
+    ): ThermalAndBatterySnapshot {
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val reading = read(
             statusProvider = {
@@ -350,6 +363,7 @@ class ThermalTelemetryCache(
             fastRpcProvider = {
                 FastRpcRttTracker.shared.snapshot()
             },
+            overrideRawThermalStatus = overrideRawThermalStatus,
         )
 
         val batteryIntent = runCatching {

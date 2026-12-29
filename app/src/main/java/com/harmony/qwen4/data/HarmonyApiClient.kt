@@ -188,6 +188,10 @@ data class ElasticShrinkResult(
     val shrunk: Boolean = false,
     val bytesReclaimed: Long = 0L,
     val elapsedMs: Double = 0.0,
+    val kvAeadShredded: Boolean = false,
+    val kvAeadShredNs: Long = 0L,
+    val kvAeadShredEvents: Long = 0L,
+    val urgentReclaim: Boolean = false,
 )
 
 /**
@@ -298,20 +302,23 @@ class HarmonyApiClient {
 
     /**
      * Triggers native `:engine` `POST /api/trim` (`moderate` | `ui_hidden` | `critical`) to flush
-     * reclaimable prefix/visual/engram caches immediately on Android memory pressure.
+     * reclaimable prefix/visual/engram caches immediately on Android memory pressure, and optionally
+     * triggers PR `#320` hardware `0 ms` AES-256-GCM AEAD crypto-shredding (`shred_aead` + `reason`).
      */
     suspend fun trimEngineMemory(
         port: Int,
         apiKey: String = "",
         level: String = "moderate",
         baseUrlOverride: String? = null,
+        shredAead: Boolean = false,
+        reason: String = "",
     ): ElasticShrinkResult = withContext(Dispatchers.IO) {
         val safeLevel = when (level.lowercase(Locale.ROOT)) {
             "critical", "ui_hidden", "moderate" -> level.lowercase(Locale.ROOT)
             else -> "moderate"
         }
         val root = baseUrlOverride?.trimEnd('/') ?: "http://127.0.0.1:$port"
-        val body = JSONObject().put("level", safeLevel).toString()
+        val body = buildTrimRequestJson(level = safeLevel, shredAead = shredAead, reason = reason)
         try {
             val req = Request.Builder()
                 .url("$root/api/trim")
@@ -324,6 +331,39 @@ class HarmonyApiClient {
             }
         } catch (e: CancellationException) {
             throw e
+        } catch (_: Throwable) {
+            ElasticShrinkResult(ok = false, action = "trim:$safeLevel")
+        }
+    }
+
+    /**
+     * Synchronous loopback `POST /api/trim` variant for non-coroutine teardown paths (such as
+     * `ViewModel.onCleared()` daemon cleanup thread when `viewModelScope` is already cancelled).
+     */
+    fun trimEngineMemoryBlocking(
+        port: Int,
+        apiKey: String = "",
+        level: String = "critical",
+        baseUrlOverride: String? = null,
+        shredAead: Boolean = false,
+        reason: String = "",
+    ): ElasticShrinkResult {
+        val safeLevel = when (level.lowercase(Locale.ROOT)) {
+            "critical", "ui_hidden", "moderate" -> level.lowercase(Locale.ROOT)
+            else -> "moderate"
+        }
+        val root = baseUrlOverride?.trimEnd('/') ?: "http://127.0.0.1:$port"
+        val body = buildTrimRequestJson(level = safeLevel, shredAead = shredAead, reason = reason)
+        return try {
+            val req = Request.Builder()
+                .url("$root/api/trim")
+                .applyAuth(apiKey)
+                .post(body.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            shortClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return ElasticShrinkResult(ok = false, action = "trim:$safeLevel")
+                parseElasticShrinkJson(readBoundedBodyString(resp, MAX_CONTROL_BODY_BYTES).orEmpty(), fallbackAction = "trim:$safeLevel")
+            }
         } catch (_: Throwable) {
             ElasticShrinkResult(ok = false, action = "trim:$safeLevel")
         }
@@ -749,6 +789,26 @@ class HarmonyApiClient {
             return (safePerImage * temporalPairs).coerceIn(VIDEO_MIN_TOKENS, VIDEO_MAX_TOKENS)
         }
 
+        fun buildTrimRequestJson(
+            level: String = "moderate",
+            shredAead: Boolean = false,
+            reason: String = "",
+        ): String {
+            val safeLevel = when (level.lowercase(Locale.ROOT)) {
+                "critical", "ui_hidden", "moderate" -> level.lowercase(Locale.ROOT)
+                else -> "moderate"
+            }
+            val obj = JSONObject().put("level", safeLevel)
+            if (shredAead) {
+                obj.put("shred_aead", true)
+            }
+            val cleanReason = reason.trim().replace(Regex("[^A-Za-z0-9_\\-]"), "_").take(32)
+            if (cleanReason.isNotEmpty()) {
+                obj.put("reason", cleanReason)
+            }
+            return obj.toString()
+        }
+
         fun parseElasticShrinkJson(raw: String, fallbackAction: String = "shrink"): ElasticShrinkResult {
             if (raw.isBlank()) return ElasticShrinkResult(ok = false, action = fallbackAction)
             return try {
@@ -759,6 +819,10 @@ class HarmonyApiClient {
                     shrunk = obj.optBoolean("shrunk", false),
                     bytesReclaimed = obj.optLong("bytes_reclaimed", 0L).coerceAtLeast(0L),
                     elapsedMs = obj.optDouble("elapsed_ms", 0.0).coerceAtLeast(0.0),
+                    kvAeadShredded = obj.optBoolean("kv_aead_shredded", false),
+                    kvAeadShredNs = obj.optLong("kv_aead_shred_ns", 0L).coerceAtLeast(0L),
+                    kvAeadShredEvents = obj.optLong("kv_aead_shred_events", 0L).coerceAtLeast(0L),
+                    urgentReclaim = obj.optBoolean("urgent_reclaim", false),
                 )
             } catch (_: Throwable) {
                 ElasticShrinkResult(ok = false, action = fallbackAction)
