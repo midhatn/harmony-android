@@ -109,6 +109,7 @@
     <string name="saf_workspace_pick_btn">اختيار مجلد</string>
     <string name="saf_workspace_change_btn">تغيير المجلد</string>
     <string name="saf_workspace_clear_btn">فصل المجلد</string>
+    <string name="saf_workspace_undo_btn">تراجع عن آخر تعديل</string>
     <string name="saf_workspace_empty">لم يتم ربط مجلد عمل بعد</string>
     <string name="saf_workspace_selected_prefix">المجلد: %1$s</string>
     <string name="saf_workspace_saved_toast">تم ربط مجلد مساحة العمل</string>

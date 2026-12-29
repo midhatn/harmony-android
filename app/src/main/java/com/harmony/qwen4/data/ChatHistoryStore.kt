@@ -2560,14 +2560,15 @@ class ChatHistoryStore(context: Context) :
                         docs = fetched.map { it.first },
                         rawQuery = rawQuery,
                         limit = fetched.size.coerceAtLeast(1),
+                        diversifyAcrossDocs = false,
                     ).associate { it.chunk.id to it.score }
-                    fetched
+                    val ranked = fetched
                         .map { (chunk, ftsScore) ->
                             val combined = ftsScore + (bm25ById[chunk.id] ?: 0.0)
                             ScoredDocumentChunk(chunk = chunk, score = combined)
                         }
                         .sortedWith(compareByDescending<ScoredDocumentChunk> { it.score }.thenBy { it.chunk.chunkIndex })
-                        .take(bounded)
+                    DocumentChunkDiversifier.diversify(ranked, bounded)
                 } else {
                     // Fallback when matchinfo() is unavailable: fetch wider candidate pool & rank by BM25
                     val candidates = ArrayList<DocumentChunk>()

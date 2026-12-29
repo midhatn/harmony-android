@@ -642,6 +642,8 @@ data class HarmonyUiState(
     val agentRestartRecoveryEnabled: Boolean = AgentRecoverySettings.DEFAULT_AGENT_RESTART_RECOVERY,
     // Zero-Permission SAF Local Workspace + Tier-0 Reflex Engine state
     val safWorkspace: SafWorkspaceInfo = SafWorkspaceInfo(),
+    val canUndoWorkspaceEdit: Boolean = false,
+    val lastWorkspaceUndoSummary: String = "",
     val reflexEngineReady: Boolean = false,
     // Day-One Offline Creative Studio (Slide -> Editable PPTX & Picture -> Live Code)
     val creativeStudio: CreativeStudioUiState = CreativeStudioUiState(),
@@ -754,6 +756,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         recoveryCheckpointFile = recoveryCheckpointFile,
     )
     private val safWorkspaceStore = SafWorkspaceStore(appContext)
+    private val agentWorkspaceUndoStore = com.harmony.qwen4.data.AgentWorkspaceUndoStore.defaultForContext(appContext)
     private fun officeWorkspaceDir(isIncognito: Boolean): File =
         File(appContext.cacheDir, if (isIncognito) "exports/incognito_office" else "exports/office").apply { mkdirs() }
     private fun clearIncognitoOfficeWorkspace() {
@@ -1988,6 +1991,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val loadedCustomKey = runCatching { prefs.customEndpointApiKey }.getOrDefault("")
             val loadedMcpServers = runCatching { mcpServerStore.loadServers() }.getOrDefault(emptyList())
             val loadedSafWorkspace = runCatching { safWorkspaceStore.loadWorkspace() }.getOrDefault(SafWorkspaceInfo())
+            val loadedSafHasUndo = if (loadedSafWorkspace.isConfigured) {
+                runCatching { agentWorkspaceUndoStore.hasUndoForWorkspace(loadedSafWorkspace.treeUriString) }.getOrDefault(false)
+            } else {
+                false
+            }
+            val loadedSafUndoSummary = if (loadedSafHasUndo) {
+                runCatching { agentWorkspaceUndoStore.peekLatestSummary(loadedSafWorkspace.treeUriString) }.getOrDefault("")
+            } else {
+                ""
+            }
             val loadedBatteryOpt = readBatteryOptIgnored()
             val loadedSanity = runCatching { siliconSanityStore.load() }.getOrNull()
             val loadedThermal = readCurrentThermalStatus()
@@ -2042,6 +2055,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         cur.safWorkspace
                     } else {
                         loadedSafWorkspace
+                    },
+                    canUndoWorkspaceEdit = if (userMutatedSafWorkspace.get()) {
+                        cur.canUndoWorkspaceEdit
+                    } else {
+                        cur.canUndoWorkspaceEdit || loadedSafHasUndo
+                    },
+                    lastWorkspaceUndoSummary = if (userMutatedSafWorkspace.get()) {
+                        cur.lastWorkspaceUndoSummary
+                    } else {
+                        cur.lastWorkspaceUndoSummary.ifBlank { loadedSafUndoSummary }
                     },
                     ignoringBatteryOpt = loadedBatteryOpt,
                     siliconSanityResult = cur.siliconSanityResult ?: loadedSanity,
@@ -13278,7 +13301,15 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     fun setSafWorkspaceUri(treeUri: Uri): Boolean {
         userMutatedSafWorkspace.set(true)
         val saved = safWorkspaceStore.saveWorkspaceUri(treeUri) ?: return false
-        _ui.update { it.copy(safWorkspace = saved) }
+        val hasUndo = agentWorkspaceUndoStore.hasUndoForWorkspace(saved.treeUriString)
+        val undoSummary = agentWorkspaceUndoStore.peekLatestSummary(saved.treeUriString)
+        _ui.update {
+            it.copy(
+                safWorkspace = saved,
+                canUndoWorkspaceEdit = hasUndo,
+                lastWorkspaceUndoSummary = undoSummary,
+            )
+        }
         return true
     }
 
@@ -13593,8 +13624,109 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun clearSafWorkspace() {
         userMutatedSafWorkspace.set(true)
+        val prevTreeUri = _ui.value.safWorkspace.treeUriString
+        if (prevTreeUri.isNotBlank()) {
+            agentWorkspaceUndoStore.clearForWorkspace(prevTreeUri)
+        }
         safWorkspaceStore.clearWorkspace()
-        _ui.update { it.copy(safWorkspace = SafWorkspaceInfo()) }
+        _ui.update {
+            it.copy(
+                safWorkspace = SafWorkspaceInfo(),
+                canUndoWorkspaceEdit = false,
+                lastWorkspaceUndoSummary = "",
+            )
+        }
+    }
+
+    /**
+     * Applies an indentation-tolerant [com.harmony.qwen4.data.FuzzyEditPatch] to a file inside the
+     * user's configured SAF workspace, recording an atomic pre-edit snapshot in app-private
+     * `<filesDir>/agent-undo` strictly before writing (`[B1]`, `+0` permissions).
+     */
+    fun applyFuzzyPatchToSafWorkspaceFile(
+        relativePath: String,
+        search: String,
+        replace: String,
+        replaceAll: Boolean = false,
+        onDone: (com.harmony.qwen4.data.EditPatchResult) -> Unit,
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            awaitDeferredStartupHydration()
+            val ws = _ui.value.safWorkspace
+            val patch = if (!ws.isConfigured) {
+                com.harmony.qwen4.data.EditPatchResult(
+                    applied = false,
+                    updatedText = "",
+                    error = "Configure a Workspace Folder in API Hub first.",
+                )
+            } else {
+                com.harmony.qwen4.data.SafWorkspaceFileOps.applyFuzzyPatchToSafFile(
+                    context = appContext,
+                    workspace = ws,
+                    relativePath = relativePath,
+                    search = search,
+                    replace = replace,
+                    undoStore = agentWorkspaceUndoStore,
+                    replaceAll = replaceAll,
+                )
+            }
+            if (patch.applied && ws.isConfigured) {
+                val hasUndo = agentWorkspaceUndoStore.hasUndoForWorkspace(ws.treeUriString)
+                val summary = agentWorkspaceUndoStore.peekLatestSummary(ws.treeUriString)
+                _ui.update {
+                    it.copy(
+                        canUndoWorkspaceEdit = hasUndo,
+                        lastWorkspaceUndoSummary = summary,
+                    )
+                }
+            }
+            withContext(Dispatchers.Main) {
+                onDone(patch)
+            }
+        }
+    }
+
+    /**
+     * Rolls back the most recent agent/studio file edit batch inside the user's SAF workspace
+     * from app-private `<filesDir>/agent-undo` snapshots (`[B1]`, `+0` permissions).
+     */
+    fun undoLastSafWorkspaceEdit(onDone: (Boolean, String) -> Unit) {
+        val isAr = resolveIsArabic(_ui.value.appLanguage)
+        viewModelScope.launch(Dispatchers.IO) {
+            awaitDeferredStartupHydration()
+            val ws = _ui.value.safWorkspace
+            if (!ws.isConfigured) {
+                withContext(Dispatchers.Main) {
+                    onDone(
+                        false,
+                        if (isAr) "لم يتم ربط مجلد مساحة عمل." else "No workspace folder connected.",
+                    )
+                }
+                return@launch
+            }
+            val res = com.harmony.qwen4.data.SafWorkspaceFileOps.undoLastBatchInSafWorkspace(
+                context = appContext,
+                workspace = ws,
+                undoStore = agentWorkspaceUndoStore,
+            )
+            val hasUndo = agentWorkspaceUndoStore.hasUndoForWorkspace(ws.treeUriString)
+            val summary = agentWorkspaceUndoStore.peekLatestSummary(ws.treeUriString)
+            _ui.update {
+                it.copy(
+                    canUndoWorkspaceEdit = hasUndo,
+                    lastWorkspaceUndoSummary = summary,
+                )
+            }
+            val msg = if (res.success) {
+                val label = res.restoredPaths.firstOrNull().orEmpty()
+                if (isAr) "تم التراجع عن آخر تعديل: $label" else "Undid last workspace edit: $label"
+            } else {
+                res.errors.firstOrNull() ?: if (isAr) "لا يوجد تعديل للتراجع عنه." else "Nothing to undo."
+            }
+            withContext(Dispatchers.Main) {
+                onDone(res.success, msg)
+            }
+        }
     }
 
     fun applyReflexLeasePacing(
@@ -14481,7 +14613,27 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 appContext.contentResolver.openOutputStream(createdUri)?.use { out ->
                     file.inputStream().use { inp -> inp.copyTo(out) }
                 } ?: error("Unable to open workspace output stream")
-                safeName
+                val actualRel = DocumentsContract.getDocumentId(createdUri)
+                    ?.removePrefix(ws.rootTreeDocId)
+                    ?.trimStart('/')
+                    ?.ifBlank { safeName }
+                    ?: safeName
+                agentWorkspaceUndoStore.recordMutation(
+                    workspace = ws,
+                    kind = com.harmony.qwen4.data.UndoMutationKind.CREATE,
+                    relativePath = actualRel,
+                    mimeType = mimeType,
+                    summary = "Saved $actualRel",
+                )
+                val hasUndo = agentWorkspaceUndoStore.hasUndoForWorkspace(ws.treeUriString)
+                val undoSummary = agentWorkspaceUndoStore.peekLatestSummary(ws.treeUriString)
+                _ui.update {
+                    it.copy(
+                        canUndoWorkspaceEdit = hasUndo,
+                        lastWorkspaceUndoSummary = undoSummary,
+                    )
+                }
+                actualRel
             }
             withContext(Dispatchers.Main) {
                 result.fold(
