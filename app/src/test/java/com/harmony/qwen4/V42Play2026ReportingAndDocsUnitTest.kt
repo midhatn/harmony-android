@@ -367,25 +367,25 @@ class V42Play2026ReportingAndDocsUnitTest {
     }
 
     // =========================================================================
-    // 5. 54-Issue @abualhesh Attribution & OrdinaryArabicScriptConverter NOTICE
+    // 5. 61-Issue @abualhesh Attribution & OrdinaryArabicScriptConverter NOTICE
     // =========================================================================
 
     @Test
-    fun attributionAndNoticeHonorAll54AbualheshIssuesAndNuqtaH2CleanRoom() {
+    fun attributionAndNoticeHonorAll61AbualheshIssuesAndNuqtaH2CleanRoom() {
         val contributors = resolveRepoFile("CONTRIBUTORS.md").readText(Charsets.UTF_8)
         val notice = resolveRepoFile("NOTICE").readText(Charsets.UTF_8)
         val readme = resolveRepoFile("README.md").readText(Charsets.UTF_8)
 
-        assertTrue(contributors.contains("54"))
-        assertTrue(contributors.contains("28"))
-        assertTrue(contributors.contains("26"))
-        assertTrue(notice.contains("54 community issues"))
+        assertTrue(contributors.contains("61"))
+        assertTrue(contributors.contains("32"))
+        assertTrue(contributors.contains("29"))
+        assertTrue(notice.contains("61 community issues"))
         assertTrue(notice.contains("OrdinaryArabicScriptConverter"))
         assertTrue(notice.contains("SACRED_QURAN_UTHMANI_VERBATIM"))
-        assertTrue(readme.contains("54 community issues"))
+        assertTrue(readme.contains("61 community issues"))
 
-        assertTrue(EnglishStrings.audioWorkflow.aboutVoiceLicensesBody.contains("54"))
-        assertTrue(ArabicStrings.audioWorkflow.aboutVoiceLicensesBody.contains("54"))
+        assertTrue(EnglishStrings.audioWorkflow.aboutVoiceLicensesBody.contains("61"))
+        assertTrue(ArabicStrings.audioWorkflow.aboutVoiceLicensesBody.contains("61"))
         assertTrue(hasBalancedBidiIsolates(ArabicStrings.audioWorkflow.aboutVoiceLicensesBody))
     }
 }

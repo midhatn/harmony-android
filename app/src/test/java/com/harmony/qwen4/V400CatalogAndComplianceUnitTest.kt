@@ -283,7 +283,7 @@ class V400CatalogAndComplianceUnitTest {
         val notice = resolveRepoFile("NOTICE").readText(Charsets.UTF_8)
         for (required in listOf(
             "MidhatN/Harmony-v4",
-            "ce2d073deafc20d478c156e0fb0473e6a786986c",
+            "5de81ff5c49c177f52a31462b842913e6da1831b",
             "Qwen4-35B-A3B",
             "Qwen/Qwen3-4B",
             "FLUX.2-klein-4B",
@@ -314,8 +314,8 @@ class V400CatalogAndComplianceUnitTest {
         val evAsset = resolveAppFile("src/main/assets/ENGINE_VERSION.json").readText(Charsets.UTF_8)
         assertEquals("ENGINE_VERSION.json and assets/ENGINE_VERSION.json must be byte-identical", evRoot, evAsset)
         val ev = JSONObject(evRoot)
-        assertEquals("v4.1.0", ev.getString("engine_release_tag"))
-        assertEquals("ce2d073deafc20d478c156e0fb0473e6a786986c", ev.getString("engine_commit"))
+        assertEquals("v4.2.0", ev.getString("engine_release_tag"))
+        assertEquals("5de81ff5c49c177f52a31462b842913e6da1831b", ev.getString("engine_commit"))
         assertEquals("https://huggingface.co/MidhatN/Harmony-v4", ev.getString("model_hub"))
     }
 }

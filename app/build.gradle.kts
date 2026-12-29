@@ -84,8 +84,8 @@ android {
         applicationId = "com.harmony.qwen4"
         minSdk = 31
         targetSdk = 36
-        versionCode = 20
-        versionName = "4.1.0"
+        versionCode = 21
+        versionName = "4.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

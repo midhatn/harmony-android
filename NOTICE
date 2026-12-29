@@ -14,15 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ================================================================================
-CONNECTED HARMONY REPOSITORIES & THIRD-PARTY ATTRIBUTIONS (v4.1.0)
+CONNECTED HARMONY REPOSITORIES & THIRD-PARTY ATTRIBUTIONS (v4.2.0)
 ================================================================================
 
 This Android application repository is clean-room Apache-2.0 software with ZERO
-GPL, LGPL, AGPL, or proprietary tracking/ad/analytics SDKs.
+GPL, LGPL, AGPL, BUSL, or proprietary tracking/ad/analytics SDKs.
 
 1. Harmony Bare-Metal Hexagon Engine (midhatn/harmony-hexagon-v81)
    - Source:   https://github.com/midhatn/harmony-hexagon-v81
-   - Release:  v4.1.0 (`ce2d073deafc20d478c156e0fb0473e6a786986c`)
+   - Release:  v4.2.0 (`5de81ff5c49c177f52a31462b842913e6da1831b`)
    - License:  Apache License, Version 2.0
    - Role:     Produces ARM64 JNI engines (`libharmony_engine.so`,
                `libharmony_image_engine.so`, `libharmony_ocr_engine.so`,
@@ -40,7 +40,8 @@ GPL, LGPL, AGPL, or proprietary tracking/ad/analytics SDKs.
                checkpoints retain their respective Apache-2.0, MIT, BSD-2-Clause,
                CC BY 3.0, and BigScience Open RAIL-M 1.0 terms listed below)
    - Role:     Single official v4.1.0 Hugging Face catalog (`manifest.json` &
-               `manifests/SHA256SUMS.json`) for the 3-Option download packs:
+               `manifests/SHA256SUMS.json`, unchanged for v4.2.0 — 100% APK-only
+               upgrade with +0 B model re-downloads) for the 3-Option download packs:
                (1) Harmony V8 Core (`core/`, `20.58 GiB`, universal `2.02 bpw`),
                (2) Voice + AV Video Pack (`voice/`, `1.31 GiB`), and
                (3) Image Generation Pack (`image/`, `4.35 GiB`, universal `ET_N/2`).
@@ -306,6 +307,46 @@ GPL, LGPL, AGPL, or proprietary tracking/ad/analytics SDKs.
      guardrail code is 100% clean-room Apache-2.0 software with ZERO GPL-3.0,
      QFGPL-1.0, or CC BY-NC-ND code or databases bundled.
 
+12. v4.2.0 Algorithmic & Technical Inspirations (Clean-Room Apache-2.0)
+   All algorithmic and systems references below are 100% clean-room Apache-2.0
+   re-implementations across `harmony-hexagon-v81` and `harmony-android` with
+   zero copied third-party code and zero GPL/AGPL/LGPL/BUSL/CC-BY-NC code:
+   - ashhart/HKV (HorizonKV v0.2.0–v0.9.0, MIT) — staggered KV refresh, layerwise
+     L4 spill, SBOX pruning, active `<think>` GC, AES-256-GCM AEAD + 0 ms
+     crypto-shred, append-only `.q4state` delta log, bounded `_L4FDPool`, and
+     zero-read-amp prefill inspiration
+   - IPADS-SAI/MobiInfer (Apache-2.0) — adaptive SpecMD (Least-Stale) speculative
+     decoding, single-pass fused BLOCK_PICK, HVX Bulk4 vgather/K64 prefetch,
+     2-bit k16/k32 HVX top-K, v85 12 MiB VTCM bootstrap, and 8 GB UFS O_DIRECT
+     per-layer floors inspiration
+   - IRIDIS — mobile off-Prime thermal affinity re-pinning with RLIMIT_NICE /
+     CAP_SYS_NICE guard, NDK `--gc-sections`/`--icf=safe` binary trimming, and
+     Adreno `clSetPerfHintQCOM` thermal step-down inspiration
+   - ik_llama.cpp (MIT) — sparse top-p/min-p sampling, DFlash-2 sparse verify,
+     and strict HTTP/JSON validation inspiration
+   - ggml-org/llama.cpp (MIT) — W8A8 DDR + `<512 B` strided output-burst 2D tile
+     cost model, 8 GB UFS zero-I/O harvest / `blk.39` pin, and strict HTTP
+     special-token / prompt-boundary hardening inspiration
+   - alibaba/MNN (Apache-2.0) — indirect `vmem`/`vmemu` live-`qf32` ELF hazard
+     check, speculative draft/budget guards, and ARM64 host math optimizations
+   - google-ai-edge/LiteRT-LM (Apache-2.0) — fail-closed checkpoint/rollback and
+     state corruption guard inspiration
+   - SuffixDecoding / FreeLong / DraftBridge — zero-malloc arena suffix decoding,
+     128K adaptive-stride anchor indexing, and neural-suffix draft merging
+   - sgl-project/sglang (Apache-2.0) — closed-`</think>` trailing-turn detection
+     for speculative/grammar state alignment inspiration
+   - NVIDIA/Model-Optimizer (Apache-2.0) — fail-closed DFlash-2 trained-vs-captured
+     tap-layer-ID validation inspiration
+   - ggml-org/whisper.cpp (MIT) — fail-closed non-finite/out-of-range audio float
+     metadata & CLI guard inspiration
+   - NexaAI (Apache-2.0) — strict OpenAI/Anthropic HTTP parameter &
+     `output_config.effort` parsing inspiration
+   - SalahAlHaismawi/nuqta-ocr (Apache-2.0) — ordinary Arabic Imla'i script
+     normalization (`H2`, strictly disabled on Sacred Quran Mushaf flows)
+   - Model Context Protocol (`2026-07-28` specification) & Ollama local API
+     interoperability — clean-room Android `@me` MCP discovery & loopback API
+     compatibility with fail-closed auth and JSON depth/token hardening
+
 ================================================================================
 COMMUNITY CONTRIBUTORS
 ================================================================================
@@ -314,12 +355,13 @@ Harmony gratefully honors its founding community contributor:
 
 - Hashem Alamoudi (@abualhesh — https://github.com/abualhesh)
   * Role:   Founding Community Security, Concurrency, DSP, JNI & Quantization Auditor
-  * Impact: 54 community issues across the Harmony ecosystem (28 in
+  * Impact: 61 community issues across the Harmony ecosystem (32 in
             midhatn/harmony-hexagon-v81, including the P0 Tier-2 FITQ live
-            correctness/performance fix #205 and v4.2 Gate-Zero DSP/VTCM/VAE/
-            OCR/AV-Video audits #294-#305, plus 26 in midhatn/harmony-android,
-            including v4.2 Gate-Zero security/network/office/voice/UI audits
-            #198-#211), strengthening memory safety, lock ordering, JNI/CheckJNI
-            stability, SHA-256 verification, LAN MCP security, and Arabic RTL
-            reliability.
+            correctness/performance fix #205, v4.2 Gate-Zero DSP/VTCM/VAE/
+            OCR/AV-Video audits #294-#305, and Round-2 DSP/AEAD/spec/audio
+            audits #325-#328, plus 29 in midhatn/harmony-android, including
+            v4.2 Gate-Zero security/network/office/voice/UI audits #198-#211
+            and Round-2 UIDT/Studio/KV-AEAD/ADPF audits #223, #225, #226),
+            strengthening memory safety, lock ordering, JNI/CheckJNI stability,
+            SHA-256 verification, LAN MCP security, and Arabic RTL reliability.
   * Ledger: See CONTRIBUTORS.md in the repository root for the full issue roll.

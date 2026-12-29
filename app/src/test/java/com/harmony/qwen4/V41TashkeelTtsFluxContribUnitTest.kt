@@ -707,7 +707,7 @@ class V41TashkeelTtsFluxContribUnitTest {
 
     @Test
     fun contributorsReadmeNoticeAndInAppStringsHonorAbualheshWithCleanHygieneAndFiveItemSettings() {
-        // 1. CONTRIBUTORS.md completeness, SPDX, LF-only, all 54 issues (28 hexagon + 26 android)
+        // 1. CONTRIBUTORS.md completeness, SPDX, LF-only, all 61 issues (32 hexagon + 29 android)
         val contributorsFile = resolveRepoFile("CONTRIBUTORS.md")
         assertTrue("CONTRIBUTORS.md must exist at repo root", contributorsFile.isFile)
         val contribBytes = contributorsFile.readBytes()
@@ -716,12 +716,13 @@ class V41TashkeelTtsFluxContribUnitTest {
         assertTrue(contribText.take(200).contains("SPDX-License-Identifier: Apache-2.0"))
         assertTrue(contribText.contains("Hashem Alamoudi"))
         assertTrue(contribText.contains("@abualhesh"))
-        assertTrue(contribText.contains("54 community issues"))
-        assertTrue(contribText.contains("28 issues"))
-        assertTrue(contribText.contains("26 issues"))
+        assertTrue(contribText.contains("61 community issues"))
+        assertTrue(contribText.contains("32 issues"))
+        assertTrue(contribText.contains("29 issues"))
         for (hexIssue in listOf(
             170, 171, 172, 173, 174, 175, 181, 189, 197, 200, 205, 206, 209, 212, 214, 215,
             294, 295, 296, 297, 298, 299, 300, 301, 302, 303, 304, 305,
+            325, 326, 327, 328,
         )) {
             assertTrue(
                 "CONTRIBUTORS.md must list harmony-hexagon-v81 #$hexIssue",
@@ -731,6 +732,7 @@ class V41TashkeelTtsFluxContribUnitTest {
         for (andIssue in listOf(
             149, 150, 151, 154, 155, 156, 158, 159, 160, 163, 164, 165,
             198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211,
+            223, 225, 226,
         )) {
             assertTrue(
                 "CONTRIBUTORS.md must list harmony-android #$andIssue",
@@ -747,7 +749,7 @@ class V41TashkeelTtsFluxContribUnitTest {
         assertTrue(readmeText.contains("Hashem Alamoudi"))
         assertTrue(readmeText.contains("@abualhesh"))
         assertTrue(readmeText.contains("CONTRIBUTORS.md"))
-        assertTrue(readmeText.contains("54"))
+        assertTrue(readmeText.contains("61"))
 
         // 3. NOTICE Community Contributors section preserving all existing notices & zero duplicate consecutive lines
         val noticeFile = resolveRepoFile("NOTICE")
@@ -758,7 +760,7 @@ class V41TashkeelTtsFluxContribUnitTest {
             "COMMUNITY CONTRIBUTORS",
             "Hashem Alamoudi",
             "@abualhesh",
-            "54 community issues",
+            "61 community issues",
             "#205",
             "CONTRIBUTORS.md",
             "MidhatN/Harmony-v4",
@@ -778,9 +780,9 @@ class V41TashkeelTtsFluxContribUnitTest {
         // 4. In-app Licenses/Notices localization strings honor @abualhesh in both EN and AR
         assertTrue(EnglishStrings.audioWorkflow.aboutVoiceLicensesBody.contains("Hashem Alamoudi"))
         assertTrue(EnglishStrings.audioWorkflow.aboutVoiceLicensesBody.contains("@abualhesh"))
-        assertTrue(EnglishStrings.audioWorkflow.aboutVoiceLicensesBody.contains("54"))
+        assertTrue(EnglishStrings.audioWorkflow.aboutVoiceLicensesBody.contains("61"))
         assertTrue(ArabicStrings.audioWorkflow.aboutVoiceLicensesBody.contains("@abualhesh"))
-        assertTrue(ArabicStrings.audioWorkflow.aboutVoiceLicensesBody.contains("54"))
+        assertTrue(ArabicStrings.audioWorkflow.aboutVoiceLicensesBody.contains("61"))
         assertTrue(OfflineTtsController.containsArabicScript(ArabicStrings.audioWorkflow.aboutVoiceLicensesBody))
 
         // 5. 5-item Consumer Settings screen MUST remain strictly untouched
