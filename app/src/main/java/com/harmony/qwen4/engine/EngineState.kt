@@ -174,6 +174,9 @@ data class EngineTelemetry(
     val releaseProof: ReleaseProof? = null,
     val flashAdapterKv: FlashAdapterKvTelemetry = FlashAdapterKvTelemetry(),
     val adaptiveSpec: AdaptiveSpecCounters = AdaptiveSpecCounters(),
+    val fastRpcRttMs: Double = 0.0,
+    val fastRpcP95Ms: Double = 0.0,
+    val adpfActive: Boolean = false,
 ) {
     val baseUrl: String
         get() = "http://127.0.0.1:$port/v1"
@@ -265,6 +268,13 @@ data class EngineTelemetry(
                 val resolvedPort = if (rawPort > 0) rawPort else fallbackPort
                 val resolvedHost = obj.optString("bind_host", "").ifBlank { fallbackHost }
                 val busy = obj.optBoolean("busy", obj.optInt("active_requests", 0) > 0)
+                val fastRpcRtt = obj.optDouble("fastrpc_rtt_ms", obj.optDouble("dsp_roundtrip_ms", 0.0))
+                    .takeIf { it.isFinite() && it > 0.0 && it <= FastRpcRttTracker.MAX_VALID_RTT_MS } ?: 0.0
+                if (fastRpcRtt > 0.0) {
+                    FastRpcRttTracker.shared.recordSample(fastRpcRtt)
+                }
+                val fastRpcP95 = obj.optDouble("fastrpc_p95_ms", 0.0)
+                    .takeIf { it.isFinite() && it > 0.0 && it <= FastRpcRttTracker.MAX_VALID_RTT_MS } ?: 0.0
                 EngineTelemetry(
                     running = running,
                     attachedExternal = obj.optBoolean("attached_external", false),
@@ -317,6 +327,9 @@ data class EngineTelemetry(
                     },
                     flashAdapterKv = FlashAdapterKvTelemetry.fromJsonObject(obj),
                     adaptiveSpec = AdaptiveSpecCounters.fromJsonObject(obj),
+                    fastRpcRttMs = fastRpcRtt,
+                    fastRpcP95Ms = fastRpcP95,
+                    adpfActive = obj.optBoolean("adpf_active", false),
                 )
             } catch (_: Throwable) {
                 EngineTelemetry(port = fallbackPort, bindHost = fallbackHost, errorMsg = "Malformed telemetry JSON")
@@ -375,6 +388,7 @@ data class FastRpcProbeResult(
     val memTotalMb: Long = 0L,
     val memAvailMb: Long = 0L,
     val swapTotalMb: Long = 0L,
+    val pingRttMs: Double = 0.0,
 ) {
     val humanDiagnosis: String
         get() = explainAeeError(rcHex, reason, ok, stage, vtcmMb, dma40Ok)
@@ -383,6 +397,11 @@ data class FastRpcProbeResult(
         fun fromJson(json: String): FastRpcProbeResult {
             return try {
                 val o = JSONObject(json)
+                val pingRtt = o.optDouble("ping_rtt_ms", o.optDouble("rtt_ms", 0.0))
+                    .takeIf { it.isFinite() && it > 0.0 && it <= FastRpcRttTracker.MAX_VALID_RTT_MS } ?: 0.0
+                if (pingRtt > 0.0) {
+                    FastRpcRttTracker.shared.recordSample(pingRtt)
+                }
                 FastRpcProbeResult(
                     ok = o.optBoolean("ok", false),
                     stage = o.optString("stage", "unknown"),
@@ -399,6 +418,7 @@ data class FastRpcProbeResult(
                     memTotalMb = o.optDouble("mem_total_mb", 0.0).toLong(),
                     memAvailMb = o.optDouble("mem_avail_mb", 0.0).toLong(),
                     swapTotalMb = o.optDouble("swap_total_mb", 0.0).toLong(),
+                    pingRttMs = pingRtt,
                 )
             } catch (_: Throwable) {
                 FastRpcProbeResult(ok = false, stage = "parse_error", reason = "Malformed FastRPC probe JSON")

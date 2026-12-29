@@ -7,9 +7,13 @@ import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
 import androidx.core.app.NotificationManagerCompat
+import com.harmony.qwen4.engine.AdpfWorkDurationController
 import com.harmony.qwen4.engine.DeviceProbe
 import com.harmony.qwen4.engine.EngineCapabilities
 import com.harmony.qwen4.engine.EngineTelemetry
+import com.harmony.qwen4.engine.FastRpcRttTracker
+import com.harmony.qwen4.engine.SerenoThermalPacingController
+import com.harmony.qwen4.engine.SystemHealthHeadroomMonitor
 import com.harmony.qwen4.engine.ThermalTelemetryCache
 import java.util.Locale
 
@@ -148,6 +152,17 @@ data class OsPolicyDiagnosticsSnapshot(
     val thermalCoolingHoldActive: Boolean = false,
     val thermalCoolingHoldRemainingMs: Long = 0L,
     val startupTimeline: StartupStageTimelineSnapshot? = null,
+    val cpuHeadroomPct: Float? = null,
+    val gpuHeadroomPct: Float? = null,
+    val adpfActive: Boolean = false,
+    val adpfPreferPowerEfficiency: Boolean = false,
+    val adpfTrackedThreads: Int = 0,
+    val adpfExcludedFastRpcWaitThreads: Int = 0,
+    val fastRpcEwmaRttMs: Double = 0.0,
+    val fastRpcBaselineRttMs: Double = 0.0,
+    val fastRpcP95RttMs: Double = 0.0,
+    val npuThermalBlindSpotActive: Boolean = false,
+    val serenoPacingTier: String = "",
 )
 
 /**
@@ -433,6 +448,14 @@ object DiagnosticReportBuilder {
         }.getOrDefault(emptyList())
         val hyst = ThermalTelemetryCache.shared.currentHysteresisSnapshot()
         val timeline = StartupStageTimeline.snapshot()
+        val adpfSnap = AdpfWorkDurationController.shared.snapshot()
+        val computeHr = SystemHealthHeadroomMonitor.shared.readFromAndroid(
+            context = appCtx,
+            activeWorkerTids = adpfSnap.trackedThreadIds.toIntArray(),
+            excludedFastRpcWaitTids = adpfSnap.excludedFastRpcWaitThreadIds.toSet(),
+        )
+        val fastRpcSnap = FastRpcRttTracker.shared.snapshot()
+        val serenoDec = SerenoThermalPacingController.shared.currentDecision()
 
         return OsPolicyDiagnosticsSnapshot(
             ignoringBatteryOptimizations = dozeWhitelisted,
@@ -446,6 +469,17 @@ object DiagnosticReportBuilder {
             thermalCoolingHoldActive = hyst.coolingHoldActive,
             thermalCoolingHoldRemainingMs = hyst.coolingHoldRemainingMs,
             startupTimeline = timeline,
+            cpuHeadroomPct = computeHr.cpuHeadroomPct,
+            gpuHeadroomPct = computeHr.gpuHeadroomPct,
+            adpfActive = adpfSnap.active,
+            adpfPreferPowerEfficiency = adpfSnap.preferPowerEfficiency,
+            adpfTrackedThreads = adpfSnap.trackedThreadIds.size,
+            adpfExcludedFastRpcWaitThreads = adpfSnap.excludedFastRpcWaitThreadIds.size,
+            fastRpcEwmaRttMs = fastRpcSnap.ewmaRttMs,
+            fastRpcBaselineRttMs = fastRpcSnap.baselineRttMs,
+            fastRpcP95RttMs = fastRpcSnap.p95RttMs,
+            npuThermalBlindSpotActive = fastRpcSnap.npuThermalBlindSpotDetected,
+            serenoPacingTier = serenoDec.tier.wire,
         )
     }
 
@@ -473,6 +507,35 @@ object DiagnosticReportBuilder {
                 "Thermal Hysteresis: raw=$rawLabel | effective=$effLabel | " +
                     "cooling_hold=${policy.thermalCoolingHoldActive} | " +
                     "hold_remaining_ms=${policy.thermalCoolingHoldRemainingMs.coerceAtLeast(0L)}",
+            )
+        }
+        if (policy.cpuHeadroomPct != null ||
+            policy.gpuHeadroomPct != null ||
+            policy.adpfActive ||
+            policy.fastRpcEwmaRttMs > 0.0 ||
+            policy.serenoPacingTier.isNotBlank()
+        ) {
+            val cpuStr = policy.cpuHeadroomPct?.let { String.format(Locale.US, "%.1f%%", it) } ?: "n/a"
+            val gpuStr = policy.gpuHeadroomPct?.let { String.format(Locale.US, "%.1f%%", it) } ?: "n/a"
+            val rttStr = if (policy.fastRpcEwmaRttMs > 0.0) {
+                String.format(
+                    Locale.US,
+                    "ewma=%.2fms base=%.2fms p95=%.2fms",
+                    policy.fastRpcEwmaRttMs,
+                    policy.fastRpcBaselineRttMs,
+                    policy.fastRpcP95RttMs,
+                )
+            } else {
+                "n/a"
+            }
+            val tierStr = policy.serenoPacingTier.ifBlank { "nominal" }
+            appendLine(
+                "ADPF / Headroom: cpu=$cpuStr | gpu=$gpuStr | adpf_active=${policy.adpfActive} | " +
+                    "power_eff=${policy.adpfPreferPowerEfficiency} | tids=${policy.adpfTrackedThreads} " +
+                    "(excluded_fastrpc=${policy.adpfExcludedFastRpcWaitThreads})",
+            )
+            appendLine(
+                "SERENO / FastRPC: tier=$tierStr | fastrpc_rtt=$rttStr | npu_blindspot=${policy.npuThermalBlindSpotActive}",
             )
         }
         if (policy.startupTimeline != null) {

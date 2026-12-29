@@ -10,7 +10,9 @@ import com.harmony.qwen4.engine.ImageHandoffLeasePolicy
 import com.harmony.qwen4.engine.ImageRenderJob
 import com.harmony.qwen4.engine.LlmRole
 import com.harmony.qwen4.engine.PipelineBlackboard
+import com.harmony.qwen4.engine.SerenoThermalPacingController
 import com.harmony.qwen4.engine.StageDirective
+import com.harmony.qwen4.engine.SystemHealthHeadroomMonitor
 import com.harmony.qwen4.engine.ThermalTelemetryCache
 import com.harmony.qwen4.image.ArabicPromptTypographyParser
 import com.harmony.qwen4.image.ArabicTypographyHarmonizer
@@ -67,6 +69,11 @@ data class ThermalAndBatterySnapshot(
     val moderateHeadroomThreshold: Float = ImageOrchestrator.THERMAL_HEADROOM_NO_RETRY,
     val reopenHeadroomThreshold: Float = EarnedRecoveryThermalGate.REOPEN_HEADROOM_THRESHOLD,
     val sampledAtMs: Long = Long.MIN_VALUE,
+    val cpuHeadroomPct: Float = Float.NaN,
+    val gpuHeadroomPct: Float = Float.NaN,
+    val fastRpcRttMs: Double = 0.0,
+    val fastRpcBaselineRttMs: Double = 0.0,
+    val npuBlindSpotActive: Boolean = false,
 ) {
     /** Validated non-negative headroom, or `null` when unavailable/`NaN` (NEVER collapses to `0.0f`). */
     val headroom30sOrNull: Float?
@@ -75,6 +82,14 @@ data class ThermalAndBatterySnapshot(
         } else {
             null
         }
+
+    /** Android 16 `SystemHealthManager` CPU headroom in `[0, 100]`, or `null` when unavailable/`NaN`. */
+    val cpuHeadroomOrNull: Float?
+        get() = cpuHeadroomPct.takeIf { SystemHealthHeadroomMonitor.isValidComputeHeadroom(it) }
+
+    /** Android 16 `SystemHealthManager` GPU headroom in `[0, 100]`, or `null` when unavailable/`NaN`. */
+    val gpuHeadroomOrNull: Float?
+        get() = gpuHeadroomPct.takeIf { SystemHealthHeadroomMonitor.isValidComputeHeadroom(it) }
 }
 
 enum class ThermalRetryPolicy {
@@ -382,7 +397,8 @@ object ImageOrchestrator {
         }
 
         if (snapshot.thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE ||
-            (effectiveHeadroom != null && effectiveHeadroom >= severeThreshold)
+            (effectiveHeadroom != null && effectiveHeadroom >= severeThreshold) ||
+            (snapshot.npuBlindSpotActive && snapshot.thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE)
         ) {
             return ThermalRetryPolicy.DEFER_OVERHEATED
         }
@@ -390,8 +406,12 @@ object ImageOrchestrator {
         val lowBattery = snapshot.batteryPercent in 0 until MIN_BATTERY_FOR_RETRY_PCT && !snapshot.isCharging
         // Treat unknown/NaN headroom conservatively (disallow auto-retry) rather than masking as 0.0f!
         val unknownHeadroom = effectiveHeadroom == null
+        val computeSaturated = (snapshot.cpuHeadroomOrNull?.let { it <= SerenoThermalPacingController.CPU_HEADROOM_STEP_DOWN_PCT } == true) ||
+            (snapshot.gpuHeadroomOrNull?.let { it <= SerenoThermalPacingController.GPU_HEADROOM_STEP_DOWN_PCT } == true)
         val warmDevice = snapshot.thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE ||
-            (effectiveHeadroom != null && effectiveHeadroom >= moderateThreshold)
+            (effectiveHeadroom != null && effectiveHeadroom >= moderateThreshold) ||
+            snapshot.npuBlindSpotActive ||
+            computeSaturated
 
         return if (retriesUsed >= MAX_AUTO_RETRIES || warmDevice || unknownHeadroom || lowBattery) {
             ThermalRetryPolicy.ALLOW_RENDER_NO_RETRY

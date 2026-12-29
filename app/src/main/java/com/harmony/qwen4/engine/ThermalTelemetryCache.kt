@@ -153,6 +153,11 @@ data class CachedThermalReading(
     val isCoolingHoldActive: Boolean = false,
     val coolingHoldRemainingMs: Long = 0L,
     val isThrottleActive: Boolean = effectiveThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE,
+    val cpuHeadroomPct: Float? = null,
+    val gpuHeadroomPct: Float? = null,
+    val fastRpcRttMs: Double = 0.0,
+    val fastRpcBaselineRttMs: Double = 0.0,
+    val npuThermalBlindSpotActive: Boolean = false,
 )
 
 /**
@@ -333,6 +338,14 @@ class ThermalTelemetryCache(
             status == BatteryManager.BATTERY_STATUS_FULL ||
             plugged != 0
 
+        val adpfSnap = AdpfWorkDurationController.shared.snapshot()
+        val computeHeadroom = SystemHealthHeadroomMonitor.shared.readFromAndroid(
+            context = context,
+            activeWorkerTids = adpfSnap.trackedThreadIds.toIntArray(),
+            excludedFastRpcWaitTids = adpfSnap.excludedFastRpcWaitThreadIds.toSet(),
+        )
+        val fastRpcSnap = FastRpcRttTracker.shared.snapshot()
+
         return ThermalAndBatterySnapshot(
             thermalStatus = reading.effectiveThermalStatus,
             thermalHeadroom30s = reading.headroom30s ?: Float.NaN,
@@ -346,6 +359,11 @@ class ThermalTelemetryCache(
             ).coerceAtMost(reading.thresholds.severeThreshold),
             reopenHeadroomThreshold = reading.thresholds.moderateThreshold,
             sampledAtMs = reading.sampledAtMs,
+            cpuHeadroomPct = computeHeadroom.cpuHeadroomPct ?: Float.NaN,
+            gpuHeadroomPct = computeHeadroom.gpuHeadroomPct ?: Float.NaN,
+            fastRpcRttMs = fastRpcSnap.ewmaRttMs,
+            fastRpcBaselineRttMs = fastRpcSnap.baselineRttMs,
+            npuBlindSpotActive = fastRpcSnap.npuThermalBlindSpotDetected,
         )
     }
 
