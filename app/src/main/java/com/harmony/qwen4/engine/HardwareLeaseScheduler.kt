@@ -588,6 +588,7 @@ data class ImageRenderJob(
     val steps: Int = 4,
     val seed: Long = 0L,
     val outPngPath: String = "",
+    val flux2StudioConfig: com.harmony.qwen4.image.Flux2StudioConfig? = null,
 )
 
 data class ImageRenderSlotResult(

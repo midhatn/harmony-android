@@ -46,6 +46,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.FolderOpen
@@ -144,6 +145,21 @@ fun CreativeStudioSheetContent(
     var bboxY1 by rememberSaveable { mutableStateOf("120") }
     var bboxX2 by rememberSaveable { mutableStateOf("820") }
     var bboxY2 by rememberSaveable { mutableStateOf("880") }
+    var studioInpaintCanvasRef by rememberSaveable { mutableStateOf<String?>(null) }
+
+    val inpaintPhotoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            vm.stagePickedPhotoForInpaint(uri) { ref ->
+                if (ref != null) {
+                    studioInpaintCanvasRef = ref
+                } else {
+                    onToast(if (strings.isArabic) "تعذّر تحميل الصورة المختارة" else "Could not load selected photo")
+                }
+            }
+        }
+    }
 
     val slideImagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
@@ -576,8 +592,13 @@ fun CreativeStudioSheetContent(
                 }
             }
         } else {
-            // ---- Workflow 3: Ming-Image-0.2-Design Rigging & BBox Layer Decomposition Presets ----
+            // ---- Workflow 3: FLUX.2 v4.2 Brush Inpaint + Ming Layer Decomposition Presets ----
             val isAr = strings.isArabic
+            val ig = strings.imageGen
+            val latestGeneratedRef = remember(state.messages) {
+                state.messages.lastOrNull { it.generatedImageRefs.isNotEmpty() && !it.redacted }
+                    ?.generatedImageRefs?.lastOrNull()
+            }
             Surface(
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
                 shape = RoundedCornerShape(16.dp),
@@ -588,6 +609,45 @@ fun CreativeStudioSheetContent(
                     modifier = Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    Text(
+                        text = ig.flux2InpaintTitle,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    Text(
+                        text = ig.flux2SnapbackSubtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            onClick = {
+                                inpaintPhotoPicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                )
+                            },
+                        ) {
+                            Icon(Icons.Default.Brush, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (isAr) "اختيار صورة للتعديل بالفرشاة" else "Pick Photo to Brush Inpaint")
+                        }
+                        if (latestGeneratedRef != null) {
+                            OutlinedButton(
+                                onClick = { studioInpaintCanvasRef = latestGeneratedRef },
+                            ) {
+                                Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (isAr) "تعديل آخر صورة مُولَّدة" else "Inpaint Latest Generated")
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
                     Text(
                         text = if (isAr) "تفكيك طبقات الشخصيات للتحريك (2D Rigging)" else "2D Character Rigging Layers (Ming)",
                         style = MaterialTheme.typography.titleSmall,
@@ -778,6 +838,33 @@ fun CreativeStudioSheetContent(
         OutlinedButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) {
             Text(strings.closeLabel)
         }
+    }
+
+    studioInpaintCanvasRef?.let { canvasRef ->
+        Flux2InpaintEditorDialog(
+            canvasMediaRef = canvasRef,
+            initialSnapbackLock = state.flux2SnapbackLockEnabled,
+            initialFacefix = state.flux2FacefixEnabled,
+            initialDiffDiffusion = state.flux2DiffDiffusionEnabled,
+            onDismiss = { studioInpaintCanvasRef = null },
+            onApplyInpaint = { promptText, strokes, w, h, denoise, featherPx, snapback, diffDiff, facefix ->
+                studioInpaintCanvasRef = null
+                vm.startFlux2BrushInpaint(
+                    canvasMediaRef = canvasRef,
+                    prompt = promptText,
+                    strokes = strokes,
+                    canvasWidth = w,
+                    canvasHeight = h,
+                    denoiseStrength = denoise,
+                    maskFeatherPx = featherPx,
+                    snapbackLock = snapback,
+                    diffDiffusion = diffDiff,
+                    facefixEnabled = facefix,
+                )
+                onToast(strings.imageGen.flux2InpaintStartedToast)
+                onDismiss()
+            },
+        )
     }
 }
 

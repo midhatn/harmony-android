@@ -991,6 +991,17 @@ class HarmonyEngineService : Service() {
         val layerCount = intent.getIntExtra(EXTRA_IMAGE_LAYER_COUNT, 1).coerceIn(1, 16)
         val requestedDitCacheMb = intent.getIntExtra(EXTRA_IMAGE_DIT_CACHE_MB, 0)
         val requestedEnableGpuVae = intent.getBooleanExtra(EXTRA_IMAGE_ENABLE_GPU_VAE, true)
+        val flux2CanvasPath = intent.getStringExtra(EXTRA_IMAGE_FLUX2_CANVAS_PATH).orEmpty()
+        val flux2MaskPath = intent.getStringExtra(EXTRA_IMAGE_FLUX2_MASK_PATH).orEmpty()
+        val flux2SnapbackLock = intent.getBooleanExtra(EXTRA_IMAGE_FLUX2_SNAPBACK_LOCK, true)
+        val flux2DenoiseStrength = intent.getFloatExtra(EXTRA_IMAGE_FLUX2_DENOISE_STRENGTH, 0.0f)
+        val flux2DiffDiffusion = intent.getBooleanExtra(EXTRA_IMAGE_FLUX2_DIFF_DIFFUSION, false)
+        val flux2MaskFeatherPx = intent.getIntExtra(EXTRA_IMAGE_FLUX2_MASK_FEATHER_PX, 0)
+        val flux2Facefix = intent.getBooleanExtra(EXTRA_IMAGE_FLUX2_FACEFIX, false)
+        val flux2FacefixDenoise = intent.getFloatExtra(EXTRA_IMAGE_FLUX2_FACEFIX_DENOISE, 0.0f)
+        val flux2Stream2Slot = intent.getBooleanExtra(EXTRA_IMAGE_FLUX2_STREAM_2SLOT, false)
+        val flux2VaeTiledBpb = intent.getBooleanExtra(EXTRA_IMAGE_FLUX2_VAE_TILED_BPB, false)
+        val flux2VaeTilePx = intent.getIntExtra(EXTRA_IMAGE_FLUX2_VAE_TILE_PX, 0)
         val targetServiceClass = intent.getStringExtra(EXTRA_EPHEMERAL_SERVICE_CLASS)
             ?.takeIf { it.isNotBlank() } ?: HarmonyImageService::class.java.name
         val workerProcessSuffix = intent.getStringExtra(EXTRA_EPHEMERAL_PROCESS_SUFFIX)
@@ -1029,7 +1040,7 @@ class HarmonyEngineService : Service() {
             }
             return
         }
-        val effectiveDitCacheMb = if (isImageWorker && imgProfile.ditCacheMb < 0) {
+        val effectiveDitCacheMb = if (isImageWorker && (imgProfile.ditCacheMb < 0 || flux2Stream2Slot)) {
             ImageDitCacheMode.PATH_A_STRICT.ditCacheMb
         } else {
             requestedDitCacheMb
@@ -1256,6 +1267,17 @@ class HarmonyEngineService : Service() {
                                     putInt(HarmonyImageService.KEY_LAYER_COUNT, layerCount)
                                     putInt(HarmonyImageService.KEY_DIT_CACHE_MB, effectiveDitCacheMb)
                                     putBoolean(HarmonyImageService.KEY_ENABLE_GPU_VAE, effectiveEnableGpuVae)
+                                    putString(HarmonyImageService.KEY_CANVAS_IMAGE_PATH, flux2CanvasPath)
+                                    putString(HarmonyImageService.KEY_MASK_IMAGE_PATH, flux2MaskPath)
+                                    putBoolean(HarmonyImageService.KEY_SNAPBACK_LOCK, flux2SnapbackLock)
+                                    putFloat(HarmonyImageService.KEY_DENOISE_STRENGTH, flux2DenoiseStrength)
+                                    putBoolean(HarmonyImageService.KEY_DIFF_DIFFUSION, flux2DiffDiffusion)
+                                    putInt(HarmonyImageService.KEY_MASK_FEATHER_PX, flux2MaskFeatherPx)
+                                    putBoolean(HarmonyImageService.KEY_FACEFIX, flux2Facefix)
+                                    putFloat(HarmonyImageService.KEY_FACEFIX_DENOISE, flux2FacefixDenoise)
+                                    putBoolean(HarmonyImageService.KEY_STREAM_2SLOT, flux2Stream2Slot)
+                                    putBoolean(HarmonyImageService.KEY_VAE_TILED_BPB, flux2VaeTiledBpb)
+                                    putInt(HarmonyImageService.KEY_VAE_TILE_PX, flux2VaeTilePx)
                                 }
                             }
                             remoteMessenger.send(req)
@@ -1981,6 +2003,17 @@ class HarmonyEngineService : Service() {
         const val EXTRA_IMAGE_LAYER_COUNT = "extra_image_layer_count"
         const val EXTRA_IMAGE_DIT_CACHE_MB = "extra_image_dit_cache_mb"
         const val EXTRA_IMAGE_ENABLE_GPU_VAE = "extra_image_enable_gpu_vae"
+        const val EXTRA_IMAGE_FLUX2_CANVAS_PATH = "extra_image_flux2_canvas_path"
+        const val EXTRA_IMAGE_FLUX2_MASK_PATH = "extra_image_flux2_mask_path"
+        const val EXTRA_IMAGE_FLUX2_SNAPBACK_LOCK = "extra_image_flux2_snapback_lock"
+        const val EXTRA_IMAGE_FLUX2_DENOISE_STRENGTH = "extra_image_flux2_denoise_strength"
+        const val EXTRA_IMAGE_FLUX2_DIFF_DIFFUSION = "extra_image_flux2_diff_diffusion"
+        const val EXTRA_IMAGE_FLUX2_MASK_FEATHER_PX = "extra_image_flux2_mask_feather_px"
+        const val EXTRA_IMAGE_FLUX2_FACEFIX = "extra_image_flux2_facefix"
+        const val EXTRA_IMAGE_FLUX2_FACEFIX_DENOISE = "extra_image_flux2_facefix_denoise"
+        const val EXTRA_IMAGE_FLUX2_STREAM_2SLOT = "extra_image_flux2_stream_2slot"
+        const val EXTRA_IMAGE_FLUX2_VAE_TILED_BPB = "extra_image_flux2_vae_tiled_bpb"
+        const val EXTRA_IMAGE_FLUX2_VAE_TILE_PX = "extra_image_flux2_vae_tile_px"
         const val EXTRA_IMAGE_PHASE = "extra_image_phase"
         const val EXTRA_IMAGE_STEP = "extra_image_step"
         const val EXTRA_IMAGE_TOTAL_STEPS = "extra_image_total_steps"
@@ -2419,6 +2452,7 @@ class HarmonyEngineService : Service() {
             layerCount: Int = 1,
             ditCacheMb: Int = 0,
             enableGpuVae: Boolean = true,
+            flux2Config: com.harmony.qwen4.image.Flux2StudioConfig? = null,
         ): Intent = Intent(context, HarmonyEngineService::class.java).apply {
             action = ACTION_RUN_IMAGE_GENERATION
             putExtra(EXTRA_IMAGE_JOB_ID, jobId)
@@ -2439,6 +2473,19 @@ class HarmonyEngineService : Service() {
             putExtra(EXTRA_IMAGE_LAYER_COUNT, layerCount.coerceIn(1, 16))
             putExtra(EXTRA_IMAGE_DIT_CACHE_MB, ditCacheMb)
             putExtra(EXTRA_IMAGE_ENABLE_GPU_VAE, enableGpuVae)
+            if (flux2Config != null) {
+                putExtra(EXTRA_IMAGE_FLUX2_CANVAS_PATH, flux2Config.canvasImagePath)
+                putExtra(EXTRA_IMAGE_FLUX2_MASK_PATH, flux2Config.maskImagePath)
+                putExtra(EXTRA_IMAGE_FLUX2_SNAPBACK_LOCK, flux2Config.snapbackBackgroundLock)
+                putExtra(EXTRA_IMAGE_FLUX2_DENOISE_STRENGTH, flux2Config.denoiseStrength)
+                putExtra(EXTRA_IMAGE_FLUX2_DIFF_DIFFUSION, flux2Config.diffDiffusion)
+                putExtra(EXTRA_IMAGE_FLUX2_MASK_FEATHER_PX, flux2Config.maskFeatherPx)
+                putExtra(EXTRA_IMAGE_FLUX2_FACEFIX, flux2Config.facefixEnabled)
+                putExtra(EXTRA_IMAGE_FLUX2_FACEFIX_DENOISE, flux2Config.facefixDenoise)
+                putExtra(EXTRA_IMAGE_FLUX2_STREAM_2SLOT, flux2Config.stream2SlotEnabled)
+                putExtra(EXTRA_IMAGE_FLUX2_VAE_TILED_BPB, flux2Config.vaeTiledBpbEnabled)
+                putExtra(EXTRA_IMAGE_FLUX2_VAE_TILE_PX, flux2Config.vaeTilePx)
+            }
         }
 
         fun buildCancelImageGenerationIntent(context: Context): Intent =
