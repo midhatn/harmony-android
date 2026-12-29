@@ -92,83 +92,117 @@ class V41McpRoamingSseSupervisorUnitTest {
         private val rawHandler: (Req, OutputStream) -> Unit,
     ) : Closeable {
         private val ss = bindNonEphemeralLoopbackSocket(backlog = 32)
-        private val pool = Executors.newCachedThreadPool()
+        private val pool = Executors.newCachedThreadPool { r ->
+            Thread(r, "loopback-http-worker-${ss.localPort}").apply { isDaemon = true }
+        }
         private val running = AtomicBoolean(true)
         private val activeSockets: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
+        private val acceptDoneLatch = CountDownLatch(1)
+        private val acceptThread: Thread
 
         val port: Int get() = ss.localPort
         val baseUrl: String get() = "http://127.0.0.1:$port"
 
         init {
-            pool.execute {
-                while (running.get()) {
-                    val sock = try {
-                        ss.accept()
-                    } catch (_: Throwable) {
-                        break
-                    }
-                    activeSockets.add(sock)
-                    pool.execute {
-                        try {
-                            sock.use { s ->
-                                runCatching {
-                                    s.soTimeout = 15_000
-                                    val inp = BufferedInputStream(s.getInputStream(), 4096)
-                                    val out = s.getOutputStream()
-                                    val buf = ByteArrayOutputStream()
-                                    var b = inp.read()
-                                    while (b != -1 && b != '\n'.code) {
-                                        if (b != '\r'.code) buf.write(b)
-                                        b = inp.read()
-                                    }
-                                    val line = buf.toString(Charsets.ISO_8859_1.name())
-                                    if (line.isBlank()) return@runCatching
-                                    val parts = line.split(' ')
-                                    val method = parts.getOrNull(0).orEmpty()
-                                    val path = parts.getOrNull(1).orEmpty()
-                                    val hdrs = linkedMapOf<String, String>()
-                                    while (true) {
-                                        buf.reset()
-                                        b = inp.read()
-                                        while (b != -1 && b != '\n'.code) {
-                                            if (b != '\r'.code) buf.write(b)
-                                            b = inp.read()
-                                        }
-                                        val ln = buf.toString(Charsets.ISO_8859_1.name())
-                                        if (ln.isEmpty()) break
-                                        val idx = ln.indexOf(':')
-                                        if (idx > 0) {
-                                            hdrs[ln.substring(0, idx).trim().lowercase(Locale.ROOT)] =
-                                                ln.substring(idx + 1).trim()
-                                        }
-                                    }
-                                    val clen = hdrs["content-length"]?.toIntOrNull() ?: 0
-                                    val bodyBytes = ByteArray(clen)
-                                    var off = 0
-                                    while (off < clen) {
-                                        val r = inp.read(bodyBytes, off, clen - off)
-                                        if (r <= 0) break
-                                        off += r
-                                    }
-                                    rawHandler(Req(method, path, hdrs, String(bodyBytes, Charsets.UTF_8)), out)
-                                }
+            acceptThread = Thread(
+                {
+                    try {
+                        while (running.get() && !ss.isClosed) {
+                            val sock = try {
+                                ss.accept()
+                            } catch (_: Throwable) {
+                                break
                             }
-                        } finally {
-                            activeSockets.remove(sock)
+                            if (!running.get() || ss.isClosed) {
+                                runCatching { sock.close() }
+                                break
+                            }
+                            activeSockets.add(sock)
+                            try {
+                                pool.execute {
+                                    try {
+                                        sock.use { s ->
+                                            runCatching {
+                                                s.soTimeout = 15_000
+                                                val inp = BufferedInputStream(s.getInputStream(), 4096)
+                                                val out = s.getOutputStream()
+                                                val buf = ByteArrayOutputStream()
+                                                var b = inp.read()
+                                                while (b != -1 && b != '\n'.code) {
+                                                    if (b != '\r'.code) buf.write(b)
+                                                    b = inp.read()
+                                                }
+                                                val line = buf.toString(Charsets.ISO_8859_1.name())
+                                                if (line.isBlank()) return@runCatching
+                                                val parts = line.split(' ')
+                                                val method = parts.getOrNull(0).orEmpty()
+                                                val path = parts.getOrNull(1).orEmpty()
+                                                val hdrs = linkedMapOf<String, String>()
+                                                while (true) {
+                                                    buf.reset()
+                                                    b = inp.read()
+                                                    while (b != -1 && b != '\n'.code) {
+                                                        if (b != '\r'.code) buf.write(b)
+                                                        b = inp.read()
+                                                    }
+                                                    val ln = buf.toString(Charsets.ISO_8859_1.name())
+                                                    if (ln.isEmpty()) break
+                                                    val idx = ln.indexOf(':')
+                                                    if (idx > 0) {
+                                                        hdrs[ln.substring(0, idx).trim().lowercase(Locale.ROOT)] =
+                                                            ln.substring(idx + 1).trim()
+                                                    }
+                                                }
+                                                val clen = hdrs["content-length"]?.toIntOrNull() ?: 0
+                                                val bodyBytes = ByteArray(clen)
+                                                var off = 0
+                                                while (off < clen) {
+                                                    val r = inp.read(bodyBytes, off, clen - off)
+                                                    if (r <= 0) break
+                                                    off += r
+                                                }
+                                                rawHandler(Req(method, path, hdrs, String(bodyBytes, Charsets.UTF_8)), out)
+                                            }
+                                        }
+                                    } finally {
+                                        activeSockets.remove(sock)
+                                    }
+                                }
+                            } catch (_: Throwable) {
+                                // Executor shut down concurrently — close sock immediately so the peer never hangs!
+                                activeSockets.remove(sock)
+                                runCatching { sock.close() }
+                                break
+                            }
                         }
+                    } finally {
+                        runCatching { ss.close() }
+                        acceptDoneLatch.countDown()
                     }
-                }
+                },
+                "loopback-http-accept-${ss.localPort}",
+            ).apply {
+                isDaemon = true
+                start()
             }
         }
 
         override fun close() {
             running.set(false)
             runCatching { ss.close() }
-            for (s in activeSockets.toList()) {
+            // Wait for acceptThread to exit ss.accept() so JDK 17 NioSocketImpl.endAccept() ->
+            // tryFinishClose() actually closes the OS listening FD on Linux BEFORE close() returns.
+            runCatching { acceptDoneLatch.await(2, TimeUnit.SECONDS) }
+            runCatching { acceptThread.join(2_000L) }
+            // Drain via iterator (never ConcurrentHashMap.KeySetView.toList() size==1 TOCTOU).
+            val it = activeSockets.iterator()
+            while (it.hasNext()) {
+                val s = it.next()
+                it.remove()
                 runCatching { s.close() }
             }
-            activeSockets.clear()
             pool.shutdownNow()
+            runCatching { pool.awaitTermination(2, TimeUnit.SECONDS) }
         }
 
         companion object {
@@ -600,97 +634,56 @@ class V41McpRoamingSseSupervisorUnitTest {
                 .writeTimeout(15L, TimeUnit.SECONDS)
                 .callTimeout(30L, TimeUnit.SECONDS)
                 .build()
-            val client = McpStreamableHttpClient(
-                httpClient = clientHttp,
-                discoverProbeTimeoutSec = 20L,
-                unaryCallTimeoutSec = 25L,
-                endpointRoamer = roamer,
-            )
-            val initRes = client.initialize(deadLanUrl)
-            assertEquals("tailscale-pc", initRes.serverName)
-            assertEquals(tsUrl, client.resolveActiveEndpointUrl(deadLanUrl))
-            assertEquals("sid-ts-1", client.currentSessionId(deadLanUrl))
-            assertTrue(promotedUrls.contains(tsUrl))
-
-            val tools = client.listTools(deadLanUrl)
-            assertEquals(1, tools.size)
-            assertEquals("screen_info", tools[0].name)
-
-            val callRes = client.callTool(deadLanUrl, "screen_info")
-            assertEquals("ts-ok", callRes.combinedText)
-            assertEquals("tools/call must execute exactly once on elected Tailscale endpoint", 1, tsToolCalls.get())
-
-            // Verify pre-send ConnectException failover on callTool when a warm LAN server disappears!
-            val ephemeralLan = LoopbackHttpServer.simple { req ->
-                val rpc = runCatching { JSONObject(req.body) }.getOrNull() ?: JSONObject()
-                when (rpc.optString("method")) {
-                    "server/discover" -> Resp(404, """{"error":"no"}""")
-                    "initialize" -> Resp(200, initOkJson(rpc.opt("id"), "warm-lan"), headers = mapOf("Mcp-Session-Id" to "sid-lan-1"))
-                    "notifications/initialized" -> Resp(202, "")
-                    else -> Resp(404, "")
-                }
-            }
-            val warmLanUrl = "${ephemeralLan.baseUrl}/mcp"
-            val warmRoamer = McpEndpointRoamer(
-                routeConfigProvider = { url ->
-                    if (url == warmLanUrl) {
-                        McpEndpointRouteConfig(
-                            serverId = "warm_pc",
-                            primaryEndpointUrl = warmLanUrl,
-                            fallbackEndpointUrls = listOf(tsUrl),
-                        )
-                    } else {
-                        null
-                    }
-                },
-                lanHeadStartMs = 1_500L,
-            )
             val warmHttp = okhttp3.OkHttpClient.Builder()
                 .connectTimeout(20L, TimeUnit.SECONDS)
                 .readTimeout(25L, TimeUnit.SECONDS)
                 .writeTimeout(15L, TimeUnit.SECONDS)
                 .callTimeout(30L, TimeUnit.SECONDS)
                 .build()
-            val warmClient = McpStreamableHttpClient(
-                httpClient = warmHttp,
-                discoverProbeTimeoutSec = 20L,
-                unaryCallTimeoutSec = 25L,
-                endpointRoamer = warmRoamer,
-            )
-            warmClient.initialize(warmLanUrl)
-            assertEquals(warmLanUrl, warmClient.resolveActiveEndpointUrl(warmLanUrl))
-            // Simulate leaving Wi-Fi: LAN socket shuts down BEFORE tools/call is sent
-            ephemeralLan.close()
-            warmHttp.connectionPool.evictAll()
-            val roamedCallRes = warmClient.callTool(warmLanUrl, "screen_info")
-            assertEquals("ts-ok", roamedCallRes.combinedText)
-            assertEquals(tsUrl, warmClient.resolveActiveEndpointUrl(warmLanUrl))
-            assertEquals("Pre-send ConnectException failover must execute tools/call once on Tailscale", 2, tsToolCalls.get())
+            val shortTimeoutHttp = okhttp3.OkHttpClient.Builder()
+                .connectTimeout(20L, TimeUnit.SECONDS)
+                .readTimeout(25L, TimeUnit.SECONDS)
+                .writeTimeout(15L, TimeUnit.SECONDS)
+                .callTimeout(30L, TimeUnit.SECONDS)
+                .build()
+            try {
+                val client = McpStreamableHttpClient(
+                    httpClient = clientHttp,
+                    discoverProbeTimeoutSec = 20L,
+                    unaryCallTimeoutSec = 25L,
+                    endpointRoamer = roamer,
+                )
+                val initRes = client.initialize(deadLanUrl)
+                assertEquals("tailscale-pc", initRes.serverName)
+                assertEquals(tsUrl, client.resolveActiveEndpointUrl(deadLanUrl))
+                assertEquals("sid-ts-1", client.currentSessionId(deadLanUrl))
+                assertTrue(promotedUrls.contains(tsUrl))
 
-            // Now test NO blind replay of mutating tools/call after a mid-request read timeout
-            LoopbackHttpServer { req, out ->
-                val rpc = runCatching { JSONObject(req.body) }.getOrNull() ?: JSONObject()
-                val method = rpc.optString("method")
-                val id = rpc.opt("id")
-                when (method) {
-                    "server/discover" -> LoopbackHttpServer.writeHttpResponse(out, Resp(404, """{"error":"no"}"""))
-                    "initialize" -> LoopbackHttpServer.writeHttpResponse(out, Resp(200, initOkJson(id, "slow-lan")))
-                    "notifications/initialized" -> LoopbackHttpServer.writeHttpResponse(out, Resp(202, ""))
-                    "tools/call" -> {
-                        lanToolCalls.incrementAndGet()
-                        // Server received request and stalls longer than toolCallTimeoutSec (2s)
-                        runCatching { Thread.sleep(6_000L) }
+                val tools = client.listTools(deadLanUrl)
+                assertEquals(1, tools.size)
+                assertEquals("screen_info", tools[0].name)
+
+                val callRes = client.callTool(deadLanUrl, "screen_info")
+                assertEquals("ts-ok", callRes.combinedText)
+                assertEquals("tools/call must execute exactly once on elected Tailscale endpoint", 1, tsToolCalls.get())
+
+                // Verify pre-send ConnectException failover on callTool when a warm LAN server disappears!
+                val ephemeralLan = LoopbackHttpServer.simple { req ->
+                    val rpc = runCatching { JSONObject(req.body) }.getOrNull() ?: JSONObject()
+                    when (rpc.optString("method")) {
+                        "server/discover" -> Resp(404, """{"error":"no"}""")
+                        "initialize" -> Resp(200, initOkJson(rpc.opt("id"), "warm-lan"), headers = mapOf("Mcp-Session-Id" to "sid-lan-1"))
+                        "notifications/initialized" -> Resp(202, "")
+                        else -> Resp(404, "")
                     }
-                    else -> LoopbackHttpServer.writeHttpResponse(out, Resp(404, ""))
                 }
-            }.use { slowLanServer ->
-                val slowLanUrl = "${slowLanServer.baseUrl}/mcp"
-                val timeoutRoamer = McpEndpointRoamer(
+                val warmLanUrl = "${ephemeralLan.baseUrl}/mcp"
+                val warmRoamer = McpEndpointRoamer(
                     routeConfigProvider = { url ->
-                        if (url == slowLanUrl) {
+                        if (url == warmLanUrl) {
                             McpEndpointRouteConfig(
-                                serverId = "slow_pc",
-                                primaryEndpointUrl = slowLanUrl,
+                                serverId = "warm_pc",
+                                primaryEndpointUrl = warmLanUrl,
                                 fallbackEndpointUrls = listOf(tsUrl),
                             )
                         } else {
@@ -699,33 +692,85 @@ class V41McpRoamingSseSupervisorUnitTest {
                     },
                     lanHeadStartMs = 4_000L,
                 )
-                val shortTimeoutClient = McpStreamableHttpClient(
-                    httpClient = okhttp3.OkHttpClient.Builder()
-                        .connectTimeout(20L, TimeUnit.SECONDS)
-                        .readTimeout(25L, TimeUnit.SECONDS)
-                        .writeTimeout(15L, TimeUnit.SECONDS)
-                        .callTimeout(30L, TimeUnit.SECONDS)
-                        .build(),
+                val warmClient = McpStreamableHttpClient(
+                    httpClient = warmHttp,
                     discoverProbeTimeoutSec = 20L,
                     unaryCallTimeoutSec = 25L,
-                    toolCallTimeoutSec = 2L,
-                    endpointRoamer = timeoutRoamer,
+                    endpointRoamer = warmRoamer,
                 )
-                shortTimeoutClient.initialize(slowLanUrl)
-                assertEquals(slowLanUrl, shortTimeoutClient.resolveActiveEndpointUrl(slowLanUrl))
-                val tsCallsBefore = tsToolCalls.get()
                 try {
-                    shortTimeoutClient.callTool(slowLanUrl, "shell_exec")
-                    fail("Expected SocketTimeoutException / InterruptedIOException on stalled tools/call")
-                } catch (_: IOException) {
-                    // Expected
+                    warmClient.initialize(warmLanUrl)
+                    assertEquals(warmLanUrl, warmClient.resolveActiveEndpointUrl(warmLanUrl))
+                } finally {
+                    // Simulate leaving Wi-Fi: LAN socket shuts down cleanly BEFORE tools/call is sent
+                    ephemeralLan.close()
                 }
-                assertEquals(1, lanToolCalls.get())
-                assertEquals(
-                    "Mutating tools/call MUST NOT blindly replay onto Tailscale after a mid-request timeout!",
-                    tsCallsBefore,
-                    tsToolCalls.get(),
-                )
+                warmHttp.connectionPool.evictAll()
+                val roamedCallRes = warmClient.callTool(warmLanUrl, "screen_info")
+                assertEquals("ts-ok", roamedCallRes.combinedText)
+                assertEquals(tsUrl, warmClient.resolveActiveEndpointUrl(warmLanUrl))
+                assertEquals("Pre-send ConnectException failover must execute tools/call once on Tailscale", 2, tsToolCalls.get())
+
+                // Now test NO blind replay of mutating tools/call after a mid-request read timeout
+                LoopbackHttpServer { req, out ->
+                    val rpc = runCatching { JSONObject(req.body) }.getOrNull() ?: JSONObject()
+                    val method = rpc.optString("method")
+                    val id = rpc.opt("id")
+                    when (method) {
+                        "server/discover" -> LoopbackHttpServer.writeHttpResponse(out, Resp(404, """{"error":"no"}"""))
+                        "initialize" -> LoopbackHttpServer.writeHttpResponse(out, Resp(200, initOkJson(id, "slow-lan")))
+                        "notifications/initialized" -> LoopbackHttpServer.writeHttpResponse(out, Resp(202, ""))
+                        "tools/call" -> {
+                            lanToolCalls.incrementAndGet()
+                            // Server received request and stalls longer than toolCallTimeoutSec (2s)
+                            runCatching { Thread.sleep(6_000L) }
+                        }
+                        else -> LoopbackHttpServer.writeHttpResponse(out, Resp(404, ""))
+                    }
+                }.use { slowLanServer ->
+                    val slowLanUrl = "${slowLanServer.baseUrl}/mcp"
+                    val timeoutRoamer = McpEndpointRoamer(
+                        routeConfigProvider = { url ->
+                            if (url == slowLanUrl) {
+                                McpEndpointRouteConfig(
+                                    serverId = "slow_pc",
+                                    primaryEndpointUrl = slowLanUrl,
+                                    fallbackEndpointUrls = listOf(tsUrl),
+                                )
+                            } else {
+                                null
+                            }
+                        },
+                        lanHeadStartMs = 4_000L,
+                    )
+                    val shortTimeoutClient = McpStreamableHttpClient(
+                        httpClient = shortTimeoutHttp,
+                        discoverProbeTimeoutSec = 20L,
+                        unaryCallTimeoutSec = 25L,
+                        toolCallTimeoutSec = 2L,
+                        endpointRoamer = timeoutRoamer,
+                    )
+                    shortTimeoutClient.initialize(slowLanUrl)
+                    assertEquals(slowLanUrl, shortTimeoutClient.resolveActiveEndpointUrl(slowLanUrl))
+                    val tsCallsBefore = tsToolCalls.get()
+                    try {
+                        shortTimeoutClient.callTool(slowLanUrl, "shell_exec")
+                        fail("Expected SocketTimeoutException / InterruptedIOException on stalled tools/call")
+                    } catch (_: IOException) {
+                        // Expected
+                    }
+                    assertEquals(1, lanToolCalls.get())
+                    assertEquals(
+                        "Mutating tools/call MUST NOT blindly replay onto Tailscale after a mid-request timeout!",
+                        tsCallsBefore,
+                        tsToolCalls.get(),
+                    )
+                }
+            } finally {
+                for (hc in listOf(clientHttp, warmHttp, shortTimeoutHttp)) {
+                    runCatching { hc.connectionPool.evictAll() }
+                    runCatching { hc.dispatcher.executorService.shutdown() }
+                }
             }
         }
     }

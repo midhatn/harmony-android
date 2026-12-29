@@ -67,7 +67,10 @@ import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.KeyGenerator
@@ -96,7 +99,14 @@ class McpClientAndServerV110UnitTest {
     private class LocalTestHttpServer : AutoCloseable {
         private val routes = ConcurrentHashMap<String, (TestHttpReq) -> TestHttpResp>()
         private val serverSocket = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
-        private val pool = Executors.newCachedThreadPool()
+        private val pool = Executors.newCachedThreadPool { r ->
+            Thread(r, "local-test-http-worker-${serverSocket.localPort}").apply { isDaemon = true }
+        }
+        private val running = AtomicBoolean(true)
+        private val activeSockets: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
+        private val acceptDoneLatch = CountDownLatch(1)
+        @Volatile
+        private var acceptThread: Thread? = null
 
         val port: Int get() = serverSocket.localPort
         val baseUrl: String get() = "http://127.0.0.1:$port"
@@ -106,58 +116,86 @@ class McpClientAndServerV110UnitTest {
         }
 
         fun start(): LocalTestHttpServer {
-            pool.submit {
-                while (!serverSocket.isClosed) {
-                    val sock = try {
-                        serverSocket.accept()
-                    } catch (_: Throwable) {
-                        break
-                    }
-                    pool.submit {
-                        sock.use { s ->
-                            s.soTimeout = 10_000
-                            val inp = BufferedInputStream(s.getInputStream())
-                            val out = s.getOutputStream()
-                            val reqLine = readLine(inp) ?: return@use
-                            val parts = reqLine.trim().split(' ')
-                            if (parts.size < 2) return@use
-                            val method = parts[0]
-                            val rawPath = parts[1].substringBefore('?')
-                            val hdrs = linkedMapOf<String, String>()
-                            while (true) {
-                                val line = readLine(inp) ?: break
-                                if (line.isEmpty()) break
-                                val colon = line.indexOf(':')
-                                if (colon > 0) {
-                                    hdrs[line.substring(0, colon).trim().lowercase(Locale.ROOT)] =
-                                        line.substring(colon + 1).trim()
+            acceptThread = Thread(
+                {
+                    try {
+                        while (running.get() && !serverSocket.isClosed) {
+                            val sock = try {
+                                serverSocket.accept()
+                            } catch (_: Throwable) {
+                                break
+                            }
+                            if (!running.get() || serverSocket.isClosed) {
+                                runCatching { sock.close() }
+                                break
+                            }
+                            activeSockets.add(sock)
+                            try {
+                                pool.execute {
+                                    try {
+                                        sock.use { s ->
+                                            runCatching {
+                                                s.soTimeout = 10_000
+                                                val inp = BufferedInputStream(s.getInputStream())
+                                                val out = s.getOutputStream()
+                                                val reqLine = readLine(inp) ?: return@runCatching
+                                                val parts = reqLine.trim().split(' ')
+                                                if (parts.size < 2) return@runCatching
+                                                val method = parts[0]
+                                                val rawPath = parts[1].substringBefore('?')
+                                                val hdrs = linkedMapOf<String, String>()
+                                                while (true) {
+                                                    val line = readLine(inp) ?: break
+                                                    if (line.isEmpty()) break
+                                                    val colon = line.indexOf(':')
+                                                    if (colon > 0) {
+                                                        hdrs[line.substring(0, colon).trim().lowercase(Locale.ROOT)] =
+                                                            line.substring(colon + 1).trim()
+                                                    }
+                                                }
+                                                val clen = hdrs["content-length"]?.toIntOrNull() ?: 0
+                                                val bodyBytes = if (clen > 0) readExact(inp, clen) else ByteArray(0)
+                                                val req = TestHttpReq(method, rawPath, hdrs, String(bodyBytes, Charsets.UTF_8))
+                                                val handler = routes[rawPath]
+                                                val resp = try {
+                                                    handler?.invoke(req) ?: TestHttpResp(404, """{"error":"not found: $rawPath"}""")
+                                                } catch (t: Throwable) {
+                                                    TestHttpResp(500, """{"error":"${t.message ?: t.javaClass.simpleName}"}""")
+                                                }
+                                                val respBytes = resp.body.toByteArray(Charsets.UTF_8)
+                                                val sb = StringBuilder()
+                                                sb.append("HTTP/1.1 ").append(resp.code).append(" OK\r\n")
+                                                sb.append("Content-Type: ").append(resp.contentType).append("\r\n")
+                                                sb.append("Content-Length: ").append(respBytes.size).append("\r\n")
+                                                sb.append("Connection: close\r\n")
+                                                for ((k, v) in resp.headers) {
+                                                    sb.append(k).append(": ").append(v).append("\r\n")
+                                                }
+                                                sb.append("\r\n")
+                                                out.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
+                                                if (respBytes.isNotEmpty()) out.write(respBytes)
+                                                out.flush()
+                                            }
+                                        }
+                                    } finally {
+                                        activeSockets.remove(sock)
+                                    }
                                 }
+                            } catch (_: Throwable) {
+                                activeSockets.remove(sock)
+                                runCatching { sock.close() }
+                                break
                             }
-                            val clen = hdrs["content-length"]?.toIntOrNull() ?: 0
-                            val bodyBytes = if (clen > 0) readExact(inp, clen) else ByteArray(0)
-                            val req = TestHttpReq(method, rawPath, hdrs, String(bodyBytes, Charsets.UTF_8))
-                            val handler = routes[rawPath]
-                            val resp = try {
-                                handler?.invoke(req) ?: TestHttpResp(404, """{"error":"not found: $rawPath"}""")
-                            } catch (t: Throwable) {
-                                TestHttpResp(500, """{"error":"${t.message ?: t.javaClass.simpleName}"}""")
-                            }
-                            val respBytes = resp.body.toByteArray(Charsets.UTF_8)
-                            val sb = StringBuilder()
-                            sb.append("HTTP/1.1 ").append(resp.code).append(" OK\r\n")
-                            sb.append("Content-Type: ").append(resp.contentType).append("\r\n")
-                            sb.append("Content-Length: ").append(respBytes.size).append("\r\n")
-                            sb.append("Connection: close\r\n")
-                            for ((k, v) in resp.headers) {
-                                sb.append(k).append(": ").append(v).append("\r\n")
-                            }
-                            sb.append("\r\n")
-                            out.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
-                            if (respBytes.isNotEmpty()) out.write(respBytes)
-                            out.flush()
                         }
+                    } finally {
+                        runCatching { serverSocket.close() }
+                        acceptDoneLatch.countDown()
                     }
-                }
+                },
+                "local-test-http-accept-${serverSocket.localPort}",
+            ).apply {
+                isDaemon = true
+                start()
             }
             return this
         }
@@ -186,8 +224,20 @@ class McpClientAndServerV110UnitTest {
         }
 
         override fun close() {
+            running.set(false)
             runCatching { serverSocket.close() }
+            if (acceptThread != null) {
+                runCatching { acceptDoneLatch.await(2, TimeUnit.SECONDS) }
+                runCatching { acceptThread?.join(2_000L) }
+            }
+            val it = activeSockets.iterator()
+            while (it.hasNext()) {
+                val s = it.next()
+                it.remove()
+                runCatching { s.close() }
+            }
             pool.shutdownNow()
+            runCatching { pool.awaitTermination(2, TimeUnit.SECONDS) }
         }
     }
 
@@ -1170,8 +1220,12 @@ class McpClientAndServerV110UnitTest {
         val handler = McpLocalServerHandler(host = fakeHost, requireAuthProvider = { false }, lanExposureProvider = { false })
         val server = McpLocalHttpServer(handler)
         val port = server.start(bindHost = "127.0.0.1", port = 0)
+        val raw = OkHttpClient.Builder()
+            .connectTimeout(10L, TimeUnit.SECONDS)
+            .readTimeout(15L, TimeUnit.SECONDS)
+            .writeTimeout(10L, TimeUnit.SECONDS)
+            .build()
         try {
-            val raw = OkHttpClient()
             val url = "http://127.0.0.1:$port/mcp"
             val pingJson = """{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}"""
 
@@ -1230,7 +1284,7 @@ class McpClientAndServerV110UnitTest {
                 append("0\r\n\r\n")
             }
             val rawReply = Socket("127.0.0.1", port).use { sock ->
-                sock.soTimeout = 5_000
+                sock.soTimeout = 10_000
                 sock.getOutputStream().write(rawChunkedHttp.toByteArray(Charsets.UTF_8))
                 sock.getOutputStream().flush()
                 sock.getInputStream().readBytes().toString(Charsets.UTF_8)
@@ -1239,6 +1293,8 @@ class McpClientAndServerV110UnitTest {
             assertTrue("Expected harmony_status result in chunked response", rawReply.contains("ready"))
         } finally {
             server.stop()
+            runCatching { raw.connectionPool.evictAll() }
+            runCatching { raw.dispatcher.executorService.shutdown() }
         }
     }
 
@@ -1593,5 +1649,44 @@ class McpClientAndServerV110UnitTest {
         assertEquals("@filesystem", sg.suggestedHandle)
         assertTrue(sg.supergatewayCommand.contains("supergateway") && sg.supergatewayCommand.contains("streamableHttp"))
         assertTrue(sg.mcpProxyCommand.contains("mcp-proxy"))
+    }
+
+    @Test
+    fun localServerStopUnderConcurrentClientDisconnectNeverThrowsNoSuchElementException() = runBlocking<Unit> {
+        val fakeHost = object : HarmonyMcpToolHost {
+            override suspend fun harmonyChat(prompt: String, systemPrompt: String?, reasoningEffort: String?, maxTokens: Int?) =
+                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
+            override suspend fun harmonyOcrArabic(imageBase64: String, autoOrient: Boolean) =
+                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
+            override suspend fun harmonyGenerateImage(prompt: String, aspectRatio: String?, qualityMode: String?) =
+                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
+            override suspend fun harmonyStatus() =
+                McpToolCallResult(listOf(McpContentBlock.Text("{\"status\":\"ready\"}")))
+        }
+        val handler = McpLocalServerHandler(host = fakeHost, requireAuthProvider = { false }, lanExposureProvider = { false })
+        val bodyBytes = """{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}""".toByteArray(Charsets.UTF_8)
+        val reqBytes = (
+            "POST /mcp HTTP/1.1\r\n" +
+                "Host: 127.0.0.1\r\n" +
+                "Content-Type: application/json\r\n" +
+                "Content-Length: ${bodyBytes.size}\r\n" +
+                "Connection: close\r\n\r\n"
+            ).toByteArray(Charsets.ISO_8859_1) + bodyBytes
+        // Exercise the exact activeClientSockets size==1 teardown window (client reads reply and
+        // immediately calls server.stop() while the server handler coroutine removes the socket).
+        repeat(40) {
+            val server = McpLocalHttpServer(handler)
+            val port = server.start(bindHost = "127.0.0.1", port = 0)
+            try {
+                Socket("127.0.0.1", port).use { sock ->
+                    sock.soTimeout = 5_000
+                    sock.getOutputStream().write(reqBytes)
+                    sock.getOutputStream().flush()
+                    sock.getInputStream().readBytes()
+                }
+            } finally {
+                server.stop()
+            }
+        }
     }
 }

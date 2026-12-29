@@ -2607,6 +2607,10 @@ class McpLocalHttpServer(
                 } catch (_: Throwable) {
                     break
                 }
+                if (!isActive || ss.isClosed) {
+                    runCatching { client.close() }
+                    break
+                }
                 if (!preAuthSemaphore.tryAcquire()) {
                     runCatching {
                         client.use { sock ->
@@ -2660,8 +2664,15 @@ class McpLocalHttpServer(
         acceptJob = null
         runCatching { serverSocket?.close() }
         serverSocket = null
-        val snapshot = activeClientSockets.toList()
-        activeClientSockets.clear()
+        // Drain via weakly-consistent iterator (never Collection.toList() on ConcurrentHashMap.KeySetView:
+        // Kotlin stdlib toList() optimizes size == 1 into iterator().next(), which throws
+        // NoSuchElementException if a handler coroutine removes the last socket between size and next()!).
+        val snapshot = ArrayList<Socket>()
+        val it = activeClientSockets.iterator()
+        while (it.hasNext()) {
+            snapshot.add(it.next())
+            it.remove()
+        }
         for (sock in snapshot) {
             runCatching { sock.close() }
         }

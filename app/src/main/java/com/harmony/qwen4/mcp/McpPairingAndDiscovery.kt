@@ -1238,12 +1238,16 @@ class PcControlEventSupervisor(
      * [serverId] is null) to reconnect without waiting for the current backoff timer.
      */
     fun triggerNetworkWakeup(serverId: String? = null) {
-        val targets = if (serverId != null) {
-            listOfNotNull(activeByServer[serverId])
-        } else {
-            activeByServer.values.toList()
+        if (serverId != null) {
+            activeByServer[serverId]?.let { session ->
+                session.networkRecycleFlag.set(true)
+                session.wakeupChannel.trySend(Unit)
+            }
+            return
         }
-        for (session in targets) {
+        val it = activeByServer.values.iterator()
+        while (it.hasNext()) {
+            val session = it.next()
             session.networkRecycleFlag.set(true)
             session.wakeupChannel.trySend(Unit)
         }
@@ -1291,8 +1295,9 @@ class PcControlEventSupervisor(
     }
 
     fun stopAll() {
-        val keys = activeByServer.keys.toList()
-        for (k in keys) {
+        val it = activeByServer.keys.iterator()
+        while (it.hasNext()) {
+            val k = it.next()
             activeByServer.remove(k)?.cancelNow()
         }
     }
