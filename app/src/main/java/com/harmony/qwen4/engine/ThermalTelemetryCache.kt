@@ -215,92 +215,107 @@ class ThermalTelemetryCache(
         statusProvider: () -> Int,
         headroomProvider: (forecastSeconds: Int) -> Float,
         thresholdsProvider: () -> Map<Int, Float>? = { null },
-    ): CachedThermalReading = synchronized(lock) {
-        val nowMs = clockMs()
+        computeHeadroomProvider: () -> ComputeHeadroomReading? = { null },
+        fastRpcProvider: () -> FastRpcRttSnapshot? = { null },
+    ): CachedThermalReading {
+        val base = synchronized(lock) {
+            val nowMs = clockMs()
 
-        // 1. Load & cache OS-calibrated thresholds once (API 35+ getThermalHeadroomThresholds)
-        if (!thresholdsLoaded) {
-            val map = runCatching { thresholdsProvider() }.getOrNull()
-            cachedThresholds = ThermalHeadroomThresholds.fromAndroidThresholdMap(map)
-            thresholdsLoaded = true
-        }
-
-        // 2. Keep currentThermalStatus live (<= 1,500 ms freshness), independent of 11 s headroom TTL
-        val statusStale = lastStatusAtMs == Long.MIN_VALUE ||
-            nowMs < lastStatusAtMs ||
-            (nowMs - lastStatusAtMs) >= statusTtlMs
-        if (statusStale) {
-            val rawStatus = runCatching { statusProvider() }.getOrDefault(cachedStatus)
-            if (ThermalCoolingHysteresis.isKnownAndroidThermalStatus(rawStatus)) {
-                cachedStatus = rawStatus
+            // 1. Load & cache OS-calibrated thresholds once (API 35+ getThermalHeadroomThresholds)
+            if (!thresholdsLoaded) {
+                val map = runCatching { thresholdsProvider() }.getOrNull()
+                cachedThresholds = ThermalHeadroomThresholds.fromAndroidThresholdMap(map)
+                thresholdsLoaded = true
             }
-            lastStatusAtMs = clockMs().coerceAtLeast(nowMs)
-        }
-        val hysteresis = coolingHysteresis.update(cachedStatus, nowMs)
 
-        // Expire stale cached headroom once it exceeds maxHeadroomStalenessMs so an old hot/cool
-        // reading can never stay pinned indefinitely while HAL returns NaN.
-        if (lastValidHeadroom != null &&
-            (lastValidHeadroomAtMs == Long.MIN_VALUE ||
-                nowMs < lastValidHeadroomAtMs ||
-                (nowMs - lastValidHeadroomAtMs) >= maxHeadroomStalenessMs)
-        ) {
-            lastValidHeadroom = null
-            lastValidHeadroomAtMs = Long.MIN_VALUE
-        }
+            // 2. Keep currentThermalStatus live (<= 1,500 ms freshness), independent of 11 s headroom TTL
+            val statusStale = lastStatusAtMs == Long.MIN_VALUE ||
+                nowMs < lastStatusAtMs ||
+                (nowMs - lastStatusAtMs) >= statusTtlMs
+            if (statusStale) {
+                val rawStatus = runCatching { statusProvider() }.getOrDefault(cachedStatus)
+                if (ThermalCoolingHysteresis.isKnownAndroidThermalStatus(rawStatus)) {
+                    cachedStatus = rawStatus
+                }
+                lastStatusAtMs = clockMs().coerceAtLeast(nowMs)
+            }
+            val hysteresis = coolingHysteresis.update(cachedStatus, nowMs)
 
-        // 3. Enforce >= 11,000 ms spacing on getThermalHeadroom(30) to avoid Android's 10 s NaN rate limit
-        val withinHeadroomTtl = lastHeadroomAttemptAtMs != Long.MIN_VALUE &&
-            nowMs >= lastHeadroomAttemptAtMs &&
-            (nowMs - lastHeadroomAttemptAtMs) < headroomTtlMs
+            // Expire stale cached headroom once it exceeds maxHeadroomStalenessMs so an old hot/cool
+            // reading can never stay pinned indefinitely while HAL returns NaN.
+            if (lastValidHeadroom != null &&
+                (lastValidHeadroomAtMs == Long.MIN_VALUE ||
+                    nowMs < lastValidHeadroomAtMs ||
+                    (nowMs - lastValidHeadroomAtMs) >= maxHeadroomStalenessMs)
+            ) {
+                lastValidHeadroom = null
+                lastValidHeadroomAtMs = Long.MIN_VALUE
+            }
 
-        var usedCached = false
-        var usedFallback = false
-        val baseHeadroom: Float? = if (withinHeadroomTtl) {
-            usedCached = true
-            lastValidHeadroom
-        } else {
-            lastHeadroomAttemptAtMs = nowMs
-            val raw = runCatching { headroomProvider(FORECAST_SECONDS) }.getOrDefault(Float.NaN)
-            if (isValidHeadroom(raw)) {
-                lastValidHeadroom = raw
-                lastValidHeadroomAtMs = nowMs
-                raw
-            } else {
-                // NEVER convert NaN or negative headroom to 0.0f!
-                // Reuse lastValidHeadroom only while still within maxHeadroomStalenessMs.
-                usedFallback = true
+            // 3. Enforce >= 11,000 ms spacing on getThermalHeadroom(30) to avoid Android's 10 s NaN rate limit
+            val withinHeadroomTtl = lastHeadroomAttemptAtMs != Long.MIN_VALUE &&
+                nowMs >= lastHeadroomAttemptAtMs &&
+                (nowMs - lastHeadroomAttemptAtMs) < headroomTtlMs
+
+            var usedCached = false
+            var usedFallback = false
+            val baseHeadroom: Float? = if (withinHeadroomTtl) {
+                usedCached = true
                 lastValidHeadroom
+            } else {
+                lastHeadroomAttemptAtMs = nowMs
+                val raw = runCatching { headroomProvider(FORECAST_SECONDS) }.getOrDefault(Float.NaN)
+                if (isValidHeadroom(raw)) {
+                    lastValidHeadroom = raw
+                    lastValidHeadroomAtMs = nowMs
+                    raw
+                } else {
+                    // NEVER convert NaN or negative headroom to 0.0f!
+                    // Reuse lastValidHeadroom only while still within maxHeadroomStalenessMs.
+                    usedFallback = true
+                    lastValidHeadroom
+                }
             }
-        }
 
-        // 4. Escalate conservatively if live currentThermalStatus reports MODERATE/SEVERE+
-        val statusFloor = conservativeHeadroomForStatus(cachedStatus, cachedThresholds)
-        val effectiveHeadroom: Float? = when {
-            baseHeadroom != null && statusFloor != null -> {
-                if (statusFloor > baseHeadroom) usedFallback = true
-                maxOf(baseHeadroom, statusFloor)
+            // 4. Escalate conservatively if live currentThermalStatus reports MODERATE/SEVERE+
+            val statusFloor = conservativeHeadroomForStatus(cachedStatus, cachedThresholds)
+            val effectiveHeadroom: Float? = when {
+                baseHeadroom != null && statusFloor != null -> {
+                    if (statusFloor > baseHeadroom) usedFallback = true
+                    maxOf(baseHeadroom, statusFloor)
+                }
+                baseHeadroom != null -> baseHeadroom
+                statusFloor != null -> {
+                    usedFallback = true
+                    statusFloor
+                }
+                else -> null
             }
-            baseHeadroom != null -> baseHeadroom
-            statusFloor != null -> {
-                usedFallback = true
-                statusFloor
-            }
-            else -> null
-        }
 
-        CachedThermalReading(
-            thermalStatus = cachedStatus,
-            headroom30s = effectiveHeadroom,
-            thresholds = cachedThresholds,
-            sampledAtMs = lastStatusAtMs,
-            headroomSampledAtMs = lastValidHeadroomAtMs,
-            usedCachedHeadroom = usedCached,
-            usedStatusFallback = usedFallback,
-            effectiveThermalStatus = hysteresis.effectiveStatus,
-            isCoolingHoldActive = hysteresis.coolingHoldActive,
-            coolingHoldRemainingMs = hysteresis.coolingHoldRemainingMs,
-            isThrottleActive = hysteresis.throttleActive,
+            CachedThermalReading(
+                thermalStatus = cachedStatus,
+                headroom30s = effectiveHeadroom,
+                thresholds = cachedThresholds,
+                sampledAtMs = lastStatusAtMs,
+                headroomSampledAtMs = lastValidHeadroomAtMs,
+                usedCachedHeadroom = usedCached,
+                usedStatusFallback = usedFallback,
+                effectiveThermalStatus = hysteresis.effectiveStatus,
+                isCoolingHoldActive = hysteresis.coolingHoldActive,
+                coolingHoldRemainingMs = hysteresis.coolingHoldRemainingMs,
+                isThrottleActive = hysteresis.throttleActive,
+            )
+        }
+        // Sample compute headroom & FastRPC RTT outside ThermalTelemetryCache.lock to avoid
+        // lock-order nesting with SystemHealthHeadroomMonitor.lock / FastRpcRttTracker.lock.
+        val computeHr = runCatching { computeHeadroomProvider() }.getOrNull()
+        val fastRpc = runCatching { fastRpcProvider() }.getOrNull()
+        return base.copy(
+            cpuHeadroomPct = computeHr?.cpuHeadroomPct,
+            gpuHeadroomPct = computeHr?.gpuHeadroomPct,
+            fastRpcRttMs = fastRpc?.ewmaRttMs ?: 0.0,
+            fastRpcBaselineRttMs = fastRpc?.baselineRttMs ?: 0.0,
+            npuThermalBlindSpotActive = fastRpc?.npuThermalBlindSpotDetected ?: false,
         )
     }
 
@@ -324,6 +339,17 @@ class ThermalTelemetryCache(
                     null
                 }
             },
+            computeHeadroomProvider = {
+                val adpfSnap = AdpfWorkDurationController.shared.snapshot()
+                SystemHealthHeadroomMonitor.shared.readFromAndroid(
+                    context = context,
+                    activeWorkerTids = adpfSnap.trackedThreadIds.toIntArray(),
+                    excludedFastRpcWaitTids = adpfSnap.excludedFastRpcWaitThreadIds.toSet(),
+                )
+            },
+            fastRpcProvider = {
+                FastRpcRttTracker.shared.snapshot()
+            },
         )
 
         val batteryIntent = runCatching {
@@ -338,14 +364,6 @@ class ThermalTelemetryCache(
             status == BatteryManager.BATTERY_STATUS_FULL ||
             plugged != 0
 
-        val adpfSnap = AdpfWorkDurationController.shared.snapshot()
-        val computeHeadroom = SystemHealthHeadroomMonitor.shared.readFromAndroid(
-            context = context,
-            activeWorkerTids = adpfSnap.trackedThreadIds.toIntArray(),
-            excludedFastRpcWaitTids = adpfSnap.excludedFastRpcWaitThreadIds.toSet(),
-        )
-        val fastRpcSnap = FastRpcRttTracker.shared.snapshot()
-
         return ThermalAndBatterySnapshot(
             thermalStatus = reading.effectiveThermalStatus,
             thermalHeadroom30s = reading.headroom30s ?: Float.NaN,
@@ -359,11 +377,11 @@ class ThermalTelemetryCache(
             ).coerceAtMost(reading.thresholds.severeThreshold),
             reopenHeadroomThreshold = reading.thresholds.moderateThreshold,
             sampledAtMs = reading.sampledAtMs,
-            cpuHeadroomPct = computeHeadroom.cpuHeadroomPct ?: Float.NaN,
-            gpuHeadroomPct = computeHeadroom.gpuHeadroomPct ?: Float.NaN,
-            fastRpcRttMs = fastRpcSnap.ewmaRttMs,
-            fastRpcBaselineRttMs = fastRpcSnap.baselineRttMs,
-            npuBlindSpotActive = fastRpcSnap.npuThermalBlindSpotDetected,
+            cpuHeadroomPct = reading.cpuHeadroomPct ?: Float.NaN,
+            gpuHeadroomPct = reading.gpuHeadroomPct ?: Float.NaN,
+            fastRpcRttMs = reading.fastRpcRttMs,
+            fastRpcBaselineRttMs = reading.fastRpcBaselineRttMs,
+            npuBlindSpotActive = reading.npuThermalBlindSpotActive,
         )
     }
 

@@ -131,6 +131,9 @@ class HarmonyEngineService : Service() {
     private var activeNpuLeaseToken: NpuLeaseToken? = null
 
     @Volatile
+    private var lastForwardedEngineThermalStatus: Int = Int.MIN_VALUE
+
+    @Volatile
     private var activePort: Int = HarmonyPreferences.DEFAULT_PORT
 
     @Volatile
@@ -640,7 +643,7 @@ class HarmonyEngineService : Service() {
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && pmPreStart != null) {
             val postThermal = runCatching { pmPreStart.currentThermalStatus }.getOrDefault(initialThermalStatus)
-            HarmonyNative.safeSetThermalStatus(postThermal)
+            forwardSerenoEffectiveThermalStatus(postThermal, force = true)
             NdGuardNpuLease.shared.onThermalStatusChanged(postThermal)
         }
 
@@ -736,6 +739,13 @@ class HarmonyEngineService : Service() {
                         fallbackPort = activePort,
                         fallbackHost = activeBindHost,
                     )
+                    val pollRawThermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val pmPoll = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                        runCatching { pmPoll?.currentThermalStatus }.getOrNull() ?: PowerManager.THERMAL_STATUS_NONE
+                    } else {
+                        PowerManager.THERMAL_STATUS_NONE
+                    }
+                    forwardSerenoEffectiveThermalStatus(pollRawThermal, force = false)
                     if (busy || (tel.totalRequests > lastTotalReqs && lastTotalReqs >= 0L)) {
                         lastActivityElapsedMs = SystemClock.elapsedRealtime()
                     }
@@ -900,11 +910,34 @@ class HarmonyEngineService : Service() {
         }
     }
 
+    private fun forwardSerenoEffectiveThermalStatus(
+        rawThermalStatus: Int,
+        force: Boolean = false,
+    ): Int {
+        val effective = runCatching {
+            val thermalSnap = ThermalTelemetryCache.shared.readFromAndroid(this)
+            val fastRpcSnap = FastRpcRttTracker.shared.snapshot()
+            resolveSerenoEffectiveEngineThermalStatus(
+                rawThermalStatus = rawThermalStatus,
+                thermalSnapshot = thermalSnap,
+                fastRpcSnapshot = fastRpcSnap,
+            )
+        }.getOrElse {
+            SerenoThermalPacingController.shared.currentDecision()
+                .effectiveEngineThermalStatus(rawThermalStatus)
+        }
+        if (force || effective != lastForwardedEngineThermalStatus) {
+            lastForwardedEngineThermalStatus = effective
+            HarmonyNative.safeSetThermalStatus(effective)
+        }
+        return effective
+    }
+
     private fun registerThermalListener() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
         val listener = PowerManager.OnThermalStatusChangedListener { status ->
-            HarmonyNative.safeSetThermalStatus(status)
+            forwardSerenoEffectiveThermalStatus(status, force = true)
             val snap = NdGuardNpuLease.shared.onThermalStatusChanged(status)
             // MobiInfer#766 + NDGuard: pre-emptive CDSP teardown on API 29+ THERMAL_STATUS_CRITICAL+
             if ((HtpLifecycleGuardController.shouldPreemptUnloadForThermalStatus(status) || snap.shouldPreemptUnload) &&
@@ -1537,6 +1570,7 @@ class HarmonyEngineService : Service() {
             }
             NdGuardNpuLease.shared.preemptAndRevoke("engine_stopped")
             activeNpuLeaseToken = null
+            lastForwardedEngineThermalStatus = Int.MIN_VALUE
             releaseWakeLock()
             releaseWifiLock()
             recordProcessBreadcrumb("phase=STOPPED")
@@ -1575,6 +1609,7 @@ class HarmonyEngineService : Service() {
         }
         NdGuardNpuLease.shared.preemptAndRevoke("engine_destroyed")
         activeNpuLeaseToken = null
+        lastForwardedEngineThermalStatus = Int.MIN_VALUE
         releaseWakeLock()
         releaseWifiLock()
         unregisterThermalListener()
@@ -2596,6 +2631,26 @@ class HarmonyEngineService : Service() {
                 token = null,
                 riskLevel = leaseRes.riskLevel,
             )
+        }
+
+        /**
+         * Pure-JVM testable M4 SERENO thermal escalation helper for `HarmonyNative.safeSetThermalStatus`:
+         * evaluates [serenoPacer] against [thermalSnapshot] + [fastRpcSnapshot] and returns
+         * `decision.effectiveEngineThermalStatus(rawThermalStatus)` so cool-skin Hexagon FastRPC
+         * blind spots escalate `:engine` to `THERMAL_STATUS_MODERATE (2)` without downgrading higher
+         * raw OS thermal statuses or adding new JNI exports.
+         */
+        internal fun resolveSerenoEffectiveEngineThermalStatus(
+            rawThermalStatus: Int,
+            thermalSnapshot: com.harmony.qwen4.data.ThermalAndBatterySnapshot,
+            fastRpcSnapshot: FastRpcRttSnapshot = FastRpcRttSnapshot(),
+            serenoPacer: SerenoThermalPacingController = SerenoThermalPacingController.shared,
+        ): Int {
+            val decision = serenoPacer.evaluate(
+                thermalSnapshot = thermalSnapshot,
+                fastRpcSnapshot = fastRpcSnapshot,
+            )
+            return decision.effectiveEngineThermalStatus(rawThermalStatus)
         }
     }
 }
