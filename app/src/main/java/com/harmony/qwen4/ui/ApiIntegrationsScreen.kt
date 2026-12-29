@@ -3718,7 +3718,13 @@ fun DeveloperOptionsScreen(
                                             selected = state.horizonKvRefreshMode == mode,
                                             onClick = {
                                                 vm.setHorizonKvRefreshMode(mode)
-                                                onToast("HorizonKV: $label")
+                                                onToast(
+                                                    if (strings.isArabic) {
+                                                        "سياسة \u2066HorizonKV\u2069: $label"
+                                                    } else {
+                                                        "HorizonKV: $label"
+                                                    },
+                                                )
                                             },
                                             label = { Text(label, style = MaterialTheme.typography.labelSmall) },
                                             modifier = Modifier.heightIn(min = 48.dp),
@@ -3784,7 +3790,13 @@ fun DeveloperOptionsScreen(
                                             role = Role.Switch,
                                             onValueChange = { enabled ->
                                                 vm.setStrictFastPathEnabled(enabled)
-                                                onToast("HARMONY_STRICT_FASTPATH=${if (enabled) 1 else 0}")
+                                                onToast(
+                                                    if (strings.isArabic) {
+                                                        "بوابة المسار السريع الصارمة: ${if (enabled) "مفعّلة" else "معطّلة"} (\u2066HARMONY_STRICT_FASTPATH=${if (enabled) 1 else 0}\u2069)"
+                                                    } else {
+                                                        "HARMONY_STRICT_FASTPATH=${if (enabled) 1 else 0}"
+                                                    },
+                                                )
                                             },
                                         ),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -4786,20 +4798,32 @@ fun DeveloperOptionsScreen(
                                 OutlinedButton(
                                     onClick = {
                                         vm.refreshRuntimeComplianceCheck()
-                                        onToast(if (strings.isArabic) "تم تحديث فحص 16KB والأذونات" else "Refreshed 16KB & permissions check")
+                                        onToast(
+                                            if (strings.isArabic) {
+                                                "تم تحديث فحص \u206616KB\u2069 والأذونات"
+                                            } else {
+                                                "Refreshed 16KB & permissions check"
+                                            },
+                                        )
                                     },
                                     modifier = Modifier.heightIn(min = 48.dp),
                                 ) {
-                                    Text(if (strings.isArabic) "فحص 16KB" else "16KB Check")
+                                    Text(if (strings.isArabic) "فحص \u206616KB\u2069" else "16KB Check")
                                 }
                                 OutlinedButton(
                                     onClick = {
                                         vm.triggerManualKvCryptoShred()
-                                        onToast(if (strings.isArabic) "تم التمزيق الصفري لمفاتيح KV (0 ms)" else "KV AEAD ephemeral key shredded (0 ms)")
+                                        onToast(
+                                            if (strings.isArabic) {
+                                                "تم التمزيق الصفري لمفاتيح \u2066KV (0 ms)\u2069"
+                                            } else {
+                                                "KV AEAD ephemeral key shredded (0 ms)"
+                                            },
+                                        )
                                     },
                                     modifier = Modifier.heightIn(min = 48.dp),
                                 ) {
-                                    Text(if (strings.isArabic) "تمزيق KV (0 ms)" else "Shred KV Key")
+                                    Text(if (strings.isArabic) "تمزيق \u2066KV (0 ms)\u2069" else "Shred KV Key")
                                 }
                                 OutlinedButton(
                                     onClick = { copyWithToast(strings.devDiagnosticsCopyBtn, vm.buildPiiFreeDiagnostics()) },

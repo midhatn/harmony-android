@@ -1085,7 +1085,7 @@ class HardwareLeaseScheduler(
     val stageEtaEstimator: StageEtaEstimator = StageEtaEstimator(clockMs = { clockNs() / 1_000_000L }),
     val regrowChurnGuard: ElasticRegrowChurnGuard = ElasticRegrowChurnGuard(clockMs = { clockNs() / 1_000_000L }),
     val serenoPacer: SerenoThermalPacingController = SerenoThermalPacingController.shared,
-    val adpfController: AdpfWorkDurationController = AdpfWorkDurationController.shared,
+    val adpfController: AdpfWorkDurationController = AdpfWorkDurationController.pipelineShared,
     private val fastRpcRttTracker: FastRpcRttTracker = FastRpcRttTracker.shared,
     private val cooperativeYield: suspend (Long) -> Unit = { delay(it) },
 ) {
@@ -1560,6 +1560,9 @@ class HardwareLeaseScheduler(
                 blackboard.extras[EXTRA_SERENO_MAX_IMAGE_DIM] = serenoDecision.recommendedMaxImageDim
                 blackboard.extras[EXTRA_SERENO_PREFER_EFFICIENCY] = serenoDecision.preferPowerEfficiency
                 adpfController.setPreferPowerEfficiency(serenoDecision.preferPowerEfficiency)
+                if (adpfController !== AdpfWorkDurationController.shared) {
+                    AdpfWorkDurationController.shared.setPreferPowerEfficiency(serenoDecision.preferPowerEfficiency)
+                }
 
                 val gateDecision = if (stage.leaseReq == LeaseRequirement.EXCLUSIVE_EPHEMERAL) {
                     val sample = executor.resolveThermalGateSample(nowMs, thermalSnap)
@@ -1620,6 +1623,7 @@ class HardwareLeaseScheduler(
                 }
 
                 val stageStartNs = clockNs()
+                val stageAdpfStartNs = adpfController.readClockNs()
                 val stageStartMs = stageStartNs / 1_000_000L
                 val stageEtaKey = etaKeyFor(stage, blackboard)
                 activeStageEtaKey = stageEtaKey
@@ -1965,15 +1969,16 @@ class HardwareLeaseScheduler(
                 }
 
                 val stageEndNs = clockNs()
+                val stageAdpfEndNs = adpfController.readClockNs()
                 val stageEndMs = stageEndNs / 1_000_000L
                 val stageDurMs = (stageEndMs - stageStartMs).coerceAtLeast(1L)
-                val stageDurNs = (stageEndNs - stageStartNs).coerceAtLeast(1L)
+                val stageAdpfDurNs = (stageAdpfEndNs - stageAdpfStartNs).coerceAtLeast(1L)
                 val isGpuHeavyStage = stage is AgentStage.ImageT2iStage || stage is AgentStage.ImageEditStage
                 adpfController.reportStageDurationNs(
-                    stageStartNs = stageStartNs,
-                    stageEndNs = stageEndNs,
-                    cpuDurationNs = if (isGpuHeavyStage) (stageDurNs / 4L).coerceAtLeast(1L) else stageDurNs,
-                    gpuDurationNs = if (isGpuHeavyStage) stageDurNs else 0L,
+                    stageStartNs = stageAdpfStartNs,
+                    stageEndNs = stageAdpfEndNs,
+                    cpuDurationNs = if (isGpuHeavyStage) (stageAdpfDurNs / 4L).coerceAtLeast(1L) else stageAdpfDurNs,
+                    gpuDurationNs = if (isGpuHeavyStage) stageAdpfDurNs else 0L,
                 )
                 when (directive) {
                     StageDirective.Continue -> {
