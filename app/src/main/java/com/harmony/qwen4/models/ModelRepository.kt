@@ -984,6 +984,9 @@ class ModelRepository(private val context: Context) {
                 aceColdMissSkipEnabled = prefs.aceColdMissSkipEnabled,
                 aceGspPath = verifiedAceGspPath,
                 voiceHexagonNpuOffloadEnabled = prefs.voiceHexagonNpuOffloadEnabled,
+                horizonKvRefreshMode = prefs.horizonKvRefreshMode,
+                kvAeadEncryptionEnabled = prefs.kvAeadEncryptionEnabled,
+                strictFastPathEnabled = prefs.strictFastPathEnabled,
             )
         }
         val paired = resolvePairedLocalArtifacts(
@@ -1042,6 +1045,9 @@ class ModelRepository(private val context: Context) {
             aceColdMissSkipEnabled = prefs.aceColdMissSkipEnabled,
             aceGspPath = verifiedAceGspPath,
             voiceHexagonNpuOffloadEnabled = prefs.voiceHexagonNpuOffloadEnabled,
+            horizonKvRefreshMode = prefs.horizonKvRefreshMode,
+            kvAeadEncryptionEnabled = prefs.kvAeadEncryptionEnabled,
+            strictFastPathEnabled = prefs.strictFastPathEnabled,
         )
     }
 

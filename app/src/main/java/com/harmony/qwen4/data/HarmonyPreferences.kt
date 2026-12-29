@@ -4,6 +4,7 @@ package com.harmony.qwen4.data
 import android.content.Context
 import android.content.SharedPreferences
 import com.harmony.qwen4.agent.AgentRecoverySettings
+import com.harmony.qwen4.engine.HorizonKvRefreshMode
 import com.harmony.qwen4.engine.MoeCacheMode
 import com.harmony.qwen4.engine.VoiceNpuStatusResolver
 
@@ -336,6 +337,19 @@ class HarmonyPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_VOICE_HEXAGON_NPU_OFFLOAD, DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD)
         set(value) = prefs.edit().putBoolean(KEY_VOICE_HEXAGON_NPU_OFFLOAD, value).apply()
 
+    // Harmony v4.2 HorizonKV v0.5.1 + Ephemeral AEAD + [q4:perf] Strict Gate (Developer Options ONLY)
+    var horizonKvRefreshMode: HorizonKvRefreshMode
+        get() = HorizonKvRefreshMode.fromWire(prefs.getString(KEY_HORIZON_KV_REFRESH_MODE, DEFAULT_HORIZON_KV_REFRESH_MODE.wire))
+        set(value) = prefs.edit().putString(KEY_HORIZON_KV_REFRESH_MODE, value.wire).apply()
+
+    var kvAeadEncryptionEnabled: Boolean
+        get() = prefs.getBoolean(KEY_KV_AEAD_ENCRYPTION, DEFAULT_KV_AEAD_ENCRYPTION)
+        set(value) = prefs.edit().putBoolean(KEY_KV_AEAD_ENCRYPTION, value).apply()
+
+    var strictFastPathEnabled: Boolean
+        get() = prefs.getBoolean(KEY_STRICT_FASTPATH, DEFAULT_STRICT_FASTPATH)
+        set(value) = prefs.edit().putBoolean(KEY_STRICT_FASTPATH, value).apply()
+
     var fullDuplexMicConsentAccepted: Boolean
         get() = prefs.getBoolean(KEY_FULL_DUPLEX_MIC_CONSENT, false)
         set(value) = prefs.edit().putBoolean(KEY_FULL_DUPLEX_MIC_CONSENT, value).apply()
@@ -605,6 +619,9 @@ class HarmonyPreferences(context: Context) {
         const val DEFAULT_ACE_COLD_MISS_SKIP = false
         const val DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD =
             VoiceNpuStatusResolver.DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD
+        val DEFAULT_HORIZON_KV_REFRESH_MODE: HorizonKvRefreshMode = HorizonKvRefreshMode.DEFAULT
+        const val DEFAULT_KV_AEAD_ENCRYPTION = true
+        const val DEFAULT_STRICT_FASTPATH = false
 
         fun parseMoeCacheMode(raw: String?): MoeCacheMode = MoeCacheMode.fromWire(raw)
 
@@ -771,6 +788,9 @@ class HarmonyPreferences(context: Context) {
         private const val KEY_MOE_CACHE_MODE = "v41_moe_cache_mode"
         private const val KEY_ACE_COLD_MISS_SKIP = "v41_ace_cold_miss_skip_enabled"
         private const val KEY_VOICE_HEXAGON_NPU_OFFLOAD = "v41_voice_hexagon_npu_offload"
+        private const val KEY_HORIZON_KV_REFRESH_MODE = "v42_horizon_kv_refresh_mode"
+        private const val KEY_KV_AEAD_ENCRYPTION = "v42_kv_aead_encryption_enabled"
+        private const val KEY_STRICT_FASTPATH = "v42_strict_fastpath_enabled"
         private const val KEY_FULL_DUPLEX_MIC_CONSENT = "full_duplex_mic_consent_accepted"
         private const val KEY_RECORD_AUDIO_PERM_REQUESTED = "record_audio_permission_requested"
         private const val KEY_POST_NOTIFICATIONS_PERM_REQUESTED = "post_notifications_permission_requested"

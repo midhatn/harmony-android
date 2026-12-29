@@ -165,6 +165,8 @@ import com.harmony.qwen4.data.WebSource
 import com.harmony.qwen4.data.WireChatMessage
 import com.harmony.qwen4.engine.AceGspVerifier
 import com.harmony.qwen4.engine.AgentStage
+import com.harmony.qwen4.engine.Android16RuntimeComplianceProbe
+import com.harmony.qwen4.engine.Android16RuntimeComplianceSnapshot
 import com.harmony.qwen4.engine.DeviceMemoryTierPolicy
 import com.harmony.qwen4.engine.DeviceProbe
 import com.harmony.qwen4.engine.DeviceRamTier
@@ -181,6 +183,7 @@ import com.harmony.qwen4.engine.HarmonyNative
 import com.harmony.qwen4.engine.HarmonyQuickTileService
 import com.harmony.qwen4.engine.HardwareCompatibility
 import com.harmony.qwen4.engine.HardwareCompatibilityReport
+import com.harmony.qwen4.engine.HorizonKvRefreshMode
 import com.harmony.qwen4.engine.HtpLifecycleGuardService
 import com.harmony.qwen4.engine.ImageHandoffPhase
 import com.harmony.qwen4.engine.ImageRenderJob
@@ -188,6 +191,8 @@ import com.harmony.qwen4.engine.ImageRenderSlotResult
 import com.harmony.qwen4.engine.NdGuardNpuLease
 import com.harmony.qwen4.engine.NpuTenant
 import com.harmony.qwen4.engine.ElasticTrimLevel
+import com.harmony.qwen4.engine.KvAeadSessionCryptoShredder
+import com.harmony.qwen4.engine.KvAeadShredTelemetry
 import com.harmony.qwen4.engine.LiveMemorySnapshot
 import com.harmony.qwen4.engine.MemoryGuard
 import com.harmony.qwen4.engine.MemoryPressureController
@@ -681,6 +686,12 @@ data class HarmonyUiState(
     val audioNpuHmxSupported: Boolean = false,
     val audioBackendName: String = "",
     val voiceNpuStatus: VoiceNpuStatus = VoiceNpuStatus.AUTO_CPU_FALLBACK,
+    // v4.2 Developer Options Controls: HorizonKV v0.5.1 + Ephemeral KV AEAD + [q4:perf] + Android 16 16KB Check
+    val horizonKvRefreshMode: HorizonKvRefreshMode = HarmonyPreferences.DEFAULT_HORIZON_KV_REFRESH_MODE,
+    val kvAeadEncryptionEnabled: Boolean = HarmonyPreferences.DEFAULT_KV_AEAD_ENCRYPTION,
+    val strictFastPathEnabled: Boolean = HarmonyPreferences.DEFAULT_STRICT_FASTPATH,
+    val kvAeadTelemetry: KvAeadShredTelemetry = KvAeadShredTelemetry(),
+    val runtimeCompliance: Android16RuntimeComplianceSnapshot? = null,
     // v4.1 Wave-D2 Pocket-Agent Compose UX state (prompt queue, background drawer badges, session auto-approve, quote)
     val queuedPrompts: List<QueuedPromptItem> = emptyList(),
     val generatingConversationId: String? = null,
@@ -878,6 +889,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
     private val memoryRepo = MemoryRepository(historyStore)
     private val incognitoDocIndex = InMemoryDocumentChunkIndex()
+    private val kvAeadShredder = KvAeadSessionCryptoShredder()
     private val flagStoreFile = File(appContext.filesDir, "ai_flag_reports.json")
     private var memoryReflectionJob: Job? = null
     @Volatile
@@ -1126,6 +1138,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 moeCacheMode = prefs.moeCacheMode,
                 aceColdMissSkipEnabled = prefs.aceColdMissSkipEnabled,
                 voiceHexagonNpuOffloadEnabled = prefs.voiceHexagonNpuOffloadEnabled,
+                horizonKvRefreshMode = prefs.horizonKvRefreshMode,
+                kvAeadEncryptionEnabled = prefs.kvAeadEncryptionEnabled,
+                strictFastPathEnabled = prefs.strictFastPathEnabled,
+                kvAeadTelemetry = kvAeadShredder.snapshot(aeadEnabled = prefs.kvAeadEncryptionEnabled),
             )
         },
     )
@@ -1975,6 +1991,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val loadedBatteryOpt = readBatteryOptIgnored()
             val loadedSanity = runCatching { siliconSanityStore.load() }.getOrNull()
             val loadedThermal = readCurrentThermalStatus()
+            val loadedRuntimeCompliance = runCatching {
+                Android16RuntimeComplianceProbe.probeRuntime(
+                    context = appContext,
+                    isPlayFlavor = !BuildConfig.ALLOW_SIDELOAD_EXTERNAL_STORAGE,
+                )
+            }.getOrNull()
             val currentKey = currentSiliconFingerprintKey()
             val sanityBanner = loadedSanity
                 ?.takeIf { it.fingerprintKey == currentKey }
@@ -2025,6 +2047,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     siliconSanityResult = cur.siliconSanityResult ?: loadedSanity,
                     siliconSanityBanner = cur.siliconSanityBanner.ifEmpty { sanityBanner },
                     currentThermalStatus = loadedThermal,
+                    runtimeCompliance = cur.runtimeCompliance ?: loadedRuntimeCompliance,
                 )
             }
         }
@@ -3585,6 +3608,64 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         refreshAudioPacksStatus()
     }
 
+    fun setHorizonKvRefreshMode(mode: HorizonKvRefreshMode) {
+        prefs.horizonKvRefreshMode = mode
+        _ui.update { it.copy(horizonKvRefreshMode = mode) }
+    }
+
+    fun setKvAeadEncryptionEnabled(enabled: Boolean) {
+        prefs.kvAeadEncryptionEnabled = enabled
+        val snap = kvAeadShredder.snapshot(aeadEnabled = enabled)
+        _ui.update { it.copy(kvAeadEncryptionEnabled = enabled, kvAeadTelemetry = snap) }
+    }
+
+    fun setStrictFastPathEnabled(enabled: Boolean) {
+        prefs.strictFastPathEnabled = enabled
+        _ui.update { it.copy(strictFastPathEnabled = enabled) }
+    }
+
+    private suspend fun notifyRunningLocalEngineCryptoShred() {
+        val snap = _ui.value
+        if (snap.endpointMode != EndpointMode.LOCAL_NPU) return
+        if (!snap.telemetry.running || snap.telemetry.attachedExternal) return
+        val activePort = snap.port
+        if (activePort !in 1024..65535) return
+        val key = snap.apiKey.ifBlank { runCatching { prefs.apiKey }.getOrDefault("") }
+        runCatching {
+            api.trimEngineMemory(port = activePort, apiKey = key, level = "critical")
+        }
+    }
+
+    fun triggerManualKvCryptoShred() {
+        val aeadEnabled = prefs.kvAeadEncryptionEnabled
+        viewModelScope.launch(Dispatchers.IO) {
+            val shredSnap = kvAeadShredder.shredAndPurgeStateArtifacts(
+                stateDir = null,
+                cacheDir = appContext.cacheDir,
+                purgePersistentSnapshots = false,
+                reason = "manual_dev_shred",
+                rearmFreshSession = true,
+                aeadEnabled = aeadEnabled,
+            )
+            notifyRunningLocalEngineCryptoShred()
+            _ui.update { it.copy(kvAeadTelemetry = shredSnap) }
+        }
+    }
+
+    fun refreshRuntimeComplianceCheck() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val snap = runCatching {
+                Android16RuntimeComplianceProbe.probeRuntime(
+                    context = appContext,
+                    isPlayFlavor = !BuildConfig.ALLOW_SIDELOAD_EXTERNAL_STORAGE,
+                )
+            }.getOrNull()
+            if (snap != null) {
+                _ui.update { it.copy(runtimeCompliance = snap) }
+            }
+        }
+    }
+
     fun openUserNotesSheet() {
         _ui.update { it.copy(showUserNotesSheet = true, userNotesError = "") }
         refreshUserNotes()
@@ -4669,6 +4750,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             creativeStudioJob = null
             runCatching { MediaCache.clearExportCache(appContext) }
             clearIncognitoOfficeWorkspace()
+            val shredSnap = runCatching {
+                kvAeadShredder.shredAndPurgeStateArtifacts(
+                    stateDir = repo.stateCacheDir,
+                    cacheDir = appContext.cacheDir,
+                    purgePersistentSnapshots = true,
+                    reason = "clear_all",
+                    rearmFreshSession = true,
+                    aeadEnabled = prefs.kvAeadEncryptionEnabled,
+                )
+            }.getOrNull()
+            notifyRunningLocalEngineCryptoShred()
             runCatching { MediaCache.clearIncognitoImageCache(appContext) }
             runCatching { HarmonyEngineService.clearOrphanedSuspendState(appContext.cacheDir) }
             runCatching { Q4pcCacheManager.clearAllSnapshots(repo.stateCacheDir) }
@@ -4676,6 +4768,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             runCatching { MediaCache.clearMemoryCache() }
             _ui.update {
                 it.copy(
+                    kvAeadTelemetry = shredSnap ?: it.kvAeadTelemetry,
                     conversations = emptyList(),
                     historySearchQuery = "",
                     lscSearchHits = emptyList(),
@@ -4820,8 +4913,22 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 runCatching { MediaCache.clearIncognitoExportsOnly(appContext) }
                 runCatching { clearStudioExportCache(appContext.cacheDir) }
             }
+            val shredSnap = runCatching {
+                kvAeadShredder.shredAndPurgeStateArtifacts(
+                    stateDir = null,
+                    cacheDir = appContext.cacheDir,
+                    purgePersistentSnapshots = false,
+                    reason = "incognito_exit",
+                    rearmFreshSession = true,
+                    aeadEnabled = prefs.kvAeadEncryptionEnabled,
+                )
+            }.getOrNull()
+            notifyRunningLocalEngineCryptoShred()
             runCatching { MediaCache.clearIncognitoImageCache(appContext) }
             runCatching { HarmonyEngineService.clearOrphanedSuspendState(appContext.cacheDir) }
+            if (shredSnap != null) {
+                _ui.update { it.copy(kvAeadTelemetry = shredSnap) }
+            }
         }
     }
 
@@ -13157,6 +13264,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 contextMaxTokens = s.contextMaxTokens,
                 flashAdapterKv = s.telemetry.flashAdapterKv,
                 adaptiveSpec = s.telemetry.adaptiveSpec,
+                horizonKvRefreshMode = s.horizonKvRefreshMode,
+                kvAeadTelemetry = s.kvAeadTelemetry,
+                q4Perf = s.telemetry.q4Perf,
+                runtimeCompliance = s.runtimeCompliance,
                 extraNotes = listOf(
                     "PageSize=${s.deviceProbe.pageSize} B, FastRPC=${s.deviceProbe.hasCdsprpc}, i8mm=${s.deviceProbe.hasI8mm}",
                 ),

@@ -31,9 +31,12 @@ object Q4pcCacheManager {
     const val LEGACY_CACHE_SUBDIR = "q4state"
     const val LEGACY_PREFIX_CACHE_SUBDIR = "models/prefix_cache"
 
-    // Exact C11 q4_pc_hdr_t binary constants (src/prefix_cache.c & src/q4_runtime.h)
+    // Exact C11 q4_pc_hdr_t & PR #307 HorizonKV v0.5.1 / AEAD binary constants
     const val MAGIC_Q4PC: Int = 0x43503451 // "Q4PC" LE
     const val MAGIC_Q4ST: Int = 0x54533451 // "Q4ST" LE
+    const val MAGIC_Q4AE: Int = 0x45413451 // "Q4AE" LE (PR #307 AES-256-GCM at-rest container)
+    const val MAGIC_Q4DL: Int = 0x4C443451 // "Q4DL" LE (PR #307 .q4state.dlog append-only delta log)
+    const val MAGIC_Q4PH: Int = 0x48503451 // "Q4PH" LE (PR #307 HorizonKV session phase manifest)
     const val VERSION_Q4PC: Int = 1
     const val VERSION_Q4ST: Int = 2
     const val HEADER_BYTES: Int = 4096
@@ -326,7 +329,12 @@ object Q4pcCacheManager {
                 continue
             }
 
-            // Trunk fingerprint mismatch & corrupt/truncated header purge (V4 -> V5-A upgrade auto-reclaim)
+            // Trunk fingerprint mismatch & corrupt/truncated header purge (V4 -> V5-A upgrade auto-reclaim).
+            // Preserve valid PR #307 AEAD / Delta-Log / Phase-Manifest containers (Q4AE / Q4DL / Q4PH).
+            if (isAeadOrDeltaOrPhaseMagic(f)) {
+                survivors += f
+                continue
+            }
             val fileFp = readModelFpSha256Hex(f)
             if (fileFp == null || (enforceFp && fileFp != activeFpNorm)) {
                 val sz = f.length()
@@ -488,13 +496,30 @@ object Q4pcCacheManager {
         return removed to freed
     }
 
+    private fun isAeadOrDeltaOrPhaseMagic(file: File): Boolean {
+        if (!file.isFile || file.length() < 4L) return false
+        return runCatching {
+            val buf = ByteArray(4)
+            RandomAccessFile(file, "r").use { it.readFully(buf) }
+            val magic = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN).getInt(0)
+            magic == MAGIC_Q4AE || magic == MAGIC_Q4DL || magic == MAGIC_Q4PH
+        }.getOrDefault(false)
+    }
+
     private fun isOrphanTempName(name: String): Boolean =
         name.endsWith(".tmp", ignoreCase = true) ||
             name.contains(".q4state.tmp", ignoreCase = true) ||
-            name.contains(".q4pc.tmp", ignoreCase = true)
+            name.contains(".q4pc.tmp", ignoreCase = true) ||
+            name.contains(".q4ks.tmp", ignoreCase = true) ||
+            name.contains(".q4ae.tmp", ignoreCase = true)
 
     private fun isStateSnapshotName(name: String): Boolean =
-        name.endsWith(".q4state", ignoreCase = true) || name.endsWith(".q4pc", ignoreCase = true)
+        name.endsWith(".q4state", ignoreCase = true) ||
+            name.endsWith(".q4state.dlog", ignoreCase = true) ||
+            name.endsWith(".q4pc", ignoreCase = true) ||
+            name.endsWith(".q4ks", ignoreCase = true) ||
+            name.endsWith(".q4ae", ignoreCase = true) ||
+            name.endsWith(".q4ph", ignoreCase = true)
 
     private fun isStateOrPrefixArtifact(name: String): Boolean =
         isStateSnapshotName(name) || isOrphanTempName(name)

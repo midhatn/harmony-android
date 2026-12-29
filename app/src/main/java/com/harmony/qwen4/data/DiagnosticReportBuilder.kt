@@ -609,6 +609,7 @@ object DiagnosticReportBuilder {
                 appendLine("Spine Tree: ${telemetry.formatTreeDiagnostics()}")
             }
             appendLine("FlashAdapter-KV: ${telemetry.flashAdapterKv.formatRedactedReportLine(contextMaxTokens)}")
+            appendLine("Fast-Path [q4:perf]: ${telemetry.q4Perf.formatRedactedReportLine()}")
             appendLine("Storage (F2FS no_backup): files=$installedCount | used=${modelsUsedMb} MiB | free=${storageFreeMb} MiB")
             if (osPolicy != null) {
                 appendLine(formatOsPolicySection(osPolicy))
