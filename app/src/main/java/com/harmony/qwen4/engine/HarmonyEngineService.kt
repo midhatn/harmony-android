@@ -651,11 +651,12 @@ class HarmonyEngineService : Service() {
                 enableShortlist = if (launchCfg.enableShortlist) 1 else 0,
                 moeTier2Mode = launchCfg.moeTier2Mode,
             )
-        } catch (ce: CancellationException) {
-            if (!enteredNativeStart) {
-                closeActiveSafMountSession()
+        } catch (t: Throwable) {
+            if (enteredNativeStart && HarmonyNative.safeIsRunning()) {
+                runCatching { HarmonyNative.safeStopServer() }
             }
-            throw ce
+            closeActiveSafMountSession()
+            throw t
         }
 
         if (!currentCoroutineContext().isActive || stopping.get()) {

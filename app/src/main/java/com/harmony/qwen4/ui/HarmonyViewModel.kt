@@ -11763,7 +11763,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     fun mountCustomFileZeroCopyForDraft(
         uri: Uri,
         role: ModelRole,
-        onComplete: (String?, String, HarmonyBinaryValidator.ValidationResult) -> Unit,
+        onComplete: (String?, String, Boolean, HarmonyBinaryValidator.ValidationResult) -> Unit,
     ) {
         viewModelScope.launch {
             _ui.update { it.copy(customImportProgress = "Mounting ${role.label} in-place (0-copy SAF)…") }
@@ -11782,8 +11782,31 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             onComplete(
                 if (result.validation.valid) result.uriString else null,
                 result.displayName,
+                result.newlyPersistedGrant,
                 result.validation,
             )
+        }
+    }
+
+    fun releaseUnreferencedDraftSafGrants(
+        candidateUris: Set<String>,
+        keptUris: Set<String> = emptySet(),
+    ) {
+        if (candidateUris.isEmpty()) return
+        val savedProfiles = _ui.value.customProfiles
+        viewModelScope.launch(Dispatchers.IO) {
+            val released = SafZeroCopyByomMount.releaseUnreferencedUris(
+                context = appContext,
+                candidateUris = candidateUris,
+                keptUris = keptUris,
+                savedProfiles = savedProfiles,
+            )
+            if (released > 0) {
+                val refreshedGrants = SafZeroCopyByomMount.listPersistedReadUriStrings(appContext)
+                _ui.update { cur ->
+                    withDerivedEngineState(cur.copy(persistedSafReadUris = refreshedGrants))
+                }
+            }
         }
     }
 

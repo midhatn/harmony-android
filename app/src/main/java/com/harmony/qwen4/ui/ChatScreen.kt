@@ -511,6 +511,7 @@ fun ChatScreen(
                     val nextStick = scrollLock.onUserScrollDelta(
                         deltaY = available.y,
                         canScrollForward = listState.canScrollForward,
+                        canScrollBackward = listState.canScrollBackward,
                     )
                     if (stickToBottom != nextStick) {
                         stickToBottom = nextStick
@@ -547,12 +548,22 @@ fun ChatScreen(
         val measuredCount = listState.layoutInfo.totalItemsCount.takeIf { it > 0 }
             ?: snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > 0 }
         val targetIdx = (measuredCount - 1).coerceAtLeast(0)
-        listState.scrollToItem(targetIdx, scrollOffset = Int.MAX_VALUE)
+        scrollLock.beginProgrammaticScroll(rearmStick = true)
+        try {
+            listState.scrollToItem(targetIdx, scrollOffset = Int.MAX_VALUE)
+        } finally {
+            scrollLock.endProgrammaticScroll()
+        }
         // Confirm once after layout settles in case tall bottom slices expanded on Frame 1
         kotlinx.coroutines.yield()
         val settledCount = listState.layoutInfo.totalItemsCount
         if (scrollLock.stickToBottom && settledCount > 0 && listState.canScrollForward) {
-            listState.scrollToItem((settledCount - 1).coerceAtLeast(0), scrollOffset = Int.MAX_VALUE)
+            scrollLock.beginProgrammaticScroll(rearmStick = false)
+            try {
+                listState.scrollToItem((settledCount - 1).coerceAtLeast(0), scrollOffset = Int.MAX_VALUE)
+            } finally {
+                scrollLock.endProgrammaticScroll()
+            }
         }
     }
     // 1b. Structural message additions at the bottom (new user/assistant turn) -> scroll immediately
@@ -561,12 +572,19 @@ fun ChatScreen(
         if (scrollLock.stickToBottom && lastMessageId != null) {
             val measuredCount = listState.layoutInfo.totalItemsCount.takeIf { it > 0 }
                 ?: snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > 0 }
-            listState.scrollToItem((measuredCount - 1).coerceAtLeast(0), scrollOffset = Int.MAX_VALUE)
+            if (scrollLock.stickToBottom) {
+                scrollLock.beginProgrammaticScroll(rearmStick = false)
+                try {
+                    listState.scrollToItem((measuredCount - 1).coerceAtLeast(0), scrollOffset = Int.MAX_VALUE)
+                } finally {
+                    scrollLock.endProgrammaticScroll()
+                }
+            }
         }
     }
     // 2. Live streaming auto-scroll ([P0-7] + v4.2.1 33 ms paced follow): collects hot stream
     //    INSIDE coroutine (ZERO ChatScreen recomposition!) and paces scrollToItem at <= 30 Hz
-    //    (33 ms) while yielding immediately whenever user scrolls up!
+    //    (33 ms) while guarding programmatic scroll against mid-stream self-detach!
     LaunchedEffect(state.isGenerating) {
         if (!state.isGenerating) {
             scrollLock.resetStreamCursor()
@@ -593,7 +611,12 @@ fun ChatScreen(
             val totalItems = listState.layoutInfo.totalItemsCount
             if (scrollLock.stickToBottom && totalItems > 0) {
                 scrollLock.recordScrollExecuted(latestLen, SystemClock.elapsedRealtime())
-                listState.scrollToItem((totalItems - 1).coerceAtLeast(0), scrollOffset = Int.MAX_VALUE)
+                scrollLock.beginProgrammaticScroll(rearmStick = false)
+                try {
+                    listState.scrollToItem((totalItems - 1).coerceAtLeast(0), scrollOffset = Int.MAX_VALUE)
+                } finally {
+                    scrollLock.endProgrammaticScroll()
+                }
             } else if (!scrollLock.stickToBottom) {
                 if (!hasUnreadStreamWhileDetached) hasUnreadStreamWhileDetached = true
             }

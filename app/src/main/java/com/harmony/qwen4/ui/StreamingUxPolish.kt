@@ -3,6 +3,7 @@ package com.harmony.qwen4.ui
 
 import androidx.compose.runtime.Immutable
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Clean-room user-scroll-lock and 30 Hz (`33 ms`) frame-paced auto-scroll controller for live
@@ -32,9 +33,10 @@ class StreamingScrollLockController(
     var hasUnreadStreamingOutput: Boolean = false
         private set
 
-    @Volatile
-    var programmaticScrollInFlight: Boolean = false
-        private set
+    private val programmaticScrollDepth = AtomicInteger(0)
+
+    val programmaticScrollInFlight: Boolean
+        get() = programmaticScrollDepth.get() > 0
 
     private var lastScrollAtMs: Long = Long.MIN_VALUE
     private var lastScrolledLength: Int = -1
@@ -53,15 +55,22 @@ class StreamingScrollLockController(
      *  - `deltaY > 0f`: finger moving downward -> scrolling viewport UP toward older messages.
      *  - `deltaY < 0f`: finger moving upward -> scrolling viewport DOWN toward latest messages.
      */
-    fun onUserScrollDelta(deltaY: Float, canScrollForward: Boolean): Boolean {
+    fun onUserScrollDelta(
+        deltaY: Float,
+        canScrollForward: Boolean,
+        canScrollBackward: Boolean = true,
+    ): Boolean {
         if (deltaY > USER_UPWARD_DRAG_THRESHOLD_PX) {
-            programmaticScrollInFlight = false
+            if (!canScrollBackward) {
+                return stickToBottom
+            }
+            programmaticScrollDepth.set(0)
             stickToBottom = false
             userManuallyDetached = true
             return false
         }
         if (deltaY < -USER_DOWNWARD_DRAG_THRESHOLD_PX && !canScrollForward) {
-            programmaticScrollInFlight = false
+            programmaticScrollDepth.set(0)
             stickToBottom = true
             userManuallyDetached = false
             hasUnreadStreamingOutput = false
@@ -72,8 +81,8 @@ class StreamingScrollLockController(
 
     /**
      * Called when `LazyListState.isScrollInProgress` or `canScrollForward` settles.
-     * Ignores transient `isScrollInProgress && canScrollForward` while a user-initiated
-     * `"Jump to latest"` programmatic scroll animation is still travelling toward the bottom.
+     * Ignores transient `isScrollInProgress && canScrollForward` while any programmatic
+     * `scrollToItem` / `animateScrollToItem` call is in flight (tracked via nesting depth).
      */
     fun onScrollStateChanged(isScrollInProgress: Boolean, canScrollForward: Boolean): Boolean {
         if (isScrollInProgress && canScrollForward) {
@@ -82,7 +91,6 @@ class StreamingScrollLockController(
                 userManuallyDetached = true
             }
         } else if (!canScrollForward && (!isScrollInProgress || !userManuallyDetached)) {
-            programmaticScrollInFlight = false
             stickToBottom = true
             userManuallyDetached = false
             hasUnreadStreamingOutput = false
@@ -90,15 +98,17 @@ class StreamingScrollLockController(
         return stickToBottom
     }
 
-    fun beginProgrammaticScroll() {
-        programmaticScrollInFlight = true
-        stickToBottom = true
-        userManuallyDetached = false
-        hasUnreadStreamingOutput = false
+    fun beginProgrammaticScroll(rearmStick: Boolean = true) {
+        programmaticScrollDepth.incrementAndGet()
+        if (rearmStick) {
+            stickToBottom = true
+            userManuallyDetached = false
+            hasUnreadStreamingOutput = false
+        }
     }
 
     fun endProgrammaticScroll() {
-        programmaticScrollInFlight = false
+        programmaticScrollDepth.updateAndGet { cur -> (cur - 1).coerceAtLeast(0) }
     }
 
     /**

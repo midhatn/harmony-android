@@ -276,7 +276,50 @@ class V421AndroidUxByomStreamUnitTest {
         assertTrue("Non-regular virtual stream must fail closed", outcomeB is SafZeroCopyMountSession.MountOutcome.Failed)
         assertEquals(1, closedB.get())
 
-        // Case C: Optional Engram slot fails/revoked -> required trunk+tok still boot cleanly & bad optional FD closes
+        // Case C: Non-reopenable /proc/self/fd/<fd> (Scoped Storage FUSE EACCES) fails closed with 0 FD leaks!
+        val openedProc = AtomicInteger(0)
+        val closedProc = AtomicInteger(0)
+        val outcomeProc = SafZeroCopyMountSession.mountForStartConfig(
+            cfg = baseStartConfig(modelPath = trunkUri, tokenizerPath = tokUri),
+            opener = { _, role ->
+                openedProc.incrementAndGet()
+                val isTrunk = role == ModelRole.TRUNK
+                Result.success(
+                    SafZeroCopyByomMount.OpenedSlotDescriptor(
+                        fd = if (isTrunk) 65 else 66,
+                        sizeBytes = 4096L,
+                        isRegularSeekable = true,
+                        displayName = if (isTrunk) "qwen4.q4rm" else "tokenizer.q4t",
+                        headerPrefix = headerWithMagic(
+                            if (isTrunk) HarmonyBinaryValidator.MAGIC_Q4RM else HarmonyBinaryValidator.MAGIC_Q4TK,
+                        ),
+                        closeable = Closeable { closedProc.incrementAndGet() },
+                        isProcFdReopenable = isTrunk, // Tokenizer fails /proc/self/fd re-open -> trunk FD must close!
+                    ),
+                )
+            },
+        )
+        assertTrue("Non-reopenable /proc/self/fd must fail closed", outcomeProc is SafZeroCopyMountSession.MountOutcome.Failed)
+        assertEquals("Trunk and tokenizer FDs must both close on /proc/self/fd failure", openedProc.get(), closedProc.get())
+
+        // Case D: Unreferenced draft SAF grant pruning keeps saved & active URIs, releases canceled/overwritten URIs
+        val savedUri = "content://docs/document/primary%3Asaved.q4rm"
+        val replacedUri = "content://docs/document/primary%3Areplaced.q4rm"
+        val activeDraftUri = "content://docs/document/primary%3Aactive.q4rm"
+        val toReleaseOnOverwrite = SafZeroCopyByomMount.computeUnreferencedDraftUrisToRelease(
+            newlyTakenDraftUris = setOf(savedUri, replacedUri, activeDraftUri),
+            keptDraftUris = setOf(activeDraftUri),
+            savedProfiles = listOf(CustomModelProfile(id = "p1", displayName = "Saved", trunkPath = savedUri)),
+        )
+        assertEquals(setOf(replacedUri), toReleaseOnOverwrite)
+        val toReleaseOnCancel = SafZeroCopyByomMount.computeUnreferencedDraftUrisToRelease(
+            newlyTakenDraftUris = setOf(savedUri, replacedUri, activeDraftUri),
+            keptDraftUris = emptySet(),
+            savedProfiles = listOf(CustomModelProfile(id = "p1", displayName = "Saved", trunkPath = savedUri)),
+        )
+        assertEquals(setOf(replacedUri, activeDraftUri), toReleaseOnCancel)
+
+        // Case E: Optional Engram slot fails/revoked -> required trunk+tok still boot cleanly & bad optional FD closes
         val closedOpt = AtomicInteger(0)
         val skippedRoles = mutableListOf<ModelRole>()
         val tokFile = tempFolder.newFile("tokenizer.q4t").apply { writeBytes(headerWithMagic(HarmonyBinaryValidator.MAGIC_Q4TK)) }
@@ -374,18 +417,28 @@ class V421AndroidUxByomStreamUnitTest {
         assertTrue(ctrl.stickToBottom)
         assertFalse(ctrl.hasUnreadStreamingOutput)
 
-        // Programmatic "Jump to latest" animation must NOT self-detach on isScrollInProgress && canScrollForward,
-        // yet user upward drag MUST still win immediately mid-animation!
+        // Programmatic "Jump to latest" & nested streaming scrollToItem must NOT self-detach on
+        // isScrollInProgress && canScrollForward, yet user upward drag MUST still win immediately!
         ctrl.detachForAnchorHold()
-        ctrl.beginProgrammaticScroll()
+        ctrl.beginProgrammaticScroll(rearmStick = true)
+        ctrl.beginProgrammaticScroll(rearmStick = false) // nested structural/streaming scroll
         assertTrue(ctrl.programmaticScrollInFlight)
         assertTrue(ctrl.onScrollStateChanged(isScrollInProgress = true, canScrollForward = true))
         assertTrue(ctrl.stickToBottom)
-        // User interrupts mid-animation with upward finger drag -> immediately detaches!
-        assertFalse(ctrl.onUserScrollDelta(deltaY = 3.0f, canScrollForward = true))
+        ctrl.endProgrammaticScroll()
+        assertTrue("Nested programmatic scroll must stay active until outer completes", ctrl.programmaticScrollInFlight)
+        // User interrupts mid-animation with upward finger drag -> immediately detaches and zeroes depth!
+        assertFalse(ctrl.onUserScrollDelta(deltaY = 3.0f, canScrollForward = true, canScrollBackward = true))
         assertFalse(ctrl.programmaticScrollInFlight)
         assertFalse(ctrl.stickToBottom)
         ctrl.endProgrammaticScroll()
+
+        // Unscrollable 1-turn short chat (!canScrollBackward && !canScrollForward):
+        // brushing down 1 px must NOT detach or pop up "Jump to latest"!
+        ctrl.snapToBottom()
+        assertTrue(ctrl.onUserScrollDelta(deltaY = 4.0f, canScrollForward = false, canScrollBackward = false))
+        assertTrue(ctrl.stickToBottom)
+        assertFalse(ctrl.userManuallyDetached)
     }
 
     // =========================================================================
@@ -452,10 +505,14 @@ class V421AndroidUxByomStreamUnitTest {
         assertTrue(chatSrc.contains("BubbleTelemetryFormatter.format("))
         assertTrue(chatSrc.contains("strings.jumpToLatestLabel"))
 
+        val safSrc = resolveAppFile("src/main/java/com/harmony/qwen4/models/SafZeroCopyByomMount.kt").readText()
+        assertTrue("Zero-copy mount must explicitly probe /proc/self/fd re-open", safSrc.contains("Os.open(procPath, OsConstants.O_RDONLY, 0)"))
+
         val serviceSrc = resolveAppFile("src/main/java/com/harmony/qwen4/engine/HarmonyEngineService.kt").readText()
         assertTrue(serviceSrc.contains("SafZeroCopyMountSession.mountForStartConfig("))
         assertTrue(serviceSrc.contains("closeActiveSafMountSession()"))
         assertTrue(serviceSrc.contains("SafZeroCopyByomMount.isPathAvailableForEngine("))
+        assertTrue("Startup guard must catch Throwable (not just CancellationException) to avoid FD leaks", serviceSrc.contains("} catch (t: Throwable) {"))
 
         val modelsSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ModelsScreen.kt").readText()
         val devCardStart = modelsSrc.indexOf("internal fun DeveloperByomStorageCard(")
@@ -464,7 +521,9 @@ class V421AndroidUxByomStreamUnitTest {
         val devModelsBody = modelsSrc.substring(devCardStart)
         assertFalse("Zero-copy SAF switch must NOT leak into consumer ModelsScreen", normalModelsBody.contains("byomZeroCopyMountTitle"))
         assertTrue("Zero-copy SAF switch must live in Developer LoadCustomModelDialog", devModelsBody.contains("byomZeroCopyMountTitle"))
+        assertTrue("Zero-copy SAF switch must default OFF (opt-in)", devModelsBody.contains("var mountZeroCopySaf by rememberSaveable { mutableStateOf(false) }"))
         assertTrue(devModelsBody.contains("vm.mountCustomFileZeroCopyForDraft("))
+        assertTrue(devModelsBody.contains("dismissAndReleaseDraftGrants()"))
 
         // Bilingual EN + AR parity
         val pairs = listOf(
