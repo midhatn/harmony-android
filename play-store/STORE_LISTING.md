@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# Google Play Store Listing — Harmony: Offline Private AI (`v4.1.0`)
+# Google Play Store Listing — Harmony: Offline Private AI (`v4.2`)
 
 Copy-paste ready listing strings in **English (`en-US`)** and **Arabic (`ar`)**, verified strictly within Google Play Console character limits (`Title <= 30`, `Short <= 80`, `Full <= 4,000`, `What's New <= 500`).
 
@@ -12,7 +12,7 @@ Copy-paste ready listing strings in **English (`en-US`)** and **Arabic (`ar`)**,
 Harmony: Offline Private AI
 ```
 
-### Short Description (78 / 80 chars)
+### Short Description (79 / 80 chars)
 ```
 Private offline 35B AI, voice, video & FLUX.2 image studio on 8 GB+ Snapdragon.
 ```
@@ -41,19 +41,21 @@ Generate and edit images 100% locally on >= 8 GB RAM phones via our optional 1-c
 • Disabled by default; defaults to USB loopback (127.0.0.1:8080/v1), with opt-in Local Wi-Fi / LAN mode guarded by a 128-bit Bearer token & offline QR pairing (zero location permissions).
 • Pairs with harmony_mcp (MIT) for resumable Phone <-> PC/Mac agent workflows.
 
+### Play 2026 Offline AI Safety & Reporting Across All 4 Pillars
+• Flag and instantly hide any AI text reply, generated image, Live Voice reply (even with captions hidden), or Waraqa/Nuqta OCR output — 100% offline in English & Arabic RTL with zero cloud uploads and zero-disk Incognito privacy.
+
 ### Simple 3-Option Downloads & Hardware Requirements
 • Tier-1 Flagships (>= 8 GB physical RAM; 16/24 GB recommended): Snapdragon 8 Elite Gen 5 (SM8850, Hexagon v81 live-silicon verified); Zero-Day Beta skeletons bundled for Snapdragon 8 / 8s Gen 5 (SM8845/SM8835, v81), 8 Elite (SM8750, v79), and 8 Elite Gen 6 / Extreme (SM8950/SM8975, v85).
 • 3 Simple 1-Click Packs on MidhatN/Harmony-v4: (1) Harmony V8 Core (20.58 GiB, required), (2) Voice + AV Video Pack (1.31 GiB, optional), (3) FLUX.2 Image Generation Pack (4.35 GiB, optional, >= 8 GB RAM).
 • Other devices or <= 6 GB RAM: runs 0-download Interactive Demo, built-in Waraqa Arabic OCR, BYOM, or Custom HTTPS endpoints.
 ```
 
-### What's New in `v4.1.0` (`486 / 500` chars)
+### What's New in `v4.2` (`475 / 500` chars)
 ```
-Harmony v4.1.0 brings major speed, 8 GB phone support, and video upgrades:
-• Universal 9.02 GiB 2.02 bpw Core for all 8/12/16 GB Snapdragon flagships with up to 36% faster 8 GB decode & 100% verbatim Quran fidelity
-• New on-device Audio-Visual Video engine (multi-speaker diarization, soundscape & active speaker tracking) inside the ~1.3 GiB Voice Pack
-• Faster universal 4.35 GiB FLUX.2 offline image generation (8 GB+ RAM)
-Thanks to Founding Contributor Hashem Alamoudi (@abualhesh).
+Harmony v4.2 is a 100% APK-only upgrade — zero model re-downloads required for v4.1.0 users:
+• Play 2026 offline AI reporting & instant local hide across all 4 pillars: Chat, Image Studio, Live Voice (with captions on or off), and Waraqa/Nuqta OCR (full EN/AR RTL + zero-disk Incognito)
+• Security, document, video, TTS & Arabic NLP hardening across 54 community audits by @abualhesh
+• Ordinary Arabic script converter with 100% verbatim Sacred Quran & Divine Name protection
 ```
 
 ---
@@ -65,7 +67,7 @@ Thanks to Founding Contributor Hashem Alamoudi (@abualhesh).
 هارموني: ذكاء اصطناعي خاص
 ```
 
-### الوصف المختصر (78 / 80 حرفاً)
+### الوصف المختصر (76 / 80 حرفاً)
 ```
 ذكاء اصطناعي 35B وصوت وفيديو وصور FLUX.2 دون إنترنت لهواتف 8 GB+ Snapdragon.
 ```
@@ -90,17 +92,19 @@ Thanks to Founding Contributor Hashem Alamoudi (@abualhesh).
 • محرك ورقة المدمج (Waraqa v1، Apache-2.0) يقرأ ملفات PDF العربية الممسوحة من اليوم الأول دون تحميل إضافي ويصدّر PDF عربياً قابلاً للبحث، إلى جانب Nuqta-0.8B لقراءة المصحف الشريف بالتشكيل وعلامات الوقف، وخط التشكيل التلقائي، ومحرك علم العروض للبحور الستة عشر.
 • مركز API المحلي وخادم @me MCP (11 أداة) معطّل افتراضياً ويعمل على 127.0.0.1:8080/v1 أو LAN بمفتاح 128 بت دون صلاحية موقع.
 
+### أمان وإبلاغ محلي دون إنترنت وفق معايير Google Play 2026
+• أبلغ وأخفِ فوراً أي رد نصي أو صورة مولّدة أو رد صوتي مباشر أو نص تعرف ضوئي (ورقة ونقطة) — محلياً 100% بالعربية والإنجليزية دون رفع سحابي وبلا كتابة على القرص في الوضع الخفي.
+
 ### 3 خيارات بسيطة للتنزيل ومتطلبات العتاد
 • الأجهزة الرائدة (8 GB RAM فعلية على الأقل؛ يُنصح بـ 16 أو 24 GB): Snapdragon 8 Elite Gen 5 (SM8850، v81 مُختبر فعلياً)، مع نوى Beta مدمجة لـ SM8845/SM8835 (v81) وSM8750 (v79) وSM8950/SM8975 (v85).
 • 3 حزم واضحة من MidhatN/Harmony-v4: (1) نواة Harmony V8 الأساسية (20.58 GiB)، (2) حزمة الصوت والفيديو السمعي البصري (1.31 GiB اختيارية)، (3) حزمة صور FLUX.2 (4.35 GiB اختيارية لهواتف 8 GB+).
 • الأجهزة الأخرى أو الأقل من 8 GB RAM: تعمل عبر المعاينة التفاعلية الفورية، ومحرك ورقة المدمج، والنماذج المخصصة BYOM، أو خادم HTTPS مخصص.
 ```
 
-### الجديد في الإصدار `v4.1.0` (`420 / 500` حرف)
+### الجديد في الإصدار `v4.2` (`450 / 500` حرف)
 ```
-يقدم هارموني v4.1.0 قفزة في السرعة ودعم هواتف 8 جيجابايت وفهم الفيديو:
-• نواة موحّدة (9.02 GiB) بدقة 2.02 bpw لجميع هواتف سنابدراجون 8/12/16 جيجابايت مع تسريع حتى 36% ودقة قرآنية مطابقة 100%
-• محرك فيديو سمعي بصري جديد على الجهاز (تمييز المتحدثين والمشهد الصوتي) ضمن حزمة الصوت (~1.3 GiB)
-• توليد صور FLUX.2 موحّد بحجم 4.35 GiB يعمل دون إنترنت على هواتف 8 جيجابايت فأكثر
-شكر خاص للمساهم المؤسس هاشم العمودي (@abualhesh).
+هارموني v4.2 تحديث للتطبيق فقط — دون إعادة تحميل أي نماذج لمستخدمي v4.1.0:
+• إبلاغ محلي دون إنترنت وإخفاء فوري عبر المحاور الأربعة: المحادثة، استوديو الصور، الصوت المباشر، والتعرف الضوئي (ورقة ونقطة) بواجهة عربية كاملة وحماية تصفح خفي بلا كتابة على القرص
+• تحصين الأمان والمستندات والفيديو والنطق واللغة العربية استناداً إلى 54 تدقيقاً مجتمعياً من هاشم العمودي (@abualhesh)
+• محوّل الخط العربي الإملائي مع عزل كامل 100% لنص المصحف الشريف ولفظ الجلالة
 ```

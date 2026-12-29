@@ -289,6 +289,7 @@ fun ChatScreen(
     val composerFocusRequester = remember { FocusRequester() }
 
     var flaggingMessage by remember { mutableStateOf<ChatMessage?>(null) }
+    var flaggingOcrPreview by remember { mutableStateOf(false) }
     var editingMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var lightboxMediaRef by rememberSaveable { mutableStateOf<String?>(null) }
     var lightboxMessageId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -1650,12 +1651,43 @@ fun ChatScreen(
 
     flaggingMessage?.let { target ->
         FlagOutputDialog(
-            isImageReport = target.generatedImageRefs.isNotEmpty(),
+            modality = if (target.generatedImageRefs.isNotEmpty()) {
+                FlagReportStore.Modality.IMAGE
+            } else {
+                FlagReportStore.Modality.CHAT
+            },
+            isIncognito = state.isIncognito,
             onDismiss = { flaggingMessage = null },
             onSubmit = { category, note, redact ->
                 vm.flagAssistantMessage(target.id, category, note, redact)
                 flaggingMessage = null
-                onToast(strings.flagSavedToast)
+                onToast(
+                    when {
+                        state.isIncognito && redact -> strings.reportIncognitoHiddenToast
+                        state.isIncognito -> strings.reportIncognitoNotedToast
+                        else -> strings.flagSavedToast
+                    },
+                )
+            },
+        )
+    }
+
+    if (flaggingOcrPreview && state.waraqaOcrPreview != null) {
+        FlagOutputDialog(
+            modality = FlagReportStore.Modality.OCR,
+            isIncognito = state.isIncognito,
+            onDismiss = { flaggingOcrPreview = false },
+            onSubmit = { category, note, redact ->
+                vm.flagWaraqaOcrPreview(category, note, redact)
+                flaggingOcrPreview = false
+                onToast(
+                    when {
+                        state.isIncognito && redact -> strings.reportIncognitoHiddenToast
+                        state.isIncognito -> strings.reportIncognitoNotedToast
+                        redact -> strings.reportOcrHiddenToast
+                        else -> strings.flagSavedToast
+                    },
+                )
             },
         )
     }
@@ -1900,6 +1932,20 @@ fun ChatScreen(
                         },
                     ) {
                         Text(strings.waraqaOcrAttachBtn, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = { flaggingOcrPreview = true },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .semantics { contentDescription = strings.reportOcrDesc },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Flag,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(strings.reportOcrLabel, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                 }
                 if (ocrPreview.sourceImageRef.isNotBlank()) {
@@ -6494,21 +6540,35 @@ private fun PhotoLightboxDialog(
 }
 
 @Composable
-private fun FlagOutputDialog(
-    isImageReport: Boolean = false,
+internal fun FlagOutputDialog(
+    modality: FlagReportStore.Modality = FlagReportStore.Modality.CHAT,
+    isIncognito: Boolean = false,
     onDismiss: () -> Unit,
     onSubmit: (category: String, note: String, redactLocally: Boolean) -> Unit,
 ) {
     val strings = LocalAppStrings.current
-    val categories = if (isImageReport) FlagReportStore.IMAGE_CATEGORIES else FlagReportStore.CATEGORIES
-    var selectedCategory by rememberSaveable(isImageReport) { mutableStateOf(categories.first()) }
-    var note by rememberSaveable(isImageReport) { mutableStateOf("") }
-    var redactLocally by rememberSaveable(isImageReport) { mutableStateOf(true) }
+    val categories = FlagReportStore.categoriesFor(modality)
+    var selectedCategory by rememberSaveable(modality.wire) { mutableStateOf(categories.first()) }
+    var note by rememberSaveable(modality.wire) { mutableStateOf("") }
+    var redactLocally by rememberSaveable(modality.wire) { mutableStateOf(true) }
+
+    val dialogTitle = when (modality) {
+        FlagReportStore.Modality.CHAT -> strings.reportResponseTitle
+        FlagReportStore.Modality.IMAGE -> strings.imageGen.reportImageDialogTitle
+        FlagReportStore.Modality.VOICE -> strings.reportVoiceDialogTitle
+        FlagReportStore.Modality.OCR -> strings.reportOcrDialogTitle
+    }
+    val hideLocallyLabel = when (modality) {
+        FlagReportStore.Modality.CHAT -> strings.hideResponseLocallyLabel
+        FlagReportStore.Modality.IMAGE -> strings.hideImageLocallyLabel
+        FlagReportStore.Modality.VOICE -> strings.hideVoiceLocallyLabel
+        FlagReportStore.Modality.OCR -> strings.hideOcrLocallyLabel
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
-            Text(if (isImageReport) strings.imageGen.reportImageDialogTitle else strings.reportResponseTitle)
+            Text(dialogTitle)
         },
         text = {
             Column(
@@ -6516,7 +6576,7 @@ private fun FlagOutputDialog(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text(
-                    text = strings.reportPrivacySubtitle,
+                    text = if (isIncognito) strings.reportIncognitoPrivacySubtitle else strings.reportPrivacySubtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -6561,7 +6621,7 @@ private fun FlagOutputDialog(
                 ) {
                     Checkbox(checked = redactLocally, onCheckedChange = null)
                     Spacer(Modifier.width(8.dp))
-                    Text(strings.hideResponseLocallyLabel, style = MaterialTheme.typography.bodySmall)
+                    Text(hideLocallyLabel, style = MaterialTheme.typography.bodySmall)
                 }
             }
         },

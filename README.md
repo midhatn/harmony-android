@@ -101,7 +101,7 @@ Binary `.so` and `.q4*` blobs are **never committed to git** (`TRACKED_BINARIES 
 
 ## Community Acknowledgments
 
-Harmony thanks [**Hashem Alamoudi (`@abualhesh`)**](https://github.com/abualhesh), Harmony's founding community security, concurrency, DSP, JNI, and quantization auditor, whose deep audits across **28 community issues** (**16** in `harmony-hexagon-v81`, including the P0 Tier-2 FITQ fix `#205`, plus **12** in `harmony-android`) dramatically strengthened the safety, correctness, and real-device reliability of the entire Harmony ecosystem. See [**`CONTRIBUTORS.md`**](CONTRIBUTORS.md) for the full contributor roll and issue ledger.
+Harmony thanks [**Hashem Alamoudi (`@abualhesh`)**](https://github.com/abualhesh), Harmony's founding community security, concurrency, DSP, JNI, and quantization auditor, whose deep audits across **54 community issues** (**28** in `harmony-hexagon-v81`, including the P0 Tier-2 FITQ fix `#205` and v4.2 Gate-Zero audits `#294–#305`, plus **26** in `harmony-android`, including v4.2 Gate-Zero audits `#198–#211`) dramatically strengthened the safety, correctness, and real-device reliability of the entire Harmony ecosystem. See [**`CONTRIBUTORS.md`**](CONTRIBUTORS.md) for the full contributor roll and issue ledger.
 
 ## License
 

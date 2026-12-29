@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# Google Play Console Submission Packet — Harmony: Offline Private AI (`v4.1.0`)
+# Google Play Console Submission Packet — Harmony: Offline Private AI (`v4.2`)
 
-Single master index for uploading **`com.harmony.qwen4`** (`versionName = "4.1.0"`, `versionCode = 20`, `minSdk = 31`, `targetSdk = 36`, `arm64-v8a` only, `16 KB` page-aligned) to **Google Play Console** from a personal developer account (**Closed Testing -> 12 testers x 14 days -> Production**; `20 (4.1.0)` published on Closed Testing - Alpha).
+Single master index for uploading **`com.harmony.qwen4`** (`v4.2`, 100% APK-only upgrade over `v4.1.0` with zero model weight re-downloads, `minSdk = 31`, `targetSdk = 36`, `arm64-v8a` only, `16 KB` page-aligned) to **Google Play Console** from a personal developer account (**Closed Testing -> 12 testers x 14 days -> Production**).
 
 ---
 
@@ -17,7 +17,7 @@ Single master index for uploading **`com.harmony.qwen4`** (`versionName = "4.1.0
 | **App content -> App access** | Login status + Reviewer test guide | **No login required** + paste [`PLAY_REVIEWER_INSTRUCTIONS.md`](PLAY_REVIEWER_INSTRUCTIONS.md) (`0 B` download in Demo mode) |
 | **App content -> Ads & Advertising ID** | Contains ads / Uses AD_ID | **No** ads · **No** Advertising ID (`0` ad/analytics SDKs) |
 | **App content -> Target audience & IARC** | Age groups & Content rating | **13–15, 16–17, 18+** (never under 13) · Expected **IARC 12+ / Teen / PEGI 12** |
-| **App content -> AI-generated content** | On-device safety filter, Flag & Hide, Image disclaimers, DCL | [`GENERATIVE_AI_COMPLIANCE.md`](GENERATIVE_AI_COMPLIANCE.md) — `ContentSafetyFilter`, `FlagOutputDialog`, all `6` JNI + `6` DSP locked `.so`s, read-only open weights only |
+| **App content -> AI-generated content** | On-device safety filter, 4-pillar offline Flag & Hide (Chat/Image/Voice/OCR), Image disclaimers, DCL | [`GENERATIVE_AI_COMPLIANCE.md`](GENERATIVE_AI_COMPLIANCE.md) — `ContentSafetyFilter`, 4-pillar EN/AR `FlagOutputDialog` (zero-disk Incognito), all `6` JNI + `6` DSP locked `.so`s, read-only open weights only |
 | **App content -> Foreground service (`specialUse`)** | Justification + 45–60s demo video script | [`FGS_SPECIAL_USE_DECLARATION.md`](FGS_SPECIAL_USE_DECLARATION.md) — `HarmonyEngineService` (`specialUse`) + `ModelTransferJobService` (`UIDT` for `20.58 GiB` Core + `1.31 GiB` Voice+AV + `4.35 GiB` `FLUX.2`, not `dataSync` FGS) |
 | **Reach and devices -> Device catalog** | Exclude `<= 6 GB` tier (`<= 6,144 MB` kernel RAM) + Tier-1 SoC guidance | [`DEVICE_CATALOG_TARGETING.md`](DEVICE_CATALOG_TARGETING.md) — Exclude `<= 6,144 MB` kernel RAM so real `8 GB+` / `12 GB` / `16 GB` phones remain eligible (`9,152` supported models); `SM8850 (v81)` Verified + Zero-Day Beta `SM8845`/`SM8835 (v81)`, `SM8750 (v79)`, `SM8950`/`SM8975 (v85)` |
 | **Closed Testing -> Production** | First-time personal account walkthrough (`12 testers x 14 days`) | [`LAUNCH_CHECKLIST.md`](LAUNCH_CHECKLIST.md) — Upload to **Closed Testing** (NOT Internal Testing!), invite **15–20 testers via Google Group** |
@@ -58,7 +58,7 @@ $env:HARMONY_KEY_PASSWORD = "<key-password>"
 
 - **Upload artifact path:** `app/build/outputs/bundle/playRelease/app-play-release.aab`
 - **Embedded native debug symbols:** Automatically packaged via `debugSymbolLevel = "FULL"` (`BUNDLE-METADATA/com.android.tools.build.debugsymbols/arm64-v8a/*.so.dbg` + standalone `harmony-<tag>-native-debug-symbols.zip`).
-- **Zero Play-forbidden permissions (`PLAY_PERMS=12`, `FORBIDDEN_PERMS_COUNT=0`):** Foreground-only runtime opt-in `RECORD_AUDIO` (+ normal zero-prompt `MODIFY_AUDIO_SETTINGS` for hardware AEC + normal zero-prompt `com.android.alarm.permission.SET_ALARM` for user-confirmed Clock intents; offline Voice Bundle `Cohere Transcribe 2.0 Nano` Apache-2.0 + `Audar-TTS-V1-Flash + NeuCodec` AudarAI Open License v1.0 / Apache-2.0); verified `0` occurrences of `FOREGROUND_SERVICE_MICROPHONE`, `CAMERA`, `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION`, `MANAGE_EXTERNAL_STORAGE`, `REQUEST_INSTALL_PACKAGES`, and `RUN_COMMAND`.
+- **Zero Play-forbidden permissions (`PLAY_PERMS=12`, `FORBIDDEN_PERMS_COUNT=0`):** Foreground-only runtime opt-in `RECORD_AUDIO` (+ normal zero-prompt `MODIFY_AUDIO_SETTINGS` for hardware AEC + normal zero-prompt `com.android.alarm.permission.SET_ALARM` for user-confirmed Clock intents; offline Option 2 Voice + AV Video Pack `1.31 GiB`: `Cohere Transcribe 2.0 (2B)` Apache-2.0 + `Supertone/supertonic-3` `44.1 kHz` BigScience Open RAIL-M 1.0 + `Smart Turn v3.2` BSD-2-Clause + `14.39 MiB` Pure-C11 Audio-Visual Video Pack); verified `0` occurrences of `FOREGROUND_SERVICE_MICROPHONE`, `CAMERA`, `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION`, `MANAGE_EXTERNAL_STORAGE`, `REQUEST_INSTALL_PACKAGES`, and `RUN_COMMAND`.
 
 ---
 
