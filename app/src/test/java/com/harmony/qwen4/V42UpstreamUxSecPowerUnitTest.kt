@@ -161,6 +161,13 @@ class V42UpstreamUxSecPowerUnitTest {
         val completedLiteral = buildInlineMarkdown("Literal **unclosed", Color.Gray, Color.Cyan, isStreamingTail = false)
         assertEquals("Literal **unclosed", completedLiteral.text)
 
+        // Nested closed *italic* inside active **bold** ("Hello **a *b*") must NOT strip italic's closing '*'
+        assertEquals("Hello **a *b***", MarkdownParser.stabilizeStreamingInlineMarkdown("Hello **a *b*"))
+        val renderedNested = buildInlineMarkdown("Hello **a *b*", Color.Gray, Color.Cyan, isStreamingTail = true)
+        assertEquals("Hello a b", renderedNested.text)
+        assertFalse("Nested italic inside active bold must not flash raw '*'", renderedNested.text.contains('*'))
+        assertTrue("Nested bold+italic must emit both span styles", renderedNested.spanStyles.size >= 2)
+
         // Math, inline code containing **, and snake_case identifiers stay completely intact
         assertEquals("Result: 2 * 3 = 6", MarkdownParser.stabilizeStreamingInlineMarkdown("Result: 2 * 3 = 6"))
         assertEquals("Expr 2*3+4", MarkdownParser.stabilizeStreamingInlineMarkdown("Expr 2*3+4"))
@@ -343,6 +350,24 @@ class V42UpstreamUxSecPowerUnitTest {
         assertFalse(ResumableHttpDownloader.looksLikeHtmlPayloadPrefix("Q4RM\u0000\u0001\u0002\u0003payload".toByteArray()))
         assertFalse(ResumableHttpDownloader.looksLikeHtmlPayloadPrefix("GGUF\u0003\u0000\u0000\u0000".toByteArray()))
         assertFalse(ResumableHttpDownloader.looksLikeHtmlPayloadPrefix(byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte(), 2, 1, 1, 0)))
+
+        // Fragmented 2-byte TCP chunks must still accumulate cleanly via readPrefixUpTo before HTML sniffing
+        val fragBytes = "<!DOCTYPE html><html><body>Wi-Fi Portal</body></html>".toByteArray(Charsets.UTF_8)
+        val tinyChunkStream = object : java.io.InputStream() {
+            var pos = 0
+            override fun read(): Int = if (pos < fragBytes.size) fragBytes[pos++].toInt() and 0xFF else -1
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (pos >= fragBytes.size) return -1
+                val take = minOf(2, len, fragBytes.size - pos)
+                System.arraycopy(fragBytes, pos, b, off, take)
+                pos += take
+                return take
+            }
+        }
+        val sniffBuf = ByteArray(256)
+        val sniffLen = ResumableHttpDownloader.readPrefixUpTo(tinyChunkStream, sniffBuf)
+        assertEquals(fragBytes.size, sniffLen)
+        assertTrue(ResumableHttpDownloader.looksLikeHtmlPayloadPrefix(sniffBuf, sniffLen))
     }
 
     @Test
@@ -450,6 +475,32 @@ class V42UpstreamUxSecPowerUnitTest {
                                     out.write(hdr.toByteArray(Charsets.ISO_8859_1))
                                     out.write(htmlBody)
                                 }
+                                "/probe_ok_then_fragmented_spoofed_html" -> {
+                                    if (rangeHeader == "bytes=0-0") {
+                                        // Clean initial probe (non-Range 200 binary) simulating good Wi-Fi
+                                        val hdr = "HTTP/1.1 200 OK\r\n" +
+                                            "Content-Type: application/octet-stream\r\n" +
+                                            "Content-Length: ${validPayload.size}\r\n" +
+                                            "Connection: close\r\n\r\n"
+                                        out.write(hdr.toByteArray(Charsets.ISO_8859_1))
+                                        out.write(validPayload, 0, 512)
+                                    } else {
+                                        // Subsequent GET intercepted by captive portal sending fragmented 2-byte HTML chunks!
+                                        val hdr = "HTTP/1.1 200 OK\r\n" +
+                                            "Content-Type: application/octet-stream\r\n" +
+                                            "Content-Length: ${htmlBody.size}\r\n" +
+                                            "Connection: close\r\n\r\n"
+                                        out.write(hdr.toByteArray(Charsets.ISO_8859_1))
+                                        out.flush()
+                                        var p = 0
+                                        while (p < htmlBody.size) {
+                                            val chunk = minOf(2, htmlBody.size - p)
+                                            out.write(htmlBody, p, chunk)
+                                            out.flush()
+                                            p += chunk
+                                        }
+                                    }
+                                }
                                 else -> {
                                     out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
                                 }
@@ -548,7 +599,61 @@ class V42UpstreamUxSecPowerUnitTest {
             assertArrayEquals(sentinelPartBytes, partD.readBytes())
             assertFalse(destD.exists())
 
-            // Case E: Auto-mirror failover routes around captive-portal primary to healthy secondary mirror!
+            // Case D2: Spoofed-MIME captive portal with EXISTING PARALLEL .part + .part.meta (maxStreams = 4)
+            // MUST fail closed inside resolveEndpointOnce AND preserve BOTH .part and .part.meta!
+            val destD2 = File(dir, "spoofed_parallel.q4rm")
+            val partD2 = File(dir, "spoofed_parallel.q4rm.part").apply { writeBytes(sentinelPartBytes) }
+            val metaD2 = File(dir, "spoofed_parallel.q4rm.part.meta")
+            ResumableHttpDownloader.ChunkMeta.save(
+                metaD2,
+                ResumableHttpDownloader.ChunkMeta(65536L, 8192L, setOf(0), "$base/spoofed_html_bin"),
+            )
+            val resD2 = ResumableHttpDownloader.download(
+                url = "$base/spoofed_html_bin",
+                destFile = destD2,
+                expectedSizeBytes = 65536L,
+                expectedSha256 = "",
+                isCancelled = { false },
+                onProgress = {},
+                maxStreams = 4,
+                allowLoopbackForTest = true,
+                enableAutoMirrorFailover = false,
+            )
+            assertFalse("Spoofed-MIME captive portal must be rejected on parallel resume", resD2.success)
+            assertTrue("Error should identify captive portal: ${resD2.error}", resD2.error.contains("Captive portal", ignoreCase = true))
+            assertTrue("Existing parallel .part must survive spoofed-MIME portal", partD2.isFile)
+            assertArrayEquals("Existing parallel .part bytes must remain untouched", sentinelPartBytes, partD2.readBytes())
+            assertTrue("Existing parallel .part.meta must survive spoofed-MIME portal", metaD2.isFile)
+            assertFalse(destD2.exists())
+
+            // Case D3: Probe succeeds initially, then single-stream GET hits a fragmented 2-byte TCP
+            // spoofed-MIME captive portal -> deferred metaFile/partFile cleanup preserves BOTH .part & .part.meta!
+            val destD3 = File(dir, "midstream_fragmented_portal.q4rm")
+            val partD3 = File(dir, "midstream_fragmented_portal.q4rm.part").apply { writeBytes(sentinelPartBytes) }
+            val metaD3 = File(dir, "midstream_fragmented_portal.q4rm.part.meta")
+            ResumableHttpDownloader.ChunkMeta.save(
+                metaD3,
+                ResumableHttpDownloader.ChunkMeta(65536L, 8192L, setOf(0), "$base/probe_ok_then_fragmented_spoofed_html"),
+            )
+            val resD3 = ResumableHttpDownloader.download(
+                url = "$base/probe_ok_then_fragmented_spoofed_html",
+                destFile = destD3,
+                expectedSizeBytes = 65536L,
+                expectedSha256 = "",
+                isCancelled = { false },
+                onProgress = {},
+                maxStreams = 4,
+                allowLoopbackForTest = true,
+                enableAutoMirrorFailover = false,
+            )
+            assertFalse("Mid-stream fragmented spoofed-MIME HTML must be rejected", resD3.success)
+            assertTrue("Error should identify captive portal: ${resD3.error}", resD3.error.contains("Captive portal", ignoreCase = true))
+            assertTrue("Parallel .part must survive mid-stream captive portal", partD3.isFile)
+            assertArrayEquals(sentinelPartBytes, partD3.readBytes())
+            assertTrue("Parallel .part.meta must survive mid-stream captive portal", metaD3.isFile)
+            assertFalse(destD3.exists())
+
+            // Case E: Auto-mirror failover routes around captive-portal primary (both text/html AND spoofed-MIME!) to healthy secondary mirror!
             val destE = File(dir, "mirror_bypass_portal.q4rm")
             val resE = ResumableHttpDownloader.download(
                 url = "$base/captive_html",
@@ -566,6 +671,24 @@ class V42UpstreamUxSecPowerUnitTest {
             )
             assertTrue("Mirror failover should bypass captive portal primary and succeed: ${resE.error}", resE.success)
             assertEquals(validSha, resE.sha256)
+
+            val destE2 = File(dir, "mirror_bypass_spoofed_portal.q4rm")
+            val resE2 = ResumableHttpDownloader.download(
+                url = "$base/spoofed_html_bin",
+                mirrors = listOf("$base/redirect_size_ok"),
+                destFile = destE2,
+                expectedSizeBytes = validPayload.size.toLong(),
+                expectedSha256 = validSha,
+                isCancelled = { false },
+                onProgress = {},
+                maxStreams = 1,
+                allowLoopbackForTest = true,
+                requireExpectedSha256 = true,
+                enableAutoMirrorFailover = true,
+                mirrorCoordinator = MirrorProbeCoordinator(probeTimeoutMs = 2_000L),
+            )
+            assertTrue("Mirror failover should bypass spoofed-MIME captive portal primary and succeed: ${resE2.error}", resE2.success)
+            assertEquals(validSha, resE2.sha256)
         } finally {
             running.set(false)
             runCatching { ss.close() }

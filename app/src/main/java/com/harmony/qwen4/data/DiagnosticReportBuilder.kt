@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.data
 
+import android.app.ActivityManager
 import android.app.NotificationManager
 import android.content.Context
+import android.os.Build
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
@@ -12,8 +14,10 @@ import com.harmony.qwen4.engine.BatteryPowerSample
 import com.harmony.qwen4.engine.BatteryPowerTelemetry
 import com.harmony.qwen4.engine.DeviceProbe
 import com.harmony.qwen4.engine.EngineCapabilities
+import com.harmony.qwen4.engine.EngineLkgSessionHook
 import com.harmony.qwen4.engine.EngineTelemetry
 import com.harmony.qwen4.engine.FastRpcRttTracker
+import com.harmony.qwen4.engine.HistoricalEngineExit
 import com.harmony.qwen4.engine.SerenoThermalPacingController
 import com.harmony.qwen4.engine.SystemHealthHeadroomMonitor
 import com.harmony.qwen4.engine.ThermalTelemetryCache
@@ -465,6 +469,27 @@ object DiagnosticReportBuilder {
         val fastRpcSnap = FastRpcRttTracker.shared.snapshot()
         val serenoDec = SerenoThermalPacingController.shared.currentDecision()
         val powerSample = BatteryPowerTelemetry.shared.readFromAndroid(appCtx)
+        val mainProcessCrashCount = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val am = appCtx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                val exits = am?.getHistoricalProcessExitReasons(appCtx.packageName, 0, 16)
+                    .orEmpty()
+                    .map { info ->
+                        HistoricalEngineExit(
+                            processName = info.processName.orEmpty(),
+                            reason = info.reason,
+                            timestampMs = info.timestamp,
+                        )
+                    }
+                EngineLkgSessionHook.evaluateMainProcessCrashes(
+                    exits = exits,
+                    mainPackageName = appCtx.packageName,
+                    lastHandledCrashTsMs = 0L,
+                ).crashCount
+            } else {
+                0
+            }
+        }.getOrDefault(0)
 
         return OsPolicyDiagnosticsSnapshot(
             ignoringBatteryOptimizations = dozeWhitelisted,
@@ -493,6 +518,7 @@ object DiagnosticReportBuilder {
             batteryVoltageMv = powerSample.voltageMv,
             batteryCurrentUa = powerSample.currentUa,
             batteryIsCharging = powerSample.isCharging,
+            mainProcessCrashCount = mainProcessCrashCount,
         )
     }
 

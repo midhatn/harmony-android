@@ -434,6 +434,7 @@ object MarkdownParser {
         var boldOpenIdx = -1
         var strikeOpenIdx = -1
         var italicOpenIdx = -1
+        var closedItalicAtIdx = -1
 
         var i = 0
         val n = out.length
@@ -476,6 +477,7 @@ object MarkdownParser {
                 if (italicOpenIdx >= 0) {
                     if (i > italicOpenIdx + 1 && !out[i - 1].isWhitespace()) {
                         italicOpenIdx = -1
+                        closedItalicAtIdx = i
                     }
                 } else if (i + 1 < n && !out[i + 1].isWhitespace()) {
                     // Require word boundary before '*' so "2*3" / "a*b" is never treated as italic
@@ -494,7 +496,14 @@ object MarkdownParser {
         }
 
         // 2. Half-arrived closing delimiter for active **bold* or ~~strike~ -> normalize before auto-close
-        if (boldOpenIdx >= 0 && out.endsWith("*") && !out.endsWith("**") && out.length > boldOpenIdx + 3) {
+        //    Do NOT strip '*' when it closed a nested *italic* span inside active **bold** (e.g. "Hello **a *b*").
+        val lastCharWasClosedItalic = closedItalicAtIdx == out.lastIndex
+        if (boldOpenIdx >= 0 &&
+            !lastCharWasClosedItalic &&
+            out.endsWith("*") &&
+            !out.endsWith("**") &&
+            out.length > boldOpenIdx + 3
+        ) {
             out = out.dropLast(1)
         }
         if (strikeOpenIdx >= 0 && out.endsWith("~") && !out.endsWith("~~") && out.length > strikeOpenIdx + 3) {
@@ -978,7 +987,12 @@ private fun AnnotatedString.Builder.appendInlineMarkdownSpan(
         }
         // Bold: **text** (recursively parses nested `code` and *italic* spans!)
         if (i + 1 < n && src[i] == '*' && src[i + 1] == '*') {
-            val end = src.indexOf("**", i + 2)
+            var end = src.indexOf("**", i + 2)
+            // When nested *italic* closes directly before **bold** closes ("**a *b***"),
+            // match the outer "**" so inner "*b*" stays balanced without a stray trailing "*".
+            if (end > i + 2 && end + 2 < n && src[end + 2] == '*') {
+                end += 1
+            }
             if (end > i + 2) {
                 val startOut = length
                 val boldInner = src.substring(i + 2, end)

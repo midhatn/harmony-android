@@ -45,6 +45,7 @@ object ResumableHttpDownloader {
     const val DEFAULT_MAX_STREAMS: Int = 8
     private const val MAX_REDIRECT_HOPS: Int = 10
     private const val IO_BUF_BYTES: Int = 512 * 1024
+    private const val HTML_SNIFF_PEEK_BYTES: Int = 256
     private val SHA256_HEX_64_RE = Regex("^[0-9a-f]{64}$")
 
     private fun buildParallelClient(): OkHttpClient {
@@ -602,6 +603,27 @@ object ResumableHttpDownloader {
         return false
     }
 
+    /**
+     * Reads up to [maxBytes] (or until EOF / cancellation) into [buf] so fragmented TCP segments
+     * delivering `1..4` bytes per `read()` cannot slip past [looksLikeHtmlPayloadPrefix].
+     */
+    internal fun readPrefixUpTo(
+        ins: java.io.InputStream,
+        buf: ByteArray,
+        maxBytes: Int = HTML_SNIFF_PEEK_BYTES,
+        isCancelled: (() -> Boolean)? = null,
+    ): Int {
+        val target = minOf(maxBytes, buf.size)
+        var total = 0
+        while (total < target) {
+            if (isCancelled?.invoke() == true) break
+            val n = ins.read(buf, total, target - total)
+            if (n <= 0) break
+            total += n
+        }
+        return total
+    }
+
     fun hasSufficientFreeSpace(
         targetDir: File,
         requiredRemainingBytes: Long,
@@ -647,6 +669,7 @@ object ResumableHttpDownloader {
         allowLoopback: Boolean = isInitialLoopbackUrl(sourceUrl),
         networkProvider: (() -> Network?)? = null,
         probeTimeoutMs: Long = 0L,
+        isBinaryArtifact: Boolean = false,
     ): ResolvedEndpoint? {
         var curUrl = sourceUrl
         var linkedSizeBytes = -1L
@@ -701,6 +724,22 @@ object ResumableHttpDownloader {
                     )
                 }
                 if (resp.isSuccessful) {
+                    if (isBinaryArtifact) {
+                        val stream = resp.body?.byteStream()
+                        if (stream != null) {
+                            val peek = ByteArray(HTML_SNIFF_PEEK_BYTES)
+                            val peekLen = runCatching { readPrefixUpTo(stream, peek, HTML_SNIFF_PEEK_BYTES) }.getOrDefault(0)
+                            if (peekLen > 0 && looksLikeHtmlPayloadPrefix(peek, peekLen)) {
+                                return ResolvedEndpoint(
+                                    resolvedUrl = curUrl,
+                                    totalBytes = -1L,
+                                    acceptsRanges = false,
+                                    linkedSizeBytes = linkedSizeBytes,
+                                    captivePortalHtmlDetected = true,
+                                )
+                            }
+                        }
+                    }
                     val cl = resp.header("Content-Length")?.toLongOrNull() ?: (resp.body?.contentLength() ?: -1L)
                     val ar = resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
                     return ResolvedEndpoint(
@@ -787,6 +826,7 @@ object ResumableHttpDownloader {
                             allowLoopback = allowLoop,
                             networkProvider = networkProvider,
                             probeTimeoutMs = MirrorProbeCoordinator.DEFAULT_PROBE_TIMEOUT_MS,
+                            isBinaryArtifact = isBinaryModelArtifactName(destFile.name),
                         )
                     }.getOrNull()
                     val dt = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
@@ -897,6 +937,7 @@ object ResumableHttpDownloader {
                 allowLoopback = allowLoopback,
                 networkProvider = networkProvider,
                 probeTimeoutMs = if (hasAlternateMirror) stallTimeoutMs.coerceIn(1_000L, 10_000L) else 0L,
+                isBinaryArtifact = isBinaryModelArtifactName(destFile.name),
             )
         }.getOrNull()
             ?: return Result(
@@ -957,12 +998,9 @@ object ResumableHttpDownloader {
         }
 
         // Seamless fallback to single-stream resumable download for small files or non-Range hosts.
-        // If a parallel .part.meta existed, delete BOTH .part.meta and its sparse zero-filled .part file
-        // so single-stream mode cannot mistake the pre-allocated logical length for a completed HTTP 416 file!
-        if (metaFile.exists()) {
-            metaFile.delete()
-            if (partFile.exists()) partFile.delete()
-        }
+        // Pass metaFile into downloadSingleStream so any pre-existing parallel .part.meta + sparse .part
+        // are deleted strictly AFTER response status, Content-Type, X-Linked-Size, and leading payload
+        // bytes pass captive-portal validation (never wiping partial progress on a spoofed captive portal!).
         return downloadSingleStream(
             sourceUrl = resolved.resolvedUrl,
             destFile = destFile,
@@ -977,6 +1015,7 @@ object ResumableHttpDownloader {
             stallTimeoutMs = stallTimeoutMs,
             hasAlternateMirror = hasAlternateMirror,
             expectedLinkedSizeBytes = resolved.linkedSizeBytes,
+            metaFile = metaFile,
         )
     }
 
@@ -1183,6 +1222,7 @@ object ResumableHttpDownloader {
                                                                     sourceUrl = sourceUrl,
                                                                     allowLoopback = allowLoopback,
                                                                     networkProvider = networkProvider,
+                                                                    isBinaryArtifact = isBinaryModelArtifactName(destFile.name),
                                                                 )
                                                             }.getOrNull()
                                                             if (fresh != null) {
@@ -1238,11 +1278,11 @@ object ResumableHttpDownloader {
                                                             return@use
                                                         }
                                                         val want = minOf(buf.size.toLong(), remaining).toInt()
-                                                        val n = ins.read(buf, 0, want)
-                                                        if (n <= 0) break
-                                                        if (!checkedHtmlHeader) {
+                                                        val n = if (!checkedHtmlHeader) {
                                                             checkedHtmlHeader = true
-                                                            if (looksLikeHtmlPayloadPrefix(buf, n)) {
+                                                            val peekTarget = minOf(HTML_SNIFF_PEEK_BYTES, want)
+                                                            val peekN = readPrefixUpTo(ins, buf, peekTarget, isCancelled)
+                                                            if (peekN > 0 && looksLikeHtmlPayloadPrefix(buf, peekN)) {
                                                                 fatalError.compareAndSet(
                                                                     null,
                                                                     "Captive portal or HTML payload received instead of binary model ${destFile.name}. Partial download preserved.",
@@ -1250,7 +1290,11 @@ object ResumableHttpDownloader {
                                                                 synchronized(queueLock) { queueLock.notifyAll() }
                                                                 return@use
                                                             }
+                                                            peekN
+                                                        } else {
+                                                            ins.read(buf, 0, want)
                                                         }
+                                                        if (n <= 0) break
                                                         val bb = ByteBuffer.wrap(buf, 0, n)
                                                         while (bb.hasRemaining()) {
                                                             filePos += ch.write(bb, filePos)
@@ -1418,10 +1462,12 @@ object ResumableHttpDownloader {
         stallTimeoutMs: Long = DownloadStallWatchdog.DEFAULT_STALL_TIMEOUT_MS,
         hasAlternateMirror: Boolean = false,
         expectedLinkedSizeBytes: Long = -1L,
+        metaFile: File? = null,
     ): Result {
         val parent = destFile.parentFile ?: return Result(false, destFile, error = "Invalid target path")
         var existingBytes = if (partFile.isFile) partFile.length() else 0L
-        val existingExceedsExpectedInitially = expectedSizeBytes > 0L && existingBytes > expectedSizeBytes
+        val hasParallelMetaInitially = metaFile?.exists() == true
+        val existingExceedsExpectedInitially = hasParallelMetaInitially || (expectedSizeBytes > 0L && existingBytes > expectedSizeBytes)
         val remainingEstimate = when {
             expectedSizeBytes <= 0L -> 0L
             existingExceedsExpectedInitially -> expectedSizeBytes
@@ -1443,9 +1489,15 @@ object ResumableHttpDownloader {
                 return Result(false, destFile, error = "Download paused/cancelled", usedUrl = sourceUrl)
             }
             existingBytes = if (partFile.isFile) partFile.length() else 0L
-            // Defer deleting an oversized .part file until AFTER validating the server response
-            // is not a captive-portal HTML page or X-Linked-Size mismatch!
-            val requestRangeOffset = if (expectedSizeBytes > 0L && existingBytes > expectedSizeBytes) 0L else existingBytes
+            val parallelMeta = metaFile?.takeIf { it.exists() }
+            val hasParallelMeta = parallelMeta != null
+            // Defer deleting an oversized or sparse parallel .part/.part.meta until AFTER validating
+            // the server response is not a captive-portal HTML page or X-Linked-Size mismatch!
+            val requestRangeOffset = if (hasParallelMeta || (expectedSizeBytes > 0L && existingBytes > expectedSizeBytes)) {
+                0L
+            } else {
+                existingBytes
+            }
 
             var retryFromScratch = false
             var transientRetryError: String? = null
@@ -1556,14 +1608,18 @@ object ResumableHttpDownloader {
 
                         val buf = ByteArray(1024 * 1024)
                         body.byteStream().use { ins ->
-                            // Sniff leading bytes on fresh/non-append binary responses BEFORE deleting any
-                            // existing .part file so captive portals spoofing application/octet-stream fail closed.
+                            // Sniff up to 256 leading bytes on fresh/non-append binary responses BEFORE deleting
+                            // any existing .part/.part.meta so captive portals spoofing application/octet-stream
+                            // (including fragmented 1..4 B TCP segments) fail closed without erasing partial progress.
                             var preReadBytes = 0
                             if (!appendMode && isBinaryModelArtifactName(destFile.name)) {
                                 if (isCancelled()) {
                                     return Result(false, destFile, error = "Download paused/cancelled", usedUrl = sourceUrl)
                                 }
-                                preReadBytes = ins.read(buf)
+                                preReadBytes = readPrefixUpTo(ins, buf, HTML_SNIFF_PEEK_BYTES, isCancelled)
+                                if (isCancelled()) {
+                                    return Result(false, destFile, error = "Download paused/cancelled", usedUrl = sourceUrl)
+                                }
                                 if (preReadBytes > 0 && looksLikeHtmlPayloadPrefix(buf, preReadBytes)) {
                                     return Result(
                                         false,
@@ -1578,9 +1634,12 @@ object ResumableHttpDownloader {
                                 }
                             }
 
-                            if (!appendMode && existingBytes > 0L) {
-                                runCatching { partFile.delete() }
-                                existingBytes = 0L
+                            if (!appendMode) {
+                                parallelMeta?.let { runCatching { it.delete() } }
+                                if (hasParallelMeta || existingBytes > 0L) {
+                                    runCatching { partFile.delete() }
+                                    existingBytes = 0L
+                                }
                             }
 
                             var written = existingBytes
@@ -1649,7 +1708,7 @@ object ResumableHttpDownloader {
                             }
                             if (contentLen > 0L && bytesReadThisReq < contentLen) {
                                 transientRetryError = "Truncated download stream for ${destFile.name}: received $bytesReadThisReq/$contentLen bytes"
-                            } else if (effectiveLinkedSize > 0L && written != effectiveLinkedSize) {
+                            } else if (effectiveLinkedSize > 0L && written > effectiveLinkedSize) {
                                 return Result(
                                     false,
                                     destFile,
@@ -1658,6 +1717,8 @@ object ResumableHttpDownloader {
                                 )
                             } else if (totalBytes > 0L && written < totalBytes) {
                                 transientRetryError = "Incomplete download for ${destFile.name}: received $written/$totalBytes bytes"
+                            } else if (effectiveLinkedSize > 0L && written < effectiveLinkedSize) {
+                                transientRetryError = "Incomplete download for ${destFile.name}: received $written/$effectiveLinkedSize bytes (X-Linked-Size)"
                             } else {
                                 onProgress(Progress(written, totalBytes, 0L, activeStreams = 1, maxStreams = 1, etaSeconds = 0L))
                             }
