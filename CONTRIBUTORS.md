@@ -9,11 +9,11 @@ Harmony is built by contributors who hold bare-metal mobile AI to rigorous stand
 
 ### Hashem Alamoudi ([`@abualhesh`](https://github.com/abualhesh))
 
-Harmony gratefully honors **Hashem Alamoudi (`@abualhesh`)** as the project's founding community auditor across **54 community issues** spanning both the bare-metal Hexagon/ARM64 engine (**28 issues** in [`midhatn/harmony-hexagon-v81`](https://github.com/midhatn/harmony-hexagon-v81)) and the Android 16 client (**26 issues** in [`midhatn/harmony-android`](https://github.com/midhatn/harmony-android)).
+Harmony gratefully honors **Hashem Alamoudi (`@abualhesh`)** as the project's founding community auditor across **61 community issues** spanning both the bare-metal Hexagon/ARM64 engine (**32 issues** in [`midhatn/harmony-hexagon-v81`](https://github.com/midhatn/harmony-hexagon-v81)) and the Android 16 client (**29 issues** in [`midhatn/harmony-android`](https://github.com/midhatn/harmony-android)).
 
-His deep, methodical security, concurrency, ILP32/DSP, JNI/CheckJNI, quantization, and live-device audits uncovered and drove resolution of critical native and application-layer defects — including the **P0 Tier-2 FITQ live 25x slowdown/correctness defect (`#205`)**, P0 Hexagon VTCM 4 MiB TLB crossings & `dcinva`/`syncht` hazards (`#303`), P0 FLUX.2 VAE/OCR/AV-Video heap overflows (`#301`, `#302`, `#305`), ILP32 VTCM/heap overflows, JNI reference/OOM guards, CDSP preemption & lock-ordering hazards, fail-open SHA-256 bypasses, LAN MCP TOFU/authentication & SSRF protections, Arabic ReDoS/RTL/BiDi hardening, and real-device Android 16/17 stability fixes.
+His deep, methodical security, concurrency, ILP32/DSP, JNI/CheckJNI, quantization, and live-device audits uncovered and drove resolution of critical native and application-layer defects — including the **P0 Tier-2 FITQ live 25x slowdown/correctness defect (`#205`)**, P0 Hexagon VTCM 4 MiB TLB crossings & `dcinva`/`syncht` hazards (`#303`), P0 8 GB `W=1024` OOB `q4_dcache_flush_inv` CDSP crash (`#325`), P0 FLUX.2 VAE/OCR/AV-Video heap overflows (`#301`, `#302`, `#305`), wired KV-AEAD crypto-shred & prefix-cache hardening (`#326`–`#328`), ILP32 VTCM/heap overflows, JNI reference/OOM guards, CDSP preemption & lock-ordering hazards, fail-open SHA-256 bypasses, LAN MCP TOFU/authentication & SSRF protections, Arabic ReDoS/RTL/BiDi hardening, and real-device Android 16/17 stability fixes.
 
-#### `midhatn/harmony-hexagon-v81` (28 Issues)
+#### `midhatn/harmony-hexagon-v81` (32 Issues)
 
 | Issue | Scope & Impact |
 | :--- | :--- |
@@ -45,8 +45,12 @@ His deep, methodical security, concurrency, ILP32/DSP, JNI/CheckJNI, quantizatio
 | [`#303`](https://github.com/midhatn/harmony-hexagon-v81/issues/303) | Fix P0 missing `syncht` after `dcinva` & state-import clobber, P0 HMX 4 MiB TLB crossings in VTCM planner, P1 HVX W2 subnormal FTZ, agent slot unbind leak & barrier/uDMA hazards |
 | [`#304`](https://github.com/midhatn/harmony-hexagon-v81/issues/304) | Update `termux_launch.sh` v4.1 asset priority & sidecars, fix `fastrpc-cdsp-secure` doctor check, IPv6 status URL & cmdline API key exposure |
 | [`#305`](https://github.com/midhatn/harmony-hexagon-v81/issues/305) | Fix P0 AV-Video heap/ILP32 overflows, `qsort` NaN UB, NULL tensor data & CLI bugs across CAM++, CED-Tiny, Diarize & YuNet/LR-ASD |
+| [`#325`](https://github.com/midhatn/harmony-hexagon-v81/issues/325) | Fix P0 8 GB `W=1024` OOB `q4_dcache_flush_inv` past State DMA-BUF slab, `train_dflash2_arabic_onpolicy.py` `cmd_train` bugs, `agent_pool` P0 livelock/priority theft, `overlap_stream` `IN_USE` TOCTOU, Mode-A HMX VTCM guard, `O_NONBLOCK` FIFO-DoS & image math bounds |
+| [`#326`](https://github.com/midhatn/harmony-hexagon-v81/issues/326) | Wire live `q4_kv_aead_box_t` + 0 ms crypto-shred across `.q4state`/`.q4pc`/`.q4ks`/4 KiB spill, fix float32 `min_v == max_l` sampler bug, adaptive prefix-cache resave, HKV `R=16` stagger, `pread` SIGBUS immunity & JNI ABI parity verifier gaps |
+| [`#327`](https://github.com/midhatn/harmony-hexagon-v81/issues/327) | Fix fused DSP commit-and-draft `B=8` width, ZRA 2x FP32 budget parity, DASC `S=c*U` decay direction, GDN checkpoint `seq_len` mismatch & FreeLong trie rotation preservation |
+| [`#328`](https://github.com/midhatn/harmony-hexagon-v81/issues/328) | Fix missing abort `dcache_flush_inv` in `q4_dsp_exec_gemm_precrot`, Supertonic-3 runtime teardown UAF, 35s NPU fallback stall, canvas VAE encode preemption/cancel latch & 32-bit `w_lat*16` wrap |
 
-#### `midhatn/harmony-android` (26 Issues)
+#### `midhatn/harmony-android` (29 Issues)
 
 | Issue | Scope & Impact |
 | :--- | :--- |
@@ -76,6 +80,9 @@ His deep, methodical security, concurrency, ILP32/DSP, JNI/CheckJNI, quantizatio
 | [`#209`](https://github.com/midhatn/harmony-android/issues/209) | Fix P0 ViT safety fail-open bypass in illustrated artifacts, P0 SAF `.q4sc.json` ELF bypass & publish-before-validate TOCTOU, missing OkHttp `followRedirects(false)` SSRF, unbounded body OOM & SSE error drop |
 | [`#210`](https://github.com/midhatn/harmony-android/issues/210) | Fix DOCX template re-interpolation OOM, destructive `execCreate`, nested DOCX/ODT drop, `MediaCodec` buffer lock & 24/32-bit PCM corruption, WAV Long overflow, double-lam prosody, TashkeelKitab SHA-256/font-fallback & live Arabic ETA BiDi scramble |
 | [`#211`](https://github.com/midhatn/harmony-android/issues/211) | Live Android 17 fixes for multi-pack UIDT semaphore starvation & missing `updateTransferredNetworkBytes`, hardcoded English `engineStatusBanner` in Arabic RTL, frozen storage-used counter, landscape starter clipping & predictive back |
+| [`#223`](https://github.com/midhatn/harmony-android/issues/223) | Fix P0 volatile UIDT queue drop & process-death wipe, `WaraqaOcr` missing `OCR_HMX` lease, Voice NPU revoke handle leak, `HtpLifecycleGuard` 60s timer/crash-recovery, `OrdinaryArabicScriptConverter` corruptions, `HtmlToMarkdown` Unicode crash, BYOM cancel, CUA kill-switch race & Studio CSP |
+| [`#225`](https://github.com/midhatn/harmony-android/issues/225) | Fix P0 gallery EXIF rotation loss, anisotropic stretch & brush-vs-Snapback misalignment, double-feathered Snapback alpha-squared halo & 46 MiB heap spike, leaked `flux2StudioConfig`, small-mask lockout, cyan eraser overlay & Base64 OOM/temp leaks |
+| [`#226`](https://github.com/midhatn/harmony-android/issues/226) | Fix vacuous 0/0 16 KB ELF probe, crypto-shred skips & `CancellationException` swallow, `Q4pcCacheManager` temp/Q4AE leaks, Q4AE/perf wire mismatches, thermal diff-gate race, Main-Thread Binder IPC/TTL drop, native FastRPC RTT & UI-thread ADPF clock mismatch |
 
 ---
 

@@ -54,7 +54,7 @@ Generate and edit images 100% locally on >= 8 GB RAM phones via our optional 1-c
 ```
 Harmony v4.2 is a 100% APK-only upgrade — zero model re-downloads required for v4.1.0 users:
 • Play 2026 offline AI reporting & instant local hide across all 4 pillars: Chat, Image Studio, Live Voice (with captions on or off), and Waraqa/Nuqta OCR (full EN/AR RTL + zero-disk Incognito)
-• Security, document, video, TTS & Arabic NLP hardening across 54 community audits by @abualhesh
+• Security, document, video, TTS & Arabic NLP hardening across 61 community audits by @abualhesh
 • Ordinary Arabic script converter with 100% verbatim Sacred Quran & Divine Name protection
 ```
 
@@ -105,6 +105,6 @@ Harmony v4.2 is a 100% APK-only upgrade — zero model re-downloads required for
 ```
 هارموني v4.2 تحديث للتطبيق فقط — دون إعادة تحميل أي نماذج لمستخدمي v4.1.0:
 • إبلاغ محلي دون إنترنت وإخفاء فوري عبر المحاور الأربعة: المحادثة، استوديو الصور، الصوت المباشر، والتعرف الضوئي (ورقة ونقطة) بواجهة عربية كاملة وحماية تصفح خفي بلا كتابة على القرص
-• تحصين الأمان والمستندات والفيديو والنطق واللغة العربية استناداً إلى 54 تدقيقاً مجتمعياً من هاشم العمودي (@abualhesh)
+• تحصين الأمان والمستندات والفيديو والنطق واللغة العربية استناداً إلى 61 تدقيقاً مجتمعياً من هاشم العمودي (@abualhesh)
 • محوّل الخط العربي الإملائي مع عزل كامل 100% لنص المصحف الشريف ولفظ الجلالة
 ```
