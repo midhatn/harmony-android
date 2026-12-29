@@ -11,6 +11,7 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -52,6 +53,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -65,13 +67,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -90,7 +95,10 @@ import com.harmony.qwen4.image.Flux2BrushStroke
 import com.harmony.qwen4.image.Flux2InpaintCanvasPlanner
 import com.harmony.qwen4.image.Flux2MaskRasterizer
 import com.harmony.qwen4.image.Flux2StudioConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -133,7 +141,7 @@ fun Flux2InpaintEditorDialog(
 
     LaunchedEffect(canvasMediaRef) {
         isLoading = true
-        val bmp = runCatching {
+        val bmp = try {
             if (Flux2InpaintCanvasPlanner.isStagedCanvasRef(canvasMediaRef)) {
                 withContext(Dispatchers.IO) {
                     val staged = Flux2InpaintCanvasPlanner.resolveStagedCanvasFile(context, canvasMediaRef)
@@ -146,14 +154,38 @@ fun Flux2InpaintEditorDialog(
             } else {
                 MediaCache.loadFullBitmapAsync(context, canvasMediaRef)
             }
-        }.getOrNull()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
+        val prev = sourceBitmap
         sourceBitmap = bmp
         imageBitmap = bmp?.asImageBitmap()
+        if (prev != null && prev !== bmp && !prev.isRecycled) {
+            runCatching { prev.recycle() }
+        }
         isLoading = false
     }
 
+    // Recycle full-resolution decoded preview Bitmap cleanly when dialog disposes (#225 #6)
+    DisposableEffect(sourceBitmap) {
+        val held = sourceBitmap
+        onDispose {
+            if (held != null && !held.isRecycled) {
+                runCatching { held.recycle() }
+            }
+        }
+    }
+
     val handleDismiss = {
-        Flux2InpaintCanvasPlanner.deleteStagedCanvasIfTemporary(context, canvasMediaRef)
+        val appCtx = context.applicationContext
+        val refToClean = canvasMediaRef
+        if (Flux2InpaintCanvasPlanner.isStagedCanvasRef(refToClean)) {
+            CoroutineScope(Dispatchers.IO).launch {
+                Flux2InpaintCanvasPlanner.deleteStagedCanvasIfTemporary(appCtx, refToClean)
+            }
+        }
         onDismiss()
     }
 
@@ -169,24 +201,30 @@ fun Flux2InpaintEditorDialog(
     var editPrompt by rememberSaveable { mutableStateOf("") }
     var canvasPixelSize by remember { mutableStateOf(IntSize.Zero) }
 
-    // Fast 64x64 coverage preview (< 0.2 ms) showing live masked % vs Snapback locked %
-    val maskedPct = remember(strokes.size, activeStrokePoints.size) {
+    // Fast 64x64 coverage preview (< 0.2 ms) tracking BOTH exact hasPaintedPixels (prevents <0.5% lockout,
+    // #225 #4) and integer masked percentage vs Snapback locked %.
+    val (hasPaintedMask, maskedPct) = remember(strokes.size, activeStrokePoints.size) {
         val all = if (activeStrokePoints.isNotEmpty()) {
             strokes.toList() + Flux2BrushStroke(activeStrokePoints, brushRadiusNorm, isEraserMode)
         } else {
             strokes.toList()
         }
         if (all.isEmpty()) {
-            0
+            false to 0
         } else {
             val preview = Flux2MaskRasterizer.rasterizeMaskBytes(64, 64, all)
-            (Flux2MaskRasterizer.computeMaskedCoverageFraction(preview) * 100f).roundToInt().coerceIn(0, 100)
+            val anyPainted = Flux2MaskRasterizer.hasPaintedPixels(preview)
+            val pct = (Flux2MaskRasterizer.computeMaskedCoverageFraction(preview) * 100f).roundToInt().coerceIn(0, 100)
+            anyPainted to pct
         }
     }
 
     val srcW = sourceBitmap?.width?.takeIf { it > 0 } ?: 1024
     val srcH = sourceBitmap?.height?.takeIf { it > 0 } ?: 1024
-    val imageAspect = (srcW.toFloat() / srcH.toFloat()).coerceIn(0.55f, 1.85f)
+    // Preview uses the EXACT target bucket aspect ratio + ContentScale.Crop matching stageCanvasAsExactPng()
+    // 1:1 so painted circles never warp into misaligned ellipses vs Snapback pixels (#225 #1).
+    val targetSpec = remember(srcW, srcH) { Flux2InpaintCanvasPlanner.resolveTargetSpec(srcW, srcH) }
+    val targetAspect = targetSpec.targetWidth.toFloat() / targetSpec.targetHeight.toFloat()
 
     Dialog(
         onDismissRequest = handleDismiss,
@@ -242,160 +280,178 @@ fun Flux2InpaintEditorDialog(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    // Interactive Brush-Mask Canvas
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(imageAspect)
-                            .heightIn(max = 320.dp),
+                    // Interactive Brush-Mask Canvas (exact targetAspect via BoxWithConstraints + ContentScale.Crop)
+                    BoxWithConstraints(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .clip(RoundedCornerShape(14.dp))
-                                .onSizeChanged { canvasPixelSize = it },
-                            contentAlignment = Alignment.Center,
+                        val maxPreviewHeight = 320.dp
+                        val fitWidth = if (maxWidth / maxPreviewHeight > targetAspect) {
+                            maxPreviewHeight * targetAspect
+                        } else {
+                            maxWidth
+                        }
+                        val fitHeight = fitWidth / targetAspect
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.size(width = fitWidth, height = fitHeight),
                         ) {
-                            val bmp = imageBitmap
-                            if (isLoading) {
-                                CircularProgressIndicator(modifier = Modifier.size(28.dp))
-                            } else if (bmp != null) {
-                                Image(
-                                    bitmap = bmp,
-                                    contentDescription = ig.flux2InpaintCanvasDesc,
-                                    contentScale = ContentScale.FillBounds,
-                                    modifier = Modifier.fillMaxSize(),
-                                )
-                                Canvas(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .pointerInput(isEraserMode, brushRadiusNorm, canvasPixelSize) {
-                                            detectTapGestures { pos ->
-                                                val w = canvasPixelSize.width.toFloat().coerceAtLeast(1f)
-                                                val h = canvasPixelSize.height.toFloat().coerceAtLeast(1f)
-                                                val pt = Flux2BrushPoint(
-                                                    xNorm = (pos.x / w).coerceIn(0f, 1f),
-                                                    yNorm = (pos.y / h).coerceIn(0f, 1f),
-                                                )
-                                                strokes += Flux2BrushStroke(
-                                                    points = listOf(pt),
-                                                    radiusNorm = brushRadiusNorm,
-                                                    isEraser = isEraserMode,
-                                                )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .onSizeChanged { canvasPixelSize = it },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                val bmp = imageBitmap
+                                if (isLoading) {
+                                    CircularProgressIndicator(modifier = Modifier.size(28.dp))
+                                } else if (bmp != null) {
+                                    Image(
+                                        bitmap = bmp,
+                                        contentDescription = ig.flux2InpaintCanvasDesc,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                    // Offscreen compositing layer so Eraser uses BlendMode.Clear cleanly instead
+                                    // of painting translucent cyan over red (#225 #5).
+                                    Canvas(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .graphicsLayer {
+                                                compositingStrategy = CompositingStrategy.Offscreen
+                                                alpha = 0.53f
                                             }
-                                        }
-                                        .pointerInput(isEraserMode, brushRadiusNorm, canvasPixelSize) {
-                                            detectDragGestures(
-                                                onDragStart = { start ->
-                                                    val w = canvasPixelSize.width.toFloat().coerceAtLeast(1f)
-                                                    val h = canvasPixelSize.height.toFloat().coerceAtLeast(1f)
-                                                    activeStrokePoints = listOf(
-                                                        Flux2BrushPoint(
-                                                            xNorm = (start.x / w).coerceIn(0f, 1f),
-                                                            yNorm = (start.y / h).coerceIn(0f, 1f),
-                                                        ),
-                                                    )
-                                                },
-                                                onDrag = { change, _ ->
-                                                    change.consume()
+                                            .pointerInput(isEraserMode, brushRadiusNorm, canvasPixelSize) {
+                                                detectTapGestures { pos ->
                                                     val w = canvasPixelSize.width.toFloat().coerceAtLeast(1f)
                                                     val h = canvasPixelSize.height.toFloat().coerceAtLeast(1f)
                                                     val pt = Flux2BrushPoint(
-                                                        xNorm = (change.position.x / w).coerceIn(0f, 1f),
-                                                        yNorm = (change.position.y / h).coerceIn(0f, 1f),
+                                                        xNorm = (pos.x / w).coerceIn(0f, 1f),
+                                                        yNorm = (pos.y / h).coerceIn(0f, 1f),
                                                     )
-                                                    activeStrokePoints = activeStrokePoints + pt
-                                                },
-                                                onDragEnd = {
-                                                    if (activeStrokePoints.isNotEmpty()) {
-                                                        strokes += Flux2BrushStroke(
-                                                            points = activeStrokePoints,
-                                                            radiusNorm = brushRadiusNorm,
-                                                            isEraser = isEraserMode,
-                                                        )
-                                                        activeStrokePoints = emptyList()
-                                                    }
-                                                },
-                                                onDragCancel = {
-                                                    activeStrokePoints = emptyList()
-                                                },
-                                            )
-                                        },
-                                ) {
-                                    val cw = size.width
-                                    val ch = size.height
-                                    val minDim = min(cw, ch)
-                                    val allStrokes = if (activeStrokePoints.isNotEmpty()) {
-                                        strokes.toList() + Flux2BrushStroke(activeStrokePoints, brushRadiusNorm, isEraserMode)
-                                    } else {
-                                        strokes.toList()
-                                    }
-                                    val paintColor = Color(0x88EF4444)
-                                    val eraserPreviewColor = Color(0x6638BDF8)
-                                    for (s in allStrokes) {
-                                        val rPx = s.radiusNorm * minDim
-                                        val strokeColor = if (s.isEraser) eraserPreviewColor else paintColor
-                                        if (s.points.size == 1) {
-                                            val p = s.points[0]
-                                            drawCircle(
-                                                color = strokeColor,
-                                                radius = rPx,
-                                                center = Offset(p.xNorm * cw, p.yNorm * ch),
-                                            )
-                                        } else if (s.points.size > 1) {
-                                            val path = Path().apply {
-                                                moveTo(s.points[0].xNorm * cw, s.points[0].yNorm * ch)
-                                                for (idx in 1 until s.points.size) {
-                                                    lineTo(s.points[idx].xNorm * cw, s.points[idx].yNorm * ch)
+                                                    strokes += Flux2BrushStroke(
+                                                        points = listOf(pt),
+                                                        radiusNorm = brushRadiusNorm,
+                                                        isEraser = isEraserMode,
+                                                    )
                                                 }
                                             }
-                                            drawPath(
-                                                path = path,
-                                                color = strokeColor,
-                                                style = Stroke(
-                                                    width = rPx * 2f,
-                                                    cap = StrokeCap.Round,
-                                                    join = StrokeJoin.Round,
-                                                ),
-                                            )
+                                            .pointerInput(isEraserMode, brushRadiusNorm, canvasPixelSize) {
+                                                detectDragGestures(
+                                                    onDragStart = { start ->
+                                                        val w = canvasPixelSize.width.toFloat().coerceAtLeast(1f)
+                                                        val h = canvasPixelSize.height.toFloat().coerceAtLeast(1f)
+                                                        activeStrokePoints = listOf(
+                                                            Flux2BrushPoint(
+                                                                xNorm = (start.x / w).coerceIn(0f, 1f),
+                                                                yNorm = (start.y / h).coerceIn(0f, 1f),
+                                                            ),
+                                                        )
+                                                    },
+                                                    onDrag = { change, _ ->
+                                                        change.consume()
+                                                        val w = canvasPixelSize.width.toFloat().coerceAtLeast(1f)
+                                                        val h = canvasPixelSize.height.toFloat().coerceAtLeast(1f)
+                                                        val pt = Flux2BrushPoint(
+                                                            xNorm = (change.position.x / w).coerceIn(0f, 1f),
+                                                            yNorm = (change.position.y / h).coerceIn(0f, 1f),
+                                                        )
+                                                        activeStrokePoints = activeStrokePoints + pt
+                                                    },
+                                                    onDragEnd = {
+                                                        if (activeStrokePoints.isNotEmpty()) {
+                                                            strokes += Flux2BrushStroke(
+                                                                points = activeStrokePoints,
+                                                                radiusNorm = brushRadiusNorm,
+                                                                isEraser = isEraserMode,
+                                                            )
+                                                            activeStrokePoints = emptyList()
+                                                        }
+                                                    },
+                                                    onDragCancel = {
+                                                        activeStrokePoints = emptyList()
+                                                    },
+                                                )
+                                            },
+                                    ) {
+                                        val cw = size.width
+                                        val ch = size.height
+                                        val minDim = min(cw, ch)
+                                        val allStrokes = if (activeStrokePoints.isNotEmpty()) {
+                                            strokes.toList() + Flux2BrushStroke(activeStrokePoints, brushRadiusNorm, isEraserMode)
+                                        } else {
+                                            strokes.toList()
+                                        }
+                                        val opaquePaintRed = Color(0xFFEF4444)
+                                        for (s in allStrokes) {
+                                            val rPx = s.radiusNorm * minDim
+                                            val strokeColor = if (s.isEraser) Color.Transparent else opaquePaintRed
+                                            val blend = if (s.isEraser) BlendMode.Clear else BlendMode.SrcOver
+                                            if (s.points.size == 1) {
+                                                val p = s.points[0]
+                                                drawCircle(
+                                                    color = strokeColor,
+                                                    radius = rPx,
+                                                    center = Offset(p.xNorm * cw, p.yNorm * ch),
+                                                    blendMode = blend,
+                                                )
+                                            } else if (s.points.size > 1) {
+                                                val path = Path().apply {
+                                                    moveTo(s.points[0].xNorm * cw, s.points[0].yNorm * ch)
+                                                    for (idx in 1 until s.points.size) {
+                                                        lineTo(s.points[idx].xNorm * cw, s.points[idx].yNorm * ch)
+                                                    }
+                                                }
+                                                drawPath(
+                                                    path = path,
+                                                    color = strokeColor,
+                                                    style = Stroke(
+                                                        width = rPx * 2f,
+                                                        cap = StrokeCap.Round,
+                                                        join = StrokeJoin.Round,
+                                                    ),
+                                                    blendMode = blend,
+                                                )
+                                            }
                                         }
                                     }
                                 }
-                            }
 
-                            // Coverage + Snapback lock pill
-                            Surface(
-                                color = Color(0xCC0E1015),
-                                shape = RoundedCornerShape(999.dp),
-                                modifier = Modifier
-                                    .align(Alignment.BottomStart)
-                                    .padding(8.dp),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                // Coverage + Snapback lock pill
+                                Surface(
+                                    color = Color(0xCC0E1015),
+                                    shape = RoundedCornerShape(999.dp),
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .padding(8.dp),
                                 ) {
-                                    if (snapbackLock) {
-                                        Icon(
-                                            imageVector = Icons.Default.Lock,
-                                            contentDescription = null,
-                                            tint = Color(0xFF34D399),
-                                            modifier = Modifier.size(12.dp),
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    ) {
+                                        if (snapbackLock) {
+                                            Icon(
+                                                imageVector = Icons.Default.Lock,
+                                                contentDescription = null,
+                                                tint = Color(0xFF34D399),
+                                                modifier = Modifier.size(12.dp),
+                                            )
+                                        }
+                                        Text(
+                                            text = ig.flux2MaskCoverageBadge(
+                                                isArabic = strings.isArabic,
+                                                maskedPct = maskedPct,
+                                                snapbackLocked = snapbackLock,
+                                                hasPaintedPixels = hasPaintedMask,
+                                            ),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color(0xFFF8FAFC),
                                         )
                                     }
-                                    Text(
-                                        text = ig.flux2MaskCoverageBadge(
-                                            isArabic = strings.isArabic,
-                                            maskedPct = maskedPct,
-                                            snapbackLocked = snapbackLock,
-                                        ),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = Color(0xFFF8FAFC),
-                                    )
                                 }
                             }
                         }
@@ -583,7 +639,7 @@ fun Flux2InpaintEditorDialog(
                     }
                     Spacer(Modifier.width(8.dp))
                     Button(
-                        enabled = maskedPct > 0 && editPrompt.isNotBlank() && !isLoading,
+                        enabled = hasPaintedMask && editPrompt.isNotBlank() && !isLoading,
                         onClick = {
                             onApplyInpaint(
                                 editPrompt.trim(),

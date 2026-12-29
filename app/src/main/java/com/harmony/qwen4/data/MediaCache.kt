@@ -398,6 +398,107 @@ object MediaCache {
     }
 
     /**
+     * Streams SHA-256 directly from [sourceFile] (zero full-file `readBytes()` or Base64 heap churn)
+     * and copies raw unedited user photo bytes into `<filesDir>/media/<sha16>.<ext>` WITHOUT
+     * injecting `trainedAlgorithmicMedia` AI provenance XMP (`#225` #6).
+     */
+    fun saveRawUserImageFileToDirs(
+        filesDir: File,
+        sourceFile: File,
+        extension: String = "png",
+    ): String? {
+        if (!sourceFile.isFile || sourceFile.length() <= 0L) return null
+        return runCatching {
+            val safeExt = if (extension.equals("png", ignoreCase = true)) "png" else "jpg"
+            val md = MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(64 * 1024)
+            sourceFile.inputStream().use { inp ->
+                while (true) {
+                    val n = inp.read(buf)
+                    if (n <= 0) break
+                    md.update(buf, 0, n)
+                }
+            }
+            val digest = md.digest()
+            val sb = StringBuilder(16)
+            for (i in 0 until 8) {
+                val b = digest[i].toInt() and 0xFF
+                sb.append(HEX_CHARS[b ushr 4])
+                sb.append(HEX_CHARS[b and 0x0F])
+            }
+            val filename = "$sb.$safeExt"
+            val mDir = File(filesDir, MEDIA_DIR).apply { mkdirs() }
+            val fullFile = File(mDir, filename)
+            if (!fullFile.exists() || fullFile.length() == 0L) {
+                val tmp = File(mDir, "$filename.${UUID.randomUUID()}.tmp")
+                try {
+                    sourceFile.inputStream().use { inp ->
+                        tmp.outputStream().use { out ->
+                            inp.copyTo(out, bufferSize = 64 * 1024)
+                            out.flush()
+                        }
+                    }
+                    if (!tmp.renameTo(fullFile)) {
+                        tmp.copyTo(fullFile, overwrite = true)
+                        runCatching { tmp.delete() }
+                    }
+                } catch (t: Throwable) {
+                    runCatching { tmp.delete() }
+                    throw t
+                }
+            }
+            filename
+        }.getOrNull()
+    }
+
+    /**
+     * Direct streaming user-photo persistence to `<filesDir>/media/` + thumbnail (zero Base64
+     * encoding/decoding heap churn, zero AI provenance XMP stamp, `#225` #6).
+     */
+    suspend fun saveRawUserImageFileToDisk(
+        context: Context,
+        sourceFile: File,
+        extension: String = "png",
+        thumbMaxDim: Int = 256,
+    ): String? = withContext(Dispatchers.IO) {
+        try {
+            val filename = saveRawUserImageFileToDirs(context.filesDir, sourceFile, extension)
+                ?: return@withContext null
+            val fullFile = File(mediaDir(context), filename)
+            val thumbFile = File(thumbsDir(context), filename)
+            if ((!thumbFile.exists() || thumbFile.length() == 0L) && fullFile.isFile) {
+                val isPng = filename.endsWith(".png", ignoreCase = true)
+                val thumbBmp = decodeSampledFile(fullFile, thumbMaxDim, useRgb565 = !isPng)
+                if (thumbBmp != null) {
+                    val baos = ByteArrayOutputStream()
+                    thumbBmp.compress(
+                        if (isPng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG,
+                        if (isPng) 100 else 84,
+                        baos,
+                    )
+                    val tmpThumb = File(thumbFile.parentFile, "$filename.${UUID.randomUUID()}.thumb.tmp")
+                    try {
+                        tmpThumb.writeBytes(baos.toByteArray())
+                        if (!tmpThumb.renameTo(thumbFile)) {
+                            thumbFile.writeBytes(baos.toByteArray())
+                            runCatching { tmpThumb.delete() }
+                        }
+                    } catch (t: Throwable) {
+                        runCatching { tmpThumb.delete() }
+                        throw t
+                    }
+                    thumbCache.put(cacheKey(filename, thumbMaxDim), thumbBmp)
+                }
+            }
+            filename
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
      * Persists a `data:image/...;base64,...` URI into content-addressed disk storage plus a
      * pre-scaled `<= 256px` JPEG thumbnail so photos survive app restarts without bloating SQLite.
      */
