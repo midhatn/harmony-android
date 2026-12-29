@@ -428,6 +428,8 @@ object ResumableHttpDownloader {
         val resolvedUrl: String,
         val totalBytes: Long,
         val acceptsRanges: Boolean,
+        val linkedSizeBytes: Long = -1L,
+        val captivePortalHtmlDetected: Boolean = false,
     )
 
     data class Progress(
@@ -502,6 +504,104 @@ object ResumableHttpDownloader {
         return m.groupValues[1].toLongOrNull() ?: -1L
     }
 
+    /**
+     * Parses `X-Linked-Size` redirect headers (e.g. Hugging Face `/resolve/main/...` 302 responses)
+     * declaring the exact expected artifact byte count before CDN redirection.
+     */
+    internal fun parseLinkedSizeHeader(header: String?): Long {
+        if (header.isNullOrBlank()) return -1L
+        return header.trim().toLongOrNull()?.takeIf { it > 0L } ?: -1L
+    }
+
+    /**
+     * Returns `true` when an HTTP `Content-Type` header identifies an HTML document
+     * (`text/html` or `application/xhtml+xml`), typical of Wi-Fi captive portals,
+     * corporate firewall block pages, or error HTML served instead of a binary model file.
+     */
+    internal fun isHtmlCaptivePortalContentType(contentType: String?): Boolean {
+        if (contentType.isNullOrBlank()) return false
+        val mediaType = contentType.substringBefore(';').trim().lowercase(Locale.ROOT)
+        return mediaType == "text/html" || mediaType == "application/xhtml+xml"
+    }
+
+    private val BINARY_MODEL_EXTENSIONS = setOf(
+        ".q4rm",
+        ".q4d",
+        ".q4img",
+        ".q4aud",
+        ".q4st",
+        ".q4ocr",
+        ".q4e2",
+        ".q4pc",
+        ".q4rf",
+        ".q4ep",
+        ".q4p",
+        ".gguf",
+        ".tflite",
+        ".bin",
+        ".onnx",
+        ".so",
+        ".tar",
+        ".zip",
+        ".gz",
+        ".bz2",
+        ".xz",
+        ".zst",
+        ".safetensors",
+    )
+
+    /**
+     * Identifies binary model/archive artifact filenames that must never start with HTML markup.
+     */
+    internal fun isBinaryModelArtifactName(fileName: String): Boolean {
+        val lower = fileName.trim().lowercase(Locale.ROOT)
+        return BINARY_MODEL_EXTENSIONS.any { ext -> lower.endsWith(ext) }
+    }
+
+    /**
+     * Sniffs the leading bytes of a response payload for HTML document signatures
+     * (`<!DOCTYPE html`, `<html`, `<head>`, `<title>`) so captive portals mislabeling HTML
+     * as `application/octet-stream` are rejected before corrupting or deleting `.part` files.
+     */
+    internal fun looksLikeHtmlPayloadPrefix(bytes: ByteArray, length: Int = bytes.size): Boolean {
+        val limit = minOf(length, bytes.size, 256)
+        if (limit < 5) return false
+        var pos = 0
+        // Skip optional UTF-8 BOM (EF BB BF)
+        if (limit >= 3 &&
+            (bytes[0].toInt() and 0xFF) == 0xEF &&
+            (bytes[1].toInt() and 0xFF) == 0xBB &&
+            (bytes[2].toInt() and 0xFF) == 0xBF
+        ) {
+            pos = 3
+        }
+        while (pos < limit) {
+            val c = bytes[pos].toInt() and 0xFF
+            if (c == ' '.code || c == '\t'.code || c == '\r'.code || c == '\n'.code) {
+                pos++
+            } else {
+                break
+            }
+        }
+        if (pos >= limit || bytes[pos] != '<'.code.toByte()) return false
+        val end = minOf(limit, pos + 32)
+        val sb = StringBuilder(end - pos)
+        for (i in pos until end) {
+            val b = bytes[i].toInt() and 0xFF
+            if (b == 0 || b > 0x7F) break
+            sb.append(b.toChar().lowercaseChar())
+        }
+        val head = sb.toString()
+        if (head.startsWith("<!doctype html")) return true
+        if (head.startsWith("<html")) {
+            val next = head.getOrNull(5)
+            if (next == null || next == '>' || next == '/' || next.isWhitespace()) return true
+        }
+        if (head.startsWith("<head>") || head.startsWith("<head ")) return true
+        if (head.startsWith("<title>")) return true
+        return false
+    }
+
     fun hasSufficientFreeSpace(
         targetDir: File,
         requiredRemainingBytes: Long,
@@ -549,6 +649,7 @@ object ResumableHttpDownloader {
         probeTimeoutMs: Long = 0L,
     ): ResolvedEndpoint? {
         var curUrl = sourceUrl
+        var linkedSizeBytes = -1L
         for (hop in 0 until MAX_REDIRECT_HOPS) {
             if (!isAllowedRedirectUrl(curUrl, allowLoopback)) {
                 return null
@@ -567,12 +668,27 @@ object ResumableHttpDownloader {
                 .get()
                 .build()
             client.newCall(req).execute().use { resp ->
+                val hopLinkedSize = parseLinkedSizeHeader(resp.header("X-Linked-Size"))
+                if (hopLinkedSize > 0L) {
+                    linkedSizeBytes = hopLinkedSize
+                }
                 if (resp.code in listOf(301, 302, 303, 307, 308)) {
                     val loc = resp.header("Location") ?: return null
                     val nextUrl = resp.request.url.resolve(loc)?.toString() ?: return null
                     if (!isAllowedRedirectUrl(nextUrl, allowLoopback)) return null
                     curUrl = nextUrl
                     return@use
+                }
+                if (resp.code == 206 || resp.isSuccessful) {
+                    if (isHtmlCaptivePortalContentType(resp.header("Content-Type"))) {
+                        return ResolvedEndpoint(
+                            resolvedUrl = curUrl,
+                            totalBytes = -1L,
+                            acceptsRanges = false,
+                            linkedSizeBytes = linkedSizeBytes,
+                            captivePortalHtmlDetected = true,
+                        )
+                    }
                 }
                 if (resp.code == 206) {
                     val crTotal = parseContentRangeTotal(resp.header("Content-Range"))
@@ -581,6 +697,7 @@ object ResumableHttpDownloader {
                         resolvedUrl = curUrl,
                         totalBytes = crTotal,
                         acceptsRanges = crTotal > 0L,
+                        linkedSizeBytes = linkedSizeBytes,
                     )
                 }
                 if (resp.isSuccessful) {
@@ -590,6 +707,7 @@ object ResumableHttpDownloader {
                         resolvedUrl = curUrl,
                         totalBytes = cl,
                         acceptsRanges = ar && cl > 0L,
+                        linkedSizeBytes = linkedSizeBytes,
                     )
                 }
                 return null
@@ -673,7 +791,11 @@ object ResumableHttpDownloader {
                     }.getOrNull()
                     val dt = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
                     val host = runCatching { URI(cand).host.orEmpty() }.getOrDefault("")
-                    if (resolved != null) {
+                    val linkedMismatch = resolved != null &&
+                        resolved.linkedSizeBytes > 0L &&
+                        resolved.totalBytes > 0L &&
+                        resolved.totalBytes != resolved.linkedSizeBytes
+                    if (resolved != null && !resolved.captivePortalHtmlDetected && !linkedMismatch) {
                         MirrorProbeOutcome(
                             url = cand,
                             host = host,
@@ -684,12 +806,17 @@ object ResumableHttpDownloader {
                             resolvedEndpoint = resolved,
                         )
                     } else {
+                        val probeErr = when {
+                            resolved?.captivePortalHtmlDetected == true -> "Captive portal HTML response"
+                            resolved != null && linkedMismatch -> "X-Linked-Size mismatch (${resolved.linkedSizeBytes} vs ${resolved.totalBytes})"
+                            else -> "Probe unreachable"
+                        }
                         MirrorProbeOutcome(
                             url = cand,
                             host = host,
                             reachable = false,
                             latencyMs = dt,
-                            error = "Probe unreachable",
+                            error = probeErr,
                         )
                     }
                 }
@@ -778,8 +905,29 @@ object ResumableHttpDownloader {
                 error = "Endpoint unavailable or redirect blocked for ${destFile.name}",
                 usedUrl = sourceUrl,
             )
+        // Fail closed BEFORE touching existing .part / .part.meta on captive portals or X-Linked-Size mismatches!
+        if (resolved.captivePortalHtmlDetected) {
+            return Result(
+                success = false,
+                destFile = destFile,
+                error = "Captive portal or HTML page received instead of ${destFile.name}. Sign in to your network and retry — partial download preserved.",
+                usedUrl = sourceUrl,
+            )
+        }
+        if (resolved.linkedSizeBytes > 0L &&
+            resolved.totalBytes > 0L &&
+            resolved.totalBytes != resolved.linkedSizeBytes
+        ) {
+            return Result(
+                success = false,
+                destFile = destFile,
+                error = "Download size mismatch for ${destFile.name}: redirect declared X-Linked-Size=${resolved.linkedSizeBytes} B but endpoint reported ${resolved.totalBytes} B. Partial download preserved.",
+                usedUrl = sourceUrl,
+            )
+        }
         val totalBytes = when {
             resolved.totalBytes > 0L -> resolved.totalBytes
+            resolved.linkedSizeBytes > 0L -> resolved.linkedSizeBytes
             expectedSizeBytes > 0L -> expectedSizeBytes
             else -> 0L
         }
@@ -828,6 +976,7 @@ object ResumableHttpDownloader {
             requireExpectedSha256 = requireExpectedSha256,
             stallTimeoutMs = stallTimeoutMs,
             hasAlternateMirror = hasAlternateMirror,
+            expectedLinkedSizeBytes = resolved.linkedSizeBytes,
         )
     }
 
@@ -1037,7 +1186,15 @@ object ResumableHttpDownloader {
                                                                 )
                                                             }.getOrNull()
                                                             if (fresh != null) {
-                                                                cdnUrlRef.set(fresh.resolvedUrl)
+                                                                if (fresh.captivePortalHtmlDetected) {
+                                                                    fatalError.compareAndSet(
+                                                                        null,
+                                                                        "Captive portal or HTML page received during CDN refresh for ${destFile.name}. Partial download preserved.",
+                                                                    )
+                                                                    synchronized(queueLock) { queueLock.notifyAll() }
+                                                                } else {
+                                                                    cdnUrlRef.set(fresh.resolvedUrl)
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -1056,12 +1213,21 @@ object ResumableHttpDownloader {
                                                     }
                                                     return@use
                                                 }
+                                                if (isHtmlCaptivePortalContentType(resp.header("Content-Type"))) {
+                                                    fatalError.compareAndSet(
+                                                        null,
+                                                        "Captive portal or HTML page received on chunk ${chunk.index} for ${destFile.name}. Partial download preserved.",
+                                                    )
+                                                    synchronized(queueLock) { queueLock.notifyAll() }
+                                                    return@use
+                                                }
                                                 if (resp.code != 206 && !(resp.code == 200 && chunks.size == 1)) {
                                                     throw IllegalStateException("HTTP ${resp.code} on chunk ${chunk.index}")
                                                 }
                                                 val body = resp.body ?: throw IllegalStateException("Empty body on chunk ${chunk.index}")
                                                 var filePos = chunk.start
                                                 var remaining = chunk.length
+                                                var checkedHtmlHeader = chunk.start != 0L || !isBinaryModelArtifactName(destFile.name)
                                                 body.byteStream().use { ins ->
                                                     while (remaining > 0L) {
                                                         if (isCancelled()) {
@@ -1074,6 +1240,17 @@ object ResumableHttpDownloader {
                                                         val want = minOf(buf.size.toLong(), remaining).toInt()
                                                         val n = ins.read(buf, 0, want)
                                                         if (n <= 0) break
+                                                        if (!checkedHtmlHeader) {
+                                                            checkedHtmlHeader = true
+                                                            if (looksLikeHtmlPayloadPrefix(buf, n)) {
+                                                                fatalError.compareAndSet(
+                                                                    null,
+                                                                    "Captive portal or HTML payload received instead of binary model ${destFile.name}. Partial download preserved.",
+                                                                )
+                                                                synchronized(queueLock) { queueLock.notifyAll() }
+                                                                return@use
+                                                            }
+                                                        }
                                                         val bb = ByteBuffer.wrap(buf, 0, n)
                                                         while (bb.hasRemaining()) {
                                                             filePos += ch.write(bb, filePos)
@@ -1240,21 +1417,23 @@ object ResumableHttpDownloader {
         requireExpectedSha256: Boolean,
         stallTimeoutMs: Long = DownloadStallWatchdog.DEFAULT_STALL_TIMEOUT_MS,
         hasAlternateMirror: Boolean = false,
+        expectedLinkedSizeBytes: Long = -1L,
     ): Result {
         val parent = destFile.parentFile ?: return Result(false, destFile, error = "Invalid target path")
         var existingBytes = if (partFile.isFile) partFile.length() else 0L
-        if (expectedSizeBytes > 0L && existingBytes > expectedSizeBytes) {
-            partFile.delete()
-            existingBytes = 0L
+        val existingExceedsExpectedInitially = expectedSizeBytes > 0L && existingBytes > expectedSizeBytes
+        val remainingEstimate = when {
+            expectedSizeBytes <= 0L -> 0L
+            existingExceedsExpectedInitially -> expectedSizeBytes
+            else -> (expectedSizeBytes - existingBytes).coerceAtLeast(0L)
         }
-        val remainingEstimate = if (expectedSizeBytes > 0L) (expectedSizeBytes - existingBytes).coerceAtLeast(0L) else 0L
         if (remainingEstimate > 0L && !hasSufficientFreeSpace(parent, remainingEstimate)) {
             return Result(false, destFile, error = "Insufficient free F2FS storage for ${destFile.name}.")
         }
 
         val stallWatchdog = DownloadStallWatchdog(
             stallTimeoutMs = stallTimeoutMs,
-            initialBytes = existingBytes,
+            initialBytes = if (existingExceedsExpectedInitially) 0L else existingBytes,
         )
         val readTimeoutForMirror = if (hasAlternateMirror && stallTimeoutMs > 0L) stallTimeoutMs else 0L
         var allow416Reset = true
@@ -1264,10 +1443,9 @@ object ResumableHttpDownloader {
                 return Result(false, destFile, error = "Download paused/cancelled", usedUrl = sourceUrl)
             }
             existingBytes = if (partFile.isFile) partFile.length() else 0L
-            if (expectedSizeBytes > 0L && existingBytes > expectedSizeBytes) {
-                runCatching { partFile.delete() }
-                existingBytes = 0L
-            }
+            // Defer deleting an oversized .part file until AFTER validating the server response
+            // is not a captive-portal HTML page or X-Linked-Size mismatch!
+            val requestRangeOffset = if (expectedSizeBytes > 0L && existingBytes > expectedSizeBytes) 0L else existingBytes
 
             var retryFromScratch = false
             var transientRetryError: String? = null
@@ -1282,15 +1460,15 @@ object ResumableHttpDownloader {
                     val reqBuilder = Request.Builder()
                         .url(hopUrl)
                         .header("User-Agent", "HarmonyQwen4-Android/1.0")
-                    if (existingBytes > 0L) {
-                        reqBuilder.header("Range", "bytes=$existingBytes-")
+                    if (requestRangeOffset > 0L) {
+                        reqBuilder.header("Range", "bytes=$requestRangeOffset-")
                     }
                     reqBuilder.build()
                 }.use { resp ->
-                    if (resp.code == 416 && existingBytes > 0L) {
+                    if (resp.code == 416 && requestRangeOffset > 0L) {
                         when (
                             StoragePreflight.resolveHttp416(
-                                existingPartBytes = existingBytes,
+                                existingPartBytes = requestRangeOffset,
                                 contentRangeHeader = resp.header("Content-Range"),
                                 expectedSizeBytes = expectedSizeBytes,
                             )
@@ -1316,21 +1494,14 @@ object ResumableHttpDownloader {
                             return Result(false, destFile, error = httpErr, usedUrl = sourceUrl)
                         }
                     } else {
-                        val appendMode = resp.code == 206 && existingBytes > 0L
-                        if (appendMode) {
-                            val crHeader = resp.header("Content-Range")
-                            val crStart = parseContentRangeStart(crHeader)
-                            if (crStart != existingBytes) {
-                                return Result(
-                                    false,
-                                    destFile,
-                                    error = "Mismatched Content-Range start offset on HTTP 206 resume (expected $existingBytes, got '${crHeader.orEmpty()}')",
-                                    usedUrl = sourceUrl,
-                                )
-                            }
-                        } else if (existingBytes > 0L) {
-                            runCatching { partFile.delete() }
-                            existingBytes = 0L
+                        // Reject captive-portal / firewall HTML responses BEFORE touching or deleting .part!
+                        if (isHtmlCaptivePortalContentType(resp.header("Content-Type"))) {
+                            return Result(
+                                false,
+                                destFile,
+                                error = "Captive portal or HTML page received instead of ${destFile.name}. Sign in to your network and retry — partial download preserved.",
+                                usedUrl = sourceUrl,
+                            )
                         }
                         val body = resp.body ?: run {
                             transientRetryError = "Empty response body for ${destFile.name}"
@@ -1338,38 +1509,109 @@ object ResumableHttpDownloader {
                         }
                         val contentLen = body.contentLength()
                         val crTotal = if (resp.code == 206) parseContentRangeTotal(resp.header("Content-Range")) else -1L
+                        val effectiveLinkedSize = parseLinkedSizeHeader(resp.header("X-Linked-Size"))
+                            .takeIf { it > 0L }
+                            ?: expectedLinkedSizeBytes
+                        val declaredResponseTotal = when {
+                            resp.code == 206 && crTotal > 0L -> crTotal
+                            resp.code == 200 && contentLen > 0L -> contentLen
+                            else -> -1L
+                        }
+                        if (effectiveLinkedSize > 0L &&
+                            declaredResponseTotal > 0L &&
+                            declaredResponseTotal != effectiveLinkedSize
+                        ) {
+                            return Result(
+                                false,
+                                destFile,
+                                error = "Download size mismatch for ${destFile.name}: X-Linked-Size=$effectiveLinkedSize B vs response $declaredResponseTotal B. Partial download preserved.",
+                                usedUrl = sourceUrl,
+                            )
+                        }
+                        val appendMode = resp.code == 206 && requestRangeOffset > 0L
+                        if (appendMode) {
+                            val crHeader = resp.header("Content-Range")
+                            val crStart = parseContentRangeStart(crHeader)
+                            if (crStart != requestRangeOffset) {
+                                return Result(
+                                    false,
+                                    destFile,
+                                    error = "Mismatched Content-Range start offset on HTTP 206 resume (expected $requestRangeOffset, got '${crHeader.orEmpty()}')",
+                                    usedUrl = sourceUrl,
+                                )
+                            }
+                        }
+                        val effectiveBaseBytes = if (appendMode) existingBytes else 0L
                         val totalBytes = when {
                             crTotal > 0L -> crTotal
                             contentLen > 0L && appendMode -> existingBytes + contentLen
                             contentLen > 0L -> contentLen
+                            effectiveLinkedSize > 0L -> effectiveLinkedSize
                             expectedSizeBytes > 0L -> expectedSizeBytes
                             else -> 0L
                         }
-                        if (totalBytes > existingBytes && !hasSufficientFreeSpace(parent, totalBytes - existingBytes)) {
+                        if (totalBytes > effectiveBaseBytes && !hasSufficientFreeSpace(parent, totalBytes - effectiveBaseBytes)) {
                             return Result(false, destFile, error = "Insufficient free disk space.")
                         }
 
                         val buf = ByteArray(1024 * 1024)
-                        var written = existingBytes
-                        var bytesReadThisReq = 0L
-                        var lastEmitMs = System.currentTimeMillis()
-                        var lastEmitBytes = written
+                        body.byteStream().use { ins ->
+                            // Sniff leading bytes on fresh/non-append binary responses BEFORE deleting any
+                            // existing .part file so captive portals spoofing application/octet-stream fail closed.
+                            var preReadBytes = 0
+                            if (!appendMode && isBinaryModelArtifactName(destFile.name)) {
+                                if (isCancelled()) {
+                                    return Result(false, destFile, error = "Download paused/cancelled", usedUrl = sourceUrl)
+                                }
+                                preReadBytes = ins.read(buf)
+                                if (preReadBytes > 0 && looksLikeHtmlPayloadPrefix(buf, preReadBytes)) {
+                                    return Result(
+                                        false,
+                                        destFile,
+                                        error = "Captive portal or HTML payload received instead of binary model ${destFile.name}. Partial download preserved.",
+                                        usedUrl = sourceUrl,
+                                    )
+                                }
+                                if (preReadBytes <= 0 && (contentLen > 0L || totalBytes > 0L)) {
+                                    transientRetryError = "Truncated download stream for ${destFile.name}: received 0/${if (contentLen > 0L) contentLen else totalBytes} bytes"
+                                    return@use
+                                }
+                            }
 
-                        val fos = try {
-                            FileOutputStream(partFile, appendMode)
-                        } catch (se: SecurityException) {
-                            throw LocalStorageWriteException(isPermissionError = true, cause = se)
-                        } catch (ioe: java.io.IOException) {
-                            val msg = ioe.message.orEmpty()
-                            val isPerm = msg.contains("EACCES", ignoreCase = true) ||
-                                msg.contains("Permission denied", ignoreCase = true) ||
-                                msg.contains("EROFS", ignoreCase = true)
-                            throw LocalStorageWriteException(isPermissionError = isPerm, cause = ioe)
-                        }
+                            if (!appendMode && existingBytes > 0L) {
+                                runCatching { partFile.delete() }
+                                existingBytes = 0L
+                            }
 
-                        fos.use { outStream ->
-                            try {
-                                body.byteStream().use { ins ->
+                            var written = existingBytes
+                            var bytesReadThisReq = 0L
+                            var lastEmitMs = System.currentTimeMillis()
+                            var lastEmitBytes = written
+
+                            val fos = try {
+                                FileOutputStream(partFile, appendMode)
+                            } catch (se: SecurityException) {
+                                throw LocalStorageWriteException(isPermissionError = true, cause = se)
+                            } catch (ioe: java.io.IOException) {
+                                val msg = ioe.message.orEmpty()
+                                val isPerm = msg.contains("EACCES", ignoreCase = true) ||
+                                    msg.contains("Permission denied", ignoreCase = true) ||
+                                    msg.contains("EROFS", ignoreCase = true)
+                                throw LocalStorageWriteException(isPermissionError = isPerm, cause = ioe)
+                            }
+
+                            fos.use { outStream ->
+                                try {
+                                    if (preReadBytes > 0) {
+                                        try {
+                                            outStream.write(buf, 0, preReadBytes)
+                                        } catch (writeErr: java.io.IOException) {
+                                            throw LocalStorageWriteException(isPermissionError = false, cause = writeErr)
+                                        }
+                                        written += preReadBytes
+                                        bytesReadThisReq += preReadBytes
+                                        stallWatchdog.onProgress(written, System.currentTimeMillis())
+                                    }
                                     while (true) {
                                         if (isCancelled()) {
                                             runCatching { outStream.flush() }
@@ -1395,23 +1637,30 @@ object ResumableHttpDownloader {
                                             lastEmitBytes = written
                                         }
                                     }
+                                } finally {
+                                    // Flush partial bytes cleanly on mid-stream TCP RST so HTTP Range resumes from disk!
+                                    runCatching { outStream.flush() }
                                 }
-                            } finally {
-                                // Flush partial bytes cleanly on mid-stream TCP RST so HTTP Range resumes from disk!
-                                runCatching { outStream.flush() }
+                                try {
+                                    outStream.fd.sync()
+                                } catch (syncErr: java.io.IOException) {
+                                    throw LocalStorageWriteException(isPermissionError = false, cause = syncErr)
+                                }
                             }
-                            try {
-                                outStream.fd.sync()
-                            } catch (syncErr: java.io.IOException) {
-                                throw LocalStorageWriteException(isPermissionError = false, cause = syncErr)
+                            if (contentLen > 0L && bytesReadThisReq < contentLen) {
+                                transientRetryError = "Truncated download stream for ${destFile.name}: received $bytesReadThisReq/$contentLen bytes"
+                            } else if (effectiveLinkedSize > 0L && written != effectiveLinkedSize) {
+                                return Result(
+                                    false,
+                                    destFile,
+                                    error = "Download size mismatch for ${destFile.name}: received $written B vs X-Linked-Size=$effectiveLinkedSize B.",
+                                    usedUrl = sourceUrl,
+                                )
+                            } else if (totalBytes > 0L && written < totalBytes) {
+                                transientRetryError = "Incomplete download for ${destFile.name}: received $written/$totalBytes bytes"
+                            } else {
+                                onProgress(Progress(written, totalBytes, 0L, activeStreams = 1, maxStreams = 1, etaSeconds = 0L))
                             }
-                        }
-                        if (contentLen > 0L && bytesReadThisReq < contentLen) {
-                            transientRetryError = "Truncated download stream for ${destFile.name}: received $bytesReadThisReq/$contentLen bytes"
-                        } else if (totalBytes > 0L && written < totalBytes) {
-                            transientRetryError = "Incomplete download for ${destFile.name}: received $written/$totalBytes bytes"
-                        } else {
-                            onProgress(Progress(written, totalBytes, 0L, activeStreams = 1, maxStreams = 1, etaSeconds = 0L))
                         }
                     }
                 }

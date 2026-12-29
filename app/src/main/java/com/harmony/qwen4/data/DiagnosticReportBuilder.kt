@@ -8,6 +8,8 @@ import android.os.Process
 import android.os.SystemClock
 import androidx.core.app.NotificationManagerCompat
 import com.harmony.qwen4.engine.AdpfWorkDurationController
+import com.harmony.qwen4.engine.BatteryPowerSample
+import com.harmony.qwen4.engine.BatteryPowerTelemetry
 import com.harmony.qwen4.engine.DeviceProbe
 import com.harmony.qwen4.engine.EngineCapabilities
 import com.harmony.qwen4.engine.EngineTelemetry
@@ -163,6 +165,12 @@ data class OsPolicyDiagnosticsSnapshot(
     val fastRpcP95RttMs: Double = 0.0,
     val npuThermalBlindSpotActive: Boolean = false,
     val serenoPacingTier: String = "",
+    val batteryPowerMw: Double? = null,
+    val batteryVoltageMv: Int? = null,
+    val batteryCurrentUa: Long? = null,
+    val batteryIsCharging: Boolean? = null,
+    val batteryEnergyJoulesPerToken: Double? = null,
+    val mainProcessCrashCount: Int = 0,
 )
 
 /**
@@ -456,6 +464,7 @@ object DiagnosticReportBuilder {
         )
         val fastRpcSnap = FastRpcRttTracker.shared.snapshot()
         val serenoDec = SerenoThermalPacingController.shared.currentDecision()
+        val powerSample = BatteryPowerTelemetry.shared.readFromAndroid(appCtx)
 
         return OsPolicyDiagnosticsSnapshot(
             ignoringBatteryOptimizations = dozeWhitelisted,
@@ -480,6 +489,10 @@ object DiagnosticReportBuilder {
             fastRpcP95RttMs = fastRpcSnap.p95RttMs,
             npuThermalBlindSpotActive = fastRpcSnap.npuThermalBlindSpotDetected,
             serenoPacingTier = serenoDec.tier.wire,
+            batteryPowerMw = powerSample.powerMw,
+            batteryVoltageMv = powerSample.voltageMv,
+            batteryCurrentUa = powerSample.currentUa,
+            batteryIsCharging = powerSample.isCharging,
         )
     }
 
@@ -537,6 +550,23 @@ object DiagnosticReportBuilder {
             appendLine(
                 "SERENO / FastRPC: tier=$tierStr | fastrpc_rtt=$rttStr | npu_blindspot=${policy.npuThermalBlindSpotActive}",
             )
+        }
+        if (policy.batteryPowerMw != null && policy.batteryPowerMw.isFinite() && policy.batteryPowerMw > 0.0) {
+            val sample = BatteryPowerSample(
+                powerMw = policy.batteryPowerMw,
+                voltageMv = policy.batteryVoltageMv,
+                currentUa = policy.batteryCurrentUa,
+                isCharging = policy.batteryIsCharging,
+            )
+            val baseSummary = sample.formatDiagnosticSummary()
+            val energySuffix = policy.batteryEnergyJoulesPerToken
+                ?.takeIf { it.isFinite() && it > 0.0 }
+                ?.let { String.format(Locale.US, " | energy=%.3fJ/tok", it) }
+                ?: ""
+            appendLine("Power Telemetry: $baseSummary$energySuffix")
+        }
+        if (policy.mainProcessCrashCount > 0) {
+            appendLine("Main Process Crashes (unhandled): ${policy.mainProcessCrashCount}")
         }
         if (policy.startupTimeline != null) {
             appendLine("Startup Timeline: ${policy.startupTimeline.formatSummaryLine()}")
@@ -612,7 +642,19 @@ object DiagnosticReportBuilder {
             appendLine("Fast-Path [q4:perf]: ${telemetry.q4Perf.formatRedactedReportLine()}")
             appendLine("Storage (F2FS no_backup): files=$installedCount | used=${modelsUsedMb} MiB | free=${storageFreeMb} MiB")
             if (osPolicy != null) {
-                appendLine(formatOsPolicySection(osPolicy))
+                val enrichedPolicy = if (
+                    osPolicy.batteryEnergyJoulesPerToken == null &&
+                    osPolicy.batteryPowerMw != null &&
+                    telemetry.lastWriteTps > 0.0
+                ) {
+                    osPolicy.copy(
+                        batteryEnergyJoulesPerToken = BatteryPowerSample(powerMw = osPolicy.batteryPowerMw)
+                            .joulesPerToken(telemetry.lastWriteTps),
+                    )
+                } else {
+                    osPolicy
+                }
+                appendLine(formatOsPolicySection(enrichedPolicy))
             }
             if (extraLogLines.isNotEmpty()) {
                 appendLine("--- Recent Engine Events (Redacted) ---")

@@ -275,5 +275,21 @@ class EngineLkgSessionHook(
             -> EngineExitKind.HEALTHY_STOP
             else -> EngineExitKind.LMKD_OR_EXTERNAL_KILL
         }
+
+        /**
+         * Evaluates strictly main-UI-process crashes (ignoring `:engine` / `:image_worker` exits
+         * and OS LMKD/user stops) so secondary process restarts never falsely surface a main-app
+         * crash banner.
+         */
+        fun evaluateMainProcessCrashes(
+            exits: List<HistoricalEngineExit>,
+            mainPackageName: String,
+            lastHandledCrashTsMs: Long,
+        ): MainProcessCrashSentinel.MainProcessCrashReport =
+            MainProcessCrashSentinel.evaluateUnhandledMainCrashes(
+                exits = exits,
+                mainPackageName = mainPackageName,
+                lastHandledCrashTsMs = lastHandledCrashTsMs,
+            )
     }
 }

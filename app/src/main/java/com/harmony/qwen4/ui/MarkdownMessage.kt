@@ -390,7 +390,7 @@ object MarkdownParser {
     }
 
     /**
-     * Suppresses dangling unclosed trailing `**`, `__`, `*`, or `` ` `` markers on the active
+     * Suppresses dangling unclosed trailing `**`, `__`, `*`, `~~`, or `` ` `` markers on the active
      * streaming tail so bold/code styling never flickers mid-token (zero per-call Regex allocations).
      */
     fun stripDanglingInlineMarkers(text: String): String {
@@ -399,6 +399,8 @@ object MarkdownParser {
             if (countNonOverlappingPairs(out, '*') % 2 == 1) out = out.dropLast(2)
         } else if (out.endsWith("__")) {
             if (countNonOverlappingPairs(out, '_') % 2 == 1) out = out.dropLast(2)
+        } else if (out.endsWith("~~")) {
+            if (countNonOverlappingPairs(out, '~') % 2 == 1) out = out.dropLast(2)
         } else if (out.endsWith("*") && !out.endsWith("**")) {
             val singleCount = out.count { it == '*' }
             if (singleCount % 2 == 1) out = out.dropLast(1)
@@ -407,6 +409,114 @@ object MarkdownParser {
             if (tickCount % 2 == 1) out = out.dropLast(1)
         }
         return out
+    }
+
+    /**
+     * Mid-word streaming Markdown anti-flash stabilizer (O(N), zero Regex allocations):
+     * - Strips empty trailing openers (`"Hello **"` -> `"Hello "`, `"Inline `"` -> `"Inline "`)
+     *   via [stripDanglingInlineMarkers].
+     * - For an active unclosed inline span mid-token (e.g. `"Hello **wor"`, `"Hello **wor*"`,
+     *   `"Old ~~pri"`, `` "Run `adb dev" ``, `"Hello *ita"`), auto-closes the matching delimiter
+     *   cleanly on the live streaming tail so raw `**` / `~~` / `` ` `` / `*` markers never flash
+     *   and font weight never jumps when the closing delimiter arrives on the next token.
+     * - Respects inline code spans (never auto-closes `**` inside `` `a ** b` ``), math expressions
+     *   (`"2 * 3 = 6"`), and snake_case identifiers (`"foo__bar"`).
+     */
+    fun stabilizeStreamingInlineMarkdown(text: String): String {
+        if (text.isEmpty()) return text
+        var out = stripDanglingInlineMarkers(text)
+        if (out.isEmpty()) return out
+
+        // Single pass scanning closed inline code spans first and tracking active unclosed spans
+        // outside inline code.
+        var inCode = false
+        var codeOpenIdx = -1
+        var boldOpenIdx = -1
+        var strikeOpenIdx = -1
+        var italicOpenIdx = -1
+
+        var i = 0
+        val n = out.length
+        while (i < n) {
+            val ch = out[i]
+            if (ch == '`') {
+                if (inCode) {
+                    inCode = false
+                    codeOpenIdx = -1
+                } else {
+                    inCode = true
+                    codeOpenIdx = i
+                }
+                i++
+                continue
+            }
+            if (inCode) {
+                i++
+                continue
+            }
+            if (ch == '*' && i + 1 < n && out[i + 1] == '*') {
+                if (boldOpenIdx >= 0) {
+                    boldOpenIdx = -1
+                } else if (i + 2 < n && !out[i + 2].isWhitespace()) {
+                    boldOpenIdx = i
+                }
+                i += 2
+                continue
+            }
+            if (ch == '~' && i + 1 < n && out[i + 1] == '~') {
+                if (strikeOpenIdx >= 0) {
+                    strikeOpenIdx = -1
+                } else if (i + 2 < n && !out[i + 2].isWhitespace()) {
+                    strikeOpenIdx = i
+                }
+                i += 2
+                continue
+            }
+            if (ch == '*') {
+                if (italicOpenIdx >= 0) {
+                    if (i > italicOpenIdx + 1 && !out[i - 1].isWhitespace()) {
+                        italicOpenIdx = -1
+                    }
+                } else if (i + 1 < n && !out[i + 1].isWhitespace()) {
+                    // Require word boundary before '*' so "2*3" / "a*b" is never treated as italic
+                    val prevOk = i == 0 || out[i - 1].isWhitespace() || out[i - 1] in "([{\"'"
+                    if (prevOk) italicOpenIdx = i
+                }
+                i++
+                continue
+            }
+            i++
+        }
+
+        // 1. Unclosed inline code `code_in_progress -> auto-close cleanly before closing outer spans
+        if (inCode && codeOpenIdx >= 0) {
+            out = if (codeOpenIdx < out.length - 1) "$out`" else out.dropLast(1)
+        }
+
+        // 2. Half-arrived closing delimiter for active **bold* or ~~strike~ -> normalize before auto-close
+        if (boldOpenIdx >= 0 && out.endsWith("*") && !out.endsWith("**") && out.length > boldOpenIdx + 3) {
+            out = out.dropLast(1)
+        }
+        if (strikeOpenIdx >= 0 && out.endsWith("~") && !out.endsWith("~~") && out.length > strikeOpenIdx + 3) {
+            out = out.dropLast(1)
+        }
+
+        // 3. Auto-close active inner spans in LIFO order so nested styling stays balanced
+        val openSpans = mutableListOf<Pair<Int, String>>()
+        if (boldOpenIdx >= 0 && boldOpenIdx + 2 < out.length) openSpans += boldOpenIdx to "**"
+        if (strikeOpenIdx >= 0 && strikeOpenIdx + 2 < out.length) openSpans += strikeOpenIdx to "~~"
+        if (italicOpenIdx >= 0 && italicOpenIdx + 1 < out.length && !out.last().isWhitespace()) {
+            openSpans += italicOpenIdx to "*"
+        }
+        if (openSpans.isEmpty()) return out
+
+        openSpans.sortByDescending { it.first }
+        val sb = StringBuilder(out.length + 6)
+        sb.append(out)
+        for ((_, closer) in openSpans) {
+            sb.append(closer)
+        }
+        return sb.toString()
     }
 
     private fun containsArabicChar(text: String): Boolean {
@@ -753,7 +863,7 @@ fun buildInlineMarkdown(
     inlineCodeFg: Color,
     isStreamingTail: Boolean = false,
 ): AnnotatedString {
-    val src = if (isStreamingTail) MarkdownParser.stripDanglingInlineMarkers(raw) else raw
+    val src = if (isStreamingTail) MarkdownParser.stabilizeStreamingInlineMarkdown(raw) else raw
     return buildAnnotatedString {
         appendInlineMarkdownSpan(
             src = src,

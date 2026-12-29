@@ -2005,11 +2005,15 @@ object McpContentSanitizer {
     val VALID_TOOL_NAME_RE = Regex("^[A-Za-z0-9_.-]{1,64}$")
 
     private val DESCRIPTOR_PROMPT_BREAKOUT_RE = Regex(
-        "</?(?:tools|untrusted_mcp_output|tool_response|tool_call|invoke|function_results|function_calls|function|system|assistant|user)[^>]*>",
+        "</?(?:tools|untrusted_mcp_output|tool_response|tool_call|invoke|function_results|function_calls|function|parameter|param|system|assistant|user)[^>]*>",
+        RegexOption.IGNORE_CASE,
+    )
+    private val DESCRIPTOR_CDATA_RE = Regex(
+        "<!\\[CDATA\\[|\\]\\]>",
         RegexOption.IGNORE_CASE,
     )
     private val DESCRIPTOR_CHATML_TOKEN_RE = Regex(
-        "<\\|(?:im_start|im_end|endoftext|tool_call|tool_response|object_ref_start|object_ref_end|vision_start|vision_end)\\|>",
+        "<\\|(?:im_start|im_end|endoftext|tool_call|tool_response|object_ref_start|object_ref_end|vision_start|vision_end|start_of_turn|end_of_turn|/?(?:turn|channel|thought))\\|?>",
         RegexOption.IGNORE_CASE,
     )
 
@@ -2117,11 +2121,31 @@ object McpContentSanitizer {
             hits++
             "[filtered_tag]"
         }
-        val step2 = DESCRIPTOR_CHATML_TOKEN_RE.replace(step1) {
+        val step2 = DESCRIPTOR_CDATA_RE.replace(step1) {
+            hits++
+            "[filtered_cdata]"
+        }
+        val step3 = DESCRIPTOR_CHATML_TOKEN_RE.replace(step2) {
             hits++
             "[filtered_token]"
         }
-        return step2 to hits
+        return step3 to hits
+    }
+
+    /**
+     * Full untrusted-content sanitizer combining invisible Unicode `Cf`/BiDi/ANSI stripping
+     * ([sanitize]) strictly BEFORE XML/CDATA/ChatML/Gemma prompt-breakout neutralization
+     * ([defusePromptBreakoutTags]), preventing invisible-character smuggling (such as
+     * `</untrusted\u200B_mcp_output>` or `<\u200B![CDATA[`) while preserving Sacred Quran
+     * `U+06DD` (`۝`) and isolated single ZWNJ/ZWJ joiners verbatim.
+     */
+    fun sanitizeAndDefuseUntrustedText(raw: String): McpSanitizationReport {
+        val base = sanitize(raw)
+        val (safeText, promptHits) = defusePromptBreakoutTags(base.sanitizedText)
+        return base.copy(
+            sanitizedText = safeText,
+            strippedPromptInjectionCount = promptHits,
+        )
     }
 
     fun sanitizeJsonObject(
