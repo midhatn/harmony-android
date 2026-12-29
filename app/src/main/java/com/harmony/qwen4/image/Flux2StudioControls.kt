@@ -888,4 +888,185 @@ object Flux2InpaintCanvasPlanner {
             decoded?.recycle()
         }
     }
+
+    /**
+     * Pure-JVM PNG IHDR dimension parser reading only the first 24 bytes of [file].
+     * Returns `(width, height)` strictly when [file] starts with the 8-byte PNG signature
+     * followed by an `IHDR` chunk with positive dimensions, or `null` for JPEGs / corrupt files.
+     */
+    fun readPngIhdrDimensions(file: File): Pair<Int, Int>? {
+        if (!file.isFile || file.length() < 24L) return null
+        return runCatching {
+            val hdr = ByteArray(24)
+            file.inputStream().use { inp ->
+                var off = 0
+                while (off < 24) {
+                    val r = inp.read(hdr, off, 24 - off)
+                    if (r <= 0) return null
+                    off += r
+                }
+            }
+            // PNG signature: 89 50 4E 47 0D 0A 1A 0A
+            if (hdr[0] != 0x89.toByte() || hdr[1] != 0x50.toByte() ||
+                hdr[2] != 0x4E.toByte() || hdr[3] != 0x47.toByte() ||
+                hdr[4] != 0x0D.toByte() || hdr[5] != 0x0A.toByte() ||
+                hdr[6] != 0x1A.toByte() || hdr[7] != 0x0A.toByte()
+            ) {
+                return null
+            }
+            // Chunk type at bytes 12..15 must be "IHDR"
+            if (hdr[12] != 'I'.code.toByte() || hdr[13] != 'H'.code.toByte() ||
+                hdr[14] != 'D'.code.toByte() || hdr[15] != 'R'.code.toByte()
+            ) {
+                return null
+            }
+            val w = ((hdr[16].toInt() and 0xFF) shl 24) or
+                ((hdr[17].toInt() and 0xFF) shl 16) or
+                ((hdr[18].toInt() and 0xFF) shl 8) or
+                (hdr[19].toInt() and 0xFF)
+            val h = ((hdr[20].toInt() and 0xFF) shl 24) or
+                ((hdr[21].toInt() and 0xFF) shl 16) or
+                ((hdr[22].toInt() and 0xFF) shl 8) or
+                (hdr[23].toInt() and 0xFF)
+            if (w <= 0 || h <= 0) null else (w to h)
+        }.getOrNull()
+    }
+
+    /**
+     * Pure-JVM nearest-neighbor binary mask resampler preserving strict `0` (Snapback locked) /
+     * `255` (editable) values when a scheduler clamps a `1024`-base inpaint slot down to `512`-base
+     * (e.g., 8 GB Path-A-Strict or `SERENO` thermal step-down).
+     */
+    fun resampleBinaryMaskNearest(
+        srcMask: ByteArray,
+        srcW: Int,
+        srcH: Int,
+        dstW: Int,
+        dstH: Int,
+    ): ByteArray {
+        val sw = srcW.coerceAtLeast(1)
+        val sh = srcH.coerceAtLeast(1)
+        val dw = dstW.coerceAtLeast(1)
+        val dh = dstH.coerceAtLeast(1)
+        require(srcMask.size >= sw * sh) { "Source mask buffer too small" }
+        val out = ByteArray(dw * dh)
+        for (y in 0 until dh) {
+            val sy = ((y.toLong() * sh) / dh).toInt().coerceIn(0, sh - 1)
+            val srcRow = sy * sw
+            val dstRow = y * dw
+            for (x in 0 until dw) {
+                val sx = ((x.toLong() * sw) / dw).toInt().coerceIn(0, sw - 1)
+                val v = srcMask[srcRow + sx].toInt() and 0xFF
+                out[dstRow + x] = if (v >= 128) 0xFF.toByte() else 0
+            }
+        }
+        return out
+    }
+
+    /**
+     * Rescales a mask PNG using nearest-neighbor sampling and strict binary re-binarization
+     * (`luma >= 128 ? 255 : 0`) so Snapback `mask == 0` boundaries remain bit-exact after
+     * 8 GB Path-A-Strict or `SERENO` thermal step-down slot clamping.
+     */
+    fun stageMaskAsExactBinaryPng(
+        sourceMaskFile: File,
+        targetWidth: Int,
+        targetHeight: Int,
+        outPngFile: File,
+    ): Boolean {
+        if (!sourceMaskFile.isFile || sourceMaskFile.length() <= 0L) return false
+        val dstW = targetWidth.coerceAtLeast(1)
+        val dstH = targetHeight.coerceAtLeast(1)
+        var decoded: Bitmap? = null
+        var scaled: Bitmap? = null
+        var outBmp: Bitmap? = null
+        return try {
+            decoded = BitmapFactory.decodeFile(sourceMaskFile.absolutePath) ?: return false
+            scaled = if (decoded.width != dstW || decoded.height != dstH) {
+                Bitmap.createScaledBitmap(decoded, dstW, dstH, false)
+            } else {
+                decoded
+            }
+            val count = dstW * dstH
+            val px = IntArray(count)
+            scaled.getPixels(px, 0, dstW, 0, 0, dstW, dstH)
+            for (i in 0 until count) {
+                val r = (px[i] ushr 16) and 0xFF
+                px[i] = if (r >= 128) Color.WHITE else Color.BLACK
+            }
+            outBmp = Bitmap.createBitmap(px, dstW, dstH, Bitmap.Config.ARGB_8888)
+            outPngFile.parentFile?.mkdirs()
+            val tmp = File(outPngFile.parentFile, "${outPngFile.name}.tmp")
+            val ok = FileOutputStream(tmp).use { fos ->
+                outBmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
+            }
+            if (!ok) {
+                runCatching { tmp.delete() }
+                return false
+            }
+            if (!tmp.renameTo(outPngFile)) {
+                tmp.copyTo(outPngFile, overwrite = true)
+                runCatching { tmp.delete() }
+            }
+            outPngFile.isFile && outPngFile.length() > 8L
+        } catch (_: Throwable) {
+            runCatching { outPngFile.delete() }
+            false
+        } finally {
+            outBmp?.recycle()
+            if (scaled != null && scaled !== decoded) scaled.recycle()
+            decoded?.recycle()
+        }
+    }
+
+    /**
+     * Service-side defense-in-depth adapter inside `:image` guaranteeing that `canvasImagePath`
+     * and `maskImagePath` are BOTH lossless PNGs matching the exact final [slotWidth] x [slotHeight]
+     * (even after 8 GB Path-A-Strict or `SERENO` thermal clamping shrinks a `1024`-base job to
+     * `512`-base). Zero-copy no-op when both files are already exact-dimension PNGs.
+     */
+    fun adaptCanvasAndMaskToSlotDimensions(
+        config: Flux2StudioConfig,
+        slotWidth: Int,
+        slotHeight: Int,
+        tempDir: File,
+        onCreatedTempFile: (File) -> Unit = {},
+    ): Flux2StudioConfig? {
+        if (!config.hasInpaintMask) return config
+        val dstW = slotWidth.coerceAtLeast(1)
+        val dstH = slotHeight.coerceAtLeast(1)
+        val canvasFile = File(config.canvasImagePath)
+        val maskFile = File(config.maskImagePath)
+        val canvasDims = readPngIhdrDimensions(canvasFile)
+        val maskDims = readPngIhdrDimensions(maskFile)
+        val canvasOk = canvasDims != null && canvasDims.first == dstW && canvasDims.second == dstH
+        val maskOk = maskDims != null && maskDims.first == dstW && maskDims.second == dstH
+        if (canvasOk && maskOk) return config
+
+        val nonce = UUID.randomUUID().toString().replace("-", "").take(12)
+        val adaptedCanvasPath = if (canvasOk) {
+            config.canvasImagePath
+        } else {
+            val tmpCanvas = File(tempDir, "flux2_svc_canvas_${dstW}x${dstH}_$nonce.png")
+            if (!stageCanvasAsExactPng(canvasFile, dstW, dstH, tmpCanvas)) {
+                return null
+            }
+            onCreatedTempFile(tmpCanvas)
+            tmpCanvas.absolutePath
+        }
+        val adaptedMaskPath = if (maskOk) {
+            config.maskImagePath
+        } else {
+            val tmpMask = File(tempDir, "flux2_svc_mask_${dstW}x${dstH}_$nonce.png")
+            if (!stageMaskAsExactBinaryPng(maskFile, dstW, dstH, tmpMask)) {
+                return null
+            }
+            onCreatedTempFile(tmpMask)
+            tmpMask.absolutePath
+        }
+        return config.copy(
+            canvasImagePath = adaptedCanvasPath,
+            maskImagePath = adaptedMaskPath,
+        )
+    }
 }

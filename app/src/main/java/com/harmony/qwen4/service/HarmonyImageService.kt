@@ -18,6 +18,7 @@ import com.harmony.qwen4.engine.DspSkelExtractor
 import com.harmony.qwen4.engine.ImageDitCacheMode
 import com.harmony.qwen4.engine.LiveMemorySnapshot
 import com.harmony.qwen4.engine.MemoryGuard
+import com.harmony.qwen4.image.Flux2InpaintCanvasPlanner
 import com.harmony.qwen4.image.Flux2SnapbackCompositor
 import com.harmony.qwen4.image.Flux2StudioConfig
 import com.harmony.qwen4.models.HarmonyBinaryValidator
@@ -124,6 +125,7 @@ class HarmonyImageService : Service() {
         activeJob = scope.launch {
             val t0 = SystemClock.elapsedRealtime()
             val writtenSlotFiles = mutableListOf<File>()
+            val serviceRescaledTempFiles = mutableListOf<File>()
             try {
                 val ditPath = args.getString(KEY_DIT_PATH).orEmpty()
                 val tePath = args.getString(KEY_TE_PATH).orEmpty()
@@ -286,12 +288,35 @@ class HarmonyImageService : Service() {
                     }
                 }
 
+                val effectiveW = slots.firstOrNull()?.width ?: width
+                val effectiveH = slots.firstOrNull()?.height ?: height
+                val effectiveFlux2Config = if (flux2Config.hasInpaintMask) {
+                    Flux2InpaintCanvasPlanner.adaptCanvasAndMaskToSlotDimensions(
+                        config = flux2Config,
+                        slotWidth = effectiveW,
+                        slotHeight = effectiveH,
+                        tempDir = File(cacheDir, Flux2InpaintCanvasPlanner.STAGING_SUBDIR),
+                        onCreatedTempFile = { serviceRescaledTempFiles += it },
+                    ) ?: run {
+                        sendResult(
+                            replyTo = replyTo,
+                            success = false,
+                            outPngPath = "",
+                            errorMsg = "Could not adapt FLUX.2 canvas/mask to ${effectiveW}x${effectiveH}.",
+                            elapsedMs = SystemClock.elapsedRealtime() - t0,
+                        )
+                        return@launch
+                    }
+                } else {
+                    flux2Config
+                }
+
                 applyImageRuntimeEnvironment(
                     ditCacheMb = effectiveDitCacheMb,
                     enableGpuVae = effectiveEnableGpuVae,
-                    flux2Config = flux2Config,
-                    width = slots.firstOrNull()?.width ?: width,
-                    height = slots.firstOrNull()?.height ?: height,
+                    flux2Config = effectiveFlux2Config,
+                    width = effectiveW,
+                    height = effectiveH,
                     memTotalMb = memTotalMb,
                 )
                 val skel = DspSkelExtractor.extractImageSkelIfNeeded(this@HarmonyImageService)
@@ -383,14 +408,14 @@ class HarmonyImageService : Service() {
                     }
 
                     if (genRc == 0 && outFile.isFile && outFile.length() > 8L &&
-                        flux2Config.snapbackBackgroundLock && flux2Config.hasInpaintMask
+                        effectiveFlux2Config.snapbackBackgroundLock && effectiveFlux2Config.hasInpaintMask
                     ) {
                         // Defense-in-depth Snapback zero-mask background lock (PSNR = +inf on mask==0)
                         Flux2SnapbackCompositor.applySnapbackLockToPngFile(
-                            canvasFile = File(flux2Config.canvasImagePath),
+                            canvasFile = File(effectiveFlux2Config.canvasImagePath),
                             editedOutFile = outFile,
-                            maskFile = File(flux2Config.maskImagePath),
-                            featherPx = flux2Config.maskFeatherPx,
+                            maskFile = File(effectiveFlux2Config.maskImagePath),
+                            featherPx = effectiveFlux2Config.maskFeatherPx,
                         )
                     }
 
@@ -475,6 +500,9 @@ class HarmonyImageService : Service() {
                 )
             } finally {
                 closeNativeIfOpened()
+                for (f in serviceRescaledTempFiles) {
+                    runCatching { if (f.isFile) f.delete() }
+                }
                 // Only self-kill if this job is still the active generation owner!
                 if (activeGenerationId.compareAndSet(myGenId, 0L)) {
                     scheduleSelfKill(delayMs = 75L)

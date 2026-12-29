@@ -453,4 +453,72 @@ class V42Flux2StudioUiUnitTest {
         assertEquals(spec.targetWidth, jobs.first().width)
         assertEquals(spec.targetHeight, jobs.first().height)
     }
+
+    @Test
+    fun flux2InpaintCanvasPlanner_adapts1024MaskTo512ClampedSlotPreservingBinarySnapbackLock() {
+        // Simulates 8 GB Path-A-Strict or SERENO thermal clamping shrinking a 1024x1024 inpaint job to 512x512
+        val stroke = Flux2BrushStroke(
+            points = listOf(Flux2BrushPoint(0.50f, 0.50f)),
+            radiusNorm = 0.14f,
+            isEraser = false,
+        )
+        val mask1024 = Flux2MaskRasterizer.rasterizeMaskBytes(1024, 1024, listOf(stroke))
+        val mask512 = Flux2InpaintCanvasPlanner.resampleBinaryMaskNearest(mask1024, 1024, 1024, 512, 512)
+        assertEquals(512 * 512, mask512.size)
+
+        // Every pixel MUST remain strictly binary {0, 255} (no gray bleed onto locked background!)
+        for (b in mask512) {
+            val v = b.toInt() and 0xFF
+            assertTrue("Resampled mask must stay strictly binary 0/255, got $v", v == 0 || v == 255)
+        }
+        assertEquals(255, mask512[256 * 512 + 256].toInt() and 0xFF)
+        assertEquals(0, mask512[0].toInt() and 0xFF)
+        assertEquals(0, mask512[511].toInt() and 0xFF)
+        assertEquals(0, mask512[511 * 512 + 511].toInt() and 0xFF)
+
+        // Verify Snapback lock at clamped 512x512 maintains bit-exact PSNR = +inf on all background pixels
+        val orig512 = ByteArray(512 * 512 * 3) { i -> ((i * 29 + 7) and 0xFF).toByte() }
+        val edit512 = ByteArray(512 * 512 * 3) { i -> (((orig512[i].toInt() and 0xFF) + 77) and 0xFF).toByte() }
+        val locked512 = Flux2SnapbackCompositor.applySnapbackLockRgb(orig512, edit512, mask512, 512, 512, featherPx = 4)
+        val metrics = Flux2SnapbackCompositor.verifyBackgroundLockRgb(orig512, locked512, mask512)
+        assertTrue("Clamped 512x512 Snapback background must stay bit-exact: $metrics", metrics.isBitExact)
+        assertEquals(0, metrics.maxAbsDiff)
+        assertEquals(Double.POSITIVE_INFINITY, metrics.psnrDb, 0.0)
+    }
+
+    @Test
+    fun flux2InpaintCanvasPlanner_ihdrDimensionParserAndExactSlotNoOp() {
+        // Synthesize minimal 24-byte PNG headers with exact 512x512 IHDR dimensions
+        fun makePngHeader(w: Int, h: Int): ByteArray = byteArrayOf(
+            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            ((w ushr 24) and 0xFF).toByte(), ((w ushr 16) and 0xFF).toByte(),
+            ((w ushr 8) and 0xFF).toByte(), (w and 0xFF).toByte(),
+            ((h ushr 24) and 0xFF).toByte(), ((h ushr 16) and 0xFF).toByte(),
+            ((h ushr 8) and 0xFF).toByte(), (h and 0xFF).toByte(),
+        )
+        val dir = tempFolder.newFolder("ihdr_check")
+        val canvas512 = File(dir, "c512.png").apply { writeBytes(makePngHeader(512, 512)) }
+        val mask512 = File(dir, "m512.png").apply { writeBytes(makePngHeader(512, 512)) }
+        val jpegFile = File(dir, "photo.jpg").apply { writeBytes(ByteArray(32) { 0xFF.toByte() }) }
+
+        assertEquals(512 to 512, Flux2InpaintCanvasPlanner.readPngIhdrDimensions(canvas512))
+        assertNull("Non-PNG JPEG header must return null", Flux2InpaintCanvasPlanner.readPngIhdrDimensions(jpegFile))
+
+        val cfg = Flux2StudioConfig(
+            canvasImagePath = canvas512.absolutePath,
+            maskImagePath = mask512.absolutePath,
+            denoiseStrength = 0.75f,
+        )
+        val temps = mutableListOf<File>()
+        val adapted = Flux2InpaintCanvasPlanner.adaptCanvasAndMaskToSlotDimensions(
+            config = cfg,
+            slotWidth = 512,
+            slotHeight = 512,
+            tempDir = dir,
+            onCreatedTempFile = { temps += it },
+        )
+        assertEquals("Matching 512x512 PNGs must be a zero-copy no-op", cfg, adapted)
+        assertTrue("No temp files should be created when dimensions already match", temps.isEmpty())
+    }
 }
