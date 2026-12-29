@@ -314,12 +314,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -352,8 +355,93 @@ data class ActiveStreamingMessageState(
     val loopStopped: Boolean = false,
     val toolCalls: List<ToolCallRecord> = emptyList(),
     val ttftMs: Long? = null,
+    val tokPerSec: Double? = null,
 ) {
     val isActive: Boolean get() = messageId.isNotEmpty()
+}
+
+/**
+ * Pure JVM-testable root-state telemetry throttle (`[D2-5]`): caps non-transition SSE
+ * `TelemetryUpdate` writes to root `HarmonyUiState` at `<= 2 Hz` (`>= 500 ms`) while allowing
+ * immediate propagation on the first chunk or any `running` / `modelLoaded` / `thermalStatus` /
+ * `busy` / `errorMsg` state transition. Live `tok/s` stays inside [ActiveStreamingMessageState].
+ */
+class StreamingTelemetryThrottle(
+    private val minIntervalMs: Long = DEFAULT_ROOT_TELEMETRY_INTERVAL_MS,
+) {
+    private var lastPublishedAtMs: Long = Long.MIN_VALUE
+
+    fun shouldPublishRootTelemetry(
+        nowMs: Long,
+        previous: EngineTelemetry,
+        incoming: EngineTelemetry,
+        force: Boolean = false,
+    ): Boolean {
+        val stateChanged = previous.running != true ||
+            (!previous.modelLoaded && incoming.modelLoaded) ||
+            previous.thermalStatus != incoming.thermalStatus ||
+            previous.busy != incoming.busy ||
+            previous.errorMsg != incoming.errorMsg ||
+            (previous.modelProfile.isBlank() && incoming.modelProfile.isNotBlank())
+        val elapsedOk = lastPublishedAtMs == Long.MIN_VALUE ||
+            (nowMs - lastPublishedAtMs) >= minIntervalMs.coerceAtLeast(0L)
+        if (force || stateChanged || elapsedOk) {
+            lastPublishedAtMs = nowMs
+            return true
+        }
+        return false
+    }
+
+    fun reset() {
+        lastPublishedAtMs = Long.MIN_VALUE
+    }
+
+    companion object {
+        const val DEFAULT_ROOT_TELEMETRY_INTERVAL_MS: Long = 500L // <= 2 Hz root telemetry writes
+    }
+}
+
+/**
+ * Pure JVM-testable cadence gate for [RepetitionLoopBreaker.detect] (`[D2-6]`): avoids scanning
+ * the trailing 512-char window on every single token during 80–150 tok/s DFlash-2 bursts by
+ * running every [tokenStride] tokens (default 6) OR when [minIntervalMs] (default 24 ms) elapses,
+ * plus unconditionally on `force = true` (phase transitions / stream completion).
+ */
+class LoopBreakerCadenceGate(
+    private val tokenStride: Int = DEFAULT_TOKEN_STRIDE,
+    private val minIntervalMs: Long = StreamingTokenCoalescer.DEFAULT_COALESCE_INTERVAL_MS,
+) {
+    private var tokensSinceLastCheck: Int = 0
+    private var lastCheckMs: Long = Long.MIN_VALUE
+
+    fun shouldCheck(nowMs: Long, force: Boolean = false): Boolean {
+        if (force) {
+            tokensSinceLastCheck = 0
+            lastCheckMs = nowMs
+            return true
+        }
+        tokensSinceLastCheck++
+        val strideHit = tokensSinceLastCheck >= tokenStride.coerceAtLeast(1)
+        val intervalHit = lastCheckMs != Long.MIN_VALUE && (nowMs - lastCheckMs) >= minIntervalMs.coerceAtLeast(0L)
+        if (strideHit || intervalHit) {
+            tokensSinceLastCheck = 0
+            lastCheckMs = nowMs
+            return true
+        }
+        if (lastCheckMs == Long.MIN_VALUE) {
+            lastCheckMs = nowMs
+        }
+        return false
+    }
+
+    fun reset() {
+        tokensSinceLastCheck = 0
+        lastCheckMs = Long.MIN_VALUE
+    }
+
+    companion object {
+        const val DEFAULT_TOKEN_STRIDE: Int = 6
+    }
 }
 
 @Immutable
@@ -1017,6 +1105,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     private val crossDeviceWorkflowEngine = CrossDeviceWorkflowEngine(parallelOrchestrator)
     private var neuralTtsJob: Job? = null
     private var typingPrewarmPrepJob: Job? = null
+    private var typingColdWakeJob: Job? = null
     private var searchDebounceJob: Job? = null
     private var draftDebounceJob: Job? = null
     private var selectConversationJob: Job? = null
@@ -1729,6 +1818,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                 cur.telemetry.copy(
                                     running = true,
                                     attachedExternal = parsed.attachedExternal,
+                                    modelLoaded = parsed.modelLoaded || cur.telemetry.modelLoaded,
+                                    modelProfile = parsed.modelProfile.ifBlank { cur.telemetry.modelProfile },
+                                    backend = if (parsed.backend.isNotBlank() && parsed.backend != "stopped") {
+                                        parsed.backend
+                                    } else {
+                                        cur.telemetry.backend
+                                    },
                                     port = parsed.port,
                                     bindHost = parsed.bindHost,
                                     loadStage = parsed.loadStage,
@@ -2877,12 +2973,49 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun scheduleTypingPrewarm(draftText: String) {
-        // Pure in-memory short-circuit on Main thread (0 Binder IPCs per keystroke!).
-        // Live PowerManager / battery / thermal checks execute on Dispatchers.IO inside
-        // isDeviceReadyForTypingPrewarmIo() only after the debounce window fires.
+        // Pure O(1) in-memory short-circuit on Main thread (0 Binder IPCs, 0 history compaction,
+        // 0 SHA-256 hashing per keystroke — [P0-2] defers ALL compaction & SHA-256 strictly onto
+        // Dispatchers.Default AFTER the debounce window expires!).
         val s = _ui.value
         val isForeground = uiForeground.value
         val trimmedLen = draftText.trim().length
+
+        // [P0-1] Cold TTFT recovery: if :engine is stopped/idle-unloaded while the user types
+        // >= 3 chars in the foreground (and didn't explicitly tap Stop), wake :engine after a brief
+        // 180 ms battery/thermal-gated debounce so mmap + CDSP init overlaps user typing!
+        if (shouldAutoWakeColdEngineOnTyping(
+                isForeground = isForeground,
+                typingPrewarmEnabled = s.typingPrewarmEnabled,
+                endpointMode = s.endpointMode,
+                engineRunning = s.telemetry.running,
+                engineStartOrRunning = engineStartOrRunning.get(),
+                userRequestedEngineStop = userRequestedEngineStop.get(),
+                isGenerating = s.isGenerating,
+                isImageHandoffActive = s.isImageHandoffActive,
+                hasInstalledTrunk = hasInstalledCoreTrunk(s),
+                draftText = draftText,
+            )
+        ) {
+            if (typingColdWakeJob?.isActive != true) {
+                val wakeEpoch = chatSessionEpoch.get()
+                typingColdWakeJob = viewModelScope.launch {
+                    delay(TYPING_COLD_WAKE_DEBOUNCE_MS)
+                    if (!isActive || chatSessionEpoch.get() != wakeEpoch || !uiForeground.value) return@launch
+                    if (userRequestedEngineStop.get() || engineStartOrRunning.get()) return@launch
+                    val cur = _ui.value
+                    if (cur.telemetry.running || cur.isGenerating || cur.isImageHandoffActive || !cur.typingPrewarmEnabled) {
+                        return@launch
+                    }
+                    if (!isDeviceReadyForTypingPrewarmIo()) return@launch
+                    if (!uiForeground.value || userRequestedEngineStop.get() || engineStartOrRunning.get()) return@launch
+                    autoStartColdEngineIfReady()
+                }
+            }
+            prewarmController.onDraftChangedDeferred(eligible = false, buildSnapshot = null)
+            typingStartPrewarmer.onTypingChangedDeferred(eligible = false, buildSnapshot = null)
+            return
+        }
+
         if (
             !isForeground ||
             !s.typingPrewarmEnabled ||
@@ -2892,8 +3025,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             s.isGenerating ||
             trimmedLen < TypingStartPrefixPrewarmPolicy.DEFAULT_MIN_CHARS
         ) {
-            prewarmController.onDraftChanged(eligible = false, snapshot = null)
-            typingStartPrewarmer.onTypingChanged(eligible = false, snapshot = null)
+            if (trimmedLen < TypingStartPrefixPrewarmPolicy.DEFAULT_MIN_CHARS) {
+                typingColdWakeJob?.cancel()
+                typingColdWakeJob = null
+            }
+            prewarmController.onDraftChangedDeferred(eligible = false, buildSnapshot = null)
+            typingStartPrewarmer.onTypingChangedDeferred(eligible = false, buildSnapshot = null)
             return
         }
 
@@ -2907,19 +3044,67 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             draftText = draftText,
         )
         if (!fullDraftEligible) {
-            prewarmController.onDraftChanged(eligible = false, snapshot = null)
+            prewarmController.onDraftChangedDeferred(eligible = false, buildSnapshot = null)
             if (typingStartPrewarmer.remainingCooldownMs() > 0L || typingStartPrewarmer.isDispatchInFlight) {
                 return
             }
         }
 
+        val launchEpoch = chatSessionEpoch.get()
+        if (fullDraftEligible) {
+            typingStartPrewarmer.cancelActive()
+            typingPrewarmPrepJob?.cancel()
+            typingPrewarmPrepJob = null
+            prewarmController.onDraftChangedDeferred(eligible = true) {
+                buildDeferredTypingPrewarmSnapshot(
+                    expectedEpoch = launchEpoch,
+                    expectedDraftText = draftText,
+                    includeZoneBMemory = true,
+                )
+            }
+        } else {
+            typingPrewarmPrepJob?.cancel()
+            typingPrewarmPrepJob = null
+            prewarmController.onDraftChangedDeferred(eligible = false, buildSnapshot = null)
+            typingStartPrewarmer.onTypingChangedDeferred(eligible = true) {
+                buildDeferredTypingPrewarmSnapshot(
+                    expectedEpoch = launchEpoch,
+                    expectedDraftText = draftText,
+                    includeZoneBMemory = false,
+                )
+            }
+        }
+    }
+
+    /**
+     * Off-Main (`Dispatchers.Default` / `Dispatchers.IO`) prewarm snapshot builder invoked strictly
+     * AFTER the typing debounce window expires (`[P0-2]`): runs history compaction and optional
+     * Zone-B memory retrieval off the Main UI thread so rapid IME typing never stutters.
+     */
+    private suspend fun buildDeferredTypingPrewarmSnapshot(
+        expectedEpoch: Long,
+        expectedDraftText: String,
+        includeZoneBMemory: Boolean,
+    ): TypingPrewarmSnapshot? {
+        if (chatSessionEpoch.get() != expectedEpoch || !uiForeground.value) return null
+        val cur = _ui.value
+        if (
+            cur.isGenerating ||
+            !cur.typingPrewarmEnabled ||
+            cur.endpointMode != EndpointMode.LOCAL_NPU ||
+            !cur.telemetry.running ||
+            !cur.telemetry.modelLoaded ||
+            cur.composerText != expectedDraftText
+        ) {
+            return null
+        }
         val effectiveMemorySnapshot = when {
-            s.isIncognito || !s.memoryEnabled -> ""
-            s.activeMemorySnapshot.isNotBlank() -> s.activeMemorySnapshot
-            s.messages.isEmpty() -> MemoryPromptComposer.buildSessionCoreSnapshot(s.memories).text
+            cur.isIncognito || !cur.memoryEnabled -> ""
+            cur.activeMemorySnapshot.isNotBlank() -> cur.activeMemorySnapshot
+            cur.messages.isEmpty() -> MemoryPromptComposer.buildSessionCoreSnapshot(cur.memories).text
             else -> ""
         }
-        val compactable = s.messages
+        val compactable = cur.messages
             .takeWhile { !it.redacted && it.attachments.isEmpty() && it.mediaRefs.isEmpty() }
             .map {
                 ConversationCompactor.CompactableMessage(
@@ -2927,7 +3112,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     role = it.role,
                     content = it.content,
                     redacted = it.redacted,
-                    recalledContext = if (s.isIncognito) {
+                    recalledContext = if (cur.isIncognito) {
                         DocumentPromptComposer.stripMemoryContextForIncognito(it.recalledContext)
                     } else {
                         it.recalledContext
@@ -2935,87 +3120,56 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
         val prewarmDirective = Personalization.composeSystemDirective(
-            style = s.responseStyle,
-            customInstructions = s.customInstructions,
+            style = cur.responseStyle,
+            customInstructions = cur.customInstructions,
             memorySnapshot = effectiveMemorySnapshot,
-            rsiDirective = s.rsiPreset.systemDirective,
+            rsiDirective = cur.rsiPreset.systemDirective,
         )
         val wireMsgs = ConversationCompactor.buildCompactedWireMessages(
             allMessages = compactable,
-            compactedSummary = s.compactedSummary,
-            compactedUpToSeq = s.compactedUpToSeq,
+            compactedSummary = cur.compactedSummary,
+            compactedUpToSeq = cur.compactedUpToSeq,
             rsiDirective = prewarmDirective,
-            maxContextTokens = s.contextMaxTokens,
+            maxContextTokens = cur.contextMaxTokens,
         )
-
-        if (fullDraftEligible) {
-            typingStartPrewarmer.cancelActive()
-            typingPrewarmPrepJob?.cancel()
-            val prewarmApiKey = effectiveLocalServiceApiKey(s)
-            if (!s.isIncognito && s.memoryEnabled && s.memories.isNotEmpty()) {
-                val alreadyInjected = MemoryPromptComposer.collectAlreadyInjectedNormalizedBullets(
-                    memorySnapshot = effectiveMemorySnapshot,
-                    priorRecalledContexts = s.messages.map { it.recalledContext },
-                )
-                val launchEpoch = chatSessionEpoch.get()
-                typingPrewarmPrepJob = viewModelScope.launch {
-                    delay(100L)
-                    if (!isActive || chatSessionEpoch.get() != launchEpoch || _ui.value.isGenerating) return@launch
-                    val hits = withContext(Dispatchers.IO) {
-                        runCatching {
-                            memoryRepo.retrieveRelevant(
-                                query = draftText,
-                                excludeNormalizedContents = alreadyInjected,
-                                limit = MemoryPromptComposer.MAX_ZONE_B_ITEMS,
-                            )
-                        }.getOrDefault(emptyList())
-                    }
-                    if (!isActive || chatSessionEpoch.get() != launchEpoch) return@launch
-                    val cur = _ui.value
-                    if (cur.isGenerating || cur.isIncognito || cur.composerText != draftText) return@launch
-                    val zoneB = MemoryPromptComposer.buildTurnRecalledContext(hits)
-                    val prewarmDraftText = if (zoneB.blockText.isNotBlank()) "${zoneB.blockText}\n\n$draftText" else draftText
-                    prewarmController.onDraftChanged(
-                        eligible = true,
-                        snapshot = TypingPrewarmSnapshot(
-                            port = cur.port,
-                            apiKey = prewarmApiKey,
-                            messages = wireMsgs,
-                            draftText = prewarmDraftText,
-                            reasoningEffort = cur.thinkingMode.wireEffort,
-                        ),
-                    )
-                }
-            } else {
-                prewarmController.onDraftChanged(
-                    eligible = true,
-                    snapshot = TypingPrewarmSnapshot(
-                        port = s.port,
-                        apiKey = prewarmApiKey,
-                        messages = wireMsgs,
-                        draftText = draftText,
-                        reasoningEffort = s.thinkingMode.wireEffort,
-                    ),
-                )
-            }
-        } else {
-            typingPrewarmPrepJob?.cancel()
-            val prewarmApiKey = effectiveLocalServiceApiKey(s)
-            prewarmController.onDraftChanged(eligible = false, snapshot = null)
-            typingStartPrewarmer.onTypingChanged(
-                eligible = true,
-                snapshot = TypingPrewarmSnapshot(
-                    port = s.port,
-                    apiKey = prewarmApiKey,
-                    messages = wireMsgs,
-                    draftText = draftText,
-                    reasoningEffort = s.thinkingMode.wireEffort,
-                ),
+        val prewarmDraftText = if (includeZoneBMemory && !cur.isIncognito && cur.memoryEnabled && cur.memories.isNotEmpty()) {
+            val alreadyInjected = MemoryPromptComposer.collectAlreadyInjectedNormalizedBullets(
+                memorySnapshot = effectiveMemorySnapshot,
+                priorRecalledContexts = cur.messages.map { it.recalledContext },
             )
+            val hits = withContext(Dispatchers.IO) {
+                runCatching {
+                    memoryRepo.retrieveRelevant(
+                        query = expectedDraftText,
+                        excludeNormalizedContents = alreadyInjected,
+                        limit = MemoryPromptComposer.MAX_ZONE_B_ITEMS,
+                    )
+                }.getOrDefault(emptyList())
+            }
+            if (chatSessionEpoch.get() != expectedEpoch) return null
+            val latest = _ui.value
+            if (latest.isGenerating || latest.isIncognito || latest.composerText != expectedDraftText) return null
+            val zoneB = MemoryPromptComposer.buildTurnRecalledContext(hits)
+            if (zoneB.blockText.isNotBlank()) "${zoneB.blockText}\n\n$expectedDraftText" else expectedDraftText
+        } else {
+            expectedDraftText
         }
+        val latestSnap = _ui.value
+        if (chatSessionEpoch.get() != expectedEpoch || latestSnap.isGenerating || latestSnap.composerText != expectedDraftText) {
+            return null
+        }
+        return TypingPrewarmSnapshot(
+            port = latestSnap.port,
+            apiKey = effectiveLocalServiceApiKey(latestSnap),
+            messages = wireMsgs,
+            draftText = prewarmDraftText,
+            reasoningEffort = latestSnap.thinkingMode.wireEffort,
+        )
     }
 
     fun cancelTypingPrewarm(resetFingerprint: Boolean = false) {
+        typingColdWakeJob?.cancel()
+        typingColdWakeJob = null
         typingPrewarmPrepJob?.cancel()
         typingPrewarmPrepJob = null
         prewarmController.cancelActive(resetFingerprint = resetFingerprint)
@@ -7926,6 +8080,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             )
         }
 
+        val liveTokPerSecRef = AtomicReference<Double?>(null)
+        var latestStreamTelemetry: EngineTelemetry? = null
+        val telemetryThrottle = StreamingTelemetryThrottle()
+        val reasoningLoopGate = LoopBreakerCadenceGate()
+        val contentLoopGate = LoopBreakerCadenceGate()
+
         val coalescer = StreamingTokenCoalescer(
             scope = viewModelScope,
             intervalMs = FRAME_COALESCE_MS,
@@ -7937,6 +8097,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val ansStarted = thinkTracker.hasFirstAnswerToken
             val fTok = firstTokMs
             val lStopped = loopTriggered
+            val liveTps = liveTokPerSecRef.get()
             val used = if (snap.contentEstimatedTokens >= 0 && snap.reasoningEstimatedTokens >= 0) {
                 contextTracker.estimateTotalFromCounts(snap.contentEstimatedTokens, snap.reasoningEstimatedTokens)
             } else {
@@ -7944,8 +8105,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             }
 
             if (!snap.isFinal) {
-                // Hot streaming path ([P0-7]): publish ONLY to dedicated active-card StateFlows
-                // (ZERO 41.6 Hz root HarmonyUiState mutations -> ZERO HarmonyApp / ChatScreen recompositions!).
+                // Hot streaming path ([P0-7] + [D2-5]): publish ONLY to dedicated active-card StateFlows
+                // (including live tok/s -> ZERO 12.5-41.6 Hz root HarmonyUiState / cur.messages clones!).
                 _activeStreamingMessage.value = ActiveStreamingMessageState(
                     messageId = assistantMsgId,
                     content = snap.content,
@@ -7955,6 +8116,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     loopStopped = lStopped,
                     toolCalls = tcSnap,
                     ttftMs = fTok,
+                    tokPerSec = liveTps,
                 )
                 _activeStreamingContent.value = snap.content
                 _activeStreamingReasoning.value = snap.reasoning
@@ -8043,6 +8205,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     loopStopped = lStopped,
                     toolCalls = tcSnap,
                     ttftMs = existing?.ttftMs ?: fTok,
+                    tokPerSec = liveTps ?: existing?.tokPerSec,
                 )
                 val updated = DrawerStatusBadgeResolver.upsertFinalizedAssistantMessage(
                     messages = cur.messages,
@@ -8093,18 +8256,21 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 // BEFORE streaming begins so DB deletes can never race with new assistant writes.
                 preGenerationDbWork?.invoke()
                 // Auto-reload :engine transparently if it auto-unloaded after 15m idle and local trunk exists
-                if (endpoint.mode == EndpointMode.LOCAL_NPU && !state.telemetry.running) {
+                if (endpoint.mode == EndpointMode.LOCAL_NPU && !(_ui.value.telemetry.running && _ui.value.telemetry.modelLoaded)) {
                     val hasActiveCustom = state.activeCustomProfileId.isNotBlank() &&
                         state.customProfiles.any { it.id == state.activeCustomProfileId && File(it.trunkPath).isFile }
                     val hasTrunk = hasActiveCustom || state.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
                     if (hasTrunk) {
-                        startEngine()
-                        val waitEnd = System.currentTimeMillis() + 30_000L
-                        while (System.currentTimeMillis() < waitEnd && isActive) {
-                            val h = api.fetchHealth(state.port, endpoint.apiKey)
-                            if (h != null && h.running && h.modelLoaded) break
-                            delay(500L)
+                        if (!_ui.value.telemetry.running && !engineStartOrRunning.get()) {
+                            startEngine()
                         }
+                        // [P0-1] + [D2-7]: reactive readiness await (<1 ms on broadcast, 50 ms fallback)
+                        awaitEngineModelReady(
+                            telemetryFlow = _ui.map { it.telemetry },
+                            timeoutMs = 30_000L,
+                            fallbackPollMs = ENGINE_READY_FALLBACK_POLL_MS,
+                            probeHealth = { api.fetchHealth(state.port, endpoint.apiKey) },
+                        )
                     }
                 }
 
@@ -8699,7 +8865,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             if (rAdded.isNotEmpty()) {
                                 coalescer.append(reasoningDelta = rAdded)
                             }
-                            val trig = coalescer.withReasoningChars { RepetitionLoopBreaker.detect(it) }
+                            val trig = if (reasoningLoopGate.shouldCheck(now)) {
+                                coalescer.withReasoningChars { RepetitionLoopBreaker.detect(it) }
+                            } else {
+                                null
+                            }
                             if (trig != null) {
                                 loopTriggered = true
                                 val trimmed = RepetitionLoopBreaker.stripTrailingLoop(coalescer.currentReasoningString(), trig)
@@ -8748,7 +8918,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                     forceImmediate = transitionFlush,
                                 )
                             }
-                            val trig = coalescer.withContentChars { RepetitionLoopBreaker.detect(it) }
+                            val trig = if (contentLoopGate.shouldCheck(now, force = transitionFlush)) {
+                                coalescer.withContentChars { RepetitionLoopBreaker.detect(it) }
+                            } else {
+                                null
+                            }
                             if (trig != null) {
                                 loopTriggered = true
                                 val trimmedBuf = StringBuilder(
@@ -8790,21 +8964,24 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             coalescer.flushNow(emitIfClean = true)
                         }
                         is ChatStreamEvent.TelemetryUpdate -> {
-                            _ui.update { cur ->
-                                cur.copy(
-                                    telemetry = ev.telemetry.copy(
-                                        running = true,
-                                        modelLoaded = ev.telemetry.modelLoaded || cur.telemetry.modelLoaded,
-                                        modelProfile = ev.telemetry.modelProfile.ifBlank { cur.telemetry.modelProfile },
-                                        port = cur.port,
-                                        bindHost = effectiveLocalBindHost(cur),
-                                    ),
-                                )
-                            }
+                            // [D2-5] Keep live tok/s strictly inside _activeStreamingMessage (zero
+                            // 12.5-25 Hz cur.messages clones!) and throttle root _ui.telemetry <= 2 Hz.
+                            latestStreamTelemetry = ev.telemetry
                             if (ev.telemetry.lastWriteTps > 0.0) {
                                 lastTokPerSec = ev.telemetry.lastWriteTps
-                                updateAssistantMessage(assistantMsgId) { m ->
-                                    m.copy(tokPerSec = ev.telemetry.lastWriteTps)
+                                liveTokPerSecRef.set(ev.telemetry.lastWriteTps)
+                            }
+                            if (telemetryThrottle.shouldPublishRootTelemetry(now, _ui.value.telemetry, ev.telemetry)) {
+                                _ui.update { cur ->
+                                    cur.copy(
+                                        telemetry = ev.telemetry.copy(
+                                            running = true,
+                                            modelLoaded = ev.telemetry.modelLoaded || cur.telemetry.modelLoaded,
+                                            modelProfile = ev.telemetry.modelProfile.ifBlank { cur.telemetry.modelProfile },
+                                            port = cur.port,
+                                            bindHost = effectiveLocalBindHost(cur),
+                                        ),
+                                    )
                                 }
                             }
                         }
@@ -8864,6 +9041,37 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                 contentDelta = tail.contentDelta,
                                 forceImmediate = true,
                             )
+                            // Final flush cadence check ([D2-6]) so a loop landing in the last 1..5 tokens is still caught
+                            if (!loopTriggered && contentLoopGate.shouldCheck(now, force = true)) {
+                                val finalTrig = coalescer.withContentChars { RepetitionLoopBreaker.detect(it) }
+                                if (finalTrig != null) {
+                                    loopTriggered = true
+                                    val trimmedBuf = StringBuilder(
+                                        RepetitionLoopBreaker.stripTrailingLoop(coalescer.currentContentString(), finalTrig),
+                                    )
+                                    val fenceCount = Regex("```").findAll(trimmedBuf).count()
+                                    if (fenceCount % 2 == 1) {
+                                        trimmedBuf.append("\n```")
+                                    }
+                                    if (trimmedBuf.isNotEmpty()) trimmedBuf.append("\n\n")
+                                    trimmedBuf.append("_[Auto-stopped: repetition loop detected (${finalTrig.summary}) — tap Regenerate or switch Think mode]_")
+                                    coalescer.replaceContent(trimmedBuf.toString(), forceFlush = true)
+                                }
+                            }
+                            // Commit latest throttled SSE telemetry snapshot once at turn completion ([D2-5])
+                            latestStreamTelemetry?.let { finalTel ->
+                                _ui.update { cur ->
+                                    cur.copy(
+                                        telemetry = finalTel.copy(
+                                            running = true,
+                                            modelLoaded = finalTel.modelLoaded || cur.telemetry.modelLoaded,
+                                            modelProfile = finalTel.modelProfile.ifBlank { cur.telemetry.modelProfile },
+                                            port = cur.port,
+                                            bindHost = effectiveLocalBindHost(cur),
+                                        ),
+                                    )
+                                }
+                            }
                             coalescer.flushNow(emitIfClean = true)
                             // Keep isGenerating = true across post-stream tool loops & QuranQuoteGuard until
                             // finally commits exact final text via coalescer.finish(emitIfClean = true).
@@ -9068,7 +9276,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                         if (rAdded.isNotEmpty()) {
                                             coalescer.append(reasoningDelta = rAdded)
                                         }
-                                        val trig2 = coalescer.withReasoningChars { RepetitionLoopBreaker.detect(it) }
+                                        val trig2 = if (reasoningLoopGate.shouldCheck(now2)) {
+                                            coalescer.withReasoningChars { RepetitionLoopBreaker.detect(it) }
+                                        } else {
+                                            null
+                                        }
                                         if (trig2 != null) {
                                             loopTriggered = true
                                             val trimmed2 = RepetitionLoopBreaker.stripTrailingLoop(coalescer.currentReasoningString(), trig2)
@@ -9112,7 +9324,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                                 contentDelta = split.contentDelta,
                                             )
                                         }
-                                        val trig2 = coalescer.withContentChars { RepetitionLoopBreaker.detect(it) }
+                                        val trig2 = if (contentLoopGate.shouldCheck(now2)) {
+                                            coalescer.withContentChars { RepetitionLoopBreaker.detect(it) }
+                                        } else {
+                                            null
+                                        }
                                         if (trig2 != null) {
                                             loopTriggered = true
                                             val trimmedBuf2 = StringBuilder(
@@ -9135,9 +9351,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                     is ChatStreamEvent.TelemetryUpdate -> {
                                         if (ev.telemetry.lastWriteTps > 0.0) {
                                             lastTokPerSec = ev.telemetry.lastWriteTps
-                                            updateAssistantMessage(assistantMsgId) { m ->
-                                                m.copy(tokPerSec = ev.telemetry.lastWriteTps)
-                                            }
+                                            liveTokPerSecRef.set(ev.telemetry.lastWriteTps)
                                         }
                                     }
                                     is ChatStreamEvent.ToolCallDelta -> {
@@ -9894,6 +10108,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             loopStopped = m.loopStopped || live.loopStopped,
                             toolCalls = if (live.toolCalls.isNotEmpty()) live.toolCalls else m.toolCalls,
                             ttftMs = m.ttftMs ?: live.ttftMs,
+                            tokPerSec = live.tokPerSec ?: m.tokPerSec,
                         )
                     } else {
                         m
@@ -15609,6 +15824,75 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         const val FRAME_COALESCE_MS = StreamingTokenCoalescer.DEFAULT_COALESCE_INTERVAL_MS
+        const val TYPING_COLD_WAKE_DEBOUNCE_MS = 180L
+        const val ENGINE_READY_FALLBACK_POLL_MS = 50L
+
+        /**
+         * Pure JVM-testable policy for cold `:engine` auto-wake on typing start (`[P0-1]`):
+         * starts `:engine` strictly in the foreground once the user types >= 3 chars so mmap +
+         * CDSP init overlaps typing, while NEVER restarting if the user explicitly tapped Stop.
+         */
+        fun shouldAutoWakeColdEngineOnTyping(
+            isForeground: Boolean,
+            typingPrewarmEnabled: Boolean,
+            endpointMode: EndpointMode,
+            engineRunning: Boolean,
+            engineStartOrRunning: Boolean,
+            userRequestedEngineStop: Boolean,
+            isGenerating: Boolean,
+            isImageHandoffActive: Boolean,
+            hasInstalledTrunk: Boolean,
+            draftText: String,
+            minChars: Int = TypingStartPrefixPrewarmPolicy.DEFAULT_MIN_CHARS,
+        ): Boolean {
+            if (!isForeground || !typingPrewarmEnabled) return false
+            if (endpointMode != EndpointMode.LOCAL_NPU) return false
+            if (engineRunning || engineStartOrRunning) return false
+            if (userRequestedEngineStop) return false
+            if (isGenerating || isImageHandoffActive) return false
+            if (!hasInstalledTrunk) return false
+            return draftText.trim().length >= minChars.coerceAtLeast(1)
+        }
+
+        /**
+         * Pure JVM-testable reactive `:engine` readiness await (`[P0-1]` / `[D2-7]`):
+         * wakes immediately (< 1 ms) when [telemetryFlow] reports `running && modelLoaded` (e.g.
+         * via `ACTION_ENGINE_STATE_BROADCAST`), backed by a fast [fallbackPollMs] (`50 ms`) health
+         * probe instead of blocking in a `500 ms` poll loop.
+         */
+        suspend fun awaitEngineModelReady(
+            telemetryFlow: Flow<EngineTelemetry>,
+            timeoutMs: Long = 30_000L,
+            fallbackPollMs: Long = ENGINE_READY_FALLBACK_POLL_MS,
+            probeHealth: suspend () -> EngineTelemetry?,
+        ): Boolean {
+            val pollStepMs = fallbackPollMs.coerceAtLeast(10L)
+            return withTimeoutOrNull(timeoutMs.coerceAtLeast(1L)) {
+                coroutineScope {
+                    val ready = CompletableDeferred<Boolean>()
+                    val flowJob = launch {
+                        telemetryFlow.first { it.running && it.modelLoaded }
+                        ready.complete(true)
+                    }
+                    val pollJob = launch {
+                        while (isActive && !ready.isCompleted) {
+                            val h = runCatching { probeHealth() }.getOrNull()
+                            if (h != null && h.running && h.modelLoaded) {
+                                ready.complete(true)
+                                break
+                            }
+                            delay(pollStepMs)
+                        }
+                    }
+                    try {
+                        ready.await()
+                    } finally {
+                        flowJob.cancel()
+                        pollJob.cancel()
+                    }
+                }
+            } ?: false
+        }
         const val REPLY_CHANNEL_ID = "harmony_replies"
         const val REPLY_NOTIF_ID = 7020
         const val SHORTCUT_NEW_CHAT = "com.harmony.qwen4.SHORTCUT_NEW_CHAT"

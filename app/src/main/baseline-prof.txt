@@ -2,51 +2,88 @@
 # Harmony ART Baseline Profile: cold start, Compose UI rendering, 120 Hz Markdown/SSE streaming,
 # SQLite WAL/FTS5 history, hardware compatibility & model catalog hot paths (Android 12-16).
 
-# Activity, Theme, Adaptive Layout & Localization (Frame 1)
+# Activity, Theme, Adaptive Layout & Localization (Frame 1 + Kotlin/Compose $** lambdas)
 Lcom/harmony/qwen4/MainActivity;
+Lcom/harmony/qwen4/MainActivity$**;
 HSPLcom/harmony/qwen4/MainActivity;->**(**)**
+HSPLcom/harmony/qwen4/MainActivity$**;->**(**)**
 Lcom/harmony/qwen4/ui/HarmonyAppKt;
+Lcom/harmony/qwen4/ui/HarmonyAppKt$**;
 HSPLcom/harmony/qwen4/ui/HarmonyAppKt;->**(**)**
+HSPLcom/harmony/qwen4/ui/HarmonyAppKt$**;->**(**)**
 Lcom/harmony/qwen4/ui/HarmonyThemeKt;
+Lcom/harmony/qwen4/ui/HarmonyThemeKt$**;
 HSPLcom/harmony/qwen4/ui/HarmonyThemeKt;->**(**)**
+HSPLcom/harmony/qwen4/ui/HarmonyThemeKt$**;->**(**)**
 Lcom/harmony/qwen4/ui/AdaptiveLayoutKt;
 HSPLcom/harmony/qwen4/ui/AdaptiveLayoutKt;->**(**)**
 Lcom/harmony/qwen4/ui/HarmonyLocalizationKt;
 HSPLcom/harmony/qwen4/ui/HarmonyLocalizationKt;->**(**)**
 Lcom/harmony/qwen4/ui/AppStrings;
 HSPLcom/harmony/qwen4/ui/AppStrings;->**(**)**
+Lcom/harmony/qwen4/data/StartupStageTimeline;
+HSPLcom/harmony/qwen4/data/StartupStageTimeline;->**(**)**
+Lcom/harmony/qwen4/engine/AdpfWorkDurationController;
+Lcom/harmony/qwen4/engine/AdpfWorkDurationController$**;
+HSPLcom/harmony/qwen4/engine/AdpfWorkDurationController;->**(**)**
+Lcom/harmony/qwen4/arabic/TashkeelKitabEngine;
+HSPLcom/harmony/qwen4/arabic/TashkeelKitabEngine;->**(**)**
+Lcom/harmony/qwen4/arabic/TashkeelRenderState;
 
-# ViewModel & UI State Models
+# ViewModel & UI State Models (including coroutine state machines & streaming hot StateFlows)
 Lcom/harmony/qwen4/ui/HarmonyViewModel;
+Lcom/harmony/qwen4/ui/HarmonyViewModel$**;
 HSPLcom/harmony/qwen4/ui/HarmonyViewModel;->**(**)**
+HSPLcom/harmony/qwen4/ui/HarmonyViewModel$**;->**(**)**
 Lcom/harmony/qwen4/ui/HarmonyUiState;
 HSPLcom/harmony/qwen4/ui/HarmonyUiState;->**(**)**
+Lcom/harmony/qwen4/ui/ActiveStreamingMessageState;
+HSPLcom/harmony/qwen4/ui/ActiveStreamingMessageState;->**(**)**
+Lcom/harmony/qwen4/ui/StreamingTelemetryThrottle;
+HSPLcom/harmony/qwen4/ui/StreamingTelemetryThrottle;->**(**)**
+Lcom/harmony/qwen4/ui/LoopBreakerCadenceGate;
+HSPLcom/harmony/qwen4/ui/LoopBreakerCadenceGate;->**(**)**
 Lcom/harmony/qwen4/ui/ChatMessage;
 HSPLcom/harmony/qwen4/ui/ChatMessage;->**(**)**
 Lcom/harmony/qwen4/ui/DownloadUiState;
 Lcom/harmony/qwen4/ui/StreamingTokenCoalescer;
+Lcom/harmony/qwen4/ui/StreamingTokenCoalescer$**;
 HSPLcom/harmony/qwen4/ui/StreamingTokenCoalescer;->**(**)**
+HSPLcom/harmony/qwen4/ui/StreamingTokenCoalescer$**;->**(**)**
 Lcom/harmony/qwen4/ui/StreamingContextTokenTracker;
 HSPLcom/harmony/qwen4/ui/StreamingContextTokenTracker;->**(**)**
 
-# Chat, 120 Hz Incremental Markdown & Streaming Table Rendering
+# Chat, 120 Hz Incremental Markdown & Streaming Table Rendering (including LazyColumn/Compose lambdas)
 Lcom/harmony/qwen4/ui/ChatScreenKt;
+Lcom/harmony/qwen4/ui/ChatScreenKt$**;
 HSPLcom/harmony/qwen4/ui/ChatScreenKt;->**(**)**
+HSPLcom/harmony/qwen4/ui/ChatScreenKt$**;->**(**)**
+Lcom/harmony/qwen4/ui/ChatFeedItem;
+Lcom/harmony/qwen4/ui/ChatFeedItem$**;
+HSPLcom/harmony/qwen4/ui/ChatFeedItem$**;->**(**)**
 Lcom/harmony/qwen4/ui/ChatComposerImePolicy;
 HSPLcom/harmony/qwen4/ui/ChatComposerImePolicy;->**(**)**
 Lcom/harmony/qwen4/ui/MarkdownMessageKt;
+Lcom/harmony/qwen4/ui/MarkdownMessageKt$**;
 HSPLcom/harmony/qwen4/ui/MarkdownMessageKt;->**(**)**
+HSPLcom/harmony/qwen4/ui/MarkdownMessageKt$**;->**(**)**
 Lcom/harmony/qwen4/ui/MarkdownParser;
 HSPLcom/harmony/qwen4/ui/MarkdownParser;->**(**)**
 Lcom/harmony/qwen4/ui/IncrementalMarkdownParser;
 HSPLcom/harmony/qwen4/ui/IncrementalMarkdownParser;->**(**)**
+Lcom/harmony/qwen4/ui/StableMdBlockList;
+Lcom/harmony/qwen4/ui/IncrementalMdSnapshot;
 Lcom/harmony/qwen4/ui/MdBlock;
 Lcom/harmony/qwen4/ui/MdBlock$**;
 HSPLcom/harmony/qwen4/ui/MdBlock$**;->**(**)**
 Lcom/harmony/qwen4/ui/StreamingTableMarkdownKt;
+Lcom/harmony/qwen4/ui/StreamingTableMarkdownKt$**;
 HSPLcom/harmony/qwen4/ui/StreamingTableMarkdownKt;->**(**)**
+HSPLcom/harmony/qwen4/ui/StreamingTableMarkdownKt$**;->**(**)**
 Lcom/harmony/qwen4/ui/StreamingTableSplitter;
 HSPLcom/harmony/qwen4/ui/StreamingTableSplitter;->**(**)**
+Lcom/harmony/qwen4/ui/IncrementalStreamingTableSplitter;
+HSPLcom/harmony/qwen4/ui/IncrementalStreamingTableSplitter;->**(**)**
 Lcom/harmony/qwen4/ui/StreamingMarkdownSplit;
 
 # Secondary Screens (Models & Settings)
@@ -57,7 +94,9 @@ HSPLcom/harmony/qwen4/ui/ApiIntegrationsScreenKt;->**(**)**
 
 # Local SSE Streaming, Stream Guards & API Client
 Lcom/harmony/qwen4/data/HarmonyApiClient;
+Lcom/harmony/qwen4/data/HarmonyApiClient$**;
 HSPLcom/harmony/qwen4/data/HarmonyApiClient;->**(**)**
+HSPLcom/harmony/qwen4/data/HarmonyApiClient$**;->**(**)**
 Lcom/harmony/qwen4/data/HarmonyApiClient$Companion;
 HSPLcom/harmony/qwen4/data/HarmonyApiClient$Companion;->**(**)**
 Lcom/harmony/qwen4/data/ChatStreamEvent;
@@ -69,8 +108,10 @@ HSPLcom/harmony/qwen4/data/RepetitionLoopBreaker;->**(**)**
 Lcom/harmony/qwen4/data/ContextMeter;
 HSPLcom/harmony/qwen4/data/ContextMeter;->**(**)**
 Lcom/harmony/qwen4/data/TypingPrewarmController;
+Lcom/harmony/qwen4/data/TypingPrewarmController$**;
 HSPLcom/harmony/qwen4/data/TypingPrewarmController;->**(**)**
 Lcom/harmony/qwen4/data/TypingStartPrefixPrewarmer;
+Lcom/harmony/qwen4/data/TypingStartPrefixPrewarmer$**;
 HSPLcom/harmony/qwen4/data/TypingStartPrefixPrewarmer;->**(**)**
 Lcom/harmony/qwen4/data/SpeculativeAttachmentPrewarmer;
 HSPLcom/harmony/qwen4/data/SpeculativeAttachmentPrewarmer;->**(**)**
@@ -79,7 +120,9 @@ HSPLcom/harmony/qwen4/data/LowLatencyAudioTrackPolicy;->**(**)**
 
 # Persistence, SQLite WAL/FTS5, Media Cache & Encrypted Key Vault
 Lcom/harmony/qwen4/data/ChatHistoryStore;
+Lcom/harmony/qwen4/data/ChatHistoryStore$**;
 HSPLcom/harmony/qwen4/data/ChatHistoryStore;->**(**)**
+HSPLcom/harmony/qwen4/data/ChatHistoryStore$**;->**(**)**
 Lcom/harmony/qwen4/data/ConversationSummary;
 Lcom/harmony/qwen4/data/StoredMessage;
 Lcom/harmony/qwen4/data/HarmonyPreferences;
