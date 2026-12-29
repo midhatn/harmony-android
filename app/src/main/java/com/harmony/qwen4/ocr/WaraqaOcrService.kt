@@ -7,7 +7,9 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
+import android.net.Uri
 import android.os.ParcelFileDescriptor
+import com.harmony.qwen4.data.MediaEncoder
 import com.harmony.qwen4.engine.DspSkelExtractor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -853,7 +855,7 @@ class WaraqaOcrSessionManager(
                     backend.vlocrRecognizeRgba(handle, rgbaBytes, width, height, maxTokens)
                 }
                 val parsed = WaraqaNativeBridge.parseRecognitionJson(rawJson)
-                if (parsed.isSuccess && scriptPolicy == OcrScriptPolicy.ORDINARY_BOOK_IMLAI) {
+                val scriptAdjusted = if (parsed.isSuccess && scriptPolicy == OcrScriptPolicy.ORDINARY_BOOK_IMLAI) {
                     // Fail-closed Sacred Quran isolation: SACRED_QURAN_UTHMANI_VERBATIM & AS_WRITTEN
                     // NEVER invoke OrdinaryArabicScriptConverter.toOrdinaryScript; ORDINARY_BOOK_IMLAI
                     // converts stray Uthmani marks on ordinary printed books unless canonically
@@ -866,6 +868,14 @@ class WaraqaOcrSessionManager(
                     if (converted != parsed.text) parsed.copy(text = converted) else parsed
                 } else {
                     parsed
+                }
+                if (scriptAdjusted.isSuccess) {
+                    // Non-mutating degenerate-loop diagnostics (counting sequence / single-char
+                    // dominance / repetition) — never alters valid Sacred Quran or ordinary text.
+                    val warnings = WaraqaOcrOutputValidator.validate(scriptAdjusted.text)
+                    if (warnings.isNotEmpty()) scriptAdjusted.copy(degenerateWarnings = warnings) else scriptAdjusted
+                } else {
+                    scriptAdjusted
                 }
             } catch (t: Throwable) {
                 WaraqaPageResult(
@@ -1511,6 +1521,67 @@ object WaraqaOcrService {
                     runCatching { ocrLeaseCompleteHook?.invoke(leaseToken) }
                 }
             }
+        }
+    }
+
+    /**
+     * Decodes a camera/gallery image [uri] with full `ExifInterface` orientation transpose
+     * (reusing [MediaEncoder.decodeAndOrientBitmapFromUri]) before running `Q4VLOCR`
+     * (`Nuqta-0.8B`) so rotated portrait smartphone photos are always upright before strip-tiling.
+     */
+    suspend fun recognizeVlocrUri(
+        context: Context,
+        uri: Uri,
+        vlocrModelFile: File? = findInstalledVlocrModel(context),
+        forceTile: Boolean = false,
+        maxDim: Int = 2048,
+        maxTokens: Int = WaraqaNativeBridge.DEFAULT_VLOCR_MAX_TOKENS,
+        maxStrips: Int = WaraqaNativeBridge.DEFAULT_VLOCR_MAX_STRIPS,
+    ): WaraqaPageResult {
+        val bmp = MediaEncoder.decodeAndOrientBitmapFromUri(context, uri, maxDim = maxDim)
+            ?: return WaraqaPageResult(
+                text = "",
+                available = WaraqaNativeBridge.isNativeAvailable,
+                error = "Could not decode OCR image from URI",
+            )
+        return try {
+            recognizeVlocrBitmap(
+                context = context,
+                bitmap = bmp,
+                vlocrModelFile = vlocrModelFile,
+                forceTile = forceTile,
+                maxTokens = maxTokens,
+                maxStrips = maxStrips,
+            )
+        } finally {
+            if (!bmp.isRecycled) bmp.recycle()
+        }
+    }
+
+    /**
+     * Decodes a camera/gallery image [uri] with full `ExifInterface` orientation transpose
+     * (reusing [MediaEncoder.decodeAndOrientBitmapFromUri]) before invoking [recognizeBitmap].
+     */
+    suspend fun recognizeImageUri(
+        context: Context,
+        uri: Uri,
+        autoOrient: Boolean = true,
+        maxDim: Int = 2048,
+    ): WaraqaPageResult {
+        val bmp = MediaEncoder.decodeAndOrientBitmapFromUri(context, uri, maxDim = maxDim)
+            ?: return WaraqaPageResult(
+                text = "",
+                available = WaraqaNativeBridge.isNativeAvailable,
+                error = "Could not decode OCR image from URI",
+            )
+        return try {
+            recognizeBitmap(
+                context = context,
+                bitmap = bmp,
+                autoOrient = autoOrient,
+            )
+        } finally {
+            if (!bmp.isRecycled) bmp.recycle()
         }
     }
 

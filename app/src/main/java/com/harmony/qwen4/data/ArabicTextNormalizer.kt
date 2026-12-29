@@ -8,7 +8,8 @@ import java.security.MessageDigest
  * powering Harmony's offline SQLite FTS5 memory retrieval & Jaccard deduplication.
  *
  * Handles standard Arabic orthographic variations that stock SQLite `unicode61` misses:
- *  - Strips Tashkeel (`\u0610..\u061A`, `\u064B..\u065F`, `\u0670`, `\u06D6..\u06ED`) and Tatweel (`ـ`)
+ *  - Strips Tashkeel (`\u0610..\u061A`, `\u064B..\u065F`, `\u0670`, `\u06D6..\u06ED`,
+ *    and Arabic Extended-A vowel signs `\u08E3..\u08F2`) and Tatweel (`ـ`)
  *  - Unifies Alef (`أ`, `إ`, `آ`, `ٱ` -> `ا`), `ى` -> `ي`, `ة` -> `ه`, `ؤ` -> `و`, `ئ` -> `ي`
  *  - Normalizes Eastern/Persian Arabic-Indic digits (`٠..٩`, `۰..۹`) -> ASCII `0..9`
  *  - Emits full normalized tokens + light proclitic-stripped stems (`وال`/`بال`/`كال`/`فال`/`لل`/`ال`
@@ -30,7 +31,10 @@ object ArabicTextNormalizer {
             (c in 0x0610..0x061A) ||
             (c in 0x064B..0x065F) ||
             c == 0x0670 ||
-            (c in 0x06D6..0x06ED)
+            (c in 0x06D6..0x06ED) ||
+            // Arabic Extended-A vowel signs U+08E3..U+08F2 (KFGQPC / Uthmani open tanween & curly marks).
+            // Stops strictly before U+08F3 (Quranic annotation mark) and excludes letters U+08A0..U+08B4.
+            (c in 0x08E3..0x08F2)
     }
 
     /**

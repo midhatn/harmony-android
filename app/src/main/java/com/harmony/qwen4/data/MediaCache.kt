@@ -801,6 +801,7 @@ object MediaCache {
     }
 
     private fun decodeSampledBytes(bytes: ByteArray, maxDim: Int, useRgb565: Boolean): Bitmap? {
+        val orientation = MediaEncoder.readExifOrientationFromBytes(bytes)
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         val longest = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
@@ -810,10 +811,16 @@ object MediaCache {
             inSampleSize = sample
             inPreferredConfig = if (useRgb565) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
         }
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+        val oriented = MediaEncoder.applyExifOrientation(decoded, orientation)
+        if (oriented !== decoded && !decoded.isRecycled) {
+            decoded.recycle()
+        }
+        return oriented
     }
 
     private fun decodeSampledFile(file: File, maxDim: Int, useRgb565: Boolean): Bitmap? {
+        val orientation = MediaEncoder.readExifOrientationFromFile(file)
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
         val longest = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
@@ -823,7 +830,12 @@ object MediaCache {
             inSampleSize = sample
             inPreferredConfig = if (useRgb565) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
         }
-        return BitmapFactory.decodeFile(file.absolutePath, opts)
+        val decoded = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return null
+        val oriented = MediaEncoder.applyExifOrientation(decoded, orientation)
+        if (oriented !== decoded && !decoded.isRecycled) {
+            decoded.recycle()
+        }
+        return oriented
     }
 
     private val HEX_CHARS = "0123456789abcdef".toCharArray()

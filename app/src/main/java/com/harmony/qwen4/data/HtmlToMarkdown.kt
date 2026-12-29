@@ -21,8 +21,9 @@ object HtmlToMarkdown {
     private val HREF_ATTR_RE = Regex("(?is)\\bhref\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))")
     private val INNERMOST_TABLE_RE = Regex("(?is)<table\\b[^>]*>((?:(?!<table\\b)[\\s\\S])*?)</table>")
     private val INNERMOST_LIST_RE = Regex("(?is)<(ol|ul)\\b[^>]*>((?:(?!<(?:ol|ul)\\b)[\\s\\S])*?)</\\1>")
-    private val BR_RE = Regex("(?i)<br\\s*/?>")
-    private val HR_RE = Regex("(?i)<hr\\s*/?>")
+    // Matches <br>, <br/>, <br />, <br  / >, and attributed <br clear="all" /> (olmocr#488)
+    private val BR_RE = Regex("(?i)<br\\b[^>]*>")
+    private val HR_RE = Regex("(?i)<hr\\b[^>]*>")
     private val BLOCK_BREAK_RE = Regex("(?i)</?(?:p|div|section|article|main|figure|figcaption|dl|dt|dd)\\b[^>]*>")
     private val ANY_TAG_RE = Regex("(?s)<[^>]+>")
     private val MULTI_SPACE_RE = Regex("[ \\t\\x0B\\f]+")
@@ -427,13 +428,41 @@ object HtmlToMarkdown {
         return s
     }
 
+    /**
+     * Escapes unescaped `|` characters for GFM table cells while preserving already-escaped `\|`
+     * sequences cleanly (counting preceding backslashes so `a \| b` stays `a \| b` instead of
+     * turning into unescaped `a \\| b`, while `a \\| b` becomes `a \\\| b`) (`olmocr#494`).
+     */
+    internal fun escapeMarkdownTablePipes(cell: String): String {
+        if (!cell.contains('|')) return cell
+        val sb = StringBuilder(cell.length + 4)
+        var backslashes = 0
+        for (i in 0 until cell.length) {
+            val ch = cell[i]
+            if (ch == '\\') {
+                backslashes++
+                sb.append(ch)
+            } else if (ch == '|') {
+                if (backslashes % 2 == 0) {
+                    sb.append('\\')
+                }
+                sb.append('|')
+                backslashes = 0
+            } else {
+                backslashes = 0
+                sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
     private fun convertTable(tableHtml: String): String {
         val rows = ArrayList<List<String>>()
         replaceTagPairsLinear(tableHtml, setOf("tr")) { _, _, trInner ->
             if (rows.size < 500) {
                 val cells = ArrayList<String>()
                 replaceTagPairsLinear(trInner, setOf("th", "td")) { _, _, cellInner ->
-                    cells += collapseInline(decodeEntities(stripTagsOnly(cellInner))).replace("|", "\\|")
+                    cells += escapeMarkdownTablePipes(collapseInline(decodeEntities(stripTagsOnly(cellInner))))
                     ""
                 }
                 if (cells.isNotEmpty() && cells.any { it.isNotBlank() }) {
