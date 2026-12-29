@@ -909,21 +909,58 @@ object StudioWebViewSandbox {
         return html
     }
 
+    fun buildStudioDocumentResponse(html: String): WebResourceResponse =
+        LiveCanvasSandboxPolicy.buildCspDocumentResponse(html)
+
+    /**
+     * Finds the first real `<head...>` opening tag end index outside HTML5 comments (`<!--...-->`),
+     * or `-1` if none exists — preventing `<!-- <head> -->` comment tricks from capturing meta tags.
+     */
+    internal fun findRealHeadTagCloseIndex(html: String): Int {
+        val len = html.length
+        var i = 0
+        while (i < len) {
+            val lt = html.indexOf('<', i)
+            if (lt < 0) return -1
+            if (lt + 3 < len && html[lt + 1] == '!' && html[lt + 2] == '-' && html[lt + 3] == '-') {
+                i = LiveCanvasSandboxPolicy.findHtmlCommentEnd(html, lt)
+                continue
+            }
+            if (lt + 5 < len &&
+                html.regionMatches(lt + 1, "head", 0, 4, ignoreCase = true)
+            ) {
+                val after = html[lt + 5]
+                if (after == '>' || after == '/' || after.isWhitespace()) {
+                    val gt = html.indexOf('>', lt + 5)
+                    return if (gt >= 0) gt else -1
+                }
+            }
+            i = lt + 1
+        }
+        return -1
+    }
+
     fun hardenPreviewHtml(rawHtml: String, viewport: PreviewViewportPreset? = null): String {
+        val sanitized = LiveCanvasSandboxPolicy.sanitizeHtmlMarkup(rawHtml)
         val withViewport = if (viewport != null) {
             val vpMeta = """<meta name="viewport" content="width=${viewport.widthPx}, initial-scale=1.0">"""
-            if (VIEWPORT_META_RE.containsMatchIn(rawHtml)) {
-                VIEWPORT_META_RE.replace(rawHtml) { vpMeta }
-            } else if (rawHtml.contains("<head>", ignoreCase = true)) {
-                Regex("<head>", RegexOption.IGNORE_CASE).replaceFirst(
-                    rawHtml,
-                    Regex.escapeReplacement("<head>\n$vpMeta"),
-                )
+            if (VIEWPORT_META_RE.containsMatchIn(sanitized)) {
+                VIEWPORT_META_RE.replace(sanitized) { vpMeta }
             } else {
-                "$vpMeta\n$rawHtml"
+                val headClose = findRealHeadTagCloseIndex(sanitized)
+                if (headClose >= 0) {
+                    buildString(sanitized.length + vpMeta.length + 2) {
+                        append(sanitized, 0, headClose + 1)
+                        append('\n')
+                        append(vpMeta)
+                        append(sanitized, headClose + 1, sanitized.length)
+                    }
+                } else {
+                    "$vpMeta\n$sanitized"
+                }
             }
         } else {
-            rawHtml
+            sanitized
         }
         return ArtifactExtractor.injectStrictOfflineCsp(withViewport)
     }
@@ -936,6 +973,8 @@ private fun destroyStudioWebViewSafely(view: WebView?) {
         view.loadUrl("about:blank")
         view.clearHistory()
         view.clearCache(true)
+        runCatching { CookieManager.getInstance().removeAllCookies(null) }
+        runCatching { android.webkit.WebStorage.getInstance().deleteAllData() }
         (view.parent as? ViewGroup)?.removeView(view)
         view.removeAllViews()
         view.destroy()
@@ -1008,6 +1047,8 @@ private fun SandboxedStudioWebView(
         // Scope WebView ref & DisposableEffect strictly inside key() so a previous generation's
         // onDispose can NEVER destroy the newly recreated WebView (#159 [SEC-08]).
         val localWebViewRef = remember { AtomicReference<WebView?>(null) }
+        val latestHardenedHtmlRef = remember { AtomicReference(hardenedHtml) }
+        latestHardenedHtmlRef.set(hardenedHtml)
 
         DisposableEffect(Unit) {
             onDispose {
@@ -1018,7 +1059,11 @@ private fun SandboxedStudioWebView(
         AndroidView(
             factory = { ctx ->
                 WebView(ctx).apply {
-                    runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(this, false) }
+                    runCatching {
+                        val cm = CookieManager.getInstance()
+                        cm.setAcceptCookie(false)
+                        cm.setAcceptThirdPartyCookies(this, false)
+                    }
                     settings.javaScriptEnabled = true
                     settings.blockNetworkLoads = true
                     settings.domStorageEnabled = false
@@ -1079,6 +1124,9 @@ private fun SandboxedStudioWebView(
                             request: WebResourceRequest?,
                         ): WebResourceResponse? {
                             val url = request?.url?.toString().orEmpty()
+                            if (url == StudioWebViewSandbox.STUDIO_BASE_URL) {
+                                return StudioWebViewSandbox.buildStudioDocumentResponse(latestHardenedHtmlRef.get())
+                            }
                             if (StudioWebViewSandbox.isAllowedStudioRequestUrl(url)) {
                                 return super.shouldInterceptRequest(view, request)
                             }
@@ -1160,13 +1208,7 @@ private fun SandboxedStudioWebView(
                 val loadKey = "${viewport.name}:$renderCrashRecoveryKey:${hardenedHtml.hashCode()}:${hardenedHtml.length}"
                 if (webView.tag != loadKey) {
                     webView.tag = loadKey
-                    webView.loadDataWithBaseURL(
-                        StudioWebViewSandbox.STUDIO_BASE_URL,
-                        hardenedHtml,
-                        "text/html",
-                        "UTF-8",
-                        null,
-                    )
+                    webView.loadUrl(StudioWebViewSandbox.STUDIO_BASE_URL)
                 }
             },
             onRelease = { webView ->

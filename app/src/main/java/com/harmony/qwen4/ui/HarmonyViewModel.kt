@@ -319,6 +319,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -1933,7 +1935,18 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         // battery opt status, and incognito disk sweeps strictly on Dispatchers.IO.
         startupHydrationJob = hydrateDeferredStartupState()
         registerEngineReceiver()
-        HtpLifecycleGuardService.registerEngineUnbindCallback { unbindEngineServiceSafely() }
+        HtpLifecycleGuardService.registerEngineUnbindCallback {
+            // Mark intentional HTP guard teardown BEFORE stopService() so :app never treats
+            // STOP_SERVICE_DIRECT as an unexpected crash or fires spurious auto-rebind (#223 item 4).
+            userRequestedEngineStop.set(true)
+            engineStartOrRunning.set(false)
+            engineAutoRebindJob?.cancel()
+            engineAutoRebindJob = null
+            _ui.update { s ->
+                s.copy(telemetry = s.telemetry.copy(running = false, busy = false))
+            }
+            unbindEngineServiceSafely()
+        }
         registerBatteryShutdownReceiver()
         checkLmkdSelfHeal()
         loadInitialChatHistory()
@@ -1944,6 +1957,25 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         observeWorkDownloads()
         viewModelScope.launch {
             _ui.collect { s -> incognitoActiveFlag.set(s.isIncognito) }
+        }
+        viewModelScope.launch {
+            _ui
+                .map { s ->
+                    Triple(
+                        s.isGenerating || s.telemetry.busy || s.isImageHandoffActive,
+                        s.keepEngineLoaded,
+                        s.apiHubKeepAwake,
+                    )
+                }
+                .distinctUntilChanged()
+                .collect { (busy, keepLoaded, headlessApi) ->
+                    HtpLifecycleGuardService.notifyRuntimeState(
+                        context = appContext,
+                        inferenceBusy = busy,
+                        keepLoaded = keepLoaded,
+                        headlessApiPersistence = headlessApi,
+                    )
+                }
         }
         viewModelScope.launch {
             parallelOrchestrator.uiSnapshot.collect { snap ->
@@ -10789,13 +10821,20 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             activeFilenames = cur.downloads.keys,
         )
         if (paused.isEmpty()) return 0
-        var resumed = 0
-        for (entry in paused) {
-            val art = effectiveCatalog.firstOrNull { it.filename.equals(entry.filename, ignoreCase = true) } ?: continue
-            runCatching {
-                repo.enqueueDownload(art, preferUidt = true, wifiOnly = cur.wifiOnlyDownloads)
-                resumed++
+        val toResume = paused.mapNotNull { entry ->
+            effectiveCatalog.firstOrNull { it.filename.equals(entry.filename, ignoreCase = true) }
+        }
+        val resumed = runCatching {
+            repo.enqueueDownloadBatch(toResume, preferUidt = true, wifiOnly = cur.wifiOnlyDownloads).size
+        }.getOrElse {
+            var count = 0
+            for (art in ModelRepository.prioritizeArtifactsForBatch(toResume)) {
+                runCatching {
+                    repo.enqueueDownload(art, preferUidt = true, wifiOnly = cur.wifiOnlyDownloads)
+                    count++
+                }
             }
+            count
         }
         if (resumed > 0) {
             _ui.update {
@@ -11010,9 +11049,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             _ui.update { it.copy(engineStatusBanner = msg) }
             return msg
         }
-        for (art in pending) {
-            repo.enqueueDownload(art, preferUidt = true, wifiOnly = cur.wifiOnlyDownloads)
-        }
+        repo.enqueueDownloadBatch(pending, preferUidt = true, wifiOnly = cur.wifiOnlyDownloads)
         val trackedFilenames = bundle.flatMap { art ->
             buildList {
                 add(art.filename)
@@ -11138,9 +11175,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         if (!storage.hasRoomFor(pendingBytes, safetyFloorBytes = 512L * 1024L * 1024L)) {
             return ig.insufficientStorageForPackNotice
         }
-        pending.forEach { art ->
-            repo.enqueueDownload(art, preferUidt = true, wifiOnly = cur.wifiOnlyDownloads)
-        }
+        repo.enqueueDownloadBatch(pending, preferUidt = true, wifiOnly = cur.wifiOnlyDownloads)
         val sizeGb = ImageModelCatalog.formatPackSizeGb(pack.totalDiskBytes)
         return if (isAr) {
             "جارٍ تنزيل ${ig.onboardingImagePackTitle} (+$sizeGb)…"
@@ -11193,9 +11228,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 "Not enough free storage for Voice pack — free up space and retry."
             }
         }
-        pending.forEach { art ->
-            repo.enqueueDownload(art, preferUidt = true, wifiOnly = cur.wifiOnlyDownloads)
-        }
+        repo.enqueueDownloadBatch(pending, preferUidt = true, wifiOnly = cur.wifiOnlyDownloads)
         val sizeLabel = HarmonyPackCatalog.formatPackGib(voiceArtifacts.sumOf { it.sizeBytes })
         return if (isAr) {
             "جارٍ تنزيل حزمة الصوت (\u2066~$sizeLabel\u2069)…"

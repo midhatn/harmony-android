@@ -164,4 +164,51 @@ class V42SideloadCuaHardeningUnitTest {
         assertFalse("Extended Arabic-Indic OTP digits must be redacted: $fa", fa.contains("۴۸۲۹۱۰"))
         assertTrue(fa.contains("[REDACTED_OTP]"))
     }
+
+    @Test
+    fun issue223_item8_hardwareTouchDuringBackendReadinessProbeBlocksDispatchAction() {
+        val dispatchCalls = AtomicInteger(0)
+        val callbackCancels = AtomicInteger(0)
+
+        val raceDriver = object : SideloadCuaExecutionDriver {
+            override val backend: SideloadCuaBackend = SideloadCuaBackend.ADB_TLS
+            override fun isBackendReady(): Boolean {
+                // Physical user touch arrives strictly INSIDE the blocking readiness probe,
+                // before beginAutonomousStep reaches dispatchAction() (#223 item 8 P1)!
+                assertTrue(
+                    SideloadCuaController.onHardwareTouchSignal(
+                        deviceId = 9,
+                        actionMasked = MotionEvent.ACTION_DOWN,
+                    ),
+                )
+                return true
+            }
+
+            override fun dispatchAction(actionSummary: String, normX: Int, normY: Int): Boolean {
+                dispatchCalls.incrementAndGet()
+                return true
+            }
+
+            override fun cancelImmediate() = Unit
+        }
+
+        SideloadCuaController.registerDriver(raceDriver)
+        SideloadCuaController.setDeveloperOptionsStateForTesting(true)
+        assertTrue(SideloadCuaController.setConsentAndEnabled(enabled = true, consentGranted = true))
+
+        val ok = SideloadCuaController.beginAutonomousStep(
+            actionSummary = "Tap Send",
+            normX = 500,
+            normY = 500,
+            onCancelRequested = { callbackCancels.incrementAndGet() },
+        )
+
+        assertFalse("Step MUST abort when hardware touch trips during isBackendReady()", ok)
+        assertEquals("driver.dispatchAction() MUST NEVER be invoked after user takeover", 0, dispatchCalls.get())
+        assertEquals(1, callbackCancels.get())
+        assertEquals(
+            PearlCursorPhase.PAUSED_USER_TAKEOVER,
+            SideloadCuaController.uiState.value.pearlCursor.phase,
+        )
+    }
 }

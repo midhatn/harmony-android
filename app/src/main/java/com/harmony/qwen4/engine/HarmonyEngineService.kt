@@ -1101,6 +1101,10 @@ class HarmonyEngineService : Service() {
             val suspendStatePath = resolveSuspendStatePath(cacheDir, isIncognito)
             val stateFile = suspendStatePath.takeIf { it.isNotBlank() }?.let { File(it) }
             val hadLiveEngine = !attachedExternal && HarmonyNative.safeIsRunning()
+            // Capture whether LLM_ENGINE actually held an NPU lease before suspending so Step 6
+            // re-acquires LLM_ENGINE strictly BEFORE safeResumeEngine() and never acquires an
+            // NPU lease for a CPU-only fallback session (#223 item 10).
+            val hadNpuLeaseBeforeSuspend = hadLiveEngine && (activeNpuLeaseToken != null)
             var usedNativeSuspend = false
             var boundConnection: ServiceConnection? = null
             var boundBinder: IBinder? = null
@@ -1132,9 +1136,6 @@ class HarmonyEngineService : Service() {
                 }
 
                 // Step 1: Suspend `:engine` cleanly if Qwen4 is running.
-                // [P2-1] Skip redundant pre-suspend loopback HTTP shrink/trim immediately before
-                // nativeSuspendEngine tears down `:engine`, and run Q4PC cache maintenance off the
-                // critical suspend path on a single-flight background IO job.
                 if (hadLiveEngine) {
                     if (!isIncognito && q4pcMaintenanceInFlight.compareAndSet(false, true)) {
                         scope.launch(Dispatchers.IO) {
@@ -1415,27 +1416,44 @@ class HarmonyEngineService : Service() {
                                 }
                                 lastStartConfig?.let { cfg -> launchEngine(cfg) }
                             } else if (usedNativeSuspend) {
-                                var resumed = false
-                                for (attempt in 1..VTCM_RESUME_MAX_ATTEMPTS) {
-                                    if (stopping.get() || !scope.isActive) break
-                                    val rRc = HarmonyNative.safeResumeEngine(suspendStatePath)
-                                    if (rRc >= 0) {
-                                        resumed = true
-                                        break
+                                // Re-acquire single-owner LLM_ENGINE NPU lease STRICTLY BEFORE calling
+                                // safeResumeEngine() (only when LLM actually held NPU before suspend;
+                                // CPU-only sessions stay lease-free) (#223 item 10).
+                                val resumeLease = decidePostHandoffResumeLease(
+                                    hadNpuLeaseBeforeSuspend = hadNpuLeaseBeforeSuspend,
+                                    forceCpuFallback = lastStartConfig?.forceCpuFallback == true,
+                                    npuLease = NdGuardNpuLease.shared,
+                                )
+                                if (!resumeLease.allowNativeResume) {
+                                    runCatching { HarmonyNative.safeStopServer() }
+                                    lastError = resumeLease.failureMessage
+                                    broadcastState(running = false, error = lastError)
+                                } else {
+                                    if (resumeLease.token != null) {
+                                        activeNpuLeaseToken = resumeLease.token
                                     }
-                                    delay(VTCM_RESUME_BACKOFF_STEP_MS * attempt)
-                                }
-                                if (resumed && !stopping.get() && scope.isActive) {
-                                    if (lastStartConfig?.forceCpuFallback != true) {
-                                        val reAcq = NdGuardNpuLease.shared.tryAcquire(
-                                            tenant = NpuTenant.LLM_ENGINE,
-                                            allowSameTenantReacquire = true,
-                                        )
-                                        if (reAcq.granted) activeNpuLeaseToken = reAcq.token
+                                    var resumed = false
+                                    for (attempt in 1..VTCM_RESUME_MAX_ATTEMPTS) {
+                                        if (stopping.get() || !scope.isActive) break
+                                        val rRc = HarmonyNative.safeResumeEngine(suspendStatePath)
+                                        if (rRc >= 0) {
+                                            resumed = true
+                                            break
+                                        }
+                                        delay(VTCM_RESUME_BACKOFF_STEP_MS * attempt)
                                     }
-                                    broadcastState(running = true, attached = false, loadStage = "4/4 Ready")
-                                } else if (!resumed && !stopping.get() && scope.isActive) {
-                                    lastStartConfig?.let { cfg -> launchEngine(cfg) }
+                                    if (resumed && !stopping.get() && scope.isActive) {
+                                        broadcastState(running = true, attached = false, loadStage = "4/4 Ready")
+                                    } else if (!resumed && !stopping.get() && scope.isActive) {
+                                        if (resumeLease.token != null) {
+                                            NdGuardNpuLease.shared.release(resumeLease.token)
+                                            activeNpuLeaseToken = null
+                                        }
+                                        lastStartConfig?.let { cfg -> launchEngine(cfg) }
+                                    } else if (resumeLease.token != null) {
+                                        NdGuardNpuLease.shared.release(resumeLease.token)
+                                        activeNpuLeaseToken = null
+                                    }
                                 }
                             } else if (!stopping.get() && scope.isActive) {
                                 lastStartConfig?.let { cfg -> launchEngine(cfg) }
@@ -1612,6 +1630,9 @@ class HarmonyEngineService : Service() {
         lastForwardedEngineThermalStatus = Int.MIN_VALUE
         releaseWakeLock()
         releaseWifiLock()
+        // Notify :app that :engine stopped cleanly (including STOP_SERVICE_DIRECT 60 s idle teardown)
+        // so :app never treats intentional unload as an unexpected crash (#223 item 4).
+        runCatching { broadcastState(running = false, error = lastError) }
         unregisterThermalListener()
         if (!attachedExternal) {
             dispatchNativeStopAsync()
@@ -2631,6 +2652,43 @@ class HarmonyEngineService : Service() {
                 token = null,
                 riskLevel = leaseRes.riskLevel,
             )
+        }
+
+        internal data class PostHandoffResumeLeaseDecision(
+            val allowNativeResume: Boolean,
+            val token: NpuLeaseToken? = null,
+            val failureMessage: String = "",
+        )
+
+        /**
+         * Pure-JVM testable post-handoff `NdGuardNpuLease` re-acquisition helper (#223 item 10):
+         * - When [hadNpuLeaseBeforeSuspend] is `false` (CPU-only fallback session) or
+         *   [forceCpuFallback] is `true`, resumes without spuriously acquiring `LLM_ENGINE`.
+         * - When [hadNpuLeaseBeforeSuspend] is `true`, acquires `LLM_ENGINE` strictly BEFORE
+         *   calling `safeResumeEngine()`, failing closed if another tenant owns HMX or thermal
+         *   status escalated to `CRITICAL`.
+         */
+        internal fun decidePostHandoffResumeLease(
+            hadNpuLeaseBeforeSuspend: Boolean,
+            forceCpuFallback: Boolean,
+            npuLease: NdGuardNpuLease = NdGuardNpuLease.shared,
+        ): PostHandoffResumeLeaseDecision {
+            if (!hadNpuLeaseBeforeSuspend || forceCpuFallback) {
+                return PostHandoffResumeLeaseDecision(allowNativeResume = true, token = null)
+            }
+            val reAcq = npuLease.tryAcquire(
+                tenant = NpuTenant.LLM_ENGINE,
+                allowSameTenantReacquire = true,
+            )
+            return if (reAcq.granted && reAcq.token != null) {
+                PostHandoffResumeLeaseDecision(allowNativeResume = true, token = reAcq.token)
+            } else {
+                PostHandoffResumeLeaseDecision(
+                    allowNativeResume = false,
+                    token = null,
+                    failureMessage = "Deferred engine NPU resume (${reAcq.reason})",
+                )
+            }
         }
 
         /**

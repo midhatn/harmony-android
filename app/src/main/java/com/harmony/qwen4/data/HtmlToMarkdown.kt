@@ -31,6 +31,28 @@ object HtmlToMarkdown {
     private val STRIP_BLOCK_TAGS = listOf("script", "style", "noscript", "svg", "nav", "header", "footer", "aside")
 
     /**
+     * ASCII-only lowercasing preserving strict 1:1 UTF-16 code-unit length and index parity
+     * with [src] (immune to Unicode length-expanding letters such as Turkish `İ` `U+0130`).
+     */
+    private fun lowercaseAsciiSameLength(src: String): String {
+        val n = src.length
+        var needsCopy = false
+        for (i in 0 until n) {
+            if (src[i] in 'A'..'Z') {
+                needsCopy = true
+                break
+            }
+        }
+        if (!needsCopy) return src
+        val chars = CharArray(n)
+        for (i in 0 until n) {
+            val c = src[i]
+            chars[i] = if (c in 'A'..'Z') (c.code + 32).toChar() else c
+        }
+        return String(chars)
+    }
+
+    /**
      * Linear O(N) tag-pair scanner/replacer: avoids quadratic `[\\s\\S]*?</tag>` regex backtracking
      * when inputs contain tens of thousands of unclosed opening tags (`<b id=k>` with no `</b>`).
      * Immediately breaks as soon as no closing tag remains in the suffix.
@@ -43,7 +65,7 @@ object HtmlToMarkdown {
         transform: (tagName: String, openAttrs: String, inner: String) -> String,
     ): String {
         if (input.isEmpty() || !input.contains('<')) return input
-        val lower = input.lowercase(java.util.Locale.ROOT)
+        val lower = lowercaseAsciiSameLength(input)
         // Fast O(N) check: ensure at least one closing tag exists before allocating output buffer
         var maxClosePos = -1
         for (cTag in closeTagNames) {
@@ -191,7 +213,7 @@ object HtmlToMarkdown {
         var work = input
         var iter = 0
         while (iter < maxIters) {
-            val lower = work.lowercase(java.util.Locale.ROOT)
+            val lower = lowercaseAsciiSameLength(work)
             var lastCloseStart = -1
             for (c in closeSuffixes) {
                 val idx = lower.lastIndexOf(c)
