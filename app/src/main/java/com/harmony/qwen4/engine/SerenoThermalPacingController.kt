@@ -302,6 +302,8 @@ data class SerenoPacingDecision(
     val fastRpcEwmaRttMs: Double = 0.0,
     val fastRpcSpikeRatio: Double = 1.0,
     val reason: String = "nominal",
+    val sustainedHeadroomDebounced: Boolean = false,
+    val sustainedHeadroomState: SustainedHeadroomState? = null,
 ) {
     /**
      * Maps this `SERENO` tier to the effective Android thermal status level for
@@ -341,20 +343,27 @@ data class SerenoPacingDecision(
  *    localized DSP junction DVFS clamps *before* skin-temperature sensors react.
  * 4. Battery level / charging state.
  */
-class SerenoThermalPacingController {
+class SerenoThermalPacingController(
+    private val clockMs: () -> Long = ::defaultMonotonicClockMs,
+    private val sustainedHeadroomGuard: SustainedHeadroomGuard = SustainedHeadroomGuard(clockMs = clockMs),
+) {
     private val lock = Any()
     private var lastDecision: SerenoPacingDecision = SerenoPacingDecision()
 
     fun currentDecision(): SerenoPacingDecision = synchronized(lock) { lastDecision }
 
+    fun currentSustainedHeadroomState(): SustainedHeadroomState = sustainedHeadroomGuard.snapshot()
+
     fun resetForTest() = synchronized(lock) {
         lastDecision = SerenoPacingDecision()
+        sustainedHeadroomGuard.resetForTest()
     }
 
     fun evaluate(
         thermalSnapshot: ThermalAndBatterySnapshot,
         fastRpcSnapshot: FastRpcRttSnapshot = FastRpcRttSnapshot(),
         computeHeadroom: ComputeHeadroomReading? = null,
+        nowMs: Long = clockMs(),
     ): SerenoPacingDecision {
         val severeThresh = thermalSnapshot.severeHeadroomThreshold
             .takeIf { it.isFinite() && it > 0.1f } ?: ImageOrchestrator.THERMAL_HEADROOM_DEFER
@@ -368,8 +377,18 @@ class SerenoThermalPacingController {
         val lowBattery = thermalSnapshot.batteryPercent in 0 until ImageOrchestrator.MIN_BATTERY_FOR_RETRY_PCT &&
             !thermalSnapshot.isCharging
 
-        val severeThermal = thermalSnapshot.thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE ||
-            (thermalHeadroom != null && thermalHeadroom >= severeThresh)
+        // HyperOS / Android 16 sustained-headroom debounce: transient single-sample headroom spikes
+        // step down smoothly instead of triggering premature CRITICAL_DEFER, while OS SEVERE/CRITICAL
+        // and sustained >= 20s (3+ consecutive readings) headroom escalate immediately.
+        val headroomState = sustainedHeadroomGuard.recordSample(
+            headroom30s = thermalHeadroom,
+            thermalStatus = thermalSnapshot.thermalStatus,
+            cutoffHeadroom = severeThresh,
+            nowMs = nowMs,
+        )
+
+        val osSevereThermal = thermalSnapshot.thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
+        val severeThermal = osSevereThermal || headroomState.sustainedCritical
         val moderateThermal = thermalSnapshot.thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE ||
             (thermalHeadroom != null && thermalHeadroom >= moderateThresh)
         val lightThermal = thermalSnapshot.thermalStatus >= PowerManager.THERMAL_STATUS_LIGHT ||
@@ -382,11 +401,16 @@ class SerenoThermalPacingController {
 
         val (tier, reason) = when {
             severeThermal ->
-                SerenoPacingTier.CRITICAL_DEFER to "thermal_severe"
+                SerenoPacingTier.CRITICAL_DEFER to when {
+                    osSevereThermal -> "thermal_severe"
+                    else -> "thermal_headroom_sustained"
+                }
             blindSpot && moderateThermal ->
                 SerenoPacingTier.CRITICAL_DEFER to "npu_fastrpc_blindspot_and_warm"
             blindSpot ->
                 SerenoPacingTier.THERMAL_STEP_DOWN to "npu_fastrpc_blindspot"
+            headroomState.transientSpikeSuppressed ->
+                SerenoPacingTier.THERMAL_STEP_DOWN to "thermal_headroom_transient_spike"
             moderateThermal ->
                 SerenoPacingTier.THERMAL_STEP_DOWN to "thermal_moderate"
             cpuCritical || gpuCritical ->
@@ -431,6 +455,8 @@ class SerenoThermalPacingController {
                 1.0
             },
             reason = reason,
+            sustainedHeadroomDebounced = headroomState.transientSpikeSuppressed,
+            sustainedHeadroomState = headroomState,
         )
         synchronized(lock) {
             lastDecision = decision
