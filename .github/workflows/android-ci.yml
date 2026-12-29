@@ -23,8 +23,6 @@ jobs:
     name: Play Debug APK, 16 KB Alignment & Audit
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      HARMONY_GRADLE_BUILD_CACHE_DIR: ${{ runner.temp }}/gradle-build-cache
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -49,6 +47,8 @@ jobs:
         run: chmod +x ./gradlew
 
       - name: Assemble Play debug APK and merge Play Release manifest
+        env:
+          HARMONY_GRADLE_BUILD_CACHE_DIR: ${{ runner.temp }}/gradle-build-cache
         run: |
           ./gradlew \
             :app:assemblePlayDebug \
@@ -185,7 +185,7 @@ jobs:
       - name: Bound Gradle build cache size
         run: |
           set -euo pipefail
-          CACHE_DIR="${HARMONY_GRADLE_BUILD_CACHE_DIR}"
+          CACHE_DIR="${RUNNER_TEMP}/gradle-build-cache"
           if [[ -d "$CACHE_DIR" ]]; then
             SIZE_KB="$(du -sk "$CACHE_DIR" | awk '{print $1}')"
             if (( SIZE_KB > 358400 )); then
@@ -198,8 +198,6 @@ jobs:
     name: Sideload Debug APK & 16 KB Alignment
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      HARMONY_GRADLE_BUILD_CACHE_DIR: ${{ runner.temp }}/gradle-build-cache
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -224,6 +222,8 @@ jobs:
         run: chmod +x ./gradlew
 
       - name: Assemble Sideload debug APK
+        env:
+          HARMONY_GRADLE_BUILD_CACHE_DIR: ${{ runner.temp }}/gradle-build-cache
         run: |
           ./gradlew \
             :app:assembleSideloadDebug \
@@ -245,7 +245,7 @@ jobs:
       - name: Bound Gradle build cache size
         run: |
           set -euo pipefail
-          CACHE_DIR="${HARMONY_GRADLE_BUILD_CACHE_DIR}"
+          CACHE_DIR="${RUNNER_TEMP}/gradle-build-cache"
           if [[ -d "$CACHE_DIR" ]]; then
             SIZE_KB="$(du -sk "$CACHE_DIR" | awk '{print $1}')"
             if (( SIZE_KB > 358400 )); then
