@@ -93,6 +93,7 @@ object SafZeroCopyByomMount {
         val displayName: String,
         val sizeBytes: Long,
         val validation: HarmonyBinaryValidator.ValidationResult,
+        val newlyPersistedGrant: Boolean = false,
     )
 
     data class OpenedSlotDescriptor(
@@ -102,6 +103,7 @@ object SafZeroCopyByomMount {
         val displayName: String,
         val headerPrefix: ByteArray,
         val closeable: Closeable,
+        val isProcFdReopenable: Boolean = true,
     ) {
         val procFdPath: String get() = "/proc/self/fd/$fd"
     }
@@ -132,6 +134,65 @@ object SafZeroCopyByomMount {
     }
 
     /**
+     * Pure helper computing which newly taken draft SAF URIs are no longer referenced by either
+     * active draft slots or any already-saved [CustomModelProfile] and should be released.
+     */
+    fun computeUnreferencedDraftUrisToRelease(
+        newlyTakenDraftUris: Set<String>,
+        keptDraftUris: Set<String>,
+        savedProfiles: List<CustomModelProfile>,
+    ): Set<String> {
+        if (newlyTakenDraftUris.isEmpty()) return emptySet()
+        val keptNormalized = keptDraftUris
+            .asSequence()
+            .map { it.trim() }
+            .filter { isContentUri(it) }
+            .toSet()
+        val savedNormalized = savedProfiles
+            .asSequence()
+            .flatMap { it.allSlotPaths().asSequence() }
+            .map { it.trim() }
+            .filter { isContentUri(it) }
+            .toSet()
+        return newlyTakenDraftUris
+            .asSequence()
+            .map { it.trim() }
+            .filter { isContentUri(it) && it !in keptNormalized && it !in savedNormalized }
+            .toSet()
+    }
+
+    /**
+     * Releases persistable read-only SAF URI grants in [candidateUris] that are not in
+     * [keptUris] and not referenced by any profile in [savedProfiles].
+     */
+    fun releaseUnreferencedUris(
+        context: Context,
+        candidateUris: Set<String>,
+        keptUris: Set<String>,
+        savedProfiles: List<CustomModelProfile>,
+    ): Int {
+        val toRelease = computeUnreferencedDraftUrisToRelease(
+            newlyTakenDraftUris = candidateUris,
+            keptDraftUris = keptUris,
+            savedProfiles = savedProfiles,
+        )
+        if (toRelease.isEmpty()) return 0
+        val cr = context.contentResolver
+        var released = 0
+        for (uriStr in toRelease) {
+            val ok = runCatching {
+                cr.releasePersistableUriPermission(
+                    Uri.parse(uriStr),
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+                true
+            }.getOrDefault(false)
+            if (ok) released++
+        }
+        return released
+    }
+
+    /**
      * Releases persistable read-only SAF URI grants owned solely by [removedProfile] that are not
      * referenced by any profile in [remainingProfiles].
      */
@@ -140,26 +201,12 @@ object SafZeroCopyByomMount {
         removedProfile: CustomModelProfile,
         remainingProfiles: List<CustomModelProfile>,
     ) {
-        val remainingUris = remainingProfiles
-            .flatMap { it.allSlotPaths() }
-            .filter { isContentUri(it) }
-            .map { it.trim() }
-            .toSet()
-        val toRelease = removedProfile
-            .allSlotPaths()
-            .filter { isContentUri(it) }
-            .map { it.trim() }
-            .distinct()
-            .filter { it !in remainingUris }
-        val cr = context.contentResolver
-        for (uriStr in toRelease) {
-            runCatching {
-                cr.releasePersistableUriPermission(
-                    Uri.parse(uriStr),
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                )
-            }
-        }
+        releaseUnreferencedUris(
+            context = context,
+            candidateUris = removedProfile.allSlotPaths().toSet(),
+            keptUris = emptySet(),
+            savedProfiles = remainingProfiles,
+        )
     }
 
     /**
@@ -186,6 +233,12 @@ object SafZeroCopyByomMount {
             return HarmonyBinaryValidator.ValidationResult(
                 valid = false,
                 errorMessage = "Selected SAF document is not a regular seekable local file; use standard Copy Import instead.",
+            )
+        }
+        if (!descriptor.isProcFdReopenable) {
+            return HarmonyBinaryValidator.ValidationResult(
+                valid = false,
+                errorMessage = "This storage provider blocks direct /proc/self/fd read-only re-open under Android Scoped Storage (EACCES). Turn OFF zero-copy mount to Copy Import instead.",
             )
         }
         return HarmonyBinaryValidator.validateBytes(
@@ -282,6 +335,7 @@ object SafZeroCopyByomMount {
                 displayName = safeName,
                 sizeBytes = desc.sizeBytes,
                 validation = validation,
+                newlyPersistedGrant = validation.valid && !hadGrantBefore,
             )
         }
     }
@@ -341,7 +395,7 @@ object SafZeroCopyByomMount {
         val opened = openAndroidSlotDescriptor(context, trimmed, ModelRole.TRUNK)
         val desc = opened.getOrNull() ?: return false
         return desc.closeable.use {
-            desc.fd >= 0 && desc.isRegularSeekable && desc.sizeBytes > 0L
+            desc.fd >= 0 && desc.isRegularSeekable && desc.isProcFdReopenable && desc.sizeBytes > 0L
         }
     }
 
@@ -393,6 +447,26 @@ object SafZeroCopyByomMount {
                 totalRead += n
             }
             val headerBytes = if (totalRead == toRead) buf else buf.copyOf(totalRead)
+            // Probe /proc/self/fd/<fd> read-only re-open explicitly: native C engine opens model
+            // paths via open("/proc/self/fd/<fd>", O_RDONLY) / fopen(..., "rb"), which re-runs
+            // Linux DAC/SELinux/FUSE checks under Scoped Storage (failing with EACCES on providers
+            // that disallow procfs symlink re-open). Fail closed here so broken profiles never save!
+            val procPath = "/proc/self/fd/$rawFd"
+            val procReopenable = try {
+                val probeFd = Os.open(procPath, OsConstants.O_RDONLY, 0)
+                runCatching { Os.close(probeFd) }
+                true
+            } catch (_: Throwable) {
+                false
+            }
+            if (!procReopenable) {
+                runCatching { pfd.close() }
+                return Result.failure(
+                    IllegalStateException(
+                        "This storage provider blocks direct /proc/self/fd read-only re-open under Android Scoped Storage (EACCES). Turn OFF zero-copy mount to Copy Import instead.",
+                    ),
+                )
+            }
             val displayName = queryDisplayName(context, uri)
                 ?.takeIf { it.isNotBlank() }
                 ?: displayNameForPath(uriString, fallback = fallbackDisplayNameForRole(expectedRole))
@@ -404,6 +478,7 @@ object SafZeroCopyByomMount {
                     displayName = displayName,
                     headerPrefix = headerBytes,
                     closeable = pfd,
+                    isProcFdReopenable = true,
                 ),
             )
         } catch (t: Throwable) {

@@ -1519,7 +1519,9 @@ private fun LoadCustomModelDialog(
     val dialogScope = rememberCoroutineScope()
     val draftProfileId = rememberSaveable { CustomModelProfile.newProfileId() }
     var profileName by rememberSaveable { mutableStateOf("") }
-    var mountZeroCopySaf by rememberSaveable { mutableStateOf(true) }
+    // Strictly opt-in (default OFF) so standard Copy Import stays the safe universal Play default.
+    var mountZeroCopySaf by rememberSaveable { mutableStateOf(false) }
+    var newlyTakenDraftUris by rememberSaveable { mutableStateOf(listOf<String>()) }
 
     var trunkPath by rememberSaveable { mutableStateOf("") }
     var trunkDisplayName by rememberSaveable { mutableStateOf("") }
@@ -1546,11 +1548,46 @@ private fun LoadCustomModelDialog(
     var engineLockError by remember { mutableStateOf<String?>(null) }
     var validatingSave by remember { mutableStateOf(false) }
 
+    fun activeDraftContentUris(
+        nextTrunk: String = trunkPath,
+        nextUseOfficialEngram: Boolean = useOfficialEngram,
+        nextEngram: String = engramPath,
+        nextUseOfficialTokenizer: Boolean = useOfficialTokenizer,
+        nextTokenizer: String = tokenizerPath,
+        nextDrafter: String = drafterPath,
+    ): Set<String> = buildSet {
+        if (SafZeroCopyByomMount.isContentUri(nextTrunk)) add(nextTrunk.trim())
+        if (!nextUseOfficialEngram && SafZeroCopyByomMount.isContentUri(nextEngram)) add(nextEngram.trim())
+        if (!nextUseOfficialTokenizer && SafZeroCopyByomMount.isContentUri(nextTokenizer)) add(nextTokenizer.trim())
+        if (SafZeroCopyByomMount.isContentUri(nextDrafter)) add(nextDrafter.trim())
+    }
+
+    fun pruneUnusedDraftGrants(kept: Set<String>) {
+        if (newlyTakenDraftUris.isEmpty()) return
+        val unused = newlyTakenDraftUris.filter { it !in kept }.toSet()
+        if (unused.isNotEmpty()) {
+            vm.releaseUnreferencedDraftSafGrants(candidateUris = unused, keptUris = kept)
+            newlyTakenDraftUris = newlyTakenDraftUris.filter { it in kept }
+        }
+    }
+
+    fun dismissAndReleaseDraftGrants() {
+        if (newlyTakenDraftUris.isNotEmpty()) {
+            vm.releaseUnreferencedDraftSafGrants(
+                candidateUris = newlyTakenDraftUris.toSet(),
+                keptUris = emptySet(),
+            )
+            newlyTakenDraftUris = emptyList()
+        }
+        onDismiss()
+    }
+
     fun applyValidation(
         role: ModelRole,
         resolvedPath: String?,
         displayLabel: String?,
         res: HarmonyBinaryValidator.ValidationResult,
+        newlyPersistedGrant: Boolean = false,
     ) {
         engineLockError = if (res.isBlockedEngineBinary) res.errorMessage else null
         if (res.isRawGguf) {
@@ -1558,11 +1595,22 @@ private fun LoadCustomModelDialog(
         } else if (res.valid) {
             ggufAlert = null
         }
+        if (newlyPersistedGrant && !resolvedPath.isNullOrBlank() && res.valid && SafZeroCopyByomMount.isContentUri(resolvedPath)) {
+            val normalized = resolvedPath.trim()
+            if (normalized !in newlyTakenDraftUris) {
+                newlyTakenDraftUris = newlyTakenDraftUris + normalized
+            }
+        }
+        var nextTrunk = trunkPath
+        var nextEngram = engramPath
+        var nextTok = tokenizerPath
+        var nextDraft = drafterPath
         when (role) {
             ModelRole.TRUNK -> {
                 trunkValidation = res
                 if (!resolvedPath.isNullOrBlank() && res.valid) {
                     trunkPath = resolvedPath
+                    nextTrunk = resolvedPath
                     val cleanLabel = displayLabel?.takeIf { it.isNotBlank() }
                         ?: SafZeroCopyByomMount.displayNameForPath(resolvedPath)
                     trunkDisplayName = cleanLabel
@@ -1575,18 +1623,21 @@ private fun LoadCustomModelDialog(
                 engramValidation = res
                 if (!resolvedPath.isNullOrBlank() && res.valid) {
                     engramPath = resolvedPath
+                    nextEngram = resolvedPath
                 }
             }
             ModelRole.TOKENIZER -> {
                 tokenizerValidation = res
                 if (!resolvedPath.isNullOrBlank() && res.valid) {
                     tokenizerPath = resolvedPath
+                    nextTok = resolvedPath
                 }
             }
             ModelRole.DFLASH2 -> {
                 drafterValidation = res
                 if (!resolvedPath.isNullOrBlank() && res.valid) {
                     drafterPath = resolvedPath
+                    nextDraft = resolvedPath
                 }
             }
             ModelRole.OVERLAY -> {
@@ -1597,6 +1648,14 @@ private fun LoadCustomModelDialog(
             }
             else -> Unit
         }
+        pruneUnusedDraftGrants(
+            activeDraftContentUris(
+                nextTrunk = nextTrunk,
+                nextEngram = nextEngram,
+                nextTokenizer = nextTok,
+                nextDrafter = nextDraft,
+            ),
+        )
     }
 
     val customSafPicker = rememberLauncherForActivityResult(
@@ -1605,8 +1664,8 @@ private fun LoadCustomModelDialog(
         if (uri != null) {
             val role = ModelRole.entries.firstOrNull { it.name == pendingPickRoleName } ?: ModelRole.TRUNK
             if (mountZeroCopySaf && SafZeroCopyByomMount.supportsZeroCopyMount(role)) {
-                vm.mountCustomFileZeroCopyForDraft(uri, role) { mountedUri, displayName, res ->
-                    applyValidation(role, mountedUri, displayName, res)
+                vm.mountCustomFileZeroCopyForDraft(uri, role) { mountedUri, displayName, newlyPersisted, res ->
+                    applyValidation(role, mountedUri, displayName, res, newlyPersistedGrant = newlyPersisted)
                 }
             } else {
                 vm.importCustomFileForDraft(uri, draftProfileId, role) { file, res ->
@@ -1624,7 +1683,7 @@ private fun LoadCustomModelDialog(
         (overlayPath.isBlank() || overlayValidation?.valid == true)
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { dismissAndReleaseDraftGrants() },
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(strings.byomDialogTitle, fontWeight = FontWeight.Bold)
@@ -1776,6 +1835,7 @@ private fun LoadCustomModelDialog(
                         trunkPath = it
                         trunkDisplayName = ""
                         trunkValidation = null
+                        pruneUnusedDraftGrants(activeDraftContentUris(nextTrunk = it))
                     },
                     url = trunkUrl,
                     onUrlChange = { trunkUrl = it },
@@ -1803,7 +1863,9 @@ private fun LoadCustomModelDialog(
                         val dl = vm.enqueueCustomUrlDownload(trunkUrl, draftProfileId, ModelRole.TRUNK)
                         dl.onSuccess { dest ->
                             trunkPath = dest.absolutePath
+                            trunkDisplayName = dest.name
                             trunkValidation = null
+                            pruneUnusedDraftGrants(activeDraftContentUris(nextTrunk = dest.absolutePath))
                             onToast(strings.byomDownloadingToast(dest.name))
                         }.onFailure { err ->
                             trunkValidation = HarmonyBinaryValidator.ValidationResult(
@@ -1823,7 +1885,10 @@ private fun LoadCustomModelDialog(
                         .toggleable(
                             value = useOfficialEngram,
                             role = Role.Switch,
-                            onValueChange = { useOfficialEngram = it },
+                            onValueChange = { enabled ->
+                                useOfficialEngram = enabled
+                                pruneUnusedDraftGrants(activeDraftContentUris(nextUseOfficialEngram = enabled))
+                            },
                         ),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -1844,6 +1909,7 @@ private fun LoadCustomModelDialog(
                         onPathChange = {
                             engramPath = it
                             engramValidation = null
+                            pruneUnusedDraftGrants(activeDraftContentUris(nextEngram = it))
                         },
                         url = engramUrl,
                         onUrlChange = { engramUrl = it },
@@ -1872,6 +1938,7 @@ private fun LoadCustomModelDialog(
                             dl.onSuccess { dest ->
                                 engramPath = dest.absolutePath
                                 engramValidation = null
+                                pruneUnusedDraftGrants(activeDraftContentUris(nextEngram = dest.absolutePath))
                                 onToast(strings.byomDownloadingToast(dest.name))
                             }.onFailure { err ->
                                 engramValidation = HarmonyBinaryValidator.ValidationResult(
@@ -1892,7 +1959,10 @@ private fun LoadCustomModelDialog(
                         .toggleable(
                             value = useOfficialTokenizer,
                             role = Role.Switch,
-                            onValueChange = { useOfficialTokenizer = it },
+                            onValueChange = { enabled ->
+                                useOfficialTokenizer = enabled
+                                pruneUnusedDraftGrants(activeDraftContentUris(nextUseOfficialTokenizer = enabled))
+                            },
                         ),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -1913,6 +1983,7 @@ private fun LoadCustomModelDialog(
                         onPathChange = {
                             tokenizerPath = it
                             tokenizerValidation = null
+                            pruneUnusedDraftGrants(activeDraftContentUris(nextTokenizer = it))
                         },
                         url = "",
                         onUrlChange = null,
@@ -1947,6 +2018,7 @@ private fun LoadCustomModelDialog(
                     onPathChange = {
                         drafterPath = it
                         drafterValidation = null
+                        pruneUnusedDraftGrants(activeDraftContentUris(nextDrafter = it))
                     },
                     url = "",
                     onUrlChange = null,
@@ -2104,6 +2176,17 @@ private fun LoadCustomModelDialog(
                                 trunkDisplayName = resolvedLabel,
                             )
                             vm.saveCustomProfile(profile, activate = true)
+                            if (newlyTakenDraftUris.isNotEmpty()) {
+                                val keptOnSave = profile.allSlotPaths()
+                                    .filter { SafZeroCopyByomMount.isContentUri(it) }
+                                    .map { it.trim() }
+                                    .toSet()
+                                vm.releaseUnreferencedDraftSafGrants(
+                                    candidateUris = newlyTakenDraftUris.toSet(),
+                                    keptUris = keptOnSave,
+                                )
+                                newlyTakenDraftUris = emptyList()
+                            }
                             onToast(strings.byomActivatedToast(profile.displayName))
                             onDismiss()
                         } finally {
@@ -2116,7 +2199,7 @@ private fun LoadCustomModelDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(onClick = { dismissAndReleaseDraftGrants() }) {
                 Text(strings.cancelLabel)
             }
         },
