@@ -738,7 +738,13 @@ object ImageOrchestrator {
                                 scene
                             }
                             bb.scenePrompt = MingPromptEnhancer.applyTransparentRgbaPrefix(baseScene, transparentRgba)
-                            bb.aspectRatio = aspect
+                            // Preserve exact canvas/mask bucket aspect ratio for FLUX.2 brush inpaint so
+                            // Engine q4_img_runtime.c always receives cw == mw == dec_w and ch == mh == dec_h.
+                            val hasLockedInpaintMask = (bb.extras["flux2StudioConfig"] as? com.harmony.qwen4.image.Flux2StudioConfig)
+                                ?.hasInpaintMask == true
+                            if (!hasLockedInpaintMask) {
+                                bb.aspectRatio = aspect
+                            }
                             StageDirective.Continue
                         }
                     }

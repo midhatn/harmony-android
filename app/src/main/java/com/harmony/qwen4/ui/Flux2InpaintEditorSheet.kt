@@ -2,6 +2,7 @@
 package com.harmony.qwen4.ui
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -86,8 +87,11 @@ import androidx.compose.ui.window.DialogProperties
 import com.harmony.qwen4.data.MediaCache
 import com.harmony.qwen4.image.Flux2BrushPoint
 import com.harmony.qwen4.image.Flux2BrushStroke
+import com.harmony.qwen4.image.Flux2InpaintCanvasPlanner
 import com.harmony.qwen4.image.Flux2MaskRasterizer
 import com.harmony.qwen4.image.Flux2StudioConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -129,10 +133,28 @@ fun Flux2InpaintEditorDialog(
 
     LaunchedEffect(canvasMediaRef) {
         isLoading = true
-        val bmp = runCatching { MediaCache.loadFullBitmapAsync(context, canvasMediaRef) }.getOrNull()
+        val bmp = runCatching {
+            if (Flux2InpaintCanvasPlanner.isStagedCanvasRef(canvasMediaRef)) {
+                withContext(Dispatchers.IO) {
+                    val staged = Flux2InpaintCanvasPlanner.resolveStagedCanvasFile(context, canvasMediaRef)
+                    if (staged != null && staged.isFile) {
+                        BitmapFactory.decodeFile(staged.absolutePath)
+                    } else {
+                        null
+                    }
+                }
+            } else {
+                MediaCache.loadFullBitmapAsync(context, canvasMediaRef)
+            }
+        }.getOrNull()
         sourceBitmap = bmp
         imageBitmap = bmp?.asImageBitmap()
         isLoading = false
+    }
+
+    val handleDismiss = {
+        Flux2InpaintCanvasPlanner.deleteStagedCanvasIfTemporary(context, canvasMediaRef)
+        onDismiss()
     }
 
     val strokes = remember(canvasMediaRef) { mutableStateListOf<Flux2BrushStroke>() }
@@ -167,7 +189,7 @@ fun Flux2InpaintEditorDialog(
     val imageAspect = (srcW.toFloat() / srcH.toFloat()).coerceIn(0.55f, 1.85f)
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = handleDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         Surface(
@@ -209,7 +231,7 @@ fun Flux2InpaintEditorDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    IconButton(onClick = onDismiss) {
+                    IconButton(onClick = handleDismiss) {
                         Icon(Icons.Default.Close, contentDescription = strings.closeLabel)
                     }
                 }
@@ -556,7 +578,7 @@ fun Flux2InpaintEditorDialog(
                     horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    TextButton(onClick = onDismiss) {
+                    TextButton(onClick = handleDismiss) {
                         Text(strings.cancelLabel)
                     }
                     Spacer(Modifier.width(8.dp))

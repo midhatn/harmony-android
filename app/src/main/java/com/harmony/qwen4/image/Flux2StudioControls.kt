@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.image
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
 import androidx.compose.runtime.Immutable
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
+import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.ceil
 import kotlin.math.cos
@@ -706,6 +710,182 @@ object Flux2SnapbackCompositor {
             val targetPath = target.path
             val dirPath = canonDir.path
             targetPath == dirPath || targetPath.startsWith("$dirPath${File.separator}")
+        }
+    }
+}
+
+/**
+ * Exact bucket target geometry (`aspectRatio`, `targetWidth`, `targetHeight`) for FLUX.2
+ * brush-mask inpainting matching `ImageOrchestrator.dimensionsForAspectRatio()` and Engine
+ * PR `#308`'s strict `cw == mw == dec_w && ch == mh == dec_h` PNG contract.
+ */
+@Immutable
+data class Flux2InpaintTargetSpec(
+    val aspectRatio: String,
+    val targetWidth: Int,
+    val targetHeight: Int,
+)
+
+/**
+ * Pure-JVM testable staging & dimension planner for FLUX.2 brush-mask inpainting:
+ * - Maps arbitrary source photo dimensions (gallery photos, chat JPEGs, `512`/`672`/`1024`
+ *   generations) to the exact `1024`-base bucket dimensions used by `ImageOrchestrator` so
+ *   Engine `q4_img_runtime.c` ALWAYS receives `cw == mw == dec_w && ch == mh == dec_h` PNGs.
+ * - Stages unedited user gallery photos strictly in app cache (`image_staging/` or
+ *   `incognito_gen/`) WITHOUT injecting `trainedAlgorithmicMedia` AI provenance XMP and
+ *   deletes them cleanly if the user cancels the editor.
+ */
+object Flux2InpaintCanvasPlanner {
+    const val STAGED_CANVAS_REF_PREFIX: String = "flux2_staged:"
+    const val STAGING_SUBDIR: String = "image_staging"
+    private const val INCOGNITO_GEN_SUBDIR: String = "incognito_gen"
+
+    fun selectAspectRatioForSource(sourceWidth: Int, sourceHeight: Int): String {
+        val w = sourceWidth.coerceAtLeast(1)
+        val h = sourceHeight.coerceAtLeast(1)
+        val ratio = w.toFloat() / h.toFloat()
+        return when {
+            ratio >= 1.60f -> "16:9"
+            ratio <= 0.625f -> "9:16"
+            ratio >= 1.40f -> "3:2"
+            ratio <= 0.715f -> "2:3"
+            ratio >= 1.15f -> "4:3"
+            ratio <= 0.87f -> "3:4"
+            else -> "1:1"
+        }
+    }
+
+    /**
+     * Resolves the exact `(aspectRatio, targetWidth, targetHeight)` matching
+     * `ImageOrchestrator.dimensionsForAspectRatio(aspectRatio, baseRes = 1024)`.
+     */
+    fun resolveTargetSpec(sourceWidth: Int, sourceHeight: Int): Flux2InpaintTargetSpec {
+        val aspect = selectAspectRatioForSource(sourceWidth, sourceHeight)
+        val (w, h) = when (aspect) {
+            "16:9" -> 1280 to 720
+            "9:16" -> 720 to 1280
+            "4:3" -> 1152 to 864
+            "3:4" -> 864 to 1152
+            "3:2" -> 1248 to 832
+            "2:3" -> 832 to 1248
+            else -> 1024 to 1024
+        }
+        return Flux2InpaintTargetSpec(aspectRatio = aspect, targetWidth = w, targetHeight = h)
+    }
+
+    fun isStagedCanvasRef(ref: String): Boolean {
+        if (!ref.startsWith(STAGED_CANVAS_REF_PREFIX)) return false
+        val name = ref.removePrefix(STAGED_CANVAS_REF_PREFIX)
+        if (name.isBlank() || name.length > 96) return false
+        if (name.contains('/') || name.contains('\\') || name.contains("..")) return false
+        return name.endsWith(".png", ignoreCase = true)
+    }
+
+    /**
+     * Pure-JVM helper staging raw user photo PNG bytes strictly into [stagingDir] WITHOUT
+     * injecting IPTC `trainedAlgorithmicMedia` AI provenance metadata.
+     */
+    fun stageRawUserPhotoBytesToStagingDir(
+        stagingDir: File,
+        rawPngBytes: ByteArray,
+    ): String? {
+        if (rawPngBytes.isEmpty()) return null
+        return runCatching {
+            stagingDir.mkdirs()
+            val filename = "flux2_pick_${UUID.randomUUID().toString().replace("-", "").take(16)}.png"
+            val target = File(stagingDir, filename)
+            val tmp = File(stagingDir, "$filename.tmp")
+            try {
+                tmp.writeBytes(rawPngBytes)
+                if (!tmp.renameTo(target)) {
+                    target.writeBytes(rawPngBytes)
+                    runCatching { tmp.delete() }
+                }
+            } catch (t: Throwable) {
+                runCatching { tmp.delete() }
+                throw t
+            }
+            "$STAGED_CANVAS_REF_PREFIX$filename"
+        }.getOrNull()
+    }
+
+    /**
+     * Resolves a validated `flux2_staged:<name>.png` ref strictly inside `<cacheDir>/image_staging`
+     * or `<cacheDir>/incognito_gen` (rejects path traversal and symlinks outside allowed dirs).
+     */
+    fun resolveStagedCanvasFileInDirs(cacheDir: File, ref: String): File? {
+        if (!isStagedCanvasRef(ref)) return null
+        val name = ref.removePrefix(STAGED_CANVAS_REF_PREFIX)
+        val candidates = listOf(
+            File(cacheDir, STAGING_SUBDIR),
+            File(cacheDir, INCOGNITO_GEN_SUBDIR),
+        )
+        for (dir in candidates) {
+            val f = File(dir, name)
+            if (Flux2SnapbackCompositor.isSafeConfinedImageFile(f.absolutePath, listOf(dir))) {
+                return f
+            }
+        }
+        return null
+    }
+
+    fun resolveStagedCanvasFile(context: Context, ref: String): File? =
+        resolveStagedCanvasFileInDirs(context.cacheDir, ref)
+
+    fun deleteStagedCanvasIfTemporary(context: Context, ref: String): Boolean {
+        val f = resolveStagedCanvasFile(context, ref) ?: return false
+        return runCatching { f.delete() }.getOrDefault(false)
+    }
+
+    /**
+     * Decodes any source image file (`.jpg` or `.png`), composites onto an opaque white ARGB_8888
+     * surface at exact [targetWidth] x [targetHeight], and writes a lossless PNG (no AI XMP) so
+     * Engine PR `#308`'s `q4_img_read_png_rgb` ALWAYS sees exact `cw == dec_w && ch == dec_h`.
+     */
+    fun stageCanvasAsExactPng(
+        sourceFile: File,
+        targetWidth: Int,
+        targetHeight: Int,
+        outPngFile: File,
+    ): Boolean {
+        if (!sourceFile.isFile || sourceFile.length() <= 0L) return false
+        val dstW = targetWidth.coerceAtLeast(1)
+        val dstH = targetHeight.coerceAtLeast(1)
+        var decoded: Bitmap? = null
+        var scaled: Bitmap? = null
+        var opaque: Bitmap? = null
+        return try {
+            decoded = BitmapFactory.decodeFile(sourceFile.absolutePath) ?: return false
+            scaled = if (decoded.width != dstW || decoded.height != dstH) {
+                Bitmap.createScaledBitmap(decoded, dstW, dstH, true)
+            } else {
+                decoded
+            }
+            opaque = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(opaque)
+            canvas.drawColor(Color.WHITE)
+            canvas.drawBitmap(scaled, 0f, 0f, null)
+            outPngFile.parentFile?.mkdirs()
+            val tmp = File(outPngFile.parentFile, "${outPngFile.name}.tmp")
+            val ok = FileOutputStream(tmp).use { fos ->
+                opaque.compress(Bitmap.CompressFormat.PNG, 100, fos)
+            }
+            if (!ok) {
+                runCatching { tmp.delete() }
+                return false
+            }
+            if (!tmp.renameTo(outPngFile)) {
+                tmp.copyTo(outPngFile, overwrite = true)
+                runCatching { tmp.delete() }
+            }
+            outPngFile.isFile && outPngFile.length() > 8L
+        } catch (_: Throwable) {
+            runCatching { outPngFile.delete() }
+            false
+        } finally {
+            opaque?.recycle()
+            if (scaled != null && scaled !== decoded) scaled.recycle()
+            decoded?.recycle()
         }
     }
 }

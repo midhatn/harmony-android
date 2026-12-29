@@ -2,11 +2,13 @@
 package com.harmony.qwen4
 
 import com.harmony.qwen4.data.ImageOrchestrator
+import com.harmony.qwen4.data.PngProvenanceWriter
 import com.harmony.qwen4.engine.AgentStage
 import com.harmony.qwen4.engine.ImageDitCacheMode
 import com.harmony.qwen4.engine.PipelineBlackboard
 import com.harmony.qwen4.image.Flux2BrushPoint
 import com.harmony.qwen4.image.Flux2BrushStroke
+import com.harmony.qwen4.image.Flux2InpaintCanvasPlanner
 import com.harmony.qwen4.image.Flux2MaskRasterizer
 import com.harmony.qwen4.image.Flux2SnapbackCompositor
 import com.harmony.qwen4.image.Flux2StudioConfig
@@ -339,5 +341,116 @@ class V42Flux2StudioUiUnitTest {
         val manifestSrc = resolveAppFile("src/main/AndroidManifest.xml").readText()
         assertFalse(manifestSrc.contains("READ_MEDIA_IMAGES"))
         assertFalse(manifestSrc.contains("READ_EXTERNAL_STORAGE"))
+    }
+
+    @Test
+    fun flux2InpaintCanvasPlanner_matchesImageOrchestratorExactBucketDimensionsForArbitraryAndLowResSources() {
+        // Arbitrary gallery photo sizes, chat JPEGs, and 512/672 generated images MUST all map to exact
+        // ImageOrchestrator.dimensionsForAspectRatio(spec.aspectRatio) buckets so Engine q4_img_runtime.c
+        // always receives cw == mw == dec_w and ch == mh == dec_h (no Q4_IMG_ERR_ARG).
+        val sampleSizes = listOf(
+            1000 to 750,   // non-bucket 4:3 gallery photo
+            756 to 1008,   // non-bucket 3:4 portrait phone photo
+            1440 to 810,   // non-bucket 16:9 screenshot
+            720 to 1560,   // tall 9:16 portrait
+            1500 to 1000,  // DSLR 3:2 landscape
+            900 to 1350,   // DSLR 2:3 portrait
+            512 to 512,    // 512px generated image
+            672 to 672,    // 672px generated image
+            1024 to 1024,  // 1024px generated image
+        )
+        for ((srcW, srcH) in sampleSizes) {
+            val spec = Flux2InpaintCanvasPlanner.resolveTargetSpec(srcW, srcH)
+            val (decW, decH) = ImageOrchestrator.dimensionsForAspectRatio(spec.aspectRatio)
+            assertEquals("Target width must equal Engine dec_w for ${srcW}x${srcH}", decW, spec.targetWidth)
+            assertEquals("Target height must equal Engine dec_h for ${srcW}x${srcH}", decH, spec.targetHeight)
+            assertTrue("Target width must be multiple of 16", spec.targetWidth % 16 == 0)
+            assertTrue("Target height must be multiple of 16", spec.targetHeight % 16 == 0)
+        }
+    }
+
+    @Test
+    fun flux2InpaintCanvasPlanner_stagesUserGalleryPhotoInCacheWithoutAiProvenanceXmp() {
+        val cacheDir = tempFolder.newFolder("cache_root")
+        val stagingDir = File(cacheDir, Flux2InpaintCanvasPlanner.STAGING_SUBDIR)
+        // Minimal valid 1x1 PNG (no XMP / no trainedAlgorithmicMedia chunk)
+        val rawMinimalPng = byteArrayOf(
+            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90.toByte(), 0x77, 0x53, 0xDE.toByte(),
+            0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54,
+            0x08, 0xD7.toByte(), 0x63, 0xF8.toByte(), 0xCF.toByte(), 0xC0.toByte(), 0x00, 0x00, 0x03, 0x01, 0x01, 0x00,
+            0x18, 0xDD.toByte(), 0x8D.toByte(), 0xB0.toByte(),
+            0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
+            0xAE.toByte(), 0x42, 0x60, 0x82.toByte(),
+        )
+        val ref = Flux2InpaintCanvasPlanner.stageRawUserPhotoBytesToStagingDir(stagingDir, rawMinimalPng)
+        assertNotNull("Expected valid staged ref", ref)
+        assertTrue(Flux2InpaintCanvasPlanner.isStagedCanvasRef(ref!!))
+
+        val stagedFile = Flux2InpaintCanvasPlanner.resolveStagedCanvasFileInDirs(cacheDir, ref)
+        assertNotNull("Staged photo must resolve strictly inside cacheDir/image_staging", stagedFile)
+        assertTrue(stagedFile!!.isFile)
+
+        // Unedited gallery photo MUST NOT be stamped with trainedAlgorithmicMedia AI XMP!
+        val prov = PngProvenanceWriter.verifyPngProvenance(stagedFile.readBytes())
+        assertTrue("Staged bytes must be valid PNG", prov.validPng)
+        assertFalse(
+            "Unedited gallery photo MUST NOT have trainedAlgorithmicMedia AI stamp",
+            prov.hasTrainedAlgorithmicMediaXmp,
+        )
+
+        // Path traversal refs must be rejected fail-closed
+        assertFalse(Flux2InpaintCanvasPlanner.isStagedCanvasRef("flux2_staged:../escape.png"))
+        assertNull(Flux2InpaintCanvasPlanner.resolveStagedCanvasFileInDirs(cacheDir, "flux2_staged:../escape.png"))
+        assertFalse(Flux2InpaintCanvasPlanner.isStagedCanvasRef("regular_media.png"))
+    }
+
+    @Test
+    fun imageOrchestrator_locksInpaintAspectRatioAgainstPromptDraftingOverride() {
+        val spec = Flux2InpaintCanvasPlanner.resolveTargetSpec(1000, 750)
+        assertEquals("4:3", spec.aspectRatio)
+        val cfg = Flux2StudioConfig(
+            snapbackBackgroundLock = true,
+            canvasImagePath = "/cache/flux2_canvas.png",
+            maskImagePath = "/cache/flux2_mask.png",
+            denoiseStrength = 0.75f,
+        )
+        val stages = ImageOrchestrator.buildImageStudioPipeline(
+            defaultSteps = 4,
+            requiredMemMb = 2048L,
+            includePromptDrafting = true,
+            enableArabicTypographyHarmonizer = false,
+            enableMingPromptEnhance = false,
+            transparentRgba = false,
+        )
+        val llmStage = stages.filterIsInstance<AgentStage.LlmStage>().first()
+        val t2iStage = stages.filterIsInstance<AgentStage.ImageT2iStage>().first()
+        val bb = PipelineBlackboard(
+            runId = 99L,
+            userPrompt = "Replace jacket with wool coat",
+            isIncognito = false,
+            isArabicUi = false,
+            aspectRatio = spec.aspectRatio,
+            isPhotoEdit = true,
+            referenceImagePath = "/cache/flux2_canvas.png",
+        ).apply {
+            extras["flux2StudioConfig"] = cfg
+        }
+        // Simulate Qwen4 prompt drafter attempting to change aspect_ratio to 1:1
+        val directive = llmStage.onComplete(
+            bb,
+            """```json
+{"tool":"edit_image","prompt":"Wool coat in warm light","aspect_ratio":"1:1"}
+```""",
+        )
+        assertEquals("4:3", bb.aspectRatio)
+        assertEquals(com.harmony.qwen4.engine.StageDirective.Continue, directive)
+
+        val jobs = t2iStage.slotsProvider(bb)
+        assertEquals(1, jobs.size)
+        assertEquals(spec.targetWidth, jobs.first().width)
+        assertEquals(spec.targetHeight, jobs.first().height)
     }
 }
