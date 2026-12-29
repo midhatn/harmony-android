@@ -5,16 +5,35 @@ import android.content.Context
 import android.os.Build
 import android.os.PerformanceHintManager
 import android.os.Process
+import android.os.SystemClock
 import android.os.WorkDuration
 import androidx.annotation.RequiresApi
 import java.io.Closeable
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+
+/**
+ * `CLOCK_MONOTONIC` nanosecond clock required by Android 15/16 `android.os.WorkDuration`
+ * (`SystemClock.uptimeNanos()` on API 35+, `System.nanoTime()` on API 31–34 / pure JVM).
+ * Never uses `CLOCK_BOOTTIME` (`elapsedRealtimeNanos`).
+ */
+internal fun defaultAdpfMonotonicUptimeClockNs(): Long =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+        runCatching { readUptimeNanosApi35() }.getOrElse { System.nanoTime() }
+    } else {
+        System.nanoTime()
+    }
+
+@RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
+private fun readUptimeNanosApi35(): Long = SystemClock.uptimeNanos()
 
 /**
  * Structured actual work duration reported to Android ADPF (`PerformanceHintManager.Session`).
  *
  * On Android 15+ (API 35+), `actualTotalDurationNs`, `actualCpuDurationNs`, `actualGpuDurationNs`,
- * and `workPeriodStartTimestampNs` are forwarded via `android.os.WorkDuration`. On API 31–34,
- * `actualTotalDurationNs` is forwarded via `Session.reportActualWorkDuration(long)`.
+ * and `workPeriodStartTimestampNs` are forwarded via `android.os.WorkDuration`. Android 15/16
+ * requires `actualTotalDurationNs > 0`, `(actualCpuDurationNs > 0 || actualGpuDurationNs > 0)`,
+ * and `workPeriodStartTimestampNs > 0` (`CLOCK_MONOTONIC`).
  */
 data class AdpfWorkDurationSample(
     val actualTotalDurationNs: Long,
@@ -25,7 +44,8 @@ data class AdpfWorkDurationSample(
     val isValid: Boolean
         get() = actualTotalDurationNs > 0L &&
             actualCpuDurationNs >= 0L &&
-            actualGpuDurationNs >= 0L
+            actualGpuDurationNs >= 0L &&
+            (actualCpuDurationNs > 0L || actualGpuDurationNs > 0L)
 }
 
 /**
@@ -81,9 +101,11 @@ interface AdpfPlatformBackend {
  *   unconditionally closes the OS session on [close].
  */
 class AdpfWorkDurationController(
-    private val clockNs: () -> Long = ::defaultMonotonicClockNs,
+    private val clockNs: () -> Long = ::defaultAdpfMonotonicUptimeClockNs,
     private val initialTargetWorkDurationNs: Long = DEFAULT_TARGET_WORK_DURATION_NS,
 ) : Closeable {
+
+    internal fun readClockNs(): Long = clockNs()
 
     private val lock = Any()
 
@@ -176,6 +198,40 @@ class AdpfWorkDurationController(
     }
 
     /**
+     * Off-main-thread serialized Android lifecycle entry point: captures [workerTids] immediately
+     * on the calling thread (e.g., UI `Process.myTid()` in `MainActivity.onStart()`) and dispatches
+     * `PerformanceHintManager.createHintSession()` Binder IPC strictly on a background daemon
+     * executor so the UI Main Thread never blocks on PowerHAL Binder IPC.
+     */
+    fun startFromAndroidAsync(
+        context: Context,
+        workerTids: IntArray = intArrayOf(safeMyTid()),
+        targetDurationNs: Long = targetWorkDurationNs,
+    ) {
+        val appCtx = context.applicationContext
+        val capturedTids = workerTids.copyOf()
+        adpfBinderExecutor.execute {
+            runCatching {
+                startFromAndroid(
+                    context = appCtx,
+                    workerTids = capturedTids,
+                    targetDurationNs = targetDurationNs,
+                )
+            }
+        }
+    }
+
+    /**
+     * Off-main-thread serialized teardown paired with [startFromAndroidAsync] so FIFO ordering
+     * (`start -> close`) is preserved without executing Binder IPC on the UI Main Thread.
+     */
+    fun closeAsync() {
+        adpfBinderExecutor.execute {
+            runCatching { close() }
+        }
+    }
+
+    /**
      * Registers a compute worker thread TID and updates the active ADPF session thread set.
      */
     fun registerWorkerThread(tid: Int): Boolean = synchronized(lock) {
@@ -261,9 +317,18 @@ class AdpfWorkDurationController(
             throttledSamplesCount++
             return false
         }
+        val resolvedStartNs = if (sample.workPeriodStartTimestampNs > 0L) {
+            sample.workPeriodStartTimestampNs
+        } else {
+            (nowNs - sample.actualTotalDurationNs).coerceAtLeast(1L)
+        }
+        val normalizedCpu = sample.actualCpuDurationNs.coerceIn(0L, sample.actualTotalDurationNs)
+        val normalizedGpu = sample.actualGpuDurationNs.coerceIn(0L, sample.actualTotalDurationNs)
+        if (normalizedCpu <= 0L && normalizedGpu <= 0L) return false
         val normalized = sample.copy(
-            actualCpuDurationNs = sample.actualCpuDurationNs.coerceIn(0L, sample.actualTotalDurationNs),
-            actualGpuDurationNs = sample.actualGpuDurationNs.coerceIn(0L, sample.actualTotalDurationNs),
+            actualCpuDurationNs = normalizedCpu,
+            actualGpuDurationNs = normalizedGpu,
+            workPeriodStartTimestampNs = resolvedStartNs,
         )
         val ok = runCatching {
             active.reportActualWorkDuration(normalized)
@@ -379,9 +444,7 @@ class AdpfWorkDurationController(
                 actualTotalDurationNanos = sample.actualTotalDurationNs
                 actualCpuDurationNanos = sample.actualCpuDurationNs
                 actualGpuDurationNanos = sample.actualGpuDurationNs
-                if (sample.workPeriodStartTimestampNs > 0L) {
-                    workPeriodStartTimestampNanos = sample.workPeriodStartTimestampNs
-                }
+                workPeriodStartTimestampNanos = sample.workPeriodStartTimestampNs.coerceAtLeast(1L)
             }
             session.reportActualWorkDuration(wd)
         }
@@ -425,13 +488,26 @@ class AdpfWorkDurationController(
 
     companion object {
         const val MIN_TARGET_WORK_DURATION_NS: Long = 1_000_000L // 1 ms
-        const val DEFAULT_TARGET_WORK_DURATION_NS: Long = 33_333_333L // ~30 Hz token/frame pacing target
+        const val DEFAULT_TARGET_WORK_DURATION_NS: Long = 33_333_333L // ~30 Hz UI frame pacing target
+        const val DEFAULT_PIPELINE_STAGE_TARGET_NS: Long = 1_000_000_000L // 1 s background stage target
         const val MAX_TARGET_WORK_DURATION_NS: Long = 5_000_000_000L // 5 s
         const val MIN_UPDATE_RATE_NS: Long = 1_000_000L // 1 ms floor against broken HAL 0
         const val DEFAULT_PREFERRED_UPDATE_RATE_NS: Long = 16_666_667L // ~60 Hz
 
-        /** Process-wide shared ADPF controller for telemetry & scheduler integration. */
+        private val adpfBinderExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "harmony-adpf-ipc").apply { isDaemon = true }
+        }
+
+        /** Process-wide `:app` UI-frame ADPF controller (`33.3 ms` target, owned by `MainActivity`). */
         val shared: AdpfWorkDurationController = AdpfWorkDurationController()
+
+        /**
+         * Dedicated background pipeline ADPF controller (`1 s` target) isolated from the `33.3 ms`
+         * UI-frame session so multi-second LLM/Image stages never trigger 300× UI deadline misses.
+         */
+        val pipelineShared: AdpfWorkDurationController = AdpfWorkDurationController(
+            initialTargetWorkDurationNs = DEFAULT_PIPELINE_STAGE_TARGET_NS,
+        )
 
         fun clampTargetWorkDurationNs(rawNs: Long): Long =
             rawNs.coerceIn(MIN_TARGET_WORK_DURATION_NS, MAX_TARGET_WORK_DURATION_NS)

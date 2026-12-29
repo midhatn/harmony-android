@@ -136,6 +136,65 @@ data class AdaptiveSpecCounters(
     }
 }
 
+/**
+ * Native `:engine` PR `#320` `"kv_aead"` telemetry snapshot parsed from `/health` &
+ * `HarmonyNative.nativeGetTelemetryJson()`.
+ */
+@Immutable
+data class NativeKvAeadTelemetry(
+    val enabled: Boolean = false,
+    val active: Boolean = false,
+    val shredded: Boolean = false,
+    val sessionEpoch: Long = 0L,
+    val shredEvents: Long = 0L,
+    val lastShredNs: Long = 0L,
+    val lastShredReason: String = "none",
+    val hasLiveField: Boolean = false,
+) {
+    companion object {
+        fun fromJsonObject(root: JSONObject): NativeKvAeadTelemetry {
+            val obj = root.optJSONObject("kv_aead") ?: return NativeKvAeadTelemetry()
+            return NativeKvAeadTelemetry(
+                enabled = obj.optBoolean("enabled", false),
+                active = obj.optBoolean("active", false),
+                shredded = obj.optBoolean("shredded", false),
+                sessionEpoch = obj.optLong("session_epoch", 0L).coerceAtLeast(0L),
+                shredEvents = obj.optLong("shred_events", 0L).coerceAtLeast(0L),
+                lastShredNs = obj.optLong("last_shred_ns", 0L).coerceAtLeast(0L),
+                lastShredReason = obj.optString("last_shred_reason", "none").trim().take(32).ifEmpty { "none" },
+                hasLiveField = true,
+            )
+        }
+    }
+}
+
+/**
+ * Native `:engine` PR `#320` `"hkv_policy"` telemetry snapshot parsed from `/health` &
+ * `HarmonyNative.nativeGetTelemetryJson()`.
+ */
+@Immutable
+data class NativeHkvPolicyTelemetry(
+    val refreshInterval: Int = 0,
+    val stagger: Boolean = false,
+    val driftCosTau: Double = 0.0,
+    val allowRi16: Boolean = false,
+    val hasLiveField: Boolean = false,
+) {
+    companion object {
+        fun fromJsonObject(root: JSONObject): NativeHkvPolicyTelemetry {
+            val obj = root.optJSONObject("hkv_policy") ?: return NativeHkvPolicyTelemetry()
+            return NativeHkvPolicyTelemetry(
+                refreshInterval = obj.optInt("refresh_interval", 0).coerceAtLeast(0),
+                stagger = obj.optBoolean("stagger", false),
+                driftCosTau = obj.optDouble("drift_cos_tau", 0.0)
+                    .takeIf { it.isFinite() && it >= 0.0 && it <= 1.0 } ?: 0.0,
+                allowRi16 = obj.optBoolean("allow_ri16", false),
+                hasLiveField = true,
+            )
+        }
+    }
+}
+
 @Immutable
 data class EngineTelemetry(
     val running: Boolean = false,
@@ -178,6 +237,8 @@ data class EngineTelemetry(
     val fastRpcP95Ms: Double = 0.0,
     val adpfActive: Boolean = false,
     val q4Perf: Q4PerfFastPathTelemetry = Q4PerfFastPathTelemetry(),
+    val kvAead: NativeKvAeadTelemetry = NativeKvAeadTelemetry(),
+    val hkvPolicy: NativeHkvPolicyTelemetry = NativeHkvPolicyTelemetry(),
 ) {
     val baseUrl: String
         get() = "http://127.0.0.1:$port/v1"
@@ -332,6 +393,8 @@ data class EngineTelemetry(
                     fastRpcP95Ms = fastRpcP95,
                     adpfActive = obj.optBoolean("adpf_active", false),
                     q4Perf = Q4PerfFastPathTelemetry.fromJsonObject(obj),
+                    kvAead = NativeKvAeadTelemetry.fromJsonObject(obj),
+                    hkvPolicy = NativeHkvPolicyTelemetry.fromJsonObject(obj),
                 )
             } catch (_: Throwable) {
                 EngineTelemetry(port = fallbackPort, bindHost = fallbackHost, errorMsg = "Malformed telemetry JSON")

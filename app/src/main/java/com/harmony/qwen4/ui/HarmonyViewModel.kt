@@ -3624,15 +3624,39 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         _ui.update { it.copy(strictFastPathEnabled = enabled) }
     }
 
-    private suspend fun notifyRunningLocalEngineCryptoShred() {
+    /**
+     * Dispatches PR `#320` hardware `0 ms` AEAD crypto-shredding (`POST /api/trim` with
+     * `shred_aead=true` + `reason`) to any live local `:engine` regardless of the currently
+     * selected UI `endpointMode`, rethrowing [CancellationException] cleanly and reporting exact
+     * native confirmation status (`shredded` | `aead_disabled` | `http_failed` | `not_running`).
+     */
+    private suspend fun notifyRunningLocalEngineCryptoShred(reason: String): Pair<String, Boolean> {
         val snap = _ui.value
-        if (snap.endpointMode != EndpointMode.LOCAL_NPU) return
-        if (!snap.telemetry.running || snap.telemetry.attachedExternal) return
-        val activePort = snap.port
-        if (activePort !in 1024..65535) return
+        if (!snap.telemetry.running || snap.telemetry.attachedExternal) {
+            return "not_running" to false
+        }
+        val activePort = snap.telemetry.port.takeIf { it in 1024..65535 } ?: snap.port
+        if (activePort !in 1024..65535) {
+            return "not_running" to false
+        }
         val key = snap.apiKey.ifBlank { runCatching { prefs.apiKey }.getOrDefault("") }
-        runCatching {
-            api.trimEngineMemory(port = activePort, apiKey = key, level = "critical")
+        return try {
+            val res = api.trimEngineMemory(
+                port = activePort,
+                apiKey = key,
+                level = "critical",
+                shredAead = true,
+                reason = reason,
+            )
+            when {
+                !res.ok -> "http_failed" to false
+                res.kvAeadShredded -> "shredded" to true
+                else -> "aead_disabled" to false
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            "http_failed" to false
         }
     }
 
@@ -3647,8 +3671,15 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 rearmFreshSession = true,
                 aeadEnabled = aeadEnabled,
             )
-            notifyRunningLocalEngineCryptoShred()
-            _ui.update { it.copy(kvAeadTelemetry = shredSnap) }
+            val (engineStatus, engineConfirmed) = notifyRunningLocalEngineCryptoShred(reason = "manual_dev_shred")
+            _ui.update {
+                it.copy(
+                    kvAeadTelemetry = shredSnap.copy(
+                        nativeEngineSyncStatus = engineStatus,
+                        nativeEngineShredConfirmed = engineConfirmed,
+                    ),
+                )
+            }
         }
     }
 
@@ -4760,7 +4791,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     aeadEnabled = prefs.kvAeadEncryptionEnabled,
                 )
             }.getOrNull()
-            notifyRunningLocalEngineCryptoShred()
+            val (engineShredStatus, engineShredConfirmed) = notifyRunningLocalEngineCryptoShred(reason = "clear_all")
+            val syncedShredSnap = shredSnap?.copy(
+                nativeEngineSyncStatus = engineShredStatus,
+                nativeEngineShredConfirmed = engineShredConfirmed,
+            )
             runCatching { MediaCache.clearIncognitoImageCache(appContext) }
             runCatching { HarmonyEngineService.clearOrphanedSuspendState(appContext.cacheDir) }
             runCatching { Q4pcCacheManager.clearAllSnapshots(repo.stateCacheDir) }
@@ -4768,7 +4803,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             runCatching { MediaCache.clearMemoryCache() }
             _ui.update {
                 it.copy(
-                    kvAeadTelemetry = shredSnap ?: it.kvAeadTelemetry,
+                    kvAeadTelemetry = syncedShredSnap ?: it.kvAeadTelemetry,
                     conversations = emptyList(),
                     historySearchQuery = "",
                     lscSearchHits = emptyList(),
@@ -4923,11 +4958,18 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     aeadEnabled = prefs.kvAeadEncryptionEnabled,
                 )
             }.getOrNull()
-            notifyRunningLocalEngineCryptoShred()
+            val (engineShredStatus, engineShredConfirmed) = notifyRunningLocalEngineCryptoShred(reason = "incognito_exit")
             runCatching { MediaCache.clearIncognitoImageCache(appContext) }
             runCatching { HarmonyEngineService.clearOrphanedSuspendState(appContext.cacheDir) }
             if (shredSnap != null) {
-                _ui.update { it.copy(kvAeadTelemetry = shredSnap) }
+                _ui.update {
+                    it.copy(
+                        kvAeadTelemetry = shredSnap.copy(
+                            nativeEngineSyncStatus = engineShredStatus,
+                            nativeEngineShredConfirmed = engineShredConfirmed,
+                        ),
+                    )
+                }
             }
         }
     }
@@ -6318,6 +6360,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             if (_ui.value.generatingConversationId == convId) {
                 withContext(Dispatchers.Main) { abortGeneration() }
             }
+            var activeDeleteShredSnap: KvAeadShredTelemetry? = null
             if (deletingActive) {
                 attachmentPrewarmer.cancelAll(clearCache = true)
                 clearPendingAttachmentSourceTracking()
@@ -6328,9 +6371,25 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 }
                 cancelLoadEarlierMessages()
                 prefs.activeConversationId = ""
+                val localShred = runCatching {
+                    kvAeadShredder.shredAndPurgeStateArtifacts(
+                        stateDir = null,
+                        cacheDir = appContext.cacheDir,
+                        purgePersistentSnapshots = false,
+                        reason = "delete_active_chat",
+                        rearmFreshSession = true,
+                        aeadEnabled = prefs.kvAeadEncryptionEnabled,
+                    )
+                }.getOrNull()
+                val (engStatus, engConfirmed) = notifyRunningLocalEngineCryptoShred(reason = "delete_active_chat")
+                activeDeleteShredSnap = localShred?.copy(
+                    nativeEngineSyncStatus = engStatus,
+                    nativeEngineShredConfirmed = engConfirmed,
+                )
             }
             _ui.update { cur ->
                 cur.copy(
+                    kvAeadTelemetry = activeDeleteShredSnap ?: cur.kvAeadTelemetry,
                     conversations = list,
                     pendingUndoDeleteTitle = existingConv?.title ?: "Chat",
                     activeConversationId = if (deletingActive) "" else cur.activeConversationId,
@@ -14580,14 +14639,41 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         pcControlCalls.clear()
         val stopMcpServer = mcpLocalServerLazy.isInitialized()
         val wasIncognitoOnClear = incognitoActiveFlag.get()
+        val uiSnapOnClear = _ui.value
+        val localEngineRunningOnClear = uiSnapOnClear.telemetry.running && !uiSnapOnClear.telemetry.attachedExternal
+        val localPortOnClear = uiSnapOnClear.telemetry.port.takeIf { it in 1024..65535 } ?: uiSnapOnClear.port
+        val apiKeyOnClear = uiSnapOnClear.apiKey.ifBlank { runCatching { prefs.apiKey }.getOrDefault("") }
+        val aeadEnabledOnClear = prefs.kvAeadEncryptionEnabled
         // Offload blocking native/AudioRecord/SQLite teardown off the Main thread (#154 [APK-9]).
         Thread({
             runCatching { fullDuplexDriver.stopAndRelease() }
             runCatching { offlineAudioOrchestrator.releaseNativeSession() }
             runCatching { clearIncognitoOfficeWorkspace() }
             if (wasIncognitoOnClear) {
+                runCatching {
+                    kvAeadShredder.shredAndPurgeStateArtifacts(
+                        stateDir = null,
+                        cacheDir = appContext.cacheDir,
+                        purgePersistentSnapshots = false,
+                        reason = "incognito_on_cleared",
+                        rearmFreshSession = false,
+                        aeadEnabled = aeadEnabledOnClear,
+                    )
+                }
+                if (localEngineRunningOnClear && localPortOnClear in 1024..65535) {
+                    runCatching {
+                        api.trimEngineMemoryBlocking(
+                            port = localPortOnClear,
+                            apiKey = apiKeyOnClear,
+                            level = "critical",
+                            shredAead = true,
+                            reason = "incognito_on_cleared",
+                        )
+                    }
+                }
                 runCatching { MediaCache.clearIncognitoExportsOnly(appContext) }
                 runCatching { MediaCache.clearIncognitoImageCache(appContext) }
+                runCatching { HarmonyEngineService.clearOrphanedSuspendState(appContext.cacheDir) }
             }
             voiceNotePath?.takeIf { it.isNotBlank() }?.let { path ->
                 runCatching { File(path).delete() }

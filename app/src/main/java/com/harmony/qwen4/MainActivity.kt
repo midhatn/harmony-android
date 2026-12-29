@@ -95,9 +95,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        // M4 (:app-only ADPF): start/reuse PerformanceHintManager session strictly on :app TIDs
-        // (never :engine TIDs owned by native src/adpf_hint.c); +0 permissions, fail-safe on null HAL.
-        AdpfWorkDurationController.shared.startFromAndroid(this)
+        // M4 (:app-only ADPF): capture UI TID immediately and dispatch PerformanceHintManager
+        // Binder IPC off the Main Thread on a serialized daemon executor (never :engine TIDs
+        // owned by native src/adpf_hint.c; +0 permissions, fail-safe on null HAL).
+        AdpfWorkDurationController.shared.startFromAndroidAsync(this)
         vm.setUiForeground(true)
         val snap = vm.ui.value
         val localSessionActive = !snap.telemetry.attachedExternal &&
@@ -124,7 +125,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        AdpfWorkDurationController.shared.close()
+        AdpfWorkDurationController.shared.closeAsync()
         vm.setUiForeground(false)
         val snap = vm.ui.value
         val localSessionActive = !snap.telemetry.attachedExternal &&
@@ -140,7 +141,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        AdpfWorkDurationController.shared.close()
+        AdpfWorkDurationController.shared.closeAsync()
         super.onDestroy()
     }
 
