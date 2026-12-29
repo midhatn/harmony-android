@@ -70,9 +70,12 @@ enum class McpTransportEra(val wire: String) {
 object McpProtocolConstants {
     const val PROTOCOL_VERSION_2026 = "2026-07-28"
     const val PROTOCOL_VERSION_2025_11 = "2025-11-25"
+    const val PROTOCOL_VERSION_HANDSHAKE_LATEST = PROTOCOL_VERSION_2025_11
     const val PROTOCOL_VERSION_LATEST = "2025-06-18"
     const val PROTOCOL_VERSION_COMPAT = "2025-03-26"
     const val PROTOCOL_VERSION_LEGACY_SSE = "2024-11-05"
+    const val RPC_ERR_INVALID_PARAMS = -32602
+    const val RPC_ERR_RESOURCE_NOT_FOUND_LEGACY = -32002
     const val HEADER_SESSION_ID = "Mcp-Session-Id"
     const val HEADER_PROTOCOL_VERSION = "MCP-Protocol-Version"
     const val HEADER_LAST_EVENT_ID = "Last-Event-ID"
@@ -269,6 +272,16 @@ sealed interface McpContentBlock {
                     if (data.isEmpty()) return null
                     val mime = obj.optString("mimeType", "image/png").ifBlank { "image/png" }
                     Image(dataBase64 = data, mimeType = mime)
+                }
+                "audio" -> {
+                    val data = obj.optString("data", "").trim()
+                    if (data.isEmpty()) return null
+                    val mime = obj.optString("mimeType", "audio/wav").ifBlank { "audio/wav" }
+                    Resource(
+                        uri = "mcp://audio",
+                        mimeType = mime,
+                        blobBase64 = data,
+                    )
                 }
                 "resource" -> {
                     val res = obj.optJSONObject("resource") ?: return null
@@ -561,7 +574,21 @@ open class McpProtocolException(
     val rpcErrorCode: Int = 0,
     val httpStatus: Int = 0,
     cause: Throwable? = null,
-) : IOException(message, cause)
+) : IOException(message, cause) {
+    /**
+     * MCP SEP-2164 / kotlin-sdk 0.17.0 (#1172): servers report unknown resources as `-32602`
+     * (`INVALID_PARAMS`), while older servers return `-32002`. Clients should accept both.
+     */
+    val isResourceNotFound: Boolean
+        get() = rpcErrorCode == McpProtocolConstants.RPC_ERR_INVALID_PARAMS ||
+            rpcErrorCode == McpProtocolConstants.RPC_ERR_RESOURCE_NOT_FOUND_LEGACY
+
+    /**
+     * MCP 2026-07-28 / kotlin-sdk 0.17.0 (#1120): unknown tool names return `-32602`.
+     */
+    val isInvalidParams: Boolean
+        get() = rpcErrorCode == McpProtocolConstants.RPC_ERR_INVALID_PARAMS
+}
 
 data class McpProgressNotification(
     val progressToken: String?,
@@ -589,6 +616,39 @@ interface McpStreamEventListener {
  */
 object McpStreamableParser {
 
+    const val MAX_CLIENT_JSON_NESTING_DEPTH = 64
+
+    fun exceedsJsonNestingDepth(
+        rawJson: String,
+        maxDepth: Int = MAX_CLIENT_JSON_NESTING_DEPTH,
+    ): Boolean {
+        if (maxDepth <= 0) return rawJson.isNotBlank()
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (ch in rawJson) {
+            if (inString) {
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '"') {
+                    inString = false
+                }
+                continue
+            }
+            when (ch) {
+                '"' -> inString = true
+                '{', '[' -> {
+                    depth++
+                    if (depth > maxDepth) return true
+                }
+                '}', ']' -> if (depth > 0) depth--
+            }
+        }
+        return false
+    }
+
     /**
      * Parses a Streamable HTTP SSE (`text/event-stream`) response body into ordered JSON-RPC 2.0 objects.
      * Supports multi-line `data:` payloads, CRLF/LF framing, `event:`/`id:` fields, and comment lines (`:`).
@@ -602,6 +662,9 @@ object McpStreamableParser {
             val payload = dataLines.joinToString("\n").trim()
             dataLines.clear()
             if (payload.isEmpty() || payload == "[DONE]") return
+            if (exceedsJsonNestingDepth(payload, MAX_CLIENT_JSON_NESTING_DEPTH)) {
+                throw McpProtocolException("MCP SSE JSON nesting depth exceeds $MAX_CLIENT_JSON_NESTING_DEPTH limit")
+            }
             runCatching { JSONObject(payload) }.getOrNull()?.let { messages += it }
         }
 
@@ -641,6 +704,9 @@ object McpStreamableParser {
         val candidates: List<JSONObject> = when {
             ct.contains(McpProtocolConstants.CONTENT_TYPE_SSE) -> parseSseJsonRpcMessages(rawBody)
             trimmed.startsWith("[") -> {
+                if (exceedsJsonNestingDepth(trimmed, MAX_CLIENT_JSON_NESTING_DEPTH)) {
+                    throw McpProtocolException("MCP JSON-RPC batch nesting depth exceeds $MAX_CLIENT_JSON_NESTING_DEPTH limit")
+                }
                 val arr = runCatching { JSONArray(trimmed) }.getOrElse {
                     throw McpProtocolException("Invalid JSON-RPC batch array: ${it.message}", cause = it)
                 }
@@ -650,11 +716,16 @@ object McpStreamableParser {
                     }
                 }
             }
-            trimmed.startsWith("{") -> listOf(
-                runCatching { JSONObject(trimmed) }.getOrElse {
-                    throw McpProtocolException("Invalid JSON-RPC response object: ${it.message}", cause = it)
-                },
-            )
+            trimmed.startsWith("{") -> {
+                if (exceedsJsonNestingDepth(trimmed, MAX_CLIENT_JSON_NESTING_DEPTH)) {
+                    throw McpProtocolException("MCP JSON-RPC object nesting depth exceeds $MAX_CLIENT_JSON_NESTING_DEPTH limit")
+                }
+                listOf(
+                    runCatching { JSONObject(trimmed) }.getOrElse {
+                        throw McpProtocolException("Invalid JSON-RPC response object: ${it.message}", cause = it)
+                    },
+                )
+            }
             trimmed.contains("data:") -> parseSseJsonRpcMessages(rawBody)
             else -> throw McpProtocolException("Unrecognized MCP response content-type '$contentType'")
         }
@@ -1745,7 +1816,7 @@ class McpStreamableHttpClient(
         customHeaders: Map<String, String>,
     ): McpInitializeResult {
         val parsed = endpointUrl.toHttpUrlOrNull()
-            ?: throw McpProtocolException("Invalid legacy SSE endpoint URL: $endpointUrl")
+            ?: throw McpProtocolException("Invalid legacy SSE endpoint URL for host '${formatHostOnlyForError(endpointUrl)}'")
         val sseUrl = if (parsed.encodedPath.trimEnd('/').endsWith("/sse")) {
             endpointUrl
         } else {
@@ -1777,7 +1848,10 @@ class McpStreamableHttpClient(
                 call.execute().use { resp ->
                     if (!resp.isSuccessful) {
                         endpointFuture.completeExceptionally(
-                            McpProtocolException("Legacy SSE GET $sseUrl failed with HTTP ${resp.code}", httpStatus = resp.code),
+                            McpProtocolException(
+                                "Legacy SSE GET ${formatHostOnlyForError(sseUrl)} failed with HTTP ${resp.code}",
+                                httpStatus = resp.code,
+                            ),
                         )
                         return@use
                     }
@@ -2629,7 +2703,7 @@ class McpStreamableHttpClient(
                     sessions.remove(sessionKey)?.legacySse?.close()
                 }
                 throw McpProtocolException(
-                    message = "MCP HTTP ${result.code} from $endpointUrl: ${result.body.take(240)}",
+                    message = "MCP HTTP ${result.code} from ${formatHostOnlyForError(endpointUrl)}: ${result.body.take(240)}",
                     httpStatus = result.code,
                 )
             }
@@ -2838,6 +2912,11 @@ class McpStreamableHttpClient(
             dataLines.clear()
             bufferedEventChars = 0
             if (payload.isEmpty() || payload == "[DONE]") return false
+            if (McpStreamableParser.exceedsJsonNestingDepth(payload)) {
+                throw McpProtocolException(
+                    "MCP SSE JSON nesting depth exceeds ${McpStreamableParser.MAX_CLIENT_JSON_NESTING_DEPTH} limit",
+                )
+            }
             val obj = runCatching { JSONObject(payload) }.getOrNull() ?: return false
             val cancelled = McpStreamableParser.dispatchNotificationIfApplicable(obj, expectedId, streamListener)
             if (cancelled != null) {
@@ -2948,6 +3027,37 @@ class McpStreamableHttpClient(
         const val MAX_HTTP_RESPONSE_BYTES = 8 * 1024 * 1024 // 8 MiB response ceiling
         const val MAX_SSE_EVENT_BYTES = 4 * 1024 * 1024 // 4 MiB single SSE event ceiling
         private const val MAX_SSE_DATA_LINES = 16_384
+
+        /**
+         * Formats an HTTP/HTTPS URL down to strictly `scheme://host[:port]` (or host-only),
+         * stripping userinfo, path, query string, and fragment so sensitive query tokens never
+         * leak into client exception messages or logs (`ollama ad856b46`, `74753581`).
+         */
+        fun formatHostOnlyForError(rawUrl: String): String {
+            val trimmed = rawUrl.trim()
+            if (trimmed.isEmpty()) return "<empty>"
+            val parsed = trimmed.toHttpUrlOrNull()
+            if (parsed != null) {
+                val hostFmt = if (parsed.host.contains(':')) "[${parsed.host}]" else parsed.host
+                val defaultPort = (parsed.scheme == "http" && parsed.port == 80) ||
+                    (parsed.scheme == "https" && parsed.port == 443)
+                return if (defaultPort) {
+                    "${parsed.scheme}://$hostFmt"
+                } else {
+                    "${parsed.scheme}://$hostFmt:${parsed.port}"
+                }
+            }
+            val noScheme = trimmed.substringAfter("://", trimmed)
+            val authority = noScheme
+                .substringBefore('/')
+                .substringBefore('?')
+                .substringBefore('#')
+                .substringAfterLast('@')
+                .replace('\r', ' ')
+                .replace('\n', ' ')
+                .trim()
+            return authority.take(128).ifEmpty { "<invalid-host>" }
+        }
         private val FORBIDDEN_CUSTOM_HEADERS = setOf("host", "content-length", "transfer-encoding", "connection")
 
         /**

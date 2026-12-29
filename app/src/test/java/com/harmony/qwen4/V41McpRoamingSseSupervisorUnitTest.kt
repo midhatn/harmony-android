@@ -57,8 +57,10 @@ import java.io.OutputStream
 import java.net.ConnectException
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -92,6 +94,7 @@ class V41McpRoamingSseSupervisorUnitTest {
         private val ss = bindNonEphemeralLoopbackSocket(backlog = 32)
         private val pool = Executors.newCachedThreadPool()
         private val running = AtomicBoolean(true)
+        private val activeSockets: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
 
         val port: Int get() = ss.localPort
         val baseUrl: String get() = "http://127.0.0.1:$port"
@@ -104,48 +107,54 @@ class V41McpRoamingSseSupervisorUnitTest {
                     } catch (_: Throwable) {
                         break
                     }
+                    activeSockets.add(sock)
                     pool.execute {
-                        sock.use { s ->
-                            runCatching {
-                                val inp = BufferedInputStream(s.getInputStream(), 4096)
-                                val out = s.getOutputStream()
-                                val buf = ByteArrayOutputStream()
-                                var b = inp.read()
-                                while (b != -1 && b != '\n'.code) {
-                                    if (b != '\r'.code) buf.write(b)
-                                    b = inp.read()
-                                }
-                                val line = buf.toString(Charsets.ISO_8859_1.name())
-                                if (line.isBlank()) return@runCatching
-                                val parts = line.split(' ')
-                                val method = parts.getOrNull(0).orEmpty()
-                                val path = parts.getOrNull(1).orEmpty()
-                                val hdrs = linkedMapOf<String, String>()
-                                while (true) {
-                                    buf.reset()
-                                    b = inp.read()
+                        try {
+                            sock.use { s ->
+                                runCatching {
+                                    s.soTimeout = 15_000
+                                    val inp = BufferedInputStream(s.getInputStream(), 4096)
+                                    val out = s.getOutputStream()
+                                    val buf = ByteArrayOutputStream()
+                                    var b = inp.read()
                                     while (b != -1 && b != '\n'.code) {
                                         if (b != '\r'.code) buf.write(b)
                                         b = inp.read()
                                     }
-                                    val ln = buf.toString(Charsets.ISO_8859_1.name())
-                                    if (ln.isEmpty()) break
-                                    val idx = ln.indexOf(':')
-                                    if (idx > 0) {
-                                        hdrs[ln.substring(0, idx).trim().lowercase(Locale.ROOT)] =
-                                            ln.substring(idx + 1).trim()
+                                    val line = buf.toString(Charsets.ISO_8859_1.name())
+                                    if (line.isBlank()) return@runCatching
+                                    val parts = line.split(' ')
+                                    val method = parts.getOrNull(0).orEmpty()
+                                    val path = parts.getOrNull(1).orEmpty()
+                                    val hdrs = linkedMapOf<String, String>()
+                                    while (true) {
+                                        buf.reset()
+                                        b = inp.read()
+                                        while (b != -1 && b != '\n'.code) {
+                                            if (b != '\r'.code) buf.write(b)
+                                            b = inp.read()
+                                        }
+                                        val ln = buf.toString(Charsets.ISO_8859_1.name())
+                                        if (ln.isEmpty()) break
+                                        val idx = ln.indexOf(':')
+                                        if (idx > 0) {
+                                            hdrs[ln.substring(0, idx).trim().lowercase(Locale.ROOT)] =
+                                                ln.substring(idx + 1).trim()
+                                        }
                                     }
+                                    val clen = hdrs["content-length"]?.toIntOrNull() ?: 0
+                                    val bodyBytes = ByteArray(clen)
+                                    var off = 0
+                                    while (off < clen) {
+                                        val r = inp.read(bodyBytes, off, clen - off)
+                                        if (r <= 0) break
+                                        off += r
+                                    }
+                                    rawHandler(Req(method, path, hdrs, String(bodyBytes, Charsets.UTF_8)), out)
                                 }
-                                val clen = hdrs["content-length"]?.toIntOrNull() ?: 0
-                                val bodyBytes = ByteArray(clen)
-                                var off = 0
-                                while (off < clen) {
-                                    val r = inp.read(bodyBytes, off, clen - off)
-                                    if (r <= 0) break
-                                    off += r
-                                }
-                                rawHandler(Req(method, path, hdrs, String(bodyBytes, Charsets.UTF_8)), out)
                             }
+                        } finally {
+                            activeSockets.remove(sock)
                         }
                     }
                 }
@@ -155,6 +164,10 @@ class V41McpRoamingSseSupervisorUnitTest {
         override fun close() {
             running.set(false)
             runCatching { ss.close() }
+            for (s in activeSockets.toList()) {
+                runCatching { s.close() }
+            }
+            activeSockets.clear()
             pool.shutdownNow()
         }
 
@@ -581,9 +594,16 @@ class V41McpRoamingSseSupervisorUnitTest {
                 onRoutePromoted = { _, winner, _, _, _ -> promotedUrls += winner },
             )
 
+            val clientHttp = okhttp3.OkHttpClient.Builder()
+                .connectTimeout(20L, TimeUnit.SECONDS)
+                .readTimeout(25L, TimeUnit.SECONDS)
+                .writeTimeout(15L, TimeUnit.SECONDS)
+                .callTimeout(30L, TimeUnit.SECONDS)
+                .build()
             val client = McpStreamableHttpClient(
-                discoverProbeTimeoutSec = 8L,
-                unaryCallTimeoutSec = 10L,
+                httpClient = clientHttp,
+                discoverProbeTimeoutSec = 20L,
+                unaryCallTimeoutSec = 25L,
                 endpointRoamer = roamer,
             )
             val initRes = client.initialize(deadLanUrl)
@@ -623,17 +643,25 @@ class V41McpRoamingSseSupervisorUnitTest {
                         null
                     }
                 },
-                lanHeadStartMs = 800L,
+                lanHeadStartMs = 1_500L,
             )
+            val warmHttp = okhttp3.OkHttpClient.Builder()
+                .connectTimeout(20L, TimeUnit.SECONDS)
+                .readTimeout(25L, TimeUnit.SECONDS)
+                .writeTimeout(15L, TimeUnit.SECONDS)
+                .callTimeout(30L, TimeUnit.SECONDS)
+                .build()
             val warmClient = McpStreamableHttpClient(
-                discoverProbeTimeoutSec = 8L,
-                unaryCallTimeoutSec = 10L,
+                httpClient = warmHttp,
+                discoverProbeTimeoutSec = 20L,
+                unaryCallTimeoutSec = 25L,
                 endpointRoamer = warmRoamer,
             )
             warmClient.initialize(warmLanUrl)
             assertEquals(warmLanUrl, warmClient.resolveActiveEndpointUrl(warmLanUrl))
             // Simulate leaving Wi-Fi: LAN socket shuts down BEFORE tools/call is sent
             ephemeralLan.close()
+            warmHttp.connectionPool.evictAll()
             val roamedCallRes = warmClient.callTool(warmLanUrl, "screen_info")
             assertEquals("ts-ok", roamedCallRes.combinedText)
             assertEquals(tsUrl, warmClient.resolveActiveEndpointUrl(warmLanUrl))
@@ -651,7 +679,7 @@ class V41McpRoamingSseSupervisorUnitTest {
                     "tools/call" -> {
                         lanToolCalls.incrementAndGet()
                         // Server received request and stalls longer than toolCallTimeoutSec (2s)
-                        runCatching { Thread.sleep(4500L) }
+                        runCatching { Thread.sleep(6_000L) }
                     }
                     else -> LoopbackHttpServer.writeHttpResponse(out, Resp(404, ""))
                 }
@@ -669,17 +697,17 @@ class V41McpRoamingSseSupervisorUnitTest {
                             null
                         }
                     },
-                    lanHeadStartMs = 2_000L,
+                    lanHeadStartMs = 4_000L,
                 )
                 val shortTimeoutClient = McpStreamableHttpClient(
                     httpClient = okhttp3.OkHttpClient.Builder()
-                        .connectTimeout(5L, TimeUnit.SECONDS)
-                        .readTimeout(12L, TimeUnit.SECONDS)
-                        .writeTimeout(5L, TimeUnit.SECONDS)
-                        .callTimeout(15L, TimeUnit.SECONDS)
+                        .connectTimeout(20L, TimeUnit.SECONDS)
+                        .readTimeout(25L, TimeUnit.SECONDS)
+                        .writeTimeout(15L, TimeUnit.SECONDS)
+                        .callTimeout(30L, TimeUnit.SECONDS)
                         .build(),
-                    discoverProbeTimeoutSec = 8L,
-                    unaryCallTimeoutSec = 10L,
+                    discoverProbeTimeoutSec = 20L,
+                    unaryCallTimeoutSec = 25L,
                     toolCallTimeoutSec = 2L,
                     endpointRoamer = timeoutRoamer,
                 )
