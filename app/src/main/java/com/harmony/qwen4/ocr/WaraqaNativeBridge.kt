@@ -39,12 +39,179 @@ data class WaraqaPageResult(
     val tileCount: Int = 0,
     val family: String = "",
     val isVlocr: Boolean = false,
+    val degenerateWarnings: List<String> = emptyList(),
 ) {
     val isSuccess: Boolean
         get() = available && error.isBlank()
 
+    val hasDegenerateOutput: Boolean
+        get() = degenerateWarnings.isNotEmpty()
+
     val meanConfidence: Float
         get() = if (lines.isEmpty()) 0f else lines.map { it.confidence }.average().toFloat()
+}
+
+/**
+ * Clean-room non-mutating degenerate VLM OCR output validator (inspired by `nuqta-ocr#4`):
+ * detects runaway counting sequences (`1 2 3 ...` / `١ ٢ ٣ ...`), single-character letter
+ * dominance (`> 50%` over `>= 40` letters), and verbatim repetition loops WITHOUT ever mutating
+ * valid text or Sacred Quran Uthmani output (`SACRED_QURAN_UTHMANI_VERBATIM` safe).
+ */
+object WaraqaOcrOutputValidator {
+    const val WARN_COUNTING_SEQUENCE: String = "counting_sequence"
+    const val WARN_SINGLE_CHAR_DOMINANCE: String = "single_char_dominance"
+    const val WARN_REPEATED_OUTPUT: String = "repeated_output"
+
+    const val DEFAULT_MIN_COUNTING_RUN: Int = 10
+    const val MIN_DOMINANCE_LETTERS: Int = 40
+    const val MIN_REPEAT_CHARS: Int = 80
+    private const val PUNCT_TRIM: String = ".,;:،؛!?()[]{}<>«»\"'"
+
+    /**
+     * Returns `true` when [text] contains at least [minRun] strictly consecutive incrementing
+     * numeric tokens with no intervening words (supports ASCII `0-9`, Arabic-Indic `٠-٩`, and
+     * Extended Arabic-Indic `۰-۹`). Numbered lists (`1. item 2. item`) return `false`.
+     */
+    fun hasCountingSequence(text: String, minRun: Int = DEFAULT_MIN_COUNTING_RUN): Boolean {
+        if (text.isEmpty() || minRun <= 1) return false
+        var run = 0
+        var prev: Long? = null
+        var i = 0
+        val n = text.length
+        while (i < n) {
+            while (i < n && text[i].isWhitespace()) i++
+            if (i >= n) break
+            val start = i
+            while (i < n && !text[i].isWhitespace()) i++
+            val parsed = parseUnsignedToken(text, start, i)
+            if (parsed != null) {
+                run = if (prev != null && parsed == prev + 1L) run + 1 else 1
+                prev = parsed
+                if (run >= minRun) return true
+            } else {
+                // Only reset when the token actually contained non-punctuation characters
+                if (hasNonTrimChar(text, start, i)) {
+                    run = 0
+                    prev = null
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * Returns `true` when [text] has at least [MIN_DOMINANCE_LETTERS] alphabetic characters and a
+     * single letter accounts for strictly more than 50% of all letters (ignoring punctuation runs
+     * like form underlines or dot leaders).
+     */
+    fun hasSingleCharDominance(text: String): Boolean {
+        if (text.length < MIN_DOMINANCE_LETTERS) return false
+        val counts = HashMap<Char, Int>()
+        var totalLetters = 0
+        var maxCount = 0
+        for (idx in 0 until text.length) {
+            val ch = text[idx]
+            if (ch.isLetter()) {
+                totalLetters++
+                val next = (counts[ch] ?: 0) + 1
+                counts[ch] = next
+                if (next > maxCount) maxCount = next
+            }
+        }
+        return totalLetters >= MIN_DOMINANCE_LETTERS && (maxCount * 2) > totalLetters
+    }
+
+    /**
+     * Returns `true` when [text] contains a consecutive verbatim character or short-ngram loop
+     * spanning at least [MIN_REPEAT_CHARS] characters (common autoregressive VLM degeneration).
+     */
+    fun hasRepetitiveLoop(text: String): Boolean {
+        val n = text.length
+        if (n < MIN_REPEAT_CHARS) return false
+        // 1. Single non-punctuation character run >= MIN_REPEAT_CHARS (ignores dot/dash form leaders)
+        var runChar = '\u0000'
+        var runLen = 0
+        for (i in 0 until n) {
+            val c = text[i]
+            if (c.isLetterOrDigit()) {
+                if (c == runChar) {
+                    runLen++
+                    if (runLen >= MIN_REPEAT_CHARS) return true
+                } else {
+                    runChar = c
+                    runLen = 1
+                }
+            } else {
+                runLen = 0
+                runChar = '\u0000'
+            }
+        }
+        // 2. Short period (2..24 chars) repeating consecutively across >= MIN_REPEAT_CHARS chars
+        val maxPeriod = minOf(24, n / 4)
+        for (period in 2..maxPeriod) {
+            var matchRun = 0
+            for (i in period until n) {
+                if (text[i] == text[i - period]) {
+                    matchRun++
+                    if (matchRun >= MIN_REPEAT_CHARS) {
+                        // Ensure the repeating unit contains at least one letter or digit (skip pure "... ...")
+                        val unitStart = i - period + 1
+                        var hasAlnum = false
+                        for (k in unitStart..i) {
+                            if (text[k].isLetterOrDigit()) {
+                                hasAlnum = true
+                                break
+                            }
+                        }
+                        if (hasAlnum) return true
+                    }
+                } else {
+                    matchRun = 0
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * Non-mutating validation returning warning codes (empty when OCR output looks healthy).
+     */
+    fun validate(text: String): List<String> {
+        if (text.isBlank()) return emptyList()
+        val warnings = ArrayList<String>(3)
+        if (hasRepetitiveLoop(text)) warnings += WARN_REPEATED_OUTPUT
+        if (hasCountingSequence(text)) warnings += WARN_COUNTING_SEQUENCE
+        if (hasSingleCharDominance(text)) warnings += WARN_SINGLE_CHAR_DOMINANCE
+        return warnings
+    }
+
+    private fun hasNonTrimChar(s: String, start: Int, end: Int): Boolean {
+        for (k in start until end) {
+            if (s[k] !in PUNCT_TRIM) return true
+        }
+        return false
+    }
+
+    private fun parseUnsignedToken(s: String, start: Int, end: Int): Long? {
+        var lo = start
+        var hi = end
+        while (lo < hi && s[lo] in PUNCT_TRIM) lo++
+        while (hi > lo && s[hi - 1] in PUNCT_TRIM) hi--
+        val len = hi - lo
+        if (len <= 0 || len > 18) return null
+        var acc = 0L
+        for (k in lo until hi) {
+            val ch = s[k]
+            val d = when (ch) {
+                in '0'..'9' -> ch.code - '0'.code
+                in '\u0660'..'\u0669' -> ch.code - 0x0660
+                in '\u06F0'..'\u06F9' -> ch.code - 0x06F0
+                else -> return null
+            }
+            acc = acc * 10L + d
+        }
+        return acc
+    }
 }
 
 /**

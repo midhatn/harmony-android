@@ -4373,8 +4373,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 val imgRef = _ui.value.messages.lastOrNull { it.generatedImageRefs.isNotEmpty() }?.generatedImageRefs?.lastOrNull()
                 val imgFile = imgRef?.let { MediaCache.resolveFullFile(appContext, it) }
                 if (imgFile != null && imgFile.isFile && com.harmony.qwen4.ocr.WaraqaOcrService.isAvailable(appContext)) {
-                    val bmp = BitmapFactory.decodeFile(imgFile.absolutePath)
-                    if (bmp != null) {
+                    val rawBmp = BitmapFactory.decodeFile(imgFile.absolutePath)
+                    if (rawBmp != null) {
+                        val orient = MediaEncoder.readExifOrientationFromFile(imgFile)
+                        val bmp = MediaEncoder.applyExifOrientation(rawBmp, orient)
+                        if (bmp !== rawBmp && !rawBmp.isRecycled) rawBmp.recycle()
                         val recognized = try {
                             com.harmony.qwen4.ocr.WaraqaOcrService.recognizeBitmap(appContext, bmp).text
                         } finally {
@@ -12768,6 +12771,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 put("lines", res.lines.size)
                 put("elapsed_ms", res.elapsedMs)
                 put("backend", res.backend)
+                if (res.degenerateWarnings.isNotEmpty()) {
+                    put("degenerate_warnings", JSONArray(res.degenerateWarnings))
+                }
             }
             return McpToolCallResult(
                 content = listOf(McpContentBlock.Text(res.text.ifBlank { "(no Arabic text detected)" })),
@@ -13175,7 +13181,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             inSampleSize = sampleSize
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        val rawBmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return@runCatching null
+        val orient = MediaEncoder.readExifOrientationFromBytes(bytes)
+        val oriented = MediaEncoder.applyExifOrientation(rawBmp, orient)
+        if (oriented !== rawBmp && !rawBmp.isRecycled) rawBmp.recycle()
+        oriented
     }.getOrNull()
 
     fun clearApiKey() {

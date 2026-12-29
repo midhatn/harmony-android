@@ -19,6 +19,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
@@ -85,6 +86,85 @@ object MediaEncoder {
                 )
             }
         }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
+
+    fun readExifOrientationFromFile(file: File): Int {
+        if (!file.isFile || file.length() < 12L) return ExifInterface.ORIENTATION_NORMAL
+        return runCatching {
+            ExifInterface(file).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL,
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+    }
+
+    fun readExifOrientationFromBytes(bytes: ByteArray): Int {
+        if (bytes.size < 12) return ExifInterface.ORIENTATION_NORMAL
+        return runCatching {
+            ByteArrayInputStream(bytes).use { stream ->
+                ExifInterface(stream).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            }
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+    }
+
+    /**
+     * Pure-JVM helper computing post-EXIF-transpose `(width, height)` across all 8 EXIF
+     * orientation tags (`90°`/`270°`/transpose/transverse swap dimensions).
+     */
+    fun computeOrientedDimensions(width: Int, height: Int, orientation: Int): Pair<Int, Int> {
+        if (width <= 0 || height <= 0) return width to height
+        return when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90,
+            ExifInterface.ORIENTATION_ROTATE_270,
+            ExifInterface.ORIENTATION_TRANSPOSE,
+            ExifInterface.ORIENTATION_TRANSVERSE,
+            -> height to width
+            else -> width to height
+        }
+    }
+
+    /**
+     * Two-pass bounded bitmap decode from [uri] with full `ExifInterface` orientation transpose
+     * (reusing [readExifOrientationFromUri] + [applyExifOrientation]) for OCR and camera scans.
+     * Caller owns recycling the returned [Bitmap].
+     */
+    suspend fun decodeAndOrientBitmapFromUri(
+        context: Context,
+        uri: Uri,
+        maxDim: Int = 2048,
+    ): Bitmap? = withContext(Dispatchers.IO) {
+        try {
+            val cr = context.contentResolver
+            val orientation = readExifOrientationFromUri(context, uri)
+            val decoded = decodeTwoPassFromStream(
+                openStream = { cr.openInputStream(uri) },
+                readBounds = { stream ->
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeStream(stream, null, bounds)
+                    bounds.outWidth to bounds.outHeight
+                },
+                maxDim = maxDim,
+                decodeWithSampleSize = { stream, sampleSize ->
+                    val opts = BitmapFactory.Options().apply {
+                        inSampleSize = sampleSize
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                    }
+                    BitmapFactory.decodeStream(stream, null, opts)
+                },
+            ).getOrNull() ?: return@withContext null
+            val oriented = applyExifOrientation(decoded, orientation)
+            if (oriented !== decoded && !decoded.isRecycled) {
+                decoded.recycle()
+            }
+            oriented
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
+    }
 
     suspend fun encodeImageUri(context: Context, uri: Uri, maxDim: Int = 1024): Result<MediaAttachment> =
         withContext(Dispatchers.IO) {
