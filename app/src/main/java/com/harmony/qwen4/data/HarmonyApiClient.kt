@@ -1286,12 +1286,15 @@ class HarmonyApiClient {
         /**
          * Fast-path zero-`JSONObject` SSE delta extractor for the 99% common token chunk
          * (`"choices":[{"index":0,"delta":{"content":"..."},"finish_reason":null}]`).
-         * Strictly fail-safe: falls back to full `JSONObject(payload)` whenever `"error"`,
-         * `"tool_calls"`, `"timings"`, `"usage"`, non-null `"finish_reason"`, or any unexpected
-         * JSON structure appears.
+         * Strictly fail-safe: verifies `"choices":[{` precedes `"delta"`, enforces strict JSON
+         * comma/delimiter syntax and balanced valid JSON through the end of [payload], and falls
+         * back to full `JSONObject(payload)` whenever `"error"`, `"tool_calls"`, `"timings"`,
+         * `"usage"`, non-null `"finish_reason"`, or any malformed/truncated/unexpected structure
+         * appears.
          */
         internal fun tryParseFastDeltaOnly(payload: String): List<ChatStreamEvent>? {
-            if (payload.length < 24 || payload[0] != '{') return null
+            val n = payload.length
+            if (n < 24 || payload[0] != '{' || payload[n - 1] != '}') return null
             if (
                 payload.indexOf("\"error\"") >= 0 ||
                 payload.indexOf("\"tool_calls\"") >= 0 ||
@@ -1300,21 +1303,43 @@ class HarmonyApiClient {
             ) {
                 return null
             }
+            // Validate `"choices": [{` appears strictly BEFORE `"delta"` and at root nesting depth
+            val choicesKeyIdx = payload.indexOf("\"choices\"")
+            if (choicesKeyIdx < 0) return null
+            var cPos = choicesKeyIdx + 9
+            while (cPos < n && payload[cPos].isWhitespace()) cPos++
+            if (cPos >= n || payload[cPos] != ':') return null
+            cPos++
+            while (cPos < n && payload[cPos].isWhitespace()) cPos++
+            if (cPos >= n || payload[cPos] != '[') return null
+            cPos++
+            while (cPos < n && payload[cPos].isWhitespace()) cPos++
+            if (cPos >= n || payload[cPos] != '{') return null
+            val choice0ObjStart = cPos
+
+            // Confirm no earlier `"delta"` precedes choices[0] (rejects metadata.delta hijacking!)
+            val deltaKeyIdx = payload.indexOf("\"delta\"")
+            if (deltaKeyIdx <= choice0ObjStart) return null
+
             val finishIdx = payload.indexOf("\"finish_reason\"")
             if (finishIdx >= 0) {
                 if (payload.indexOf("\"finish_reason\"", finishIdx + 15) >= 0) return null
                 var p = finishIdx + 15
-                val n = payload.length
                 while (p < n && payload[p].isWhitespace()) p++
                 if (p >= n || payload[p] != ':') return null
                 p++
                 while (p < n && payload[p].isWhitespace()) p++
                 if (!payload.regionMatches(p, "null", 0, 4)) return null
+                if (!isJsonValueTerminator(payload, p + 4)) return null
             }
-            val deltaKeyIdx = payload.indexOf("\"delta\"")
-            if (deltaKeyIdx < 0) return null
+
+            // Ensure choicesKeyIdx sits at top-level depth 1 (root object) and deltaKeyIdx sits at
+            // depth 2 (directly inside choices[0]), with zero nested objects/arrays opening before it.
+            if (!verifyFastChoiceDeltaNesting(payload, choicesKeyIdx, choice0ObjStart, deltaKeyIdx)) {
+                return null
+            }
+
             var i = deltaKeyIdx + 7
-            val n = payload.length
             while (i < n && payload[i].isWhitespace()) i++
             if (i >= n || payload[i] != ':') return null
             i++
@@ -1324,17 +1349,25 @@ class HarmonyApiClient {
 
             var reasoning: String? = null
             var content: String? = null
+            var expectComma = false
             while (i < n) {
-                while (i < n && (payload[i].isWhitespace() || payload[i] == ',')) i++
+                while (i < n && payload[i].isWhitespace()) i++
                 if (i >= n) return null
                 if (payload[i] == '}') {
-                    // Ensure no second choice or second delta object exists in payload
+                    // Reject duplicate/second `"delta"` and strictly validate trailing JSON structure!
                     if (payload.indexOf("\"delta\"", i + 1) >= 0) return null
+                    if (!validateBalancedTrailingJson(payload, i + 1)) return null
                     if (reasoning == null && content == null) return emptyList()
                     val out = ArrayList<ChatStreamEvent>(2)
                     if (!reasoning.isNullOrEmpty()) out += ChatStreamEvent.ReasoningDelta(reasoning)
                     if (!content.isNullOrEmpty()) out += ChatStreamEvent.ContentDelta(content)
                     return out
+                }
+                if (expectComma) {
+                    if (payload[i] != ',') return null
+                    i++
+                    while (i < n && payload[i].isWhitespace()) i++
+                    if (i >= n || payload[i] == '}') return null
                 }
                 if (payload[i] != '"') return null
                 val keyRes = parseJsonStringToken(payload, i) ?: return null
@@ -1357,13 +1390,190 @@ class HarmonyApiClient {
                             else -> return null
                         }
                     }
-                    payload.regionMatches(i, "null", 0, 4) -> {
+                    payload.regionMatches(i, "null", 0, 4) && isJsonValueTerminator(payload, i + 4) -> {
                         i += 4
                     }
                     else -> return null
                 }
+                expectComma = true
             }
             return null
+        }
+
+        private fun isJsonValueTerminator(src: String, idx: Int): Boolean {
+            if (idx >= src.length) return true
+            val ch = src[idx]
+            return ch == ',' || ch == '}' || ch == ']' || ch.isWhitespace()
+        }
+
+        /**
+         * Verifies that [choicesKeyIdx] is a top-level root property (depth 1, no unclosed strings
+         * or nested containers) and [deltaKeyIdx] is directly inside `choices[0]` (no extra `{`/`[`
+         * opened between [choice0ObjStart] and [deltaKeyIdx]).
+         */
+        private fun verifyFastChoiceDeltaNesting(
+            src: String,
+            choicesKeyIdx: Int,
+            choice0ObjStart: Int,
+            deltaKeyIdx: Int,
+        ): Boolean {
+            var depth = 0
+            var i = 0
+            while (i < choicesKeyIdx) {
+                when (src[i]) {
+                    '"' -> {
+                        val end = skipJsonString(src, i)
+                        if (end < 0 || end > choicesKeyIdx) return false
+                        i = end
+                        continue
+                    }
+                    '{', '[' -> depth++
+                    '}', ']' -> {
+                        depth--
+                        if (depth <= 0) return false
+                    }
+                }
+                i++
+            }
+            if (depth != 1) return false
+
+            // Inside choices[0] up to deltaKeyIdx: must remain strictly at choice0 level (depth 0 relative)
+            var innerDepth = 0
+            i = choice0ObjStart + 1
+            while (i < deltaKeyIdx) {
+                when (src[i]) {
+                    '"' -> {
+                        val end = skipJsonString(src, i)
+                        if (end < 0 || end > deltaKeyIdx) return false
+                        i = end
+                        continue
+                    }
+                    '{', '[' -> innerDepth++
+                    '}', ']' -> {
+                        innerDepth--
+                        if (innerDepth < 0) return false
+                    }
+                }
+                i++
+            }
+            return innerDepth == 0
+        }
+
+        /**
+         * Validates that the remainder of [src] after `delta`'s closing `}` properly closes
+         * `choices[0]` (`}`), `choices` (`]`), and the root object (`}`) with strictly valid
+         * JSON strings/literals and zero truncated/malformed tail tokens.
+         */
+        private fun validateBalancedTrailingJson(src: String, afterDeltaCloseIdx: Int): Boolean {
+            val n = src.length
+            // Open container stack at afterDeltaCloseIdx: root '{', choices '[', choice0 '{'
+            val stack = CharArray(16)
+            var top = 3
+            stack[0] = '}'
+            stack[1] = ']'
+            stack[2] = '}'
+            var i = afterDeltaCloseIdx
+            var prevToken = '}' // delta object just closed
+            while (i < n) {
+                val ch = src[i]
+                when {
+                    ch.isWhitespace() -> i++
+                    ch == '"' -> {
+                        if (prevToken != ',' && prevToken != ':' && prevToken != '{' && prevToken != '[') return false
+                        val end = skipJsonString(src, i)
+                        if (end < 0) return false
+                        i = end
+                        prevToken = 'V'
+                    }
+                    ch == '{' -> {
+                        if (prevToken != ',' && prevToken != ':' && prevToken != '[') return false
+                        if (top >= stack.size) return false
+                        stack[top++] = '}'
+                        i++
+                        prevToken = '{'
+                    }
+                    ch == '[' -> {
+                        if (prevToken != ',' && prevToken != ':' && prevToken != '[') return false
+                        if (top >= stack.size) return false
+                        stack[top++] = ']'
+                        i++
+                        prevToken = '['
+                    }
+                    ch == '}' || ch == ']' -> {
+                        if (prevToken == ',' || prevToken == ':') return false
+                        if (top <= 0 || stack[top - 1] != ch) return false
+                        top--
+                        i++
+                        prevToken = ch
+                        if (top == 0) {
+                            while (i < n && src[i].isWhitespace()) i++
+                            return i == n
+                        }
+                    }
+                    ch == ',' -> {
+                        if (prevToken == ',' || prevToken == ':' || prevToken == '{' || prevToken == '[') return false
+                        i++
+                        prevToken = ','
+                    }
+                    ch == ':' -> {
+                        if (prevToken != 'V') return false
+                        i++
+                        prevToken = ':'
+                    }
+                    ch == 't' && src.regionMatches(i, "true", 0, 4) && isJsonValueTerminator(src, i + 4) -> {
+                        if (prevToken != ',' && prevToken != ':' && prevToken != '[') return false
+                        i += 4
+                        prevToken = 'V'
+                    }
+                    ch == 'f' && src.regionMatches(i, "false", 0, 5) && isJsonValueTerminator(src, i + 5) -> {
+                        if (prevToken != ',' && prevToken != ':' && prevToken != '[') return false
+                        i += 5
+                        prevToken = 'V'
+                    }
+                    ch == 'n' && src.regionMatches(i, "null", 0, 4) && isJsonValueTerminator(src, i + 4) -> {
+                        if (prevToken != ',' && prevToken != ':' && prevToken != '[') return false
+                        i += 4
+                        prevToken = 'V'
+                    }
+                    ch == '-' || ch in '0'..'9' -> {
+                        if (prevToken != ',' && prevToken != ':' && prevToken != '[') return false
+                        i++
+                        while (i < n && (src[i] in '0'..'9' || src[i] == '.' || src[i] == 'e' || src[i] == 'E' || src[i] == '+' || src[i] == '-')) {
+                            i++
+                        }
+                        if (!isJsonValueTerminator(src, i)) return false
+                        prevToken = 'V'
+                    }
+                    else -> return false
+                }
+            }
+            return false
+        }
+
+        private fun skipJsonString(src: String, openQuoteIdx: Int): Int {
+            val n = src.length
+            if (openQuoteIdx >= n || src[openQuoteIdx] != '"') return -1
+            var i = openQuoteIdx + 1
+            while (i < n) {
+                val ch = src[i]
+                if (ch == '"') return i + 1
+                if (ch == '\\') {
+                    if (i + 1 >= n) return -1
+                    val esc = src[i + 1]
+                    if (esc == 'u') {
+                        if (i + 5 >= n || parseHex4(src, i + 2) < 0) return -1
+                        i += 6
+                    } else if (esc == '"' || esc == '\\' || esc == '/' || esc == 'b' || esc == 'f' || esc == 'n' || esc == 'r' || esc == 't') {
+                        i += 2
+                    } else {
+                        return -1
+                    }
+                } else {
+                    if (ch.code < 0x20) return -1
+                    i++
+                }
+            }
+            return -1
         }
 
         private fun parseJsonStringToken(src: String, openQuoteIdx: Int): Pair<String, Int>? {

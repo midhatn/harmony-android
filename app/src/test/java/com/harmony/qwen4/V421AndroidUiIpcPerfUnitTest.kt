@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4
 
+import android.os.PowerManager
 import com.harmony.qwen4.data.ChatStreamEvent
 import com.harmony.qwen4.data.EndpointMode
 import com.harmony.qwen4.data.HarmonyApiClient
 import com.harmony.qwen4.data.PrewarmResult
 import com.harmony.qwen4.data.TypingPrewarmController
 import com.harmony.qwen4.data.TypingPrewarmSnapshot
+import com.harmony.qwen4.data.TypingStartPrefixPrewarmPolicy
 import com.harmony.qwen4.data.TypingStartPrefixPrewarmer
 import com.harmony.qwen4.data.WireChatMessage
 import com.harmony.qwen4.engine.AdpfWorkDurationController
@@ -151,6 +153,32 @@ class V421AndroidUiIpcPerfUnitTest {
         assertTrue(quotedHasFinish)
         assertEquals(listOf(ChatStreamEvent.ContentDelta("example \"finish_reason\":null")), quotedEvents)
 
+        // [R1 P1] Non-choices "delta" object MUST NOT hijack fast path (must match JSONObject -> empty!)
+        val metaDeltaPayload = "{\"metadata\":{\"delta\":{\"content\":\"hijack\"}},\"choices\":[]}"
+        assertNull("Non-choices metadata.delta must reject fast path", HarmonyApiClient.tryParseFastDeltaOnly(metaDeltaPayload))
+        assertEquals(emptyList<ChatStreamEvent>(), HarmonyApiClient.parseSseLine("data: $metaDeltaPayload", port = 8080))
+
+        // [R1 P1] Truncated / malformed JSON tail MUST reject fast path AND be rejected by parseSseLine!
+        val truncatedTail = "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}},{\"trunc"
+        assertNull("Truncated JSON tail must reject fast path", HarmonyApiClient.tryParseFastDeltaOnly(truncatedTail))
+        assertEquals(emptyList<ChatStreamEvent>(), HarmonyApiClient.parseSseLine("data: $truncatedTail", port = 8080))
+
+        // [R1 P1] Non-null token starting with "null" (e.g. nullish) MUST reject fast path so
+        // JSONObject handles it identically (preserving finish_reason detection instead of dropping it!)
+        val badNullSuffix = "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":nullish}]}"
+        assertNull("Non-delimited nullish must reject fast path", HarmonyApiClient.tryParseFastDeltaOnly(badNullSuffix))
+        val (badNullEvents, badNullHasFinish) = HarmonyApiClient.parseSseLineWithMeta("data: $badNullSuffix", port = 8080)
+        assertTrue("Fallback JSONObject preserves non-null finish_reason", badNullHasFinish)
+        assertEquals(listOf(ChatStreamEvent.ContentDelta("hi")), badNullEvents)
+
+        val doubleCommaDelta = "{\"choices\":[{\"index\":0,\"delta\":{,\"content\":\"hi\"},\"finish_reason\":null}]}"
+        assertNull("Malformed leading comma in delta must reject fast path", HarmonyApiClient.tryParseFastDeltaOnly(doubleCommaDelta))
+        assertEquals(emptyList<ChatStreamEvent>(), HarmonyApiClient.parseSseLine("data: $doubleCommaDelta", port = 8080))
+
+        val secondChoiceDelta = "{\"choices\":[{},{\"delta\":{\"content\":\"second\"}}]}"
+        assertNull("choices[1].delta must fall back to JSONObject (choices[0] has no delta)", HarmonyApiClient.tryParseFastDeltaOnly(secondChoiceDelta))
+        assertEquals(emptyList<ChatStreamEvent>(), HarmonyApiClient.parseSseLine("data: $secondChoiceDelta", port = 8080))
+
         // Full Okio stream end-to-end (3-byte chunk splits)
         val source = ChunkedByteSource(ssePayload.toByteArray(Charsets.UTF_8), maxBytesPerRead = 3).buffer()
         val emitted = mutableListOf<ChatStreamEvent>()
@@ -287,6 +315,85 @@ class V421AndroidUiIpcPerfUnitTest {
                 isGenerating = false, isImageHandoffActive = true, hasInstalledTrunk = true, draftText = "hello",
             ),
         )
+        assertFalse(
+            HarmonyViewModel.shouldAutoWakeColdEngineOnTyping(
+                isForeground = true, typingPrewarmEnabled = true, endpointMode = EndpointMode.LOCAL_NPU,
+                engineRunning = false, engineStartOrRunning = false, userRequestedEngineStop = false,
+                isGenerating = false, isImageHandoffActive = false, hasInstalledTrunk = true,
+                draftText = "hello", isLiveVoiceActive = true,
+            ),
+        )
+
+        // [R1 P0] Device battery/thermal wake gate succeeds even when engine is COLD (engineRunning=false)!
+        assertTrue(
+            TypingStartPrefixPrewarmPolicy.isDeviceReadyForTypingWake(
+                isUiForeground = true,
+                isScreenInteractive = true,
+                batteryPercent = 45,
+                isCharging = false,
+                isPowerSaveMode = false,
+                thermalStatus = PowerManager.THERMAL_STATUS_LIGHT,
+            ),
+        )
+        // Low unplugged battery, power save, screen off, or MODERATE+ thermal must block cold wake
+        assertFalse(
+            TypingStartPrefixPrewarmPolicy.isDeviceReadyForTypingWake(
+                isUiForeground = true, isScreenInteractive = true,
+                batteryPercent = 10, isCharging = false, isPowerSaveMode = false,
+                thermalStatus = PowerManager.THERMAL_STATUS_NONE,
+            ),
+        )
+        assertTrue(
+            "Charging at 10% battery is permitted to warm cold engine",
+            TypingStartPrefixPrewarmPolicy.isDeviceReadyForTypingWake(
+                isUiForeground = true, isScreenInteractive = true,
+                batteryPercent = 10, isCharging = true, isPowerSaveMode = false,
+                thermalStatus = PowerManager.THERMAL_STATUS_NONE,
+            ),
+        )
+        assertFalse(
+            TypingStartPrefixPrewarmPolicy.isDeviceReadyForTypingWake(
+                isUiForeground = true, isScreenInteractive = true,
+                batteryPercent = 80, isCharging = false, isPowerSaveMode = true,
+                thermalStatus = PowerManager.THERMAL_STATUS_NONE,
+            ),
+        )
+        assertFalse(
+            TypingStartPrefixPrewarmPolicy.isDeviceReadyForTypingWake(
+                isUiForeground = true, isScreenInteractive = true,
+                batteryPercent = 80, isCharging = false, isPowerSaveMode = false,
+                thermalStatus = PowerManager.THERMAL_STATUS_MODERATE,
+            ),
+        )
+    }
+
+    @Test
+    fun awaitEngineModelReadyShortCircuitsImmediatelyOnFatalStartFailure() = runTest {
+        val telemetryFlow = MutableStateFlow(EngineTelemetry(running = false, modelLoaded = false))
+        val probeCalls = AtomicInteger(0)
+        var aborted = false
+        var readyResult: Boolean? = null
+
+        val waiter = launch {
+            readyResult = HarmonyViewModel.awaitEngineModelReady(
+                telemetryFlow = telemetryFlow,
+                timeoutMs = 30_000L,
+                fallbackPollMs = 50L,
+                shouldAbort = { aborted },
+                probeHealth = {
+                    val n = probeCalls.incrementAndGet()
+                    if (n >= 2) aborted = true
+                    null
+                },
+            )
+        }
+
+        advanceTimeBy(100L)
+        runCurrent()
+        waiter.join()
+
+        assertEquals("Fatal start failure must short-circuit early instead of polling 30 s", false, readyResult)
+        assertEquals(2, probeCalls.get())
     }
 
     @Test
@@ -501,20 +608,33 @@ class V421AndroidUiIpcPerfUnitTest {
     // ---- 6. [P1-5 + P2-7 + D2-8] ADPF Frame Sample Helper, Profiles, CacheWindow & OkHttp Reuse ----
 
     @Test
-    fun adpfUiFrameWorkDurationSampleClampsGapsAndRejectsInvalidIntervals() {
-        assertNull(AdpfWorkDurationController.buildUiFrameWorkDurationSample(0L, 16_000_000L))
-        assertNull(AdpfWorkDurationController.buildUiFrameWorkDurationSample(20_000_000L, 20_000_000L))
-        assertNull(AdpfWorkDurationController.buildUiFrameWorkDurationSample(20_000_000L, 10_000_000L))
-        // >250 ms resume gap dropped cleanly
-        assertNull(AdpfWorkDurationController.buildUiFrameWorkDurationSample(1_000_000L, 400_000_000L))
+    fun adpfUiFrameMetricsSampleSplitsCpuAndGpuAndRejectsInvalidOrOutlierDurations() {
+        assertNull(AdpfWorkDurationController.buildUiFrameMetricsWorkDurationSample(0L))
+        assertNull(AdpfWorkDurationController.buildUiFrameMetricsWorkDurationSample(-5_000L))
+        // >250 ms outlier pause dropped cleanly
+        assertNull(AdpfWorkDurationController.buildUiFrameMetricsWorkDurationSample(300_000_000L))
 
-        val valid = AdpfWorkDurationController.buildUiFrameWorkDurationSample(10_000_000L, 18_333_333L)
+        val valid = AdpfWorkDurationController.buildUiFrameMetricsWorkDurationSample(
+            totalDurationNs = 8_500_000L,
+            gpuDurationNs = 2_100_000L,
+            workPeriodStartNs = 100_000_000L,
+        )
         assertNotNull(valid)
-        assertEquals(8_333_333L, valid!!.actualTotalDurationNs)
-        assertEquals(8_333_333L, valid.actualCpuDurationNs)
-        assertEquals(0L, valid.actualGpuDurationNs)
-        assertEquals(10_000_000L, valid.workPeriodStartTimestampNs)
+        assertEquals(8_500_000L, valid!!.actualTotalDurationNs)
+        assertEquals(6_400_000L, valid.actualCpuDurationNs)
+        assertEquals(2_100_000L, valid.actualGpuDurationNs)
+        assertEquals(100_000_000L, valid.workPeriodStartTimestampNs)
         assertTrue(valid.isValid)
+
+        // GPU duration exceeding total clamps cleanly without negative CPU duration
+        val gpuHeavy = AdpfWorkDurationController.buildUiFrameMetricsWorkDurationSample(
+            totalDurationNs = 5_000_000L,
+            gpuDurationNs = 7_000_000L,
+        )
+        assertNotNull(gpuHeavy)
+        assertEquals(0L, gpuHeavy!!.actualCpuDurationNs)
+        assertEquals(5_000_000L, gpuHeavy.actualGpuDurationNs)
+        assertTrue(gpuHeavy.isValid)
     }
 
     @Test
@@ -533,6 +653,15 @@ class V421AndroidUiIpcPerfUnitTest {
         assertTrue(vmSrc.contains("awaitEngineModelReady("))
         assertTrue(vmSrc.contains("onDraftChangedDeferred("))
         assertTrue(vmSrc.contains("onTypingChangedDeferred("))
+        // [R1 P0] Cold wake must use dedicated isDeviceBatteryThermalReadyForColdWakeIo() without requiring engineRunning!
+        assertTrue(vmSrc.contains("isDeviceBatteryThermalReadyForColdWakeIo()"))
+        // [R1 P2-A/C] stopEngine clears modelLoaded=false, post-tool Done runs forced contentLoopGate check
+        val stopSection = vmSrc.substringAfter("fun stopEngine() {")
+            .substringBefore("fun refreshLocalModels()")
+        assertTrue("stopEngine must clear modelLoaded = false", stopSection.contains("modelLoaded = false"))
+        val postToolDone = vmSrc.substringAfter("val tail2 = thinkTracker.flushTail(now2)")
+            .substringBefore("roundContent = coalescer.currentContentString()")
+        assertTrue("Post-tool Done must run final forced loop-breaker check", postToolDone.contains("contentLoopGate.shouldCheck(now2, force = true)"))
 
         // [P0-4] Okio BufferedSource & direct EngineTelemetry.fromJsonObject
         val apiSrc = resolveAppFile("src/main/java/com/harmony/qwen4/data/HarmonyApiClient.kt").readText()
@@ -546,17 +675,20 @@ class V421AndroidUiIpcPerfUnitTest {
         assertTrue(mdSrc.contains("private fun MdCodeBlock("))
         assertTrue(mdSrc.contains("private fun StableMarkdownBlocksSection("))
 
-        // [P2-7 + D2-8] ChatScreen CacheWindow + throttled UI ADPF frame reporting + live tokPerSec display
+        // [P2-7 + D2-8] ChatScreen CacheWindow + real FrameMetrics ADPF (ZERO 120 Hz withFrameNanos loop!)
         val chatSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ChatScreen.kt").readText()
         assertTrue(chatSrc.contains("LazyLayoutCacheWindow(ahead = 240.dp, behind = 160.dp)"))
         assertTrue(chatSrc.contains("rememberLazyListState(cacheWindow = chatCacheWindow)"))
-        assertTrue(chatSrc.contains("AdpfWorkDurationController.shared.reportUiFrameDurationAsync("))
+        assertTrue(chatSrc.contains("OnFrameMetricsAvailableListener"))
+        assertTrue(chatSrc.contains("AdpfWorkDurationController.shared.reportUiFrameMetricsAsync("))
+        assertFalse("ChatScreen must NOT spin a 120 Hz withFrameNanos loop during generation", chatSrc.contains("withFrameNanos"))
         assertTrue(chatSrc.contains("liveStream?.tokPerSec ?: msg.tokPerSec"))
 
-        // [D2-8] HarmonyEngineService reuses sharedBaseOkHttpClient instead of allocating duplicate pool
+        // [D2-8 + R1 P2-A] HarmonyEngineService reuses sharedBaseOkHttpClient & broadcasts explicit model_loaded
         val svcSrc = resolveAppFile("src/main/java/com/harmony/qwen4/engine/HarmonyEngineService.kt").readText()
         assertTrue(svcSrc.contains("HarmonyApiClient.sharedBaseOkHttpClient.newBuilder()"))
         assertFalse("HarmonyEngineService must not allocate standalone OkHttpClient.Builder()", svcSrc.contains("OkHttpClient.Builder()"))
+        assertTrue("broadcastState must emit explicit model_loaded boolean", svcSrc.contains("put(\"model_loaded\", modelLoaded)"))
 
         // [P1-5] Baseline & Startup Profiles cover $** Kotlin/Compose lambdas and v4.2 hot classes
         val baselineProf = resolveAppFile("src/main/baseline-prof.txt").readText()
