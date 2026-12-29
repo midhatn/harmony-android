@@ -680,7 +680,11 @@ class McpLocalServerHandler(
             )
         }
 
-        val isOllamaApiPath = cleanPath == OLLAMA_PATH_TAGS || cleanPath == OLLAMA_PATH_CHAT ||
+        val isOllamaApiPath = cleanPath == OLLAMA_PATH_TAGS ||
+            cleanPath == OLLAMA_PATH_CHAT ||
+            cleanPath == OLLAMA_PATH_VERSION ||
+            cleanPath == OLLAMA_PATH_SHOW ||
+            cleanPath == OLLAMA_PATH_PS ||
             cleanPath.startsWith("/api/")
 
         // DNS-Rebinding Protection (MCP 2025-11-25 & 2026-07-28 + [B3] Local API Guard) enforced on ALL endpoints:
@@ -735,12 +739,27 @@ class McpLocalServerHandler(
             return null
         }
 
-        val isKnownRoute = cleanPath == "/mcp" || cleanPath == OLLAMA_PATH_TAGS || cleanPath == OLLAMA_PATH_CHAT
+        val isKnownRoute = cleanPath == "/mcp" ||
+            cleanPath == OLLAMA_PATH_TAGS ||
+            cleanPath == OLLAMA_PATH_CHAT ||
+            cleanPath == OLLAMA_PATH_VERSION ||
+            cleanPath == OLLAMA_PATH_SHOW ||
+            cleanPath == OLLAMA_PATH_PS
         if (!isKnownRoute) {
+            val safePath = sanitizePathForLog(cleanPath)
             return if (isOllamaApiPath) {
-                ollamaErrorHttp(404, "Not Found", "Unknown Ollama API endpoint '$cleanPath'; supported: GET /api/tags, POST /api/chat")
+                ollamaErrorHttp(
+                    404,
+                    "Not Found",
+                    "Unknown Ollama API endpoint '$safePath'; supported: GET /api/version, GET /api/tags, GET /api/ps, POST /api/show, POST /api/chat",
+                )
             } else {
-                jsonErrorHttp(404, "Not Found", -32004, "Unknown endpoint '$cleanPath'; use POST /mcp, GET /api/tags, or POST /api/chat")
+                jsonErrorHttp(
+                    404,
+                    "Not Found",
+                    -32004,
+                    "Unknown endpoint '$safePath'; use POST /mcp, GET /api/version, GET /api/tags, GET /api/ps, POST /api/show, or POST /api/chat",
+                )
             }
         }
 
@@ -769,6 +788,43 @@ class McpLocalServerHandler(
             return null
         }
 
+        if (cleanPath == OLLAMA_PATH_VERSION) {
+            if (!method.equals("GET", ignoreCase = true)) {
+                return McpHttpResponse(
+                    statusCode = 405,
+                    statusReason = "Method Not Allowed",
+                    bodyBytes = JSONObject().put("error", "Method $method not allowed; use GET /api/version").toString().toByteArray(Charsets.UTF_8),
+                    extraHeaders = mapOf("Allow" to "GET"),
+                )
+            }
+            return null
+        }
+
+        if (cleanPath == OLLAMA_PATH_PS) {
+            if (!method.equals("GET", ignoreCase = true)) {
+                return McpHttpResponse(
+                    statusCode = 405,
+                    statusReason = "Method Not Allowed",
+                    bodyBytes = JSONObject().put("error", "Method $method not allowed; use GET /api/ps").toString().toByteArray(Charsets.UTF_8),
+                    extraHeaders = mapOf("Allow" to "GET"),
+                )
+            }
+            return null
+        }
+
+        if (cleanPath == OLLAMA_PATH_SHOW) {
+            if (!method.equals("POST", ignoreCase = true)) {
+                return McpHttpResponse(
+                    statusCode = 405,
+                    statusReason = "Method Not Allowed",
+                    bodyBytes = JSONObject().put("error", "Method $method not allowed; use POST /api/show").toString().toByteArray(Charsets.UTF_8),
+                    extraHeaders = mapOf("Allow" to "POST"),
+                )
+            }
+            validateJsonContentTypePreBody(normalizedHeaders["content-type"], isOllamaApi = true)?.let { return it }
+            return null
+        }
+
         if (cleanPath == OLLAMA_PATH_CHAT) {
             if (!method.equals("POST", ignoreCase = true)) {
                 return McpHttpResponse(
@@ -778,6 +834,7 @@ class McpLocalServerHandler(
                     extraHeaders = mapOf("Allow" to "POST"),
                 )
             }
+            validateJsonContentTypePreBody(normalizedHeaders["content-type"], isOllamaApi = true)?.let { return it }
             return null
         }
 
@@ -788,6 +845,9 @@ class McpLocalServerHandler(
                 bodyBytes = JSONObject().put("error", "Method $method not allowed; use POST /mcp").toString().toByteArray(Charsets.UTF_8),
                 extraHeaders = mapOf("Allow" to "POST, DELETE"),
             )
+        }
+        if (method.equals("POST", ignoreCase = true)) {
+            validateJsonContentTypePreBody(normalizedHeaders["content-type"], isOllamaApi = false)?.let { return it }
         }
 
         val sessionKey = McpProtocolConstants.HEADER_SESSION_ID.lowercase(Locale.ROOT)
@@ -828,8 +888,20 @@ class McpLocalServerHandler(
             return McpHttpResponse(200, "OK", bodyBytes = health.toString().toByteArray(Charsets.UTF_8))
         }
 
+        if (method.equals("GET", ignoreCase = true) && cleanPath == OLLAMA_PATH_VERSION) {
+            return handleOllamaVersion()
+        }
+
         if (method.equals("GET", ignoreCase = true) && cleanPath == OLLAMA_PATH_TAGS) {
             return handleOllamaTags()
+        }
+
+        if (method.equals("GET", ignoreCase = true) && cleanPath == OLLAMA_PATH_PS) {
+            return handleOllamaPs()
+        }
+
+        if (method.equals("POST", ignoreCase = true) && cleanPath == OLLAMA_PATH_SHOW) {
+            return handleOllamaShow(body)
         }
 
         if (method.equals("POST", ignoreCase = true) && cleanPath == OLLAMA_PATH_CHAT) {
@@ -856,6 +928,17 @@ class McpLocalServerHandler(
             }
         }
 
+        if (exceedsJsonNestingDepth(body, MAX_JSON_NESTING_DEPTH)) {
+            return jsonRpcResponse(
+                id = JSONObject.NULL,
+                result = null,
+                errorCode = -32700,
+                errorMessage = "Parse error: JSON nesting depth exceeds $MAX_JSON_NESTING_DEPTH limit",
+                preferSse = false,
+                sessionId = null,
+            )
+        }
+
         val reqObj = runCatching { JSONObject(body) }.getOrElse {
             return jsonRpcResponse(
                 id = JSONObject.NULL,
@@ -875,10 +958,27 @@ class McpLocalServerHandler(
         val preferSse = accept.contains(McpProtocolConstants.CONTENT_TYPE_SSE) &&
             !accept.contains(McpProtocolConstants.CONTENT_TYPE_JSON)
 
-        // Enforce strict MCP session lifecycle: any non-initialize request carrying Mcp-Session-Id
-        // MUST reference an active, non-expired, non-revoked session (otherwise HTTP 404 Not Found).
+        // Enforce strict MCP session lifecycle: any non-initialize, non-discover request carrying
+        // Mcp-Session-Id MUST reference an active, non-expired, non-revoked session (otherwise HTTP 404).
+        // Also honor MCP 2026-07-28 (SEP-2575) stateless `_meta["io.modelcontextprotocol/protocolVersion"]`.
         var negotiatedProtocolVersion = McpProtocolConstants.PROTOCOL_VERSION_LATEST
-        if (rpcMethod != "initialize" && hasSessionHeader) {
+        val reqMeta = params.optJSONObject("_meta")
+        val statelessMetaVersion = reqMeta?.let { optNonNullString(it, META_KEY_PROTOCOL_VERSION).trim() }.orEmpty()
+        if (statelessMetaVersion.isNotEmpty()) {
+            if (statelessMetaVersion !in SUPPORTED_PROTOCOL_VERSIONS) {
+                return jsonRpcResponse(
+                    id = rpcId,
+                    result = null,
+                    errorCode = McpProtocolConstants.RPC_ERR_INVALID_PARAMS,
+                    errorMessage = "Unsupported protocol version '$statelessMetaVersion'; supported: $SUPPORTED_PROTOCOL_VERSIONS",
+                    preferSse = preferSse,
+                    sessionId = null,
+                    protocolVersion = McpProtocolConstants.PROTOCOL_VERSION_2026,
+                )
+            }
+            negotiatedProtocolVersion = statelessMetaVersion
+        }
+        if (rpcMethod != "initialize" && rpcMethod != "server/discover" && hasSessionHeader) {
             val sid = incomingSessionId.orEmpty()
             val activeRecord = touchActiveSession(sid)
                 ?: return jsonErrorHttp(
@@ -900,6 +1000,25 @@ class McpLocalServerHandler(
         }
 
         return when (rpcMethod) {
+            "server/discover" -> {
+                val supportedArr = JSONArray()
+                for (v in SUPPORTED_PROTOCOL_VERSIONS) supportedArr.put(v)
+                val discoverResult = JSONObject().apply {
+                    put("protocolVersion", McpProtocolConstants.PROTOCOL_VERSION_2026)
+                    put("supportedProtocolVersions", supportedArr)
+                    put("endpoint", "/mcp")
+                    put("capabilities", buildServerCapabilitiesJson())
+                    put("serverInfo", buildServerInfoJson())
+                }
+                jsonRpcResponse(
+                    id = rpcId,
+                    result = discoverResult,
+                    preferSse = preferSse,
+                    sessionId = null,
+                    protocolVersion = McpProtocolConstants.PROTOCOL_VERSION_2026,
+                )
+            }
+
             "initialize" -> {
                 val sid = generateSessionId()
                 val clientProto = params.optString("protocolVersion", McpProtocolConstants.PROTOCOL_VERSION_LATEST)
@@ -912,21 +1031,8 @@ class McpLocalServerHandler(
                 registerSession(sid, negotiated)
                 val result = JSONObject().apply {
                     put("protocolVersion", negotiated)
-                    put(
-                        "capabilities",
-                        JSONObject()
-                            .put("tools", JSONObject().put("listChanged", false))
-                            .put("resources", JSONObject().put("listChanged", false))
-                            .put("prompts", JSONObject().put("listChanged", false))
-                            .put("tasks", JSONObject()),
-                    )
-                    put(
-                        "serverInfo",
-                        JSONObject()
-                            .put("name", "Harmony")
-                            .put("handle", McpServerStore.LOCAL_PHONE_HANDLE)
-                            .put("version", serverVersion),
-                    )
+                    put("capabilities", buildServerCapabilitiesJson())
+                    put("serverInfo", buildServerInfoJson())
                 }
                 jsonRpcResponse(
                     id = rpcId,
@@ -959,15 +1065,28 @@ class McpLocalServerHandler(
 
             "tools/call" -> {
                 val toolName = params.optString("name", "").trim()
-                val args = params.optJSONObject("arguments") ?: JSONObject()
-                val toolResult = executeTool(toolName, args)
-                jsonRpcResponse(
-                    id = rpcId,
-                    result = toolResult.toJson(),
-                    preferSse = preferSse,
-                    sessionId = incomingSessionId,
-                    protocolVersion = negotiatedProtocolVersion,
-                )
+                if (toolName !in ALL_TOOL_NAMES) {
+                    // MCP 2026-07-28 / kotlin-sdk 0.17.0 (#1120): unknown tools return protocol-level INVALID_PARAMS (-32602).
+                    jsonRpcResponse(
+                        id = rpcId,
+                        result = null,
+                        errorCode = McpProtocolConstants.RPC_ERR_INVALID_PARAMS,
+                        errorMessage = "Unknown tool '$toolName'",
+                        preferSse = preferSse,
+                        sessionId = incomingSessionId,
+                        protocolVersion = negotiatedProtocolVersion,
+                    )
+                } else {
+                    val args = params.optJSONObject("arguments") ?: JSONObject()
+                    val toolResult = executeTool(toolName, args)
+                    jsonRpcResponse(
+                        id = rpcId,
+                        result = toolResult.toJson(),
+                        preferSse = preferSse,
+                        sessionId = incomingSessionId,
+                        protocolVersion = negotiatedProtocolVersion,
+                    )
+                }
             }
 
             "resources/list" -> {
@@ -998,11 +1117,13 @@ class McpLocalServerHandler(
                         protocolVersion = negotiatedProtocolVersion,
                     )
                 } else {
+                    // MCP SEP-2164 / kotlin-sdk 0.17.0 (#1172): unknown resource URI returns INVALID_PARAMS (-32602) with uri data.
                     jsonRpcResponse(
                         id = rpcId,
                         result = null,
-                        errorCode = -32002,
+                        errorCode = McpProtocolConstants.RPC_ERR_INVALID_PARAMS,
                         errorMessage = "Resource not found: $uri",
+                        errorData = JSONObject().put("uri", uri),
                         preferSse = preferSse,
                         sessionId = incomingSessionId,
                         protocolVersion = negotiatedProtocolVersion,
@@ -1132,13 +1253,13 @@ class McpLocalServerHandler(
         return try {
             when (toolName) {
                 TOOL_HARMONY_CHAT -> {
-                    val prompt = args.optString("prompt", "").trim()
+                    val prompt = neutralizeControlTokens(args.optString("prompt", "")).trim()
                     if (prompt.isEmpty()) {
                         McpToolCallResult(listOf(McpContentBlock.Text("Missing required parameter 'prompt'.")), isError = true)
                     } else {
                         host.harmonyChat(
                             prompt = prompt,
-                            systemPrompt = args.optString("system_prompt", "").takeIf { it.isNotBlank() },
+                            systemPrompt = args.optString("system_prompt", "").takeIf { it.isNotBlank() }?.let { neutralizeControlTokens(it) },
                             reasoningEffort = args.optString("reasoning_effort", "").takeIf { it.isNotBlank() },
                             maxTokens = if (args.has("max_tokens") && !args.isNull("max_tokens")) {
                                 args.optInt("max_tokens", 1024).coerceIn(1, 4096)
@@ -1495,11 +1616,49 @@ class McpLocalServerHandler(
         structuredContentJson = res.structuredContentJson?.let { redactSecrets(it) },
     )
 
+    private fun buildServerCapabilitiesJson(): JSONObject = JSONObject()
+        .put("tools", JSONObject().put("listChanged", false))
+        .put("resources", JSONObject().put("listChanged", false))
+        .put("prompts", JSONObject().put("listChanged", false))
+        .put("tasks", JSONObject())
+
+    private fun buildServerInfoJson(): JSONObject = JSONObject()
+        .put("name", "Harmony")
+        .put("handle", McpServerStore.LOCAL_PHONE_HANDLE)
+        .put("version", serverVersion)
+
+    private fun validateJsonContentTypePreBody(
+        contentTypeHeader: String?,
+        isOllamaApi: Boolean,
+    ): McpHttpResponse? {
+        val raw = contentTypeHeader?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        if (hasCommaJoinedContentType(raw)) {
+            val msg = "Bad Request: comma-joined Content-Type header rejected"
+            return if (isOllamaApi) {
+                ollamaErrorHttp(400, "Bad Request", msg)
+            } else {
+                jsonErrorHttp(400, "Bad Request", -32700, msg)
+            }
+        }
+        if (!isValidJsonContentTypeHeader(raw)) {
+            val safeCt = sanitizePathForLog(raw, maxLen = 96)
+            val msg = "Unsupported Media Type '$safeCt'; expected application/json"
+            return if (isOllamaApi) {
+                ollamaErrorHttp(415, "Unsupported Media Type", msg)
+            } else {
+                jsonErrorHttp(415, "Unsupported Media Type", -32700, msg)
+            }
+        }
+        return null
+    }
+
     private fun jsonRpcResponse(
         id: Any?,
         result: JSONObject?,
         errorCode: Int = 0,
         errorMessage: String = "",
+        errorData: JSONObject? = null,
         preferSse: Boolean,
         sessionId: String?,
         protocolVersion: String = McpProtocolConstants.PROTOCOL_VERSION_LATEST,
@@ -1510,7 +1669,11 @@ class McpLocalServerHandler(
             if (result != null) {
                 put("result", result)
             } else {
-                put("error", JSONObject().put("code", errorCode).put("message", errorMessage))
+                val errObj = JSONObject()
+                    .put("code", errorCode)
+                    .put("message", errorMessage)
+                if (errorData != null) errObj.put("data", errorData)
+                put("error", errObj)
             }
         }
         val extra = buildSessionHeaders(sessionId, protocolVersion)
@@ -1534,40 +1697,89 @@ class McpLocalServerHandler(
         }
     }
 
-    private suspend fun resolveActiveLocalModelId(): String {
+    private data class ActiveLocalModelMetadata(
+        val modelId: String,
+        val loaded: Boolean,
+        val contextLength: Int,
+        val sizeBytes: Long,
+    )
+
+    private suspend fun resolveActiveLocalModelMetadata(): ActiveLocalModelMetadata {
         val fallback = defaultModelIdProvider().trim().ifEmpty { ApiHubConfig.DEFAULT_MODEL_ID }
-        val statusRes = runCatching { host.harmonyStatus() }.getOrNull() ?: return fallback
+        val statusRes = runCatching { host.harmonyStatus() }.getOrNull()
+            ?: return ActiveLocalModelMetadata(fallback, loaded = true, contextLength = DEFAULT_OLLAMA_CONTEXT_LENGTH, sizeBytes = 0L)
         val candidateJson = statusRes.structuredContentJson?.takeIf { it.isNotBlank() }
             ?: statusRes.combinedText.trim().takeIf { it.startsWith("{") }
-        if (candidateJson != null) {
+        if (candidateJson != null && !exceedsJsonNestingDepth(candidateJson, MAX_JSON_NESTING_DEPTH)) {
             val obj = runCatching { JSONObject(candidateJson) }.getOrNull()
             if (obj != null) {
+                var resolvedId = fallback
                 for (key in listOf("model", "model_id", "active_model", "loaded_model")) {
                     val v = optNonNullString(obj, key).trim()
-                    if (v.isNotEmpty()) return v
+                    if (v.isNotEmpty()) {
+                        resolvedId = v
+                        break
+                    }
                 }
+                val explicitlyUnloaded =
+                    (obj.has("loaded") && !obj.optBoolean("loaded", true)) ||
+                        (obj.has("running") && !obj.optBoolean("running", true)) ||
+                        optNonNullString(obj, "status").equals("stopped", ignoreCase = true) ||
+                        optNonNullString(obj, "status").equals("unloaded", ignoreCase = true)
+                val ctx = listOf("context_length", "n_ctx", "max_context")
+                    .firstNotNullOfOrNull { k ->
+                        if (obj.has(k) && !obj.isNull(k)) obj.optInt(k, 0).takeIf { it > 0 } else null
+                    }
+                    ?: DEFAULT_OLLAMA_CONTEXT_LENGTH
+                val sizeB = listOf("size", "size_bytes", "model_size_bytes")
+                    .firstNotNullOfOrNull { k ->
+                        if (obj.has(k) && !obj.isNull(k)) obj.optLong(k, -1L).takeIf { it >= 0L } else null
+                    }
+                    ?: 0L
+                return ActiveLocalModelMetadata(
+                    modelId = resolvedId,
+                    loaded = !explicitlyUnloaded,
+                    contextLength = ctx,
+                    sizeBytes = sizeB,
+                )
             }
         }
-        return fallback
+        return ActiveLocalModelMetadata(fallback, loaded = true, contextLength = DEFAULT_OLLAMA_CONTEXT_LENGTH, sizeBytes = 0L)
+    }
+
+    private suspend fun resolveActiveLocalModelId(): String =
+        resolveActiveLocalModelMetadata().modelId
+
+    private fun buildOllamaModelDetailsJson(): JSONObject = JSONObject()
+        .put("parent_model", "")
+        .put("format", "q4rm")
+        .put("family", "qwen4")
+        .put("families", JSONArray().put("qwen4"))
+        .put("parameter_size", "local")
+        .put("quantization_level", "Q4")
+
+    private fun handleOllamaVersion(): McpHttpResponse {
+        val payload = JSONObject()
+            .put("version", serverVersion)
+            .put("harmony_compat", "ollama")
+        return McpHttpResponse(
+            statusCode = 200,
+            statusReason = "OK",
+            contentType = "application/json; charset=utf-8",
+            bodyBytes = payload.toString().toByteArray(Charsets.UTF_8),
+        )
     }
 
     private suspend fun handleOllamaTags(): McpHttpResponse {
-        val activeModel = resolveActiveLocalModelId()
+        val meta = resolveActiveLocalModelMetadata()
         val nowIso = Instant.ofEpochMilli(clockMs()).toString()
-        val details = JSONObject()
-            .put("parent_model", "")
-            .put("format", "q4rm")
-            .put("family", "qwen4")
-            .put("families", JSONArray().put("qwen4"))
-            .put("parameter_size", "local")
-            .put("quantization_level", "Q4")
         val modelEntry = JSONObject()
-            .put("name", activeModel)
-            .put("model", activeModel)
+            .put("name", meta.modelId)
+            .put("model", meta.modelId)
             .put("modified_at", nowIso)
-            .put("size", 0L)
+            .put("size", meta.sizeBytes)
             .put("digest", "local-offline")
-            .put("details", details)
+            .put("details", buildOllamaModelDetailsJson())
         val payload = JSONObject().put("models", JSONArray().put(modelEntry))
         return McpHttpResponse(
             statusCode = 200,
@@ -1577,10 +1789,142 @@ class McpLocalServerHandler(
         )
     }
 
+    private suspend fun handleOllamaPs(): McpHttpResponse {
+        val meta = resolveActiveLocalModelMetadata()
+        val modelsArr = JSONArray()
+        if (meta.loaded) {
+            val expiresIso = Instant.ofEpochMilli(clockMs() + DEFAULT_SESSION_TTL_MS).toString()
+            modelsArr.put(
+                JSONObject()
+                    .put("name", meta.modelId)
+                    .put("model", meta.modelId)
+                    .put("size", meta.sizeBytes)
+                    .put("digest", "local-offline")
+                    .put("details", buildOllamaModelDetailsJson())
+                    .put("expires_at", expiresIso)
+                    .put("size_vram", meta.sizeBytes)
+                    .put("context_length", meta.contextLength),
+            )
+        }
+        val payload = JSONObject().put("models", modelsArr)
+        return McpHttpResponse(
+            statusCode = 200,
+            statusReason = "OK",
+            contentType = "application/json; charset=utf-8",
+            bodyBytes = payload.toString().toByteArray(Charsets.UTF_8),
+        )
+    }
+
+    private suspend fun handleOllamaShow(body: String): McpHttpResponse {
+        if (exceedsJsonNestingDepth(body, MAX_JSON_NESTING_DEPTH)) {
+            return ollamaErrorHttp(400, "Bad Request", "JSON nesting depth exceeds $MAX_JSON_NESTING_DEPTH limit")
+        }
+        val trimmed = body.trim()
+        val reqObj = if (trimmed.isEmpty()) {
+            JSONObject()
+        } else {
+            runCatching { JSONObject(trimmed) }.getOrElse {
+                return ollamaErrorHttp(400, "Bad Request", "Invalid JSON request body for POST /api/show")
+            }
+        }
+        val meta = resolveActiveLocalModelMetadata()
+        val requestedModel = optNonNullString(reqObj, "model")
+            .ifBlank { optNonNullString(reqObj, "name") }
+            .trim()
+        val fellBack = requestedModel.isNotEmpty() && !requestedModel.equals(meta.modelId, ignoreCase = true)
+        val nowIso = Instant.ofEpochMilli(clockMs()).toString()
+        val capabilities = JSONArray()
+            .put("completion")
+            .put("thinking")
+            .put("tools")
+        val modelInfo = JSONObject()
+            .put("general.architecture", "qwen4")
+            .put("general.file_type", "q4rm")
+            .put("qwen4.context_length", meta.contextLength)
+        val payload = JSONObject()
+            .put("modelfile", "FROM ${meta.modelId}")
+            .put("parameters", "num_ctx ${meta.contextLength}")
+            .put("template", "{{ .Prompt }}")
+            .put("details", buildOllamaModelDetailsJson())
+            .put("model_info", modelInfo)
+            .put("capabilities", capabilities)
+            .put("modified_at", nowIso)
+        val extra = if (fellBack) mapOf("X-Harmony-Model-Fallback" to meta.modelId) else emptyMap()
+        return McpHttpResponse(
+            statusCode = 200,
+            statusReason = "OK",
+            contentType = "application/json; charset=utf-8",
+            bodyBytes = payload.toString().toByteArray(Charsets.UTF_8),
+            extraHeaders = extra,
+        )
+    }
+
     private suspend fun handleOllamaChat(body: String): McpHttpResponse {
+        if (exceedsJsonNestingDepth(body, MAX_JSON_NESTING_DEPTH)) {
+            return ollamaErrorHttp(400, "Bad Request", "JSON nesting depth exceeds $MAX_JSON_NESTING_DEPTH limit")
+        }
         val reqObj = runCatching { JSONObject(body) }.getOrElse {
             return ollamaErrorHttp(400, "Bad Request", "Invalid JSON request body for POST /api/chat")
         }
+
+        val activeModel = resolveActiveLocalModelId()
+        val requestedModel = optNonNullString(reqObj, "model").trim()
+        // Graceful fallback to Harmony's currently loaded local model when an Ollama client
+        // omits `model` or passes a generic alias (e.g. "llama3", "qwen3").
+        val resolvedModel = if (requestedModel.isEmpty() || !requestedModel.equals(activeModel, ignoreCase = true)) {
+            activeModel
+        } else {
+            requestedModel
+        }
+        val fellBackToActiveModel = requestedModel.isNotEmpty() && !requestedModel.equals(activeModel, ignoreCase = true)
+
+        val optionsObj = reqObj.optJSONObject("options")
+        val hasExplicitZeroPredict =
+            (optionsObj != null && optionsObj.has("num_predict") && !optionsObj.isNull("num_predict") && optionsObj.optInt("num_predict", -1) == 0) ||
+                (reqObj.has("max_tokens") && !reqObj.isNull("max_tokens") && reqObj.optInt("max_tokens", -1) == 0)
+
+        // Ollama `/api/chat` defaults to NDJSON streaming unless `"stream": false` is explicitly requested.
+        val stream = reqObj.optBoolean("stream", true)
+        val extraHeaders = buildMap {
+            if (fellBackToActiveModel) {
+                put("X-Harmony-Model-Fallback", resolvedModel)
+            }
+            if (stream) {
+                put("Cache-Control", "no-cache")
+            }
+        }
+
+        // Ollama/llama.cpp#35893: num_predict == 0 performs zero-token warm-load ack (including
+        // standard Ollama pings with empty `messages: []`) without running generation.
+        if (hasExplicitZeroPredict) {
+            val nowIso = Instant.ofEpochMilli(clockMs()).toString()
+            val doneObj = JSONObject()
+                .put("model", resolvedModel)
+                .put("created_at", nowIso)
+                .put("message", JSONObject().put("role", "assistant").put("content", ""))
+                .put("done", true)
+                .put("done_reason", "load")
+                .put("total_duration", 0L)
+                .put("eval_count", 0)
+            return if (!stream) {
+                McpHttpResponse(
+                    statusCode = 200,
+                    statusReason = "OK",
+                    contentType = "application/json; charset=utf-8",
+                    bodyBytes = doneObj.toString().toByteArray(Charsets.UTF_8),
+                    extraHeaders = extraHeaders,
+                )
+            } else {
+                McpHttpResponse(
+                    statusCode = 200,
+                    statusReason = "OK",
+                    contentType = CONTENT_TYPE_NDJSON,
+                    bodyBytes = (doneObj.toString() + "\n").toByteArray(Charsets.UTF_8),
+                    extraHeaders = extraHeaders,
+                )
+            }
+        }
+
         val messagesArr = reqObj.optJSONArray("messages")
         if (messagesArr == null || messagesArr.length() == 0) {
             return ollamaErrorHttp(400, "Bad Request", "Missing non-empty 'messages' array")
@@ -1591,7 +1935,8 @@ class McpLocalServerHandler(
         for (i in 0 until messagesArr.length()) {
             val msgObj = messagesArr.optJSONObject(i) ?: continue
             val role = optNonNullString(msgObj, "role").trim().lowercase(Locale.ROOT).ifEmpty { "user" }
-            val content = optNonNullString(msgObj, "content").trim()
+            val rawContent = optNonNullString(msgObj, "content")
+            val content = neutralizeControlTokens(rawContent).trim()
             if (content.isEmpty()) continue
             if (role == "system") {
                 systemParts += content
@@ -1610,18 +1955,6 @@ class McpLocalServerHandler(
             turns.joinToString("\n") { (role, content) -> "${role.replaceFirstChar { it.uppercase(Locale.ROOT) }}: $content" }
         }
 
-        val activeModel = resolveActiveLocalModelId()
-        val requestedModel = optNonNullString(reqObj, "model").trim()
-        // Graceful fallback to Harmony's currently loaded local model when an Ollama client
-        // omits `model` or passes a generic alias (e.g. "llama3", "qwen3").
-        val resolvedModel = if (requestedModel.isEmpty() || !requestedModel.equals(activeModel, ignoreCase = true)) {
-            activeModel
-        } else {
-            requestedModel
-        }
-        val fellBackToActiveModel = requestedModel.isNotEmpty() && !requestedModel.equals(activeModel, ignoreCase = true)
-
-        val optionsObj = reqObj.optJSONObject("options")
         val maxTokens = when {
             optionsObj != null && optionsObj.has("num_predict") && !optionsObj.isNull("num_predict") ->
                 optionsObj.optInt("num_predict", 1024).takeIf { it > 0 }?.coerceIn(1, 4096)
@@ -1650,8 +1983,6 @@ class McpLocalServerHandler(
             else -> null
         }
 
-        // Ollama `/api/chat` defaults to NDJSON streaming unless `"stream": false` is explicitly requested.
-        val stream = reqObj.optBoolean("stream", true)
         val startMs = clockMs()
         val chatResult = try {
             host.harmonyChat(
@@ -1671,32 +2002,35 @@ class McpLocalServerHandler(
             return ollamaErrorHttp(500, "Internal Server Error", errMsg)
         }
 
-        val assistantText = redactSecrets(chatResult.combinedText)
+        val rawAssistantText = redactSecrets(chatResult.combinedText)
+        val split = splitThinkingAndContent(rawAssistantText, chatResult.structuredContentJson)
+        val thinkingText = redactSecrets(split.thinking)
+        val assistantText = redactSecrets(split.content)
+        val doneReason = resolveOllamaDoneReason(chatResult, split.thinkingUnclosed)
         val nowMs = clockMs()
         val nowIso = Instant.ofEpochMilli(nowMs).toString()
         val totalDurationNs = ((nowMs - startMs).coerceAtLeast(0L)) * 1_000_000L
-        val approxEvalCount = assistantText.split(Regex("\\s+")).count { it.isNotEmpty() }.coerceAtLeast(if (assistantText.isEmpty()) 0 else 1)
-        val extraHeaders = buildMap {
-            if (fellBackToActiveModel) {
-                put("X-Harmony-Model-Fallback", resolvedModel)
-            }
-            if (stream) {
-                put("Cache-Control", "no-cache")
-            }
+        val combinedWordSource = if (thinkingText.isNotEmpty() && assistantText.isNotEmpty()) {
+            "$thinkingText $assistantText"
+        } else {
+            assistantText.ifEmpty { thinkingText }
         }
+        val approxEvalCount = combinedWordSource.split(Regex("\\s+")).count { it.isNotEmpty() }
+            .coerceAtLeast(if (combinedWordSource.isEmpty()) 0 else 1)
 
         return if (!stream) {
+            val msgJson = JSONObject()
+                .put("role", "assistant")
+                .put("content", assistantText)
+            if (thinkingText.isNotEmpty()) {
+                msgJson.put("thinking", thinkingText)
+            }
             val payload = JSONObject()
                 .put("model", resolvedModel)
                 .put("created_at", nowIso)
-                .put(
-                    "message",
-                    JSONObject()
-                        .put("role", "assistant")
-                        .put("content", assistantText),
-                )
+                .put("message", msgJson)
                 .put("done", true)
-                .put("done_reason", "stop")
+                .put("done_reason", doneReason)
                 .put("total_duration", totalDurationNs)
                 .put("eval_count", approxEvalCount)
             McpHttpResponse(
@@ -1707,7 +2041,21 @@ class McpLocalServerHandler(
                 extraHeaders = extraHeaders,
             )
         } else {
-            val ndjson = StringBuilder(assistantText.length + 256)
+            val ndjson = StringBuilder(assistantText.length + thinkingText.length + 384)
+            if (thinkingText.isNotEmpty()) {
+                val thinkChunk = JSONObject()
+                    .put("model", resolvedModel)
+                    .put("created_at", nowIso)
+                    .put(
+                        "message",
+                        JSONObject()
+                            .put("role", "assistant")
+                            .put("content", "")
+                            .put("thinking", thinkingText),
+                    )
+                    .put("done", false)
+                ndjson.append(thinkChunk.toString()).append('\n')
+            }
             if (assistantText.isNotEmpty()) {
                 val chunkLine = JSONObject()
                     .put("model", resolvedModel)
@@ -1731,7 +2079,7 @@ class McpLocalServerHandler(
                         .put("content", ""),
                 )
                 .put("done", true)
-                .put("done_reason", "stop")
+                .put("done_reason", doneReason)
                 .put("total_duration", totalDurationNs)
                 .put("eval_count", approxEvalCount)
             ndjson.append(doneLine.toString()).append('\n')
@@ -1788,15 +2136,29 @@ class McpLocalServerHandler(
         const val MAX_ISSUED_GROUNDING_NONCES = 256
         const val MAX_QURAN_LOOKUP_AYAH_RANGE = 20
         const val MAX_SESSION_ID_LENGTH = 128
+        const val MAX_JSON_NESTING_DEPTH = 32
+        const val MAX_LOG_LINE_CHARS = 4096
+        const val DEFAULT_OLLAMA_CONTEXT_LENGTH = 32_768
         const val DEFAULT_SESSION_TTL_MS = 30L * 60L * 1000L // 30 minutes
+        const val OLLAMA_PATH_VERSION = "/api/version"
         const val OLLAMA_PATH_TAGS = "/api/tags"
+        const val OLLAMA_PATH_PS = "/api/ps"
+        const val OLLAMA_PATH_SHOW = "/api/show"
         const val OLLAMA_PATH_CHAT = "/api/chat"
+        const val META_KEY_PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion"
         const val CONTENT_TYPE_NDJSON = "application/x-ndjson; charset=utf-8"
+        val SUPPORTED_PROTOCOL_VERSIONS = listOf(
+            McpProtocolConstants.PROTOCOL_VERSION_2026,
+            McpProtocolConstants.PROTOCOL_VERSION_2025_11,
+            McpProtocolConstants.PROTOCOL_VERSION_LATEST,
+            McpProtocolConstants.PROTOCOL_VERSION_COMPAT,
+        )
         private val SINGLE_VALUE_SECURITY_HEADERS = setOf(
             "host",
             "origin",
             "authorization",
             "x-api-key",
+            "content-type",
             "content-length",
             "transfer-encoding",
             McpProtocolConstants.HEADER_SESSION_ID.lowercase(Locale.ROOT),
@@ -1846,6 +2208,233 @@ class McpLocalServerHandler(
         val ALL_TOOL_NAMES = CORE_TOOL_NAMES + PHONE_CONTROL_TOOL_NAMES + QURAN_TOOL_NAMES
 
         private val SAFE_PACKAGE_NAME_RE = Regex("""^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$""")
+
+        private val CONTROL_TOKEN_RE = Regex(
+            """(?i)<(\|(?:im_start|im_end|endoftext|end|assistant|user|system|tool|turn|channel)\||/?(?:think|tool_call|tool_response))>""",
+        )
+
+        data class ThinkingSplitResult(
+            val thinking: String,
+            val content: String,
+            val thinkingUnclosed: Boolean = false,
+        )
+
+        /**
+         * Linear `O(n)` pre-parse JSON nesting-depth scanner defending against recursive
+         * `org.json.JSONTokener` `StackOverflowError` DoS payloads (MCP python-sdk#4170).
+         */
+        fun exceedsJsonNestingDepth(
+            rawJson: String,
+            maxDepth: Int = MAX_JSON_NESTING_DEPTH,
+        ): Boolean {
+            if (maxDepth <= 0) return rawJson.isNotBlank()
+            var depth = 0
+            var inString = false
+            var escaped = false
+            for (ch in rawJson) {
+                if (inString) {
+                    if (escaped) {
+                        escaped = false
+                    } else if (ch == '\\') {
+                        escaped = true
+                    } else if (ch == '"') {
+                        inString = false
+                    }
+                    continue
+                }
+                when (ch) {
+                    '"' -> inString = true
+                    '{', '[' -> {
+                        depth++
+                        if (depth > maxDepth) return true
+                    }
+                    '}', ']' -> if (depth > 0) depth--
+                }
+            }
+            return false
+        }
+
+        /**
+         * Returns `true` when [contentTypeHeader] contains comma-joined media types (which per
+         * Fetch / MCP typescript-sdk#2912 have no valid MIME essence and enable proxy smuggling).
+         */
+        fun hasCommaJoinedContentType(contentTypeHeader: String?): Boolean {
+            val raw = contentTypeHeader?.trim().orEmpty()
+            if (raw.isEmpty()) return false
+            var inQuotes = false
+            var escaped = false
+            for (ch in raw) {
+                if (inQuotes) {
+                    if (escaped) {
+                        escaped = false
+                    } else if (ch == '\\') {
+                        escaped = true
+                    } else if (ch == '"') {
+                        inQuotes = false
+                    }
+                } else {
+                    when (ch) {
+                        '"' -> inQuotes = true
+                        ',' -> return true
+                    }
+                }
+            }
+            return false
+        }
+
+        /**
+         * Validates that an optional `Content-Type` header on JSON POST endpoints is absent or
+         * strictly has `application/json` MIME essence (zero comma-joined smuggling).
+         */
+        fun isValidJsonContentTypeHeader(contentTypeHeader: String?): Boolean {
+            val raw = contentTypeHeader?.trim().orEmpty()
+            if (raw.isEmpty()) return true
+            if (hasCommaJoinedContentType(raw)) return false
+            val essence = raw.substringBefore(';').trim().lowercase(Locale.ROOT)
+            return essence == "application/json" || essence == "application/json-rpc"
+        }
+
+        /**
+         * Neutralizes model role/reasoning/tool special control tokens in untrusted external user
+         * input (`llama.cpp#36122`), iterating to a fixed point so nested smuggling (`<th<think>ink>`)
+         * cannot reassemble a raw control token.
+         */
+        fun neutralizeControlTokens(input: String): String {
+            if (input.isEmpty() || !input.contains('<')) return input
+            var current = input
+            repeat(4) {
+                val next = CONTROL_TOKEN_RE.replace(current) { m -> "[${m.groupValues[1]}]" }
+                if (next == current) return current
+                current = next
+            }
+            return current
+        }
+
+        /**
+         * Strips URL query strings (`?...`), fragments (`#...`), and control characters from HTTP
+         * paths/strings before logging or echoing in error messages (`ollama 74753581`, `python-sdk#4166`).
+         */
+        fun sanitizePathForLog(rawPath: String, maxLen: Int = 256): String {
+            val stripped = rawPath
+                .substringBefore('?')
+                .substringBefore('#')
+                .replace('\r', ' ')
+                .replace('\n', ' ')
+                .replace('\u0000', ' ')
+                .trim()
+            val boundedLen = maxLen.coerceIn(16, MAX_LOG_LINE_CHARS)
+            return if (stripped.length <= boundedLen) stripped else stripped.substring(0, boundedLen)
+        }
+
+        /**
+         * Formats an arbitrary URL down to strictly `scheme://host[:port]` (or `host[:port]`),
+         * stripping userinfo, path, query string, and fragment (`ollama ad856b46`).
+         */
+        fun formatHostOnlyForError(rawUrl: String): String =
+            McpStreamableHttpClient.formatHostOnlyForError(rawUrl)
+
+        /**
+         * Splits assistant reasoning/thinking from user-facing content for Ollama `/api/chat`
+         * (`message.thinking` vs `message.content`). Guards against stray plain-text `</think>`
+         * closing tags (`ollama#19829`) and detects unclosed `<think>` truncation (`ollama#21007`).
+         */
+        fun splitThinkingAndContent(
+            rawAssistantText: String,
+            structuredJson: String? = null,
+        ): ThinkingSplitResult {
+            if (!structuredJson.isNullOrBlank() && !exceedsJsonNestingDepth(structuredJson, MAX_JSON_NESTING_DEPTH)) {
+                val obj = runCatching { JSONObject(structuredJson) }.getOrNull()
+                if (obj != null) {
+                    val sThink = listOf("thinking", "reasoning_content", "reasoning")
+                        .firstNotNullOfOrNull { k ->
+                            if (obj.has(k) && !obj.isNull(k)) obj.optString(k, "").takeIf { it.isNotBlank() } else null
+                        }
+                    if (sThink != null) {
+                        val sContent = if (obj.has("content") && !obj.isNull("content")) {
+                            obj.optString("content", "")
+                        } else {
+                            rawAssistantText
+                        }
+                        val sUnclosed = obj.optBoolean("thinking_unclosed", false)
+                        return ThinkingSplitResult(
+                            thinking = sThink.trim(),
+                            content = sContent.trim(),
+                            thinkingUnclosed = sUnclosed,
+                        )
+                    }
+                }
+            }
+
+            // Scan rawAssistantText directly with ignoreCase=true (NEVER slice by indices from
+            // lowercase(Locale.ROOT), which expands length on chars like Turkish U+0130 'İ'!).
+            val openTag = "<think>"
+            val closeTag = "</think>"
+            val firstOpen = rawAssistantText.indexOf(openTag, 0, ignoreCase = true)
+            if (firstOpen < 0) {
+                return ThinkingSplitResult(thinking = "", content = rawAssistantText, thinkingUnclosed = false)
+            }
+
+            val thinkingBuf = StringBuilder()
+            val contentBuf = StringBuilder()
+            var cursor = 0
+            var unclosed = false
+            while (cursor < rawAssistantText.length) {
+                val openIdx = rawAssistantText.indexOf(openTag, cursor, ignoreCase = true)
+                if (openIdx < 0) {
+                    contentBuf.append(rawAssistantText, cursor, rawAssistantText.length)
+                    break
+                }
+                if (openIdx > cursor) {
+                    contentBuf.append(rawAssistantText, cursor, openIdx)
+                }
+                val innerStart = openIdx + openTag.length
+                val closeIdx = rawAssistantText.indexOf(closeTag, innerStart, ignoreCase = true)
+                if (closeIdx < 0) {
+                    if (thinkingBuf.isNotEmpty()) thinkingBuf.append('\n')
+                    thinkingBuf.append(rawAssistantText, innerStart, rawAssistantText.length)
+                    unclosed = true
+                    break
+                }
+                if (thinkingBuf.isNotEmpty()) thinkingBuf.append('\n')
+                thinkingBuf.append(rawAssistantText, innerStart, closeIdx)
+                cursor = closeIdx + closeTag.length
+            }
+            return ThinkingSplitResult(
+                thinking = thinkingBuf.toString().trim(),
+                content = contentBuf.toString().trim(),
+                thinkingUnclosed = unclosed,
+            )
+        }
+
+        /**
+         * Resolves Ollama `done_reason` (`"length"` vs `"stop"`) from structured host metadata or
+         * unclosed thinking-budget truncation (`ollama#20109`, `#20514`, `#21007`).
+         */
+        fun resolveOllamaDoneReason(
+            chatResult: McpToolCallResult,
+            thinkingUnclosed: Boolean,
+        ): String {
+            val structured = chatResult.structuredContentJson
+            if (!structured.isNullOrBlank() && !exceedsJsonNestingDepth(structured, MAX_JSON_NESTING_DEPTH)) {
+                val obj = runCatching { JSONObject(structured) }.getOrNull()
+                if (obj != null) {
+                    val raw = listOf("done_reason", "finish_reason", "status")
+                        .firstNotNullOfOrNull { k ->
+                            if (obj.has(k) && !obj.isNull(k)) obj.optString(k, "").trim().takeIf { it.isNotEmpty() } else null
+                        }
+                        ?.lowercase(Locale.ROOT)
+                    if (raw != null) {
+                        return when (raw) {
+                            "length", "max_tokens", "incomplete" -> "length"
+                            "stop", "eos", "completed", "end_turn" -> "stop"
+                            else -> raw
+                        }
+                    }
+                }
+            }
+            if (thinkingUnclosed) return "length"
+            return "stop"
+        }
 
         private val SECRET_REDACT_PATTERNS: List<Pair<Regex, String>> = listOf(
             Regex("""\bhrm_[A-Za-z0-9]{16,}\b""") to "[REDACTED_HARMONY_KEY]",
@@ -2535,6 +3124,7 @@ class McpLocalHttpServer(
             "origin",
             "authorization",
             "x-api-key",
+            "content-type",
             "content-length",
             "transfer-encoding",
             McpProtocolConstants.HEADER_SESSION_ID.lowercase(Locale.ROOT),
