@@ -784,9 +784,16 @@ object MediaEncoder {
     }
 
     private fun bitmapToJpegDataUri(bmp: Bitmap, quality: Int): String {
-        val baos = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, quality, baos)
-        val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
-        return "data:image/jpeg;base64,$b64"
+        val composited = com.harmony.qwen4.ocr.AlphaWhiteCompositor.compositeBitmapOnWhiteIfAlpha(bmp)
+        return try {
+            val baos = ByteArrayOutputStream()
+            composited.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+            val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+            "data:image/jpeg;base64,$b64"
+        } finally {
+            if (composited !== bmp && !composited.isRecycled) {
+                composited.recycle()
+            }
+        }
     }
 }

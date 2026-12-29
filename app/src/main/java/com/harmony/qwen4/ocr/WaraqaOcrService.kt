@@ -400,6 +400,7 @@ class WaraqaOcrSessionManager(
     internal fun resolveEffectiveDspLibDir(candidateDspLibDir: String?): String? {
         val cleaned = candidateDspLibDir?.trim().orEmpty()
         if (cleaned.isEmpty()) return null
+        if (!com.harmony.qwen4.engine.NdGuardNpuLease.shared.canAcquireSecondary()) return null
         return if (runCatching { isNpuIdleProvider() }.getOrDefault(false)) cleaned else null
     }
 
@@ -1717,10 +1718,17 @@ object WaraqaOcrService {
         outputPdfFile: File,
         jpegQuality: Int = 90,
     ): WaraqaPdfExportResult = withContext(Dispatchers.IO) {
+        val composited = AlphaWhiteCompositor.compositeBitmapOnWhiteIfAlpha(bitmap)
         val baos = ByteArrayOutputStream()
-        val encoded = runCatching {
-            bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(70, 100), baos)
-        }.getOrDefault(false)
+        val encoded = try {
+            runCatching {
+                composited.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(70, 100), baos)
+            }.getOrDefault(false)
+        } finally {
+            if (composited !== bitmap && !composited.isRecycled) {
+                composited.recycle()
+            }
+        }
         if (!encoded || baos.size() <= 0) {
             return@withContext WaraqaPdfExportResult(
                 ok = false,
@@ -1774,7 +1782,10 @@ object WaraqaOcrService {
         } else {
             val copy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
                 ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { fallback ->
-                    Canvas(fallback).drawBitmap(bitmap, 0f, 0f, null)
+                    Canvas(fallback).apply {
+                        drawColor(Color.WHITE)
+                        drawBitmap(bitmap, 0f, 0f, null)
+                    }
                 }
             try {
                 copy.copyPixelsToBuffer(ByteBuffer.wrap(out))
