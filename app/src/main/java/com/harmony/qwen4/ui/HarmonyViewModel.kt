@@ -268,6 +268,7 @@ import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
 import com.harmony.qwen4.models.PrefixCacheSummary
 import com.harmony.qwen4.models.Q4pcCacheManager
+import com.harmony.qwen4.models.SafZeroCopyByomMount
 import com.harmony.qwen4.models.StorageSummary
 import com.harmony.qwen4.ocr.WaraqaOcrPackChoice
 import com.harmony.qwen4.ocr.WaraqaOcrService
@@ -342,6 +343,7 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -356,6 +358,7 @@ data class ActiveStreamingMessageState(
     val toolCalls: List<ToolCallRecord> = emptyList(),
     val ttftMs: Long? = null,
     val tokPerSec: Double? = null,
+    val completionTokens: Int = 0,
 ) {
     val isActive: Boolean get() = messageId.isNotEmpty()
 }
@@ -698,6 +701,7 @@ data class HarmonyUiState(
     val customExternalModelDir: String = "",
     val customProfiles: List<CustomModelProfile> = emptyList(),
     val activeCustomProfileId: String = "",
+    val persistedSafReadUris: Set<String> = emptySet(),
     val customImportProgress: String? = null,
     val disclaimerAccepted: Boolean = false,
     val ignoringBatteryOpt: Boolean = false,
@@ -2603,7 +2607,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     private fun hasInstalledCoreTrunk(s: HarmonyUiState): Boolean =
         (s.activeCustomProfileId.isNotBlank() &&
-            s.customProfiles.any { it.id == s.activeCustomProfileId && File(it.trunkPath).isFile }) ||
+            s.customProfiles.any { it.id == s.activeCustomProfileId && it.isTrunkAvailable(s.persistedSafReadUris) }) ||
             s.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
 
     /**
@@ -5615,7 +5619,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val s = _ui.value
         if (s.endpointMode != EndpointMode.LOCAL_NPU || s.telemetry.running) return
         val hasActiveCustom = s.activeCustomProfileId.isNotBlank() &&
-            s.customProfiles.any { it.id == s.activeCustomProfileId && File(it.trunkPath).isFile }
+            s.customProfiles.any { it.id == s.activeCustomProfileId && it.isTrunkAvailable(s.persistedSafReadUris) }
         val hasTrunk = hasActiveCustom || s.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
         if (hasTrunk) {
             startEngine()
@@ -8122,6 +8126,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
 
         val liveTokPerSecRef = AtomicReference<Double?>(null)
+        val liveCompletionTokensRef = AtomicInteger(0)
         var latestStreamTelemetry: EngineTelemetry? = null
         val telemetryThrottle = StreamingTelemetryThrottle()
         val reasoningLoopGate = LoopBreakerCadenceGate()
@@ -8139,6 +8144,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val fTok = firstTokMs
             val lStopped = loopTriggered
             val liveTps = liveTokPerSecRef.get()
+            val estimatedCompletion = if (snap.contentEstimatedTokens >= 0 && snap.reasoningEstimatedTokens >= 0) {
+                snap.contentEstimatedTokens + snap.reasoningEstimatedTokens
+            } else {
+                0
+            }
+            val liveCompletionTok = liveCompletionTokensRef.get().takeIf { it > 0 } ?: estimatedCompletion
             val used = if (snap.contentEstimatedTokens >= 0 && snap.reasoningEstimatedTokens >= 0) {
                 contextTracker.estimateTotalFromCounts(snap.contentEstimatedTokens, snap.reasoningEstimatedTokens)
             } else {
@@ -8147,7 +8158,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
             if (!snap.isFinal) {
                 // Hot streaming path ([P0-7] + [D2-5]): publish ONLY to dedicated active-card StateFlows
-                // (including live tok/s -> ZERO 12.5-41.6 Hz root HarmonyUiState / cur.messages clones!).
+                // (including live tok/s & token count -> ZERO 12.5-41.6 Hz root HarmonyUiState / cur.messages clones!).
                 _activeStreamingMessage.value = ActiveStreamingMessageState(
                     messageId = assistantMsgId,
                     content = snap.content,
@@ -8158,6 +8169,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     toolCalls = tcSnap,
                     ttftMs = fTok,
                     tokPerSec = liveTps,
+                    completionTokens = liveCompletionTok,
                 )
                 _activeStreamingContent.value = snap.content
                 _activeStreamingReasoning.value = snap.reasoning
@@ -8247,6 +8259,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     toolCalls = tcSnap,
                     ttftMs = existing?.ttftMs ?: fTok,
                     tokPerSec = liveTps ?: existing?.tokPerSec,
+                    completionTokens = liveCompletionTokensRef.get().takeIf { it > 0 }
+                        ?: existing?.completionTokens?.takeIf { it > 0 }
+                        ?: estimatedCompletion,
                 )
                 val updated = DrawerStatusBadgeResolver.upsertFinalizedAssistantMessage(
                     messages = cur.messages,
@@ -8299,7 +8314,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 // Auto-reload :engine transparently if it auto-unloaded after 15m idle and local trunk exists
                 if (endpoint.mode == EndpointMode.LOCAL_NPU && !(_ui.value.telemetry.running && _ui.value.telemetry.modelLoaded)) {
                     val hasActiveCustom = state.activeCustomProfileId.isNotBlank() &&
-                        state.customProfiles.any { it.id == state.activeCustomProfileId && File(it.trunkPath).isFile }
+                        state.customProfiles.any { it.id == state.activeCustomProfileId && it.isTrunkAvailable(state.persistedSafReadUris) }
                     val hasTrunk = hasActiveCustom || state.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
                     if (hasTrunk) {
                         if (!_ui.value.telemetry.running && !engineStartOrRunning.get()) {
@@ -9034,6 +9049,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         is ChatStreamEvent.UsageUpdate -> {
                             lastPromptTokens = ev.promptTokens
                             lastCompletionTokens = ev.completionTokens
+                            if (ev.completionTokens > 0) liveCompletionTokensRef.set(ev.completionTokens)
                             val reported = contextTracker.recordServerUsage(ev.promptTokens, ev.completionTokens)
                             updateAssistantMessage(assistantMsgId) { m ->
                                 m.copy(
@@ -9428,6 +9444,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                     is ChatStreamEvent.UsageUpdate -> {
                                         lastPromptTokens = ev.promptTokens
                                         lastCompletionTokens = ev.completionTokens
+                                        if (ev.completionTokens > 0) liveCompletionTokensRef.set(ev.completionTokens)
                                         val reported = contextTracker.recordServerUsage(ev.promptTokens, ev.completionTokens)
                                         updateAssistantMessage(assistantMsgId) { m ->
                                             m.copy(
@@ -9692,6 +9709,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                 loopStopped = effectiveLoopTriggered,
                                 toolCalls = snapFinalTools,
                                 ttftMs = m.ttftMs ?: firstTokMs,
+                                tokPerSec = liveTokPerSecRef.get() ?: m.tokPerSec,
+                                completionTokens = lastCompletionTokens.takeIf { it > 0 } ?: m.completionTokens,
                                 interrupted = markFinalInterrupted,
                                 failureDetail = effectiveFailureDetail,
                                 hitContextCompaction = effectiveHitCompaction,
@@ -11102,11 +11121,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val audioNativeReady = offlineAudioOrchestrator.isNativeEngineAvailable
             val audioCaps = runCatching { offlineAudioOrchestrator.queryCapabilities() }.getOrNull()
             val aceRes = runCatching { repo.verifyAceGspArtifact(prefs.customExternalModelDir) }.getOrNull()
+            val persistedSafUris = SafZeroCopyByomMount.listPersistedReadUriStrings(appContext)
             _ui.update { cur ->
                 withDerivedEngineState(
                     cur.copy(
                         localFiles = files,
                         localFilesLoaded = true,
+                        persistedSafReadUris = persistedSafUris,
                         pausedResumableDownloads = pausedDownloads,
                         storageSummary = storage,
                         prefixCacheSummary = pcSummary,
@@ -11236,9 +11257,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 dismissed = prefs.v4MigrationDismissed,
             )
         }
-        val effectiveTrunkName = activeCustom?.let { File(it.trunkPath).name } ?: paired.trunk?.file?.name.orEmpty()
+        val effectiveTrunkName = activeCustom?.effectiveTrunkLabel() ?: paired.trunk?.file?.name.orEmpty()
         val effectiveDrafterName = activeCustom?.let {
-            if (it.drafterPath.isNotBlank()) File(it.drafterPath).name else ""
+            if (it.drafterPath.isNotBlank()) SafZeroCopyByomMount.displayNameForPath(it.drafterPath) else ""
         } ?: paired.dflash2?.file?.name.orEmpty()
         val caps = EngineCapabilities.resolve(
             socTier = state.socProfile.tier,
@@ -11739,6 +11760,33 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun mountCustomFileZeroCopyForDraft(
+        uri: Uri,
+        role: ModelRole,
+        onComplete: (String?, String, HarmonyBinaryValidator.ValidationResult) -> Unit,
+    ) {
+        viewModelScope.launch {
+            _ui.update { it.copy(customImportProgress = "Mounting ${role.label} in-place (0-copy SAF)…") }
+            val result = repo.mountCustomFileZeroCopyFromSafUri(uri, role)
+            val refreshedGrants = withContext(Dispatchers.IO) {
+                SafZeroCopyByomMount.listPersistedReadUriStrings(appContext)
+            }
+            _ui.update { cur ->
+                withDerivedEngineState(
+                    cur.copy(
+                        customImportProgress = null,
+                        persistedSafReadUris = refreshedGrants,
+                    ),
+                )
+            }
+            onComplete(
+                if (result.validation.valid) result.uriString else null,
+                result.displayName,
+                result.validation,
+            )
+        }
+    }
+
     fun validateLocalCustomPath(
         path: String,
         role: ModelRole,
@@ -11749,6 +11797,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 valid = false,
                 errorMessage = "Enter a readable local file path.",
             )
+        }
+        if (SafZeroCopyByomMount.isContentUri(trimmed)) {
+            return SafZeroCopyByomMount.validateMountedUri(appContext, trimmed, role)
         }
         return HarmonyBinaryValidator.validateFile(File(trimmed), role)
     }
@@ -11819,8 +11870,17 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 withContext(Dispatchers.Main) { stopEngine() }
                 delay(600L)
             }
+            val removed = cur.customProfiles.firstOrNull { it.id == profileId }
             repo.deleteCustomProfileDir(profileId)
             val remaining = cur.customProfiles.filterNot { it.id == profileId }
+            if (removed != null) {
+                SafZeroCopyByomMount.releaseUnreferencedReadGrants(
+                    context = appContext,
+                    removedProfile = removed,
+                    remainingProfiles = remaining,
+                )
+            }
+            val refreshedGrants = SafZeroCopyByomMount.listPersistedReadUriStrings(appContext)
             prefs.customProfilesJson = CustomModelProfile.toJsonArrayString(remaining)
             if (wasActive) prefs.activeCustomProfileId = ""
             _ui.update { s ->
@@ -11828,6 +11888,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     s.copy(
                         customProfiles = remaining,
                         activeCustomProfileId = if (wasActive) "" else s.activeCustomProfileId,
+                        persistedSafReadUris = refreshedGrants,
                         verifyBanner = "Deleted custom model profile.",
                     ),
                 )
