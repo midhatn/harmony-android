@@ -3466,6 +3466,19 @@ val AppStrings.byomUseBtn: String get() = if (isArabic) "استخدام" else "U
 val AppStrings.byomRestartHint: String get() = if (isArabic) "أعد تشغيل المحرك \u2066:engine\u2069 في خيارات المطور عند تبديل النماذج أثناء التشغيل." else "Restart :engine in Developer Options if switching models while running."
 val AppStrings.byomDialogTitle: String get() = if (isArabic) "تحميل نموذج مخصص (\u2066BYOM\u2069)" else "Load Custom Model (BYOM)"
 val AppStrings.byomDialogSubtitle: String get() = if (isArabic) "محرك هارموني المقفل · فحص صارم لبايتات التوقيع" else "Locked Harmony Engine · Fail-closed magic-byte check"
+val AppStrings.byomZeroCopyMountTitle: String get() = if (isArabic) "تثبيت مباشر بدون نسخ (\u20660-copy SAF\u2069)" else "Mount in-place (0-copy SAF)"
+val AppStrings.byomZeroCopyMountSubtitle: String get() = if (isArabic) {
+    "يقرأ ملفات \u2066.q4rm/.q4e/.q4t/.q4d\u2069 الخارجية مباشرةً للقراءة فقط — يوفّر \u206610–25 GB\u2069 من التخزين"
+} else {
+    "Reads external .q4rm/.q4e/.q4t/.q4d directly read-only — saves 10–25 GB of flash storage"
+}
+val AppStrings.byomZeroCopyBadge: String get() = if (isArabic) "بدون نسخ \u2066SAF\u2069" else "0-copy SAF"
+val AppStrings.byomZeroCopyOverlayCopyNote: String get() = if (isArabic) {
+    "الطبقة الإضافية \u2066.q4sc\u2069 تتطلب ملف \u2066.json\u2069 مجاوراً فتُنسخ محلياً."
+} else {
+    ".q4sc overlays require a sibling .json manifest and always copy locally."
+}
+val AppStrings.jumpToLatestLabel: String get() = if (isArabic) "الأحدث" else "Jump to latest"
 val AppStrings.byomRawGgufTitle: String get() = if (isArabic) "تم رصد ملف \u2066GGUF\u2069 خام — يلزم إعادة التعبئة" else "Raw GGUF Detected — Repack Required"
 val AppStrings.byomRawGgufBody: String get() = if (isArabic) "يشغّل محرك \u2066Hexagon\u2069 المقفل في هارموني حاويات مُعاد تعبئتها بدون فقدان:" else "Harmony's locked Hexagon engine runs lossless repacked containers:"
 val AppStrings.byomCopyRepackBtn: String get() = if (isArabic) "نسخ أوامر التعبئة" else "Copy Repack Commands"

@@ -209,9 +209,9 @@ fun ApiIntegrationsScreen(
         return
     }
 
-    val hasTrunk = remember(state.localFiles, state.activeCustomProfileId, state.customProfiles) {
+    val hasTrunk = remember(state.localFiles, state.activeCustomProfileId, state.customProfiles, state.persistedSafReadUris) {
         val hasCustom = state.activeCustomProfileId.isNotBlank() &&
-            state.customProfiles.any { it.id == state.activeCustomProfileId && File(it.trunkPath).isFile }
+            state.customProfiles.any { it.id == state.activeCustomProfileId && it.isTrunkAvailable(state.persistedSafReadUris) }
         hasCustom || state.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
     }
     val liveUsedBytes = computeLiveStorageUsedBytes(

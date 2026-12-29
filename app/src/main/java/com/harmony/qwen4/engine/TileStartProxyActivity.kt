@@ -13,6 +13,7 @@ import com.harmony.qwen4.MainActivity
 import com.harmony.qwen4.R
 import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.models.ModelRepository
+import com.harmony.qwen4.models.SafZeroCopyByomMount
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -52,7 +53,7 @@ class TileStartProxyActivity : Activity() {
                 val prefs = HarmonyPreferences(appCtx)
                 val repo = ModelRepository(appCtx)
                 val startCfg = repo.buildStartConfig(prefs)
-                val ready = isCoreModelInstalled(startCfg)
+                val ready = isCoreModelInstalled(appCtx, startCfg)
                 startCfg to ready
             }
             if (!isFinishing && !isDestroyed) {
@@ -112,6 +113,12 @@ class TileStartProxyActivity : Activity() {
             val modelFile = File(cfg.modelPath)
             val tokFile = File(cfg.tokenizerPath)
             return modelFile.isFile && modelFile.length() > 0L && tokFile.isFile && tokFile.length() > 0L
+        }
+
+        fun isCoreModelInstalled(context: Context, cfg: HarmonyEngineService.StartConfig): Boolean {
+            if (cfg.modelPath.isBlank() || cfg.tokenizerPath.isBlank()) return false
+            return SafZeroCopyByomMount.isPathAvailableForEngine(context, cfg.modelPath) &&
+                SafZeroCopyByomMount.isPathAvailableForEngine(context, cfg.tokenizerPath)
         }
 
         fun buildIntent(context: Context, command: String): Intent {

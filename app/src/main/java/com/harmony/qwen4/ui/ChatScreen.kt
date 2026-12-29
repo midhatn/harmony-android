@@ -191,6 +191,9 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -316,7 +319,14 @@ fun ChatScreen(
     var selectedTopBannerKindName by rememberSaveable { mutableStateOf<String?>(null) }
     var lastAttachCount by remember { mutableIntStateOf(state.pendingDocuments.size + state.pendingAttachments.size) }
     var pendingIncognitoWipeAction by rememberSaveable { mutableStateOf<String?>(null) }
+    val scrollLock = remember { StreamingScrollLockController(STREAMING_SCROLL_THROTTLE_MS) }
     var stickToBottom by remember { mutableStateOf(true) }
+    var hasUnreadStreamWhileDetached by remember { mutableStateOf(false) }
+    val snapStickToBottom: () -> Unit = {
+        scrollLock.snapToBottom()
+        stickToBottom = true
+        hasUnreadStreamWhileDetached = false
+    }
     var prevGenerating by remember { mutableStateOf(false) }
 
     // Auto-dismiss stale file/image/video error banner whenever user attaches a new file or photo
@@ -490,23 +500,50 @@ fun ChatScreen(
         )
     }
 
-    // Intent-aware auto-scroll: yields immediately if user scrolls upward during streaming
+    // Intent-aware user-scroll-lock: synchronously detects first-pixel upward user drag via
+    // NestedScrollConnection BEFORE any coroutine auto-scroll can yank the viewport back, and
+    // paces streaming follow smoothly at 30 Hz (33 ms).
     val canScrollForward by remember { derivedStateOf { listState.canScrollForward } }
-    val currentStickToBottom by rememberUpdatedState(stickToBottom)
+    val scrollLockNestedConnection = remember(scrollLock, listState) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput) {
+                    val nextStick = scrollLock.onUserScrollDelta(
+                        deltaY = available.y,
+                        canScrollForward = listState.canScrollForward,
+                    )
+                    if (stickToBottom != nextStick) {
+                        stickToBottom = nextStick
+                    }
+                    if (nextStick && hasUnreadStreamWhileDetached) {
+                        hasUnreadStreamWhileDetached = false
+                    }
+                }
+                return Offset.Zero
+            }
+        }
+    }
     val lastMessageId = state.messages.lastOrNull()?.id
     val hasMessages = state.messages.isNotEmpty()
     LaunchedEffect(listState.isScrollInProgress, canScrollForward) {
-        if (listState.isScrollInProgress && canScrollForward) {
-            stickToBottom = false
-        } else if (!canScrollForward) {
-            stickToBottom = true
+        val nextStick = scrollLock.onScrollStateChanged(
+            isScrollInProgress = listState.isScrollInProgress,
+            canScrollForward = canScrollForward,
+        )
+        if (stickToBottom != nextStick) {
+            stickToBottom = nextStick
+        }
+        if (nextStick && hasUnreadStreamWhileDetached) {
+            hasUnreadStreamWhileDetached = false
         }
     }
     // 1a. Cold launch / conversation open or switch ([P1-1]): ALWAYS anchor cleanly at the bottom
     //     (latest turn) once LazyColumn attaches and measures its items instead of landing on Section 0!
     LaunchedEffect(state.activeConversationId, hasMessages) {
         if (!hasMessages) return@LaunchedEffect
+        scrollLock.snapToBottom()
         stickToBottom = true
+        hasUnreadStreamWhileDetached = false
         val measuredCount = listState.layoutInfo.totalItemsCount.takeIf { it > 0 }
             ?: snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > 0 }
         val targetIdx = (measuredCount - 1).coerceAtLeast(0)
@@ -514,42 +551,51 @@ fun ChatScreen(
         // Confirm once after layout settles in case tall bottom slices expanded on Frame 1
         kotlinx.coroutines.yield()
         val settledCount = listState.layoutInfo.totalItemsCount
-        if (stickToBottom && settledCount > 0 && listState.canScrollForward) {
+        if (scrollLock.stickToBottom && settledCount > 0 && listState.canScrollForward) {
             listState.scrollToItem((settledCount - 1).coerceAtLeast(0), scrollOffset = Int.MAX_VALUE)
         }
     }
     // 1b. Structural message additions at the bottom (new user/assistant turn) -> scroll immediately
     //     (keyed on lastMessageId so prepending older pages via loadEarlierMessages never yanks scroll!).
     LaunchedEffect(lastMessageId) {
-        if (stickToBottom && lastMessageId != null) {
+        if (scrollLock.stickToBottom && lastMessageId != null) {
             val measuredCount = listState.layoutInfo.totalItemsCount.takeIf { it > 0 }
                 ?: snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > 0 }
             listState.scrollToItem((measuredCount - 1).coerceAtLeast(0), scrollOffset = Int.MAX_VALUE)
         }
     }
-    // 2. Live streaming auto-scroll ([P0-7]): collects hot stream INSIDE coroutine (ZERO ChatScreen
-    //    recomposition!) and throttles scrollToItem to <= ~14 Hz (72 ms) while streaming!
+    // 2. Live streaming auto-scroll ([P0-7] + v4.2.1 33 ms paced follow): collects hot stream
+    //    INSIDE coroutine (ZERO ChatScreen recomposition!) and paces scrollToItem at <= 30 Hz
+    //    (33 ms) while yielding immediately whenever user scrolls up!
     LaunchedEffect(state.isGenerating) {
-        if (!state.isGenerating) return@LaunchedEffect
-        var lastScrollMs = 0L
-        var lastScrollLen = -1
+        if (!state.isGenerating) {
+            scrollLock.resetStreamCursor()
+            hasUnreadStreamWhileDetached = false
+            return@LaunchedEffect
+        }
+        scrollLock.resetStreamCursor()
         vm.activeStreamingMessage.collect { live ->
             if (!live.isActive) return@collect
             val totalLen = live.content.length + live.reasoning.length
-            if (totalLen == lastScrollLen) return@collect
-            if (!currentStickToBottom) return@collect
-            val now = SystemClock.elapsedRealtime()
-            val waitMs = STREAMING_SCROLL_THROTTLE_MS - (now - lastScrollMs)
-            if (waitMs > 0L) {
-                delay(waitMs)
+            when (val decision = scrollLock.evaluateStreamingAdvance(totalLen, SystemClock.elapsedRealtime())) {
+                StreamingScrollLockController.ScrollAdvanceDecision.SkipUnchanged -> return@collect
+                StreamingScrollLockController.ScrollAdvanceDecision.SkipDetached -> {
+                    if (!hasUnreadStreamWhileDetached) hasUnreadStreamWhileDetached = true
+                    return@collect
+                }
+                is StreamingScrollLockController.ScrollAdvanceDecision.WaitMs -> {
+                    delay(decision.remainingMs)
+                }
+                StreamingScrollLockController.ScrollAdvanceDecision.ScrollNow -> Unit
             }
             val latest = vm.activeStreamingMessage.value
             val latestLen = latest.content.length + latest.reasoning.length
             val totalItems = listState.layoutInfo.totalItemsCount
-            if (currentStickToBottom && totalItems > 0) {
-                lastScrollLen = latestLen
-                lastScrollMs = SystemClock.elapsedRealtime()
+            if (scrollLock.stickToBottom && totalItems > 0) {
+                scrollLock.recordScrollExecuted(latestLen, SystemClock.elapsedRealtime())
                 listState.scrollToItem((totalItems - 1).coerceAtLeast(0), scrollOffset = Int.MAX_VALUE)
+            } else if (!scrollLock.stickToBottom) {
+                if (!hasUnreadStreamWhileDetached) hasUnreadStreamWhileDetached = true
             }
         }
     }
@@ -654,9 +700,9 @@ fun ChatScreen(
         }
     }
 
-    val hasTrunk = remember(state.localFiles, state.activeCustomProfileId, state.customProfiles) {
+    val hasTrunk = remember(state.localFiles, state.activeCustomProfileId, state.customProfiles, state.persistedSafReadUris) {
         val hasCustom = state.activeCustomProfileId.isNotBlank() &&
-            state.customProfiles.any { it.id == state.activeCustomProfileId && File(it.trunkPath).isFile }
+            state.customProfiles.any { it.id == state.activeCustomProfileId && it.isTrunkAvailable(state.persistedSafReadUris) }
         hasCustom || state.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
     }
     val pairedLocal = remember(state.localFiles, state.selectedModelFile, state.selectedEngramFile) {
@@ -1023,7 +1069,9 @@ fun ChatScreen(
                 } else {
                     LazyColumn(
                         state = listState,
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .nestedScroll(scrollLockNestedConnection),
                         contentPadding = PaddingValues(top = 8.dp, bottom = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp),
                     ) {
@@ -1241,7 +1289,9 @@ fun ChatScreen(
                                                 onToast(strings.autoTashkeelModeLabel(next))
                                             },
                                             onFollowUpClick = { prompt ->
+                                                scrollLock.snapToBottom()
                                                 stickToBottom = true
+                                                hasUnreadStreamWhileDetached = false
                                                 vm.sendMessageWithPrompt(prompt)
                                             },
                                             onQuote = { targetMsg ->
@@ -1249,6 +1299,7 @@ fun ChatScreen(
                                                 runCatching { composerFocusRequester.requestFocus() }
                                             },
                                             onExpandProcessAnchorHold = {
+                                                scrollLock.detachForAnchorHold()
                                                 stickToBottom = false
                                             },
                                         )
@@ -1268,43 +1319,80 @@ fun ChatScreen(
 
                     // Floating scroll-to-bottom pill when user scrolls up during long/streaming chats
                     if (!stickToBottom) {
-                        SmallFloatingActionButton(
-                            onClick = {
-                                stickToBottom = true
-                                scope.launch {
+                        val jumpAction: () -> Unit = {
+                            scrollLock.beginProgrammaticScroll()
+                            stickToBottom = true
+                            hasUnreadStreamWhileDetached = false
+                            scope.launch {
+                                try {
                                     val totalItems = listState.layoutInfo.totalItemsCount
                                     if (totalItems > 0) {
                                         listState.animateScrollToItem(totalItems - 1)
                                     } else if (state.messages.isNotEmpty()) {
                                         listState.scrollToItem(state.messages.lastIndex, scrollOffset = Int.MAX_VALUE)
                                     }
+                                } finally {
+                                    scrollLock.endProgrammaticScroll()
                                 }
-                            },
-                            shape = CircleShape,
-                            containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                            contentColor = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .padding(8.dp),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
+                            }
+                        }
+                        if (state.isGenerating) {
+                            Surface(
+                                onClick = jumpAction,
+                                shape = RoundedCornerShape(24.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                contentColor = MaterialTheme.colorScheme.onSurface,
+                                tonalElevation = 3.dp,
+                                shadowElevation = 4.dp,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(8.dp)
+                                    .heightIn(min = 48.dp)
+                                    .semantics {
+                                        contentDescription = strings.streamingNewOutputDesc
+                                    },
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ArrowDownward,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = strings.jumpToLatestLabel,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                    )
+                                    if (hasUnreadStreamWhileDetached) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(8.dp)
+                                                .clip(CircleShape)
+                                                .background(MaterialTheme.colorScheme.primary),
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            SmallFloatingActionButton(
+                                onClick = jumpAction,
+                                shape = CircleShape,
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                contentColor = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(8.dp),
+                            ) {
                                 Icon(
                                     imageVector = Icons.Default.ArrowDownward,
-                                    contentDescription = if (state.isGenerating) {
-                                        strings.streamingNewOutputDesc
-                                    } else {
-                                        strings.scrollToBottomDesc
-                                    },
+                                    contentDescription = strings.scrollToBottomDesc,
                                 )
-                                if (state.isGenerating) {
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .size(8.dp)
-                                            .clip(CircleShape)
-                                            .background(MaterialTheme.colorScheme.primary),
-                                    )
-                                }
                             }
                         }
                     }
@@ -1317,10 +1405,16 @@ fun ChatScreen(
                     state = state,
                     activeStreamingFlow = vm.activeStreamingMessage,
                     onClick = {
+                        scrollLock.beginProgrammaticScroll()
                         stickToBottom = true
+                        hasUnreadStreamWhileDetached = false
                         scope.launch {
-                            val totalItems = listState.layoutInfo.totalItemsCount
-                            if (totalItems > 0) listState.animateScrollToItem(totalItems - 1)
+                            try {
+                                val totalItems = listState.layoutInfo.totalItemsCount
+                                if (totalItems > 0) listState.animateScrollToItem(totalItems - 1)
+                            } finally {
+                                scrollLock.endProgrammaticScroll()
+                            }
                         }
                     },
                 )
@@ -1360,7 +1454,7 @@ fun ChatScreen(
                 onRemoveDocument = { idx -> vm.removePendingDocument(idx) },
                 onOpenAttachment = { ref -> lightboxMediaRef = ref },
                 onQuickPhotoPrompt = { prompt ->
-                    stickToBottom = true
+                    snapStickToBottom()
                     vm.sendMessageWithPrompt(prompt)
                 },
                 onExtractArabicOcr = {
@@ -1431,7 +1525,7 @@ fun ChatScreen(
                         SlashCommand.TRANSLATE -> {
                             if (state.pendingAttachments.isNotEmpty()) {
                                 vm.updateComposerText("")
-                                stickToBottom = true
+                                snapStickToBottom()
                                 vm.sendMessageWithPrompt(HarmonyViewModel.QUICK_PHOTO_TRANSLATE_PROMPT)
                             } else {
                                 vm.updateComposerText(strings.translateSlashPrefix)
@@ -1486,7 +1580,7 @@ fun ChatScreen(
                                 requireWebResearchConsent {
                                     vm.setAgentMode(AgentMode.WEB_SEARCH)
                                     if (arg.isNotBlank()) {
-                                        stickToBottom = true
+                                        snapStickToBottom()
                                         vm.sendMessageWithPrompt(arg)
                                     } else {
                                         runCatching { composerFocusRequester.requestFocus() }
@@ -1498,7 +1592,7 @@ fun ChatScreen(
                                 requireWebResearchConsent {
                                     vm.setAgentMode(AgentMode.DEEP_RESEARCH)
                                     if (arg.isNotBlank()) {
-                                        stickToBottom = true
+                                        snapStickToBottom()
                                         vm.sendMessageWithPrompt(arg)
                                     } else {
                                         runCatching { composerFocusRequester.requestFocus() }
@@ -1509,7 +1603,7 @@ fun ChatScreen(
                                 vm.updateComposerText("")
                                 vm.setAgentMode(AgentMode.SERIAL_TEAM)
                                 if (arg.isNotBlank()) {
-                                    stickToBottom = true
+                                    snapStickToBottom()
                                     vm.sendMessageWithPrompt(arg)
                                 } else {
                                     runCatching { composerFocusRequester.requestFocus() }
@@ -1518,7 +1612,7 @@ fun ChatScreen(
                             SlashCommand.WEBSITE -> {
                                 if (arg.isNotBlank()) {
                                     vm.updateComposerText("")
-                                    stickToBottom = true
+                                    snapStickToBottom()
                                     vm.sendMessageWithPrompt("${strings.websiteSlashPrefix}$arg")
                                 } else {
                                     vm.updateComposerText(strings.websiteSlashPrefix)
@@ -1528,11 +1622,11 @@ fun ChatScreen(
                             SlashCommand.TRANSLATE -> {
                                 if (arg.isNotBlank()) {
                                     vm.updateComposerText("")
-                                    stickToBottom = true
+                                    snapStickToBottom()
                                     vm.sendMessageWithPrompt("${strings.translateSlashPrefix}$arg")
                                 } else if (state.pendingAttachments.isNotEmpty()) {
                                     vm.updateComposerText("")
-                                    stickToBottom = true
+                                    snapStickToBottom()
                                     vm.sendMessageWithPrompt(HarmonyViewModel.QUICK_PHOTO_TRANSLATE_PROMPT)
                                 } else {
                                     vm.updateComposerText(strings.translateSlashPrefix)
@@ -1541,17 +1635,17 @@ fun ChatScreen(
                             }
                         }
                     } else {
-                        stickToBottom = true
+                        snapStickToBottom()
                         vm.sendMessage()
                     }
                 },
                 onQueueNext = { vm.queueFollowUpPrompt() },
                 onSteerNow = {
-                    stickToBottom = true
+                    snapStickToBottom()
                     vm.steerWithPrompt()
                 },
                 onSteerQueued = { id ->
-                    stickToBottom = true
+                    snapStickToBottom()
                     vm.steerQueuedPrompt(id)
                 },
                 onEditQueued = { id -> vm.editQueuedPrompt(id) },
@@ -1576,7 +1670,7 @@ fun ChatScreen(
                 artifact = splitArtifact,
                 onDismiss = { vm.closeArtifact() },
                 onAskQwenToFix = { art, err ->
-                    stickToBottom = true
+                    snapStickToBottom()
                     vm.askQwenToFixArtifact(art, err)
                 },
                 isIncognito = state.isIncognito,
@@ -1754,7 +1848,7 @@ fun ChatScreen(
             onDismiss = { editingMessage = null },
             onConfirm = { newText ->
                 editingMessage = null
-                stickToBottom = true
+                snapStickToBottom()
                 vm.editAndResend(target.id, newText)
             },
         )
@@ -1832,7 +1926,7 @@ fun ChatScreen(
             onDismiss = { inpaintCanvasRef = null },
             onApplyInpaint = { promptText, strokes, w, h, denoise, featherPx, snapback, diffDiff, facefix ->
                 inpaintCanvasRef = null
-                stickToBottom = true
+                snapStickToBottom()
                 vm.startFlux2BrushInpaint(
                     canvasMediaRef = canvasRef,
                     prompt = promptText,
@@ -1859,7 +1953,7 @@ fun ChatScreen(
                     onDismiss = { vm.closeArtifact() },
                     sourceArtifact = artifact,
                     onAskQwenToFix = { art, err ->
-                        stickToBottom = true
+                        snapStickToBottom()
                         vm.askQwenToFixArtifact(art, err)
                     },
                     isIncognito = state.isIncognito,
@@ -1870,7 +1964,7 @@ fun ChatScreen(
                     artifact = artifact,
                     onDismiss = { vm.closeArtifact() },
                     onAskQwenToFix = { art, err ->
-                        stickToBottom = true
+                        snapStickToBottom()
                         vm.askQwenToFixArtifact(art, err)
                     },
                     isIncognito = state.isIncognito,
@@ -5056,7 +5150,7 @@ private fun DrawerFooterNavRow(
     }
 }
 
-private const val STREAMING_SCROLL_THROTTLE_MS: Long = 72L
+private const val STREAMING_SCROLL_THROTTLE_MS: Long = StreamingScrollLockController.PACED_STREAMING_SCROLL_MS
 
 internal enum class AssistantRenderMode {
     FULL,
@@ -5754,17 +5848,38 @@ private fun ChatMessageCard(
                         }
                     }
                 }
-                val displayTokPerSec = liveStream?.tokPerSec ?: msg.tokPerSec
-                if (showPerformanceStats && displayTokPerSec != null && displayTokPerSec > 0.0) {
-                    Text(
-                        text = isolateLtr(String.format(Locale.US, "%.1f tok/s", displayTokPerSec)),
-                        style = MaterialTheme.typography.labelSmall.copy(textDirection = TextDirection.Ltr),
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                        modifier = Modifier
-                            .align(Alignment.CenterVertically)
-                            .padding(start = 6.dp),
-                    )
+                if (showPerformanceStats) {
+                    val displayTtftMs = liveStream?.ttftMs ?: msg.ttftMs
+                    val displayTokPerSec = liveStream?.tokPerSec ?: msg.tokPerSec
+                    val displayCompletionTokens = liveStream?.completionTokens?.takeIf { it > 0 } ?: msg.completionTokens
+                    val telemetryChip = remember(displayTtftMs, displayTokPerSec, displayCompletionTokens) {
+                        BubbleTelemetryFormatter.format(
+                            ttftMs = displayTtftMs,
+                            tokPerSec = displayTokPerSec,
+                            completionTokens = displayCompletionTokens,
+                        )
+                    }
+                    if (telemetryChip != null) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .align(Alignment.CenterVertically)
+                                .padding(start = 6.dp)
+                                .semantics {
+                                    contentDescription = telemetryChip.accessibilityDescription(strings.isArabic)
+                                },
+                        ) {
+                            Text(
+                                text = isolateLtr(telemetryChip.displayText),
+                                style = MaterialTheme.typography.labelSmall.copy(textDirection = TextDirection.Ltr),
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
                 }
             }
 

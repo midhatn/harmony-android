@@ -205,14 +205,14 @@ fun HarmonyApp(
     val strings = stringsForLanguage(effectiveArabic)
     val layoutDir = if (effectiveArabic) LayoutDirection.Rtl else LayoutDirection.Ltr
 
-    val hasTrunk = remember(state.localFiles, state.activeCustomProfileId, state.customProfiles) {
+    val hasTrunk = remember(state.localFiles, state.activeCustomProfileId, state.customProfiles, state.persistedSafReadUris) {
         val hasCustom = state.activeCustomProfileId.isNotBlank() &&
-            state.customProfiles.any { it.id == state.activeCustomProfileId && File(it.trunkPath).isFile }
+            state.customProfiles.any { it.id == state.activeCustomProfileId && it.isTrunkAvailable(state.persistedSafReadUris) }
         hasCustom || state.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
     }
-    val hasRequiredModelFiles = remember(state.localFiles, state.activeCustomProfileId, state.customProfiles) {
+    val hasRequiredModelFiles = remember(state.localFiles, state.activeCustomProfileId, state.customProfiles, state.persistedSafReadUris) {
         val hasCustom = state.activeCustomProfileId.isNotBlank() &&
-            state.customProfiles.any { it.id == state.activeCustomProfileId && File(it.trunkPath).isFile }
+            state.customProfiles.any { it.id == state.activeCustomProfileId && it.isTrunkAvailable(state.persistedSafReadUris) }
         val hasTrunkFile = state.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
         val hasTokFile = state.localFiles.any { !it.isPartial && it.role == ModelRole.TOKENIZER }
         hasCustom || (hasTrunkFile && hasTokFile)

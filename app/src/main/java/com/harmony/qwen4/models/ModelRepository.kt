@@ -750,6 +750,22 @@ class ModelRepository(private val context: Context) {
         }
     }
 
+    /**
+     * Zero-copy SAF mount for BYOM weight files (`TRUNK`, `ENGRAM`, `TOKENIZER`, `DFLASH2`,
+     * `VISION`): takes a persistable read-only URI permission and verifies regular seekable FD +
+     * Harmony magic bytes via `Os.pread()` without copying gigabytes onto internal F2FS flash.
+     */
+    suspend fun mountCustomFileZeroCopyFromSafUri(
+        uri: Uri,
+        expectedRole: ModelRole,
+    ): SafZeroCopyByomMount.MountInspectionResult = withContext(Dispatchers.IO) {
+        SafZeroCopyByomMount.inspectAndTakePersistableMount(
+            context = context,
+            uri = uri,
+            expectedRole = expectedRole,
+        )
+    }
+
     fun deleteCustomProfileDir(profileId: String): Boolean {
         val safeId = CustomModelProfile.sanitizeProfileId(profileId)
         if (safeId.isBlank()) return false
@@ -904,9 +920,11 @@ class ModelRepository(private val context: Context) {
     fun resolvePrefixCacheDir(prefs: HarmonyPreferences): File {
         val activeCustom = loadActiveCustomProfile(prefs)
         if (activeCustom != null) {
-            val customParent = File(activeCustom.trunkPath).parentFile
-            if (customParent != null && customParent.isDirectory && customParent.canWrite()) {
-                return File(customParent, "prefix_cache")
+            if (!SafZeroCopyByomMount.isContentUri(activeCustom.trunkPath)) {
+                val customParent = File(activeCustom.trunkPath).parentFile
+                if (customParent != null && customParent.isDirectory && customParent.canWrite()) {
+                    return File(customParent, "prefix_cache")
+                }
             }
             return File(customProfileDir(activeCustom.id), "prefix_cache")
         }

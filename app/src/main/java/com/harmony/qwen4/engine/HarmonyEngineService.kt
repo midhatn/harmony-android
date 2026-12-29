@@ -39,6 +39,8 @@ import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
 import com.harmony.qwen4.models.Q4pcCacheManager
+import com.harmony.qwen4.models.SafZeroCopyByomMount
+import com.harmony.qwen4.models.SafZeroCopyMountSession
 import com.harmony.qwen4.service.HarmonyImageService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -100,6 +102,7 @@ class HarmonyEngineService : Service() {
     private val nativeStopDispatched = AtomicBoolean(false)
     private val q4pcMaintenanceInFlight = AtomicBoolean(false)
     private val lifecycleLock = Any()
+    private var activeSafMountSession: SafZeroCopyMountSession? = null
     private val generationFence = ServiceGenerationFence()
     private val wakeLockGracePolicy = BoundedWakeLockGracePolicy(
         graceWindowMs = TEARDOWN_WAKELOCK_GRACE_MS,
@@ -109,9 +112,20 @@ class HarmonyEngineService : Service() {
         EngineLkgConfigStore(
             storageDir = File(noBackupFilesDir, LKG_STORAGE_SUBDIR),
             isPinnedModelAvailable = { path ->
-                path.isNotBlank() && File(path).let { it.isFile && it.length() > 0L }
+                SafZeroCopyByomMount.isPathAvailableForEngine(this@HarmonyEngineService, path)
             },
         )
+    }
+
+    private fun swapActiveSafMountSession(next: SafZeroCopyMountSession?): SafZeroCopyMountSession? =
+        synchronized(lifecycleLock) {
+            val prev = activeSafMountSession
+            activeSafMountSession = next
+            prev
+        }
+
+    private fun closeActiveSafMountSession() {
+        swapActiveSafMountSession(null)?.close()
     }
     private val lkgHookLazy = lazy { EngineLkgSessionHook(lkgStoreLazy.value) }
     private val lkgHook: EngineLkgSessionHook
@@ -401,6 +415,7 @@ class HarmonyEngineService : Service() {
             )
             broadcastState(running = false, loadStage = "Rebinding local API ($newBindHost:$newPort)…")
             HarmonyNative.safeStopServer()
+            closeActiveSafMountSession()
             currentCoroutineContext().ensureActive()
             runEngineStartup(updatedStart)
         }
@@ -438,6 +453,7 @@ class HarmonyEngineService : Service() {
         if (stopping.get()) return
         // Serialize behind any in-flight native teardown from a prior Stop/onDestroy in the warm :engine process.
         awaitInFlightNativeStop()
+        closeActiveSafMountSession()
         currentCoroutineContext().ensureActive()
         if (stopping.get()) return
         // 1. Validate LAN security invariant
@@ -471,7 +487,10 @@ class HarmonyEngineService : Service() {
         val lkgResolution = lkgHook.beginLaunch(cfg)
         val launchCfg = lkgResolution.effectiveConfig
         lastStartConfig = launchCfg
-        activeModelLabel = File(launchCfg.modelPath).name.ifBlank { activeModelLabel }
+        activeModelLabel = SafZeroCopyByomMount.displayNameForPath(
+            launchCfg.modelPath,
+            fallback = activeModelLabel,
+        )
         activeLkgFallbackReason = if (lkgResolution.usedLkgFallback) lkgResolution.reason else ""
         if (lkgResolution.usedLkgFallback) {
             recordProcessBreadcrumb("phase=LKG_FALLBACK;r=${lkgResolution.reason.take(28)}")
@@ -490,125 +509,154 @@ class HarmonyEngineService : Service() {
         val skel = DspSkelExtractor.extractIfNeeded(this@HarmonyEngineService)
         currentCoroutineContext().ensureActive()
 
-        // 4. Verify required model & tokenizer files exist
-        val modelFile = File(launchCfg.modelPath)
-        val tokFile = File(launchCfg.tokenizerPath)
-        if (!modelFile.isFile || modelFile.length() <= 0L) {
-            lkgHook.finishActiveBoot(EngineExitKind.LMKD_OR_EXTERNAL_KILL)
-            val msg = "Model file missing. Download Qwen4 in Welcome or Models tab first."
-            failAndStop("Harmony Engine Idle", msg)
-            return
+        // 4. Verify required model & tokenizer files exist (and mount any zero-copy SAF content://
+        //    BYOM slots in-process as read-only /proc/self/fd/<N> paths with fail-closed validation!)
+        val mountOutcome = SafZeroCopyMountSession.mountForStartConfig(
+            context = this@HarmonyEngineService,
+            cfg = launchCfg,
+        )
+        val mountSession = when (mountOutcome) {
+            is SafZeroCopyMountSession.MountOutcome.Ready -> mountOutcome.session
+            is SafZeroCopyMountSession.MountOutcome.Failed -> {
+                lkgHook.finishActiveBoot(EngineExitKind.LMKD_OR_EXTERNAL_KILL)
+                failAndStop(mountOutcome.title, mountOutcome.message)
+                return
+            }
         }
-        if (!tokFile.isFile || tokFile.length() <= 0L) {
-            lkgHook.finishActiveBoot(EngineExitKind.LMKD_OR_EXTERNAL_KILL)
-            val msg = "Tokenizer (tokenizer.q4t) missing. Download it in the Models tab."
-            failAndStop("Harmony Engine Idle", msg)
-            return
+        swapActiveSafMountSession(mountSession)?.close()
+        activeModelLabel = mountSession.modelDisplayName.ifBlank { activeModelLabel }
+        if (mountSession.mountedSlotCount > 0) {
+            runCatching {
+                android.util.Log.i(
+                    "HarmonyEngineService",
+                    "Zero-copy SAF BYOM mounted ${mountSession.mountedSlotCount} slot(s) read-only for $activeModelLabel",
+                )
+            }
         }
 
         // 5. Stage 2/4: Physical MemTotal + MemAvailable preflight (immune to OEM virtual RAM;
         // automatically enables 8 GB elastic tier cap <= 3.0 GiB without any extra user buttons!)
-        recordProcessBreadcrumb("phase=PREFLIGHT")
-        broadcastState(running = false, loadStage = "2/4 Mapping DMA-BUF…")
-        serviceMemoryPressureController.advanceEpoch()
-        val memInfo = MemoryGuard.readPhysicalMemInfo(this@HarmonyEngineService)
-        val preflight = MemoryGuard.evaluatePreflight(
-            memAvailMb = memInfo.memAvailMb,
-            modelBytes = modelFile.length(),
-            requestedBudgetMb = launchCfg.ramBudgetMb,
-            memTotalMb = memInfo.memTotalMb,
-            swapTotalMb = memInfo.swapTotalMb,
-            allow8GbElasticMode = true,
-        )
-        if (!preflight.allowed) {
-            lkgHook.finishActiveBoot(EngineExitKind.LMKD_OR_EXTERNAL_KILL)
-            failAndStop("Harmony RAM Guard", preflight.reason)
-            return
-        }
-        val effectiveMaxContext = if (
-            DeviceMemoryTierPolicy.classifyRamTier(memInfo.memTotalMb) == DeviceRamTier.TIER_8GB
-        ) {
-            launchCfg.maxContext.coerceAtMost(DeviceMemoryTierPolicy.EIGHT_GB_DEFAULT_MAX_CONTEXT)
-        } else {
-            launchCfg.maxContext
-        }
-
-        // 6. Stage 3/4: Start native C11 Hexagon / ARM64 engine & loopback HTTP server
-        val dspDir = if (!launchCfg.forceCpuFallback && skel.skelPresent) skel.dspDirPath else ""
-        recordProcessBreadcrumb("phase=LOAD_WEIGHTS;budget=${preflight.recommendedRamBudgetMb};arch=${skel.selectedArch ?: "cpu"}")
-        updateNotificationIfChanged(
-            title = "Loading $activeModelLabel…",
-            text = "3/4 Loading Qwen4 weights… (${preflight.recommendedRamBudgetMb} MiB budget)",
-            progress = AgentNotificationProgress(currentStep = 3, totalSteps = 4, stageLabel = "Loading weights"),
-        )
-        broadcastState(running = false, loadStage = "3/4 Loading Qwen4 weights…")
-
-        attachedExternal = false
-        // Android 16 FGS-only Q4PC maintenance: migrate legacy cacheDir/q4state -> noBackupFilesDir/q4pc_v2,
-        // sweep orphan *.tmp & >14d TTL entries, and enforce StatFs backpressure before engine startup.
-        runCatching { Q4pcCacheManager.migrateAndCleanLegacyCaches(noBackupFilesDir, cacheDir) }
-        val (availBytes, totalBytes) = Q4pcCacheManager.queryStorageStats(noBackupFilesDir)
-        var effectiveCfg = launchCfg
-        if (launchCfg.stateCacheEnabled && launchCfg.stateCacheDir.isNotBlank()) {
-            val stateDirFile = File(launchCfg.stateCacheDir)
-            val maint = runCatching {
-                Q4pcCacheManager.maintainCacheDir(
-                    q4pcDir = stateDirFile,
-                    availableBytes = availBytes,
-                    totalStorageBytes = totalBytes,
-                )
-            }.getOrNull()
-            if (maint?.pauseDiskWrites == true) {
-                effectiveCfg = launchCfg.copy(stateCacheEnabled = false, stateCacheDir = "")
-            } else {
-                runCatching { stateDirFile.mkdirs() }
-                val effectiveMaxMb = maint?.let { (it.effectiveCapBytes / (1024L * 1024L)).toInt() }
-                    ?.takeIf { it > 0 } ?: launchCfg.stateCacheMaxMb
-                effectiveCfg = launchCfg.copy(stateCacheMaxMb = minOf(launchCfg.stateCacheMaxMb, effectiveMaxMb))
+        var enteredNativeStart = false
+        val preflightRecommendedRamBudgetMb: Int
+        val effectiveDspDir: String
+        val initialThermalStatus: Int
+        val pmPreStart: PowerManager?
+        val rc: Int
+        try {
+            recordProcessBreadcrumb("phase=PREFLIGHT")
+            broadcastState(running = false, loadStage = "2/4 Mapping DMA-BUF…")
+            serviceMemoryPressureController.advanceEpoch()
+            val memInfo = MemoryGuard.readPhysicalMemInfo(this@HarmonyEngineService)
+            val preflight = MemoryGuard.evaluatePreflight(
+                memAvailMb = memInfo.memAvailMb,
+                modelBytes = mountSession.modelBytes,
+                requestedBudgetMb = launchCfg.ramBudgetMb,
+                memTotalMb = memInfo.memTotalMb,
+                swapTotalMb = memInfo.swapTotalMb,
+                allow8GbElasticMode = true,
+            )
+            if (!preflight.allowed) {
+                closeActiveSafMountSession()
+                lkgHook.finishActiveBoot(EngineExitKind.LMKD_OR_EXTERNAL_KILL)
+                failAndStop("Harmony RAM Guard", preflight.reason)
+                return
             }
-        }
-        // Apply V1.1 / v0.4.0 engine knobs cleanly via Os.setenv/unsetenv before nativeStartServer (0 JNI ABI breaks!)
-        currentCoroutineContext().ensureActive()
-        if (stopping.get()) return
-        // NDGuard pre-start single-owner NPU & API 29+ thermal gate BEFORE initializing Hexagon DSP:
-        // fail closed on THERMAL_STATUS_CRITICAL (never start HTP), or fall back to CPU if another tenant owns HMX.
-        val pmPreStart = getSystemService(Context.POWER_SERVICE) as? PowerManager
-        val initialThermalStatus = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && pmPreStart != null) {
-            runCatching { pmPreStart.currentThermalStatus }.getOrDefault(PowerManager.THERMAL_STATUS_NONE)
-        } else {
-            PowerManager.THERMAL_STATUS_NONE
-        }
-        val npuGate = evaluatePreStartNpuGate(
-            requestedDspDir = dspDir,
-            thermalStatus = initialThermalStatus,
-            npuLease = NdGuardNpuLease.shared,
-        )
-        if (!npuGate.allowStart) {
-            lkgHook.finishActiveBoot(EngineExitKind.HEALTHY_STOP)
-            failAndStop(npuGate.failureTitle, npuGate.failureMessage)
-            return
-        }
-        activeNpuLeaseToken = npuGate.token
-        val effectiveDspDir = npuGate.effectiveDspDir
-        if (effectiveDspDir.isNotEmpty()) {
+            preflightRecommendedRamBudgetMb = preflight.recommendedRamBudgetMb
+            val effectiveMaxContext = if (
+                DeviceMemoryTierPolicy.classifyRamTier(memInfo.memTotalMb) == DeviceRamTier.TIER_8GB
+            ) {
+                launchCfg.maxContext.coerceAtMost(DeviceMemoryTierPolicy.EIGHT_GB_DEFAULT_MAX_CONTEXT)
+            } else {
+                launchCfg.maxContext
+            }
+
+            // 6. Stage 3/4: Start native C11 Hexagon / ARM64 engine & loopback HTTP server
+            val dspDir = if (!launchCfg.forceCpuFallback && skel.skelPresent) skel.dspDirPath else ""
+            recordProcessBreadcrumb("phase=LOAD_WEIGHTS;budget=$preflightRecommendedRamBudgetMb;arch=${skel.selectedArch ?: "cpu"}")
+            updateNotificationIfChanged(
+                title = "Loading $activeModelLabel…",
+                text = "3/4 Loading Qwen4 weights… ($preflightRecommendedRamBudgetMb MiB budget)",
+                progress = AgentNotificationProgress(currentStep = 3, totalSteps = 4, stageLabel = "Loading weights"),
+            )
             broadcastState(running = false, loadStage = "3/4 Loading Qwen4 weights…")
+
+            attachedExternal = false
+            // Android 16 FGS-only Q4PC maintenance: migrate legacy cacheDir/q4state -> noBackupFilesDir/q4pc_v2,
+            // sweep orphan *.tmp & >14d TTL entries, and enforce StatFs backpressure before engine startup.
+            runCatching { Q4pcCacheManager.migrateAndCleanLegacyCaches(noBackupFilesDir, cacheDir) }
+            val (availBytes, totalBytes) = Q4pcCacheManager.queryStorageStats(noBackupFilesDir)
+            var effectiveCfg = launchCfg
+            if (launchCfg.stateCacheEnabled && launchCfg.stateCacheDir.isNotBlank()) {
+                val stateDirFile = File(launchCfg.stateCacheDir)
+                val maint = runCatching {
+                    Q4pcCacheManager.maintainCacheDir(
+                        q4pcDir = stateDirFile,
+                        availableBytes = availBytes,
+                        totalStorageBytes = totalBytes,
+                    )
+                }.getOrNull()
+                if (maint?.pauseDiskWrites == true) {
+                    effectiveCfg = launchCfg.copy(stateCacheEnabled = false, stateCacheDir = "")
+                } else {
+                    runCatching { stateDirFile.mkdirs() }
+                    val effectiveMaxMb = maint?.let { (it.effectiveCapBytes / (1024L * 1024L)).toInt() }
+                        ?.takeIf { it > 0 } ?: launchCfg.stateCacheMaxMb
+                    effectiveCfg = launchCfg.copy(stateCacheMaxMb = minOf(launchCfg.stateCacheMaxMb, effectiveMaxMb))
+                }
+            }
+            // Apply V1.1 / v0.4.0 engine knobs cleanly via Os.setenv/unsetenv before nativeStartServer (0 JNI ABI breaks!)
+            currentCoroutineContext().ensureActive()
+            if (stopping.get()) {
+                closeActiveSafMountSession()
+                return
+            }
+            // NDGuard pre-start single-owner NPU & API 29+ thermal gate BEFORE initializing Hexagon DSP:
+            // fail closed on THERMAL_STATUS_CRITICAL (never start HTP), or fall back to CPU if another tenant owns HMX.
+            pmPreStart = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            initialThermalStatus = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && pmPreStart != null) {
+                runCatching { pmPreStart.currentThermalStatus }.getOrDefault(PowerManager.THERMAL_STATUS_NONE)
+            } else {
+                PowerManager.THERMAL_STATUS_NONE
+            }
+            val npuGate = evaluatePreStartNpuGate(
+                requestedDspDir = dspDir,
+                thermalStatus = initialThermalStatus,
+                npuLease = NdGuardNpuLease.shared,
+            )
+            if (!npuGate.allowStart) {
+                closeActiveSafMountSession()
+                lkgHook.finishActiveBoot(EngineExitKind.HEALTHY_STOP)
+                failAndStop(npuGate.failureTitle, npuGate.failureMessage)
+                return
+            }
+            activeNpuLeaseToken = npuGate.token
+            effectiveDspDir = npuGate.effectiveDspDir
+            if (effectiveDspDir.isNotEmpty()) {
+                broadcastState(running = false, loadStage = "3/4 Loading Qwen4 weights…")
+            }
+            applyV11Environment(effectiveCfg, memInfo.memTotalMb)
+            enteredNativeStart = true
+            rc = HarmonyNative.safeStartServer(
+                modelPath = mountSession.resolvedModelPath,
+                engramPath = mountSession.resolvedEngramPath,
+                tokenizerPath = mountSession.resolvedTokenizerPath,
+                dflash2Path = mountSession.resolvedDflash2Path,
+                visionPath = mountSession.resolvedVisionPath,
+                dspLibDir = effectiveDspDir,
+                bindHost = launchCfg.bindHost,
+                port = launchCfg.port,
+                apiKey = launchCfg.apiKey,
+                maxContext = effectiveMaxContext,
+                ramBudgetMb = preflightRecommendedRamBudgetMb,
+                enableShortlist = if (launchCfg.enableShortlist) 1 else 0,
+                moeTier2Mode = launchCfg.moeTier2Mode,
+            )
+        } catch (ce: CancellationException) {
+            if (!enteredNativeStart) {
+                closeActiveSafMountSession()
+            }
+            throw ce
         }
-        applyV11Environment(effectiveCfg, memInfo.memTotalMb)
-        val rc = HarmonyNative.safeStartServer(
-            modelPath = modelFile.absolutePath,
-            engramPath = launchCfg.engramPath.takeIf { it.isNotBlank() && File(it).isFile } ?: "",
-            tokenizerPath = tokFile.absolutePath,
-            dflash2Path = launchCfg.dflash2Path.takeIf { it.isNotBlank() && File(it).isFile } ?: "",
-            visionPath = launchCfg.visionPath.takeIf { it.isNotBlank() && File(it).isFile } ?: "",
-            dspLibDir = effectiveDspDir,
-            bindHost = launchCfg.bindHost,
-            port = launchCfg.port,
-            apiKey = launchCfg.apiKey,
-            maxContext = effectiveMaxContext,
-            ramBudgetMb = preflight.recommendedRamBudgetMb,
-            enableShortlist = if (launchCfg.enableShortlist) 1 else 0,
-            moeTier2Mode = launchCfg.moeTier2Mode,
-        )
 
         if (!currentCoroutineContext().isActive || stopping.get()) {
             NdGuardNpuLease.shared.release(activeNpuLeaseToken)
@@ -618,11 +666,13 @@ class HarmonyEngineService : Service() {
             if (rc == 0 || HarmonyNative.safeIsRunning()) {
                 HarmonyNative.safeStopServer()
             }
+            closeActiveSafMountSession()
             currentCoroutineContext().ensureActive()
             return
         }
 
         if (rc != 0) {
+            closeActiveSafMountSession()
             NdGuardNpuLease.shared.release(activeNpuLeaseToken)
             NdGuardNpuLease.shared.releaseIfOwnedBy(NpuTenant.LLM_ENGINE)
             activeNpuLeaseToken = null
@@ -646,7 +696,7 @@ class HarmonyEngineService : Service() {
 
         currentCoroutineContext().ensureActive()
         recordProcessBreadcrumb(
-            "phase=RUNNING;budget=${preflight.recommendedRamBudgetMb};arch=${if (effectiveDspDir.isNotEmpty()) skel.selectedArch ?: "cpu" else "cpu"}",
+            "phase=RUNNING;budget=$preflightRecommendedRamBudgetMb;arch=${if (effectiveDspDir.isNotEmpty()) skel.selectedArch ?: "cpu" else "cpu"}",
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && pmPreStart != null) {
             val postThermal = runCatching { pmPreStart.currentThermalStatus }.getOrDefault(initialThermalStatus)
@@ -1182,6 +1232,7 @@ class HarmonyEngineService : Service() {
                         usedNativeSuspend = true
                     } else if (sRc == HarmonyNative.RC_SUSPEND_UNSUPPORTED) {
                         HarmonyNative.safeStopServer()
+                        closeActiveSafMountSession()
                     } else {
                         throw IllegalStateException("Could not suspend Qwen4 engine cleanly (rc=$sRc)")
                     }
@@ -1434,6 +1485,7 @@ class HarmonyEngineService : Service() {
                             if (needsRebindAfterHandoff) {
                                 if (usedNativeSuspend) {
                                     runCatching { HarmonyNative.safeStopServer() }
+                                    closeActiveSafMountSession()
                                 }
                                 lastStartConfig?.let { cfg -> launchEngine(cfg) }
                             } else if (usedNativeSuspend) {
@@ -1447,6 +1499,7 @@ class HarmonyEngineService : Service() {
                                 )
                                 if (!resumeLease.allowNativeResume) {
                                     runCatching { HarmonyNative.safeStopServer() }
+                                    closeActiveSafMountSession()
                                     lastError = resumeLease.failureMessage
                                     broadcastState(running = false, error = lastError)
                                 } else {
@@ -1470,6 +1523,8 @@ class HarmonyEngineService : Service() {
                                             NdGuardNpuLease.shared.release(resumeLease.token)
                                             activeNpuLeaseToken = null
                                         }
+                                        runCatching { HarmonyNative.safeStopServer() }
+                                        closeActiveSafMountSession()
                                         lastStartConfig?.let { cfg -> launchEngine(cfg) }
                                     } else if (resumeLease.token != null) {
                                         NdGuardNpuLease.shared.release(resumeLease.token)
@@ -1578,7 +1633,11 @@ class HarmonyEngineService : Service() {
     private fun dispatchNativeStopAsync() {
         if (!nativeStopDispatched.compareAndSet(false, true)) return
         dispatchProcessNativeStopAsync {
-            runCatching { HarmonyNative.safeStopServer() }
+            try {
+                runCatching { HarmonyNative.safeStopServer() }
+            } finally {
+                closeActiveSafMountSession()
+            }
         }
     }
 
@@ -1870,7 +1929,11 @@ class HarmonyEngineService : Service() {
                 val hasPermExtra = intent != null && intent.hasExtra(EXTRA_EXPERT_PERM_PATH)
                 val hasProfileExtra = intent != null && intent.hasExtra(EXTRA_EXPERT_PROFILE_PATH)
                 val defaultSidecars = if (!hasPermExtra || !hasProfileExtra) {
-                    ModelCatalog.resolveTrunkSidecarPaths(File(resolvedModelPath))
+                    if (SafZeroCopyByomMount.isContentUri(resolvedModelPath)) {
+                        ModelCatalog.TrunkSidecarPaths()
+                    } else {
+                        ModelCatalog.resolveTrunkSidecarPaths(File(resolvedModelPath))
+                    }
                 } else {
                     ModelCatalog.TrunkSidecarPaths()
                 }
@@ -2258,7 +2321,9 @@ class HarmonyEngineService : Service() {
             val validFrspecVocabPath = cfg.frspecVocabPath.trim().takeIf {
                 it.isNotEmpty() && File(it).let { f -> f.isFile && f.length() > 0L }
             }
-            val modelFileForSidecars = cfg.modelPath.trim().takeIf { it.isNotEmpty() }?.let(::File)
+            val modelFileForSidecars = cfg.modelPath.trim()
+                .takeIf { it.isNotEmpty() && !SafZeroCopyByomMount.isContentUri(it) }
+                ?.let(::File)
             val discoveredSidecars = modelFileForSidecars?.let { ModelCatalog.resolveTrunkSidecarPaths(it) }
                 ?: ModelCatalog.TrunkSidecarPaths()
             val explicitPermPath = cfg.expertPermPath.trim().takeIf { p ->

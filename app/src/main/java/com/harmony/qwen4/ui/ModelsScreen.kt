@@ -106,6 +106,7 @@ import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelGeneration
 import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
+import com.harmony.qwen4.models.SafZeroCopyByomMount
 import com.harmony.qwen4.models.StorageSummary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -285,9 +286,9 @@ fun ModelsScreen(
     }
 
     val coreProgress = packProgressMap[HarmonyPackId.CORE_AI]
-    val hasTrunk = remember(state.localFiles, state.activeCustomProfileId, state.customProfiles, coreProgress) {
+    val hasTrunk = remember(state.localFiles, state.activeCustomProfileId, state.customProfiles, state.persistedSafReadUris, coreProgress) {
         val hasCustom = state.activeCustomProfileId.isNotBlank() &&
-            state.customProfiles.any { it.id == state.activeCustomProfileId && File(it.trunkPath).isFile }
+            state.customProfiles.any { it.id == state.activeCustomProfileId && it.isTrunkAvailable(state.persistedSafReadUris) }
         hasCustom ||
             coreProgress?.status == HarmonyPackStatus.INSTALLED ||
             state.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
@@ -1420,10 +1421,14 @@ private fun CustomModelsSectionCard(
                     val engramSummary = when {
                         profile.useOfficialEngram -> strings.byomOfficialEngram
                         profile.engramBadge.isNotBlank() -> profile.engramBadge
-                        profile.engramPath.isNotBlank() -> File(profile.engramPath).name
+                        profile.engramPath.isNotBlank() -> SafZeroCopyByomMount.displayNameForPath(profile.engramPath)
                         else -> strings.byomNoEngram
                     }
-                    val tokSummary = if (profile.useOfficialTokenizer) strings.byomOfficialTokenizer else File(profile.tokenizerPath).name
+                    val tokSummary = if (profile.useOfficialTokenizer) {
+                        strings.byomOfficialTokenizer
+                    } else {
+                        SafZeroCopyByomMount.displayNameForPath(profile.tokenizerPath)
+                    }
                     Surface(
                         color = if (isActive) {
                             MaterialTheme.colorScheme.secondaryContainer
@@ -1454,7 +1459,11 @@ private fun CustomModelsSectionCard(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                     Text(
-                                        text = File(profile.trunkPath).name,
+                                        text = if (profile.hasZeroCopySafMount) {
+                                            "${profile.effectiveTrunkLabel()} · ${strings.byomZeroCopyBadge}"
+                                        } else {
+                                            profile.effectiveTrunkLabel()
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         fontFamily = FontFamily.Monospace,
                                         color = MaterialTheme.colorScheme.primary,
@@ -1507,10 +1516,13 @@ private fun LoadCustomModelDialog(
     onDismiss: () -> Unit,
 ) {
     val strings = LocalAppStrings.current
+    val dialogScope = rememberCoroutineScope()
     val draftProfileId = rememberSaveable { CustomModelProfile.newProfileId() }
     var profileName by rememberSaveable { mutableStateOf("") }
+    var mountZeroCopySaf by rememberSaveable { mutableStateOf(true) }
 
     var trunkPath by rememberSaveable { mutableStateOf("") }
+    var trunkDisplayName by rememberSaveable { mutableStateOf("") }
     var trunkUrl by rememberSaveable { mutableStateOf("") }
     var trunkValidation by remember { mutableStateOf<HarmonyBinaryValidator.ValidationResult?>(null) }
 
@@ -1532,8 +1544,14 @@ private fun LoadCustomModelDialog(
     var pendingPickRoleName by rememberSaveable { mutableStateOf(ModelRole.TRUNK.name) }
     var ggufAlert by remember { mutableStateOf<HarmonyBinaryValidator.ValidationResult?>(null) }
     var engineLockError by remember { mutableStateOf<String?>(null) }
+    var validatingSave by remember { mutableStateOf(false) }
 
-    fun applyValidation(role: ModelRole, file: File?, res: HarmonyBinaryValidator.ValidationResult) {
+    fun applyValidation(
+        role: ModelRole,
+        resolvedPath: String?,
+        displayLabel: String?,
+        res: HarmonyBinaryValidator.ValidationResult,
+    ) {
         engineLockError = if (res.isBlockedEngineBinary) res.errorMessage else null
         if (res.isRawGguf) {
             ggufAlert = res
@@ -1543,35 +1561,38 @@ private fun LoadCustomModelDialog(
         when (role) {
             ModelRole.TRUNK -> {
                 trunkValidation = res
-                if (file != null && res.valid) {
-                    trunkPath = file.absolutePath
+                if (!resolvedPath.isNullOrBlank() && res.valid) {
+                    trunkPath = resolvedPath
+                    val cleanLabel = displayLabel?.takeIf { it.isNotBlank() }
+                        ?: SafZeroCopyByomMount.displayNameForPath(resolvedPath)
+                    trunkDisplayName = cleanLabel
                     if (profileName.isBlank()) {
-                        profileName = file.nameWithoutExtension
+                        profileName = cleanLabel.substringBeforeLast('.')
                     }
                 }
             }
             ModelRole.ENGRAM -> {
                 engramValidation = res
-                if (file != null && res.valid) {
-                    engramPath = file.absolutePath
+                if (!resolvedPath.isNullOrBlank() && res.valid) {
+                    engramPath = resolvedPath
                 }
             }
             ModelRole.TOKENIZER -> {
                 tokenizerValidation = res
-                if (file != null && res.valid) {
-                    tokenizerPath = file.absolutePath
+                if (!resolvedPath.isNullOrBlank() && res.valid) {
+                    tokenizerPath = resolvedPath
                 }
             }
             ModelRole.DFLASH2 -> {
                 drafterValidation = res
-                if (file != null && res.valid) {
-                    drafterPath = file.absolutePath
+                if (!resolvedPath.isNullOrBlank() && res.valid) {
+                    drafterPath = resolvedPath
                 }
             }
             ModelRole.OVERLAY -> {
                 overlayValidation = res
-                if (file != null) {
-                    overlayPath = file.absolutePath
+                if (!resolvedPath.isNullOrBlank()) {
+                    overlayPath = resolvedPath
                 }
             }
             else -> Unit
@@ -1583,8 +1604,14 @@ private fun LoadCustomModelDialog(
     ) { uri ->
         if (uri != null) {
             val role = ModelRole.entries.firstOrNull { it.name == pendingPickRoleName } ?: ModelRole.TRUNK
-            vm.importCustomFileForDraft(uri, draftProfileId, role) { file, res ->
-                applyValidation(role, file, res)
+            if (mountZeroCopySaf && SafZeroCopyByomMount.supportsZeroCopyMount(role)) {
+                vm.mountCustomFileZeroCopyForDraft(uri, role) { mountedUri, displayName, res ->
+                    applyValidation(role, mountedUri, displayName, res)
+                }
+            } else {
+                vm.importCustomFileForDraft(uri, draftProfileId, role) { file, res ->
+                    applyValidation(role, file?.absolutePath, file?.name, res)
+                }
             }
         }
     }
@@ -1708,11 +1735,46 @@ private fun LoadCustomModelDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
 
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .toggleable(
+                                value = mountZeroCopySaf,
+                                role = Role.Switch,
+                                onValueChange = { mountZeroCopySaf = it },
+                            )
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = strings.byomZeroCopyMountTitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = strings.byomZeroCopyMountSubtitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(checked = mountZeroCopySaf, onCheckedChange = null)
+                    }
+                }
+
                 CustomSlotSection(
                     title = strings.byomSlot1Title,
                     path = trunkPath,
                     onPathChange = {
                         trunkPath = it
+                        trunkDisplayName = ""
                         trunkValidation = null
                     },
                     url = trunkUrl,
@@ -1723,8 +1785,18 @@ private fun LoadCustomModelDialog(
                         customSafPicker.launch(arrayOf("*/*"))
                     },
                     onValidatePath = {
-                        val res = vm.validateLocalCustomPath(trunkPath, ModelRole.TRUNK)
-                        applyValidation(ModelRole.TRUNK, if (res.valid) File(trunkPath.trim()) else null, res)
+                        val candidate = trunkPath.trim()
+                        dialogScope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                vm.validateLocalCustomPath(candidate, ModelRole.TRUNK)
+                            }
+                            applyValidation(
+                                ModelRole.TRUNK,
+                                if (res.valid) candidate else null,
+                                trunkDisplayName.ifBlank { SafZeroCopyByomMount.displayNameForPath(candidate) },
+                                res,
+                            )
+                        }
                     },
                     onDownloadUrl = {
                         onRequestNotifications()
@@ -1781,8 +1853,18 @@ private fun LoadCustomModelDialog(
                             customSafPicker.launch(arrayOf("*/*"))
                         },
                         onValidatePath = {
-                            val res = vm.validateLocalCustomPath(engramPath, ModelRole.ENGRAM)
-                            applyValidation(ModelRole.ENGRAM, if (res.valid) File(engramPath.trim()) else null, res)
+                            val candidate = engramPath.trim()
+                            dialogScope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    vm.validateLocalCustomPath(candidate, ModelRole.ENGRAM)
+                                }
+                                applyValidation(
+                                    ModelRole.ENGRAM,
+                                    if (res.valid) candidate else null,
+                                    SafZeroCopyByomMount.displayNameForPath(candidate),
+                                    res,
+                                )
+                            }
                         },
                         onDownloadUrl = {
                             onRequestNotifications()
@@ -1840,8 +1922,18 @@ private fun LoadCustomModelDialog(
                             customSafPicker.launch(arrayOf("*/*"))
                         },
                         onValidatePath = {
-                            val res = vm.validateLocalCustomPath(tokenizerPath, ModelRole.TOKENIZER)
-                            applyValidation(ModelRole.TOKENIZER, if (res.valid) File(tokenizerPath.trim()) else null, res)
+                            val candidate = tokenizerPath.trim()
+                            dialogScope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    vm.validateLocalCustomPath(candidate, ModelRole.TOKENIZER)
+                                }
+                                applyValidation(
+                                    ModelRole.TOKENIZER,
+                                    if (res.valid) candidate else null,
+                                    SafZeroCopyByomMount.displayNameForPath(candidate),
+                                    res,
+                                )
+                            }
                         },
                         onDownloadUrl = null,
                     )
@@ -1864,8 +1956,18 @@ private fun LoadCustomModelDialog(
                         customSafPicker.launch(arrayOf("*/*"))
                     },
                     onValidatePath = {
-                        val res = vm.validateLocalCustomPath(drafterPath, ModelRole.DFLASH2)
-                        applyValidation(ModelRole.DFLASH2, if (res.valid) File(drafterPath.trim()) else null, res)
+                        val candidate = drafterPath.trim()
+                        dialogScope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                vm.validateLocalCustomPath(candidate, ModelRole.DFLASH2)
+                            }
+                            applyValidation(
+                                ModelRole.DFLASH2,
+                                if (res.valid) candidate else null,
+                                SafZeroCopyByomMount.displayNameForPath(candidate),
+                                res,
+                            )
+                        }
                     },
                     onDownloadUrl = null,
                 )
@@ -1885,59 +1987,129 @@ private fun LoadCustomModelDialog(
                         customSafPicker.launch(arrayOf("*/*"))
                     },
                     onValidatePath = {
-                        val res = vm.validateLocalCustomPath(overlayPath, ModelRole.OVERLAY)
-                        applyValidation(ModelRole.OVERLAY, if (res.valid) File(overlayPath.trim()) else null, res)
+                        val candidate = overlayPath.trim()
+                        dialogScope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                vm.validateLocalCustomPath(candidate, ModelRole.OVERLAY)
+                            }
+                            applyValidation(
+                                ModelRole.OVERLAY,
+                                if (res.valid) candidate else null,
+                                SafZeroCopyByomMount.displayNameForPath(candidate),
+                                res,
+                            )
+                        }
                     },
                     onDownloadUrl = null,
                 )
+                if (mountZeroCopySaf) {
+                    Text(
+                        text = strings.byomZeroCopyOverlayCopyNote,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         },
         confirmButton = {
             Button(
-                enabled = canSave,
+                enabled = canSave && !validatingSave,
                 onClick = {
-                    val recheckTrunk = vm.validateLocalCustomPath(trunkPath, ModelRole.TRUNK)
-                    applyValidation(ModelRole.TRUNK, if (recheckTrunk.valid) File(trunkPath.trim()) else null, recheckTrunk)
-                    if (!recheckTrunk.valid) return@Button
+                    val trimmedTrunk = trunkPath.trim()
+                    val trimmedEngram = engramPath.trim()
+                    val trimmedTok = tokenizerPath.trim()
+                    val trimmedDraft = drafterPath.trim()
+                    val trimmedOverlay = overlayPath.trim()
+                    validatingSave = true
+                    dialogScope.launch {
+                        try {
+                            val recheckTrunk = withContext(Dispatchers.IO) {
+                                vm.validateLocalCustomPath(trimmedTrunk, ModelRole.TRUNK)
+                            }
+                            applyValidation(
+                                ModelRole.TRUNK,
+                                if (recheckTrunk.valid) trimmedTrunk else null,
+                                trunkDisplayName.ifBlank { SafZeroCopyByomMount.displayNameForPath(trimmedTrunk) },
+                                recheckTrunk,
+                            )
+                            if (!recheckTrunk.valid) return@launch
 
-                    if (!useOfficialEngram && engramPath.isNotBlank()) {
-                        val recheckEngram = vm.validateLocalCustomPath(engramPath, ModelRole.ENGRAM)
-                        applyValidation(ModelRole.ENGRAM, if (recheckEngram.valid) File(engramPath.trim()) else null, recheckEngram)
-                        if (!recheckEngram.valid) return@Button
-                    }
-                    if (!useOfficialTokenizer && tokenizerPath.isNotBlank()) {
-                        val recheckTok = vm.validateLocalCustomPath(tokenizerPath, ModelRole.TOKENIZER)
-                        applyValidation(ModelRole.TOKENIZER, if (recheckTok.valid) File(tokenizerPath.trim()) else null, recheckTok)
-                        if (!recheckTok.valid) return@Button
-                    }
-                    if (drafterPath.isNotBlank()) {
-                        val recheckDraft = vm.validateLocalCustomPath(drafterPath, ModelRole.DFLASH2)
-                        applyValidation(ModelRole.DFLASH2, if (recheckDraft.valid) File(drafterPath.trim()) else null, recheckDraft)
-                        if (!recheckDraft.valid) return@Button
-                    }
-                    if (overlayPath.isNotBlank()) {
-                        val recheckOverlay = vm.validateLocalCustomPath(overlayPath, ModelRole.OVERLAY)
-                        applyValidation(ModelRole.OVERLAY, if (recheckOverlay.valid) File(overlayPath.trim()) else null, recheckOverlay)
-                        if (!recheckOverlay.valid) return@Button
-                    }
+                            if (!useOfficialEngram && trimmedEngram.isNotBlank()) {
+                                val recheckEngram = withContext(Dispatchers.IO) {
+                                    vm.validateLocalCustomPath(trimmedEngram, ModelRole.ENGRAM)
+                                }
+                                applyValidation(
+                                    ModelRole.ENGRAM,
+                                    if (recheckEngram.valid) trimmedEngram else null,
+                                    SafZeroCopyByomMount.displayNameForPath(trimmedEngram),
+                                    recheckEngram,
+                                )
+                                if (!recheckEngram.valid) return@launch
+                            }
+                            if (!useOfficialTokenizer && trimmedTok.isNotBlank()) {
+                                val recheckTok = withContext(Dispatchers.IO) {
+                                    vm.validateLocalCustomPath(trimmedTok, ModelRole.TOKENIZER)
+                                }
+                                applyValidation(
+                                    ModelRole.TOKENIZER,
+                                    if (recheckTok.valid) trimmedTok else null,
+                                    SafZeroCopyByomMount.displayNameForPath(trimmedTok),
+                                    recheckTok,
+                                )
+                                if (!recheckTok.valid) return@launch
+                            }
+                            if (trimmedDraft.isNotBlank()) {
+                                val recheckDraft = withContext(Dispatchers.IO) {
+                                    vm.validateLocalCustomPath(trimmedDraft, ModelRole.DFLASH2)
+                                }
+                                applyValidation(
+                                    ModelRole.DFLASH2,
+                                    if (recheckDraft.valid) trimmedDraft else null,
+                                    SafZeroCopyByomMount.displayNameForPath(trimmedDraft),
+                                    recheckDraft,
+                                )
+                                if (!recheckDraft.valid) return@launch
+                            }
+                            if (trimmedOverlay.isNotBlank()) {
+                                val recheckOverlay = withContext(Dispatchers.IO) {
+                                    vm.validateLocalCustomPath(trimmedOverlay, ModelRole.OVERLAY)
+                                }
+                                applyValidation(
+                                    ModelRole.OVERLAY,
+                                    if (recheckOverlay.valid) trimmedOverlay else null,
+                                    SafZeroCopyByomMount.displayNameForPath(trimmedOverlay),
+                                    recheckOverlay,
+                                )
+                                if (!recheckOverlay.valid) return@launch
+                            }
 
-                    val cleanName = profileName.trim().ifBlank { File(trunkPath.trim()).nameWithoutExtension }
-                    val profile = CustomModelProfile(
-                        id = draftProfileId,
-                        displayName = cleanName,
-                        trunkPath = trunkPath.trim(),
-                        engramPath = if (useOfficialEngram) "" else engramPath.trim(),
-                        useOfficialEngram = useOfficialEngram,
-                        tokenizerPath = if (useOfficialTokenizer) "" else tokenizerPath.trim(),
-                        useOfficialTokenizer = useOfficialTokenizer,
-                        drafterPath = drafterPath.trim(),
-                        overlayPath = overlayPath.trim(),
-                        trunkBadge = recheckTrunk.badgeLabel.ifBlank { strings.byomDefaultTrunkBadge },
-                        engramBadge = engramValidation?.badgeLabel.orEmpty(),
-                    )
-                    vm.saveCustomProfile(profile, activate = true)
-                    onToast(strings.byomActivatedToast(profile.displayName))
-                    onDismiss()
+                            val resolvedLabel = trunkDisplayName.ifBlank {
+                                SafZeroCopyByomMount.displayNameForPath(trimmedTrunk)
+                            }
+                            val cleanName = profileName.trim().ifBlank {
+                                resolvedLabel.substringBeforeLast('.').ifBlank { "Custom Model" }
+                            }
+                            val profile = CustomModelProfile(
+                                id = draftProfileId,
+                                displayName = cleanName,
+                                trunkPath = trimmedTrunk,
+                                engramPath = if (useOfficialEngram) "" else trimmedEngram,
+                                useOfficialEngram = useOfficialEngram,
+                                tokenizerPath = if (useOfficialTokenizer) "" else trimmedTok,
+                                useOfficialTokenizer = useOfficialTokenizer,
+                                drafterPath = trimmedDraft,
+                                overlayPath = trimmedOverlay,
+                                trunkBadge = recheckTrunk.badgeLabel.ifBlank { strings.byomDefaultTrunkBadge },
+                                engramBadge = engramValidation?.badgeLabel.orEmpty(),
+                                trunkDisplayName = resolvedLabel,
+                            )
+                            vm.saveCustomProfile(profile, activate = true)
+                            onToast(strings.byomActivatedToast(profile.displayName))
+                            onDismiss()
+                        } finally {
+                            validatingSave = false
+                        }
+                    }
                 },
             ) {
                 Text(strings.byomSaveActivateBtn)

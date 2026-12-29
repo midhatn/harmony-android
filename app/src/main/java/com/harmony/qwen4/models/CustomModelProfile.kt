@@ -31,7 +31,33 @@ data class CustomModelProfile(
     val trunkBadge: String = "Q4RM Trunk",
     val engramBadge: String = "",
     val createdAtMs: Long = System.currentTimeMillis(),
+    val trunkDisplayName: String = "",
 ) {
+    val hasZeroCopySafMount: Boolean
+        get() = allSlotPaths().any { SafZeroCopyByomMount.isContentUri(it) }
+
+    fun allSlotPaths(): List<String> = listOf(
+        trunkPath,
+        engramPath,
+        tokenizerPath,
+        drafterPath,
+        overlayPath,
+        visionPath,
+    ).filter { it.isNotBlank() }
+
+    fun effectiveTrunkLabel(): String =
+        trunkDisplayName.ifBlank { SafZeroCopyByomMount.displayNameForPath(trunkPath) }
+
+    fun isTrunkAvailable(persistedSafReadUris: Set<String> = emptySet()): Boolean {
+        val trimmed = trunkPath.trim()
+        if (trimmed.isEmpty()) return false
+        return if (SafZeroCopyByomMount.isContentUri(trimmed)) {
+            trimmed in persistedSafReadUris
+        } else {
+            File(trimmed).isFile
+        }
+    }
+
     fun toJsonObject(): JSONObject = JSONObject().apply {
         put("id", id)
         put("display_name", displayName)
@@ -46,6 +72,9 @@ data class CustomModelProfile(
         put("trunk_badge", trunkBadge)
         put("engram_badge", engramBadge)
         put("created_at_ms", createdAtMs)
+        if (trunkDisplayName.isNotBlank()) {
+            put("trunk_display_name", trunkDisplayName)
+        }
     }
 
     data class ResolvedCustomPaths(
@@ -79,6 +108,7 @@ data class CustomModelProfile(
                 trunkBadge = obj.optString("trunk_badge", "Q4RM Trunk").ifBlank { "Q4RM Trunk" },
                 engramBadge = obj.optString("engram_badge", ""),
                 createdAtMs = obj.optLong("created_at_ms", 0L),
+                trunkDisplayName = obj.optString("trunk_display_name", "").trim(),
             )
         }
 
