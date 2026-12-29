@@ -6,6 +6,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
 import androidx.compose.runtime.Immutable
 import java.io.File
 import java.io.FileOutputStream
@@ -48,6 +50,20 @@ data class Flux2StudioConfig(
 ) {
     val hasInpaintMask: Boolean
         get() = canvasImagePath.isNotBlank() && maskImagePath.isNotBlank()
+
+    /**
+     * Returns a copy stripped of initial brush-inpaint canvas/mask/denoise/feather state while
+     * preserving device runtime flags (`stream2SlotEnabled`, `vaeTiledBpbEnabled`, `vaeTilePx`,
+     * `facefixEnabled`). Used by downstream `arabic_scene_blend` and `self_heal_surgical_edit`
+     * stages so they operate on `slot_1` instead of reverting to the original unedited canvas (`#225` #3).
+     */
+    fun stripInpaintCanvasAndMask(): Flux2StudioConfig = copy(
+        canvasImagePath = "",
+        maskImagePath = "",
+        denoiseStrength = 0.0f,
+        diffDiffusion = false,
+        maskFeatherPx = 0,
+    )
 
     /**
      * Exact fail-closed validation matching engine PR `#308` (`src_img/q4_img_runtime.c`):
@@ -585,8 +601,26 @@ object Flux2SnapbackCompositor {
     }
 
     /**
+     * Computes grayscale mask intensity `[0..255]` from an `ARGB_8888` pixel using luminance x alpha
+     * matching native `q4_img_inpaint_snapback.c` (`#225` #2).
+     * For opaque grayscale pixels (`a=255, r=g=b`), returns `r` bit-exact.
+     */
+    fun computeMaskGrayLumaAlpha(argb: Int): Int {
+        val a = (argb ushr 24) and 0xFF
+        if (a == 0) return 0
+        val r = (argb ushr 16) and 0xFF
+        val g = (argb ushr 8) and 0xFF
+        val b = argb and 0xFF
+        val luma = (77 * r + 150 * g + 29 * b + 128) ushr 8
+        return if (a == 255) luma else ((luma * a) + 127) / 255
+    }
+
+    /**
      * Android PNG file wrapper: locks 100% of zero-mask pixels in [editedOutFile] bit-exact to
      * [canvasFile] using [maskFile], writing atomically back to [editedOutFile].
+     *
+     * Invoked in `:image` strictly AFTER `closeNativeIfOpened()` with `featherPx = 0` so native
+     * inward feathering is never squared (`alpha -> alpha^2`) and peak JVM heap stays minimal (`#225` #2).
      */
     fun applySnapbackLockToPngFile(
         canvasFile: File,
@@ -629,48 +663,67 @@ object Flux2SnapbackCompositor {
             editedBmp.getPixels(editPx, 0, w, 0, 0, w, h)
             scaledMask.getPixels(maskPx, 0, w, 0, 0, w, h)
 
-            val origRgb = ByteArray(count * 3)
-            val editRgb = ByteArray(count * 3)
-            val maskGray = ByteArray(count)
-            for (i in 0 until count) {
-                val op = origPx[i]
-                val ep = editPx[i]
-                val mp = maskPx[i]
-                val off = i * 3
-                origRgb[off] = ((op ushr 16) and 0xFF).toByte()
-                origRgb[off + 1] = ((op ushr 8) and 0xFF).toByte()
-                origRgb[off + 2] = (op and 0xFF).toByte()
-                editRgb[off] = ((ep ushr 16) and 0xFF).toByte()
-                editRgb[off + 1] = ((ep ushr 8) and 0xFF).toByte()
-                editRgb[off + 2] = (ep and 0xFF).toByte()
-                // Use red channel (grayscale mask PNGs have R == G == B)
-                maskGray[i] = ((mp ushr 16) and 0xFF).toByte()
-            }
+            // Recycle decoded source bitmaps immediately before allocating output bitmap to keep `:image` heap lean
+            if (scaledMask !== maskBmp) scaledMask.recycle()
+            scaledMask = null
+            maskBmp.recycle()
+            maskBmp = null
+            if (scaledCanvas !== canvasBmp) scaledCanvas.recycle()
+            scaledCanvas = null
+            canvasBmp.recycle()
+            canvasBmp = null
+            editedBmp.recycle()
+            editedBmp = null
 
-            val lockedRgb = applySnapbackLockRgb(
-                originalRgb = origRgb,
-                editedRgb = editRgb,
-                maskGray = maskGray,
-                width = w,
-                height = h,
-                featherPx = featherPx,
-            )
-
-            val outPx = IntArray(count)
-            for (i in 0 until count) {
-                val off = i * 3
-                val r = lockedRgb[off].toInt() and 0xFF
-                val g = lockedRgb[off + 1].toInt() and 0xFF
-                val b = lockedRgb[off + 2].toInt() and 0xFF
-                val a = if ((maskGray[i].toInt() and 0xFF) == 0) {
-                    (origPx[i] ushr 24) and 0xFF
-                } else {
-                    (editPx[i] ushr 24) and 0xFF
+            val safeFeather = featherPx.coerceAtLeast(0)
+            if (safeFeather == 0) {
+                // Fast zero-extra-array hard lock: restores exact original ARGB on mask==0 while preserving
+                // native engine's feathered interior 100% untouched (zero alpha^2 halo, ~3x lower peak heap).
+                for (i in 0 until count) {
+                    if (computeMaskGrayLumaAlpha(maskPx[i]) == 0) {
+                        editPx[i] = origPx[i]
+                    }
                 }
-                outPx[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                outBmp = Bitmap.createBitmap(editPx, w, h, Bitmap.Config.ARGB_8888)
+            } else {
+                val origRgb = ByteArray(count * 3)
+                val editRgb = ByteArray(count * 3)
+                val maskGray = ByteArray(count)
+                for (i in 0 until count) {
+                    val op = origPx[i]
+                    val ep = editPx[i]
+                    val off = i * 3
+                    origRgb[off] = ((op ushr 16) and 0xFF).toByte()
+                    origRgb[off + 1] = ((op ushr 8) and 0xFF).toByte()
+                    origRgb[off + 2] = (op and 0xFF).toByte()
+                    editRgb[off] = ((ep ushr 16) and 0xFF).toByte()
+                    editRgb[off + 1] = ((ep ushr 8) and 0xFF).toByte()
+                    editRgb[off + 2] = (ep and 0xFF).toByte()
+                    maskGray[i] = computeMaskGrayLumaAlpha(maskPx[i]).toByte()
+                }
+                val lockedRgb = applySnapbackLockRgb(
+                    originalRgb = origRgb,
+                    editedRgb = editRgb,
+                    maskGray = maskGray,
+                    width = w,
+                    height = h,
+                    featherPx = safeFeather,
+                )
+                for (i in 0 until count) {
+                    val off = i * 3
+                    val r = lockedRgb[off].toInt() and 0xFF
+                    val g = lockedRgb[off + 1].toInt() and 0xFF
+                    val b = lockedRgb[off + 2].toInt() and 0xFF
+                    val a = if ((maskGray[i].toInt() and 0xFF) == 0) {
+                        (origPx[i] ushr 24) and 0xFF
+                    } else {
+                        (editPx[i] ushr 24) and 0xFF
+                    }
+                    editPx[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                }
+                outBmp = Bitmap.createBitmap(editPx, w, h, Bitmap.Config.ARGB_8888)
             }
 
-            outBmp = Bitmap.createBitmap(outPx, w, h, Bitmap.Config.ARGB_8888)
             val tmpFile = File(editedOutFile.parentFile, "${editedOutFile.name}.snapback.tmp")
             val wrote = FileOutputStream(tmpFile).use { fos ->
                 outBmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
@@ -724,6 +777,19 @@ data class Flux2InpaintTargetSpec(
     val aspectRatio: String,
     val targetWidth: Int,
     val targetHeight: Int,
+)
+
+/**
+ * Pure-JVM center-crop rectangle in source pixel coordinates matching Compose `ContentScale.Crop`
+ * 1:1 so non-bucket photos are never anisotropically stretched and brush strokes align pixel-for-pixel
+ * with staged canvas and Snapback mask (`#225` #1).
+ */
+@Immutable
+data class Flux2CenterCropRect(
+    val left: Int,
+    val top: Int,
+    val width: Int,
+    val height: Int,
 )
 
 /**
@@ -838,9 +904,40 @@ object Flux2InpaintCanvasPlanner {
     }
 
     /**
-     * Decodes any source image file (`.jpg` or `.png`), composites onto an opaque white ARGB_8888
-     * surface at exact [targetWidth] x [targetHeight], and writes a lossless PNG (no AI XMP) so
-     * Engine PR `#308`'s `q4_img_read_png_rgb` ALWAYS sees exact `cw == dec_w && ch == dec_h`.
+     * Computes the exact centered aspect-preserving sub-rectangle of `[srcWidth] x [srcHeight]`
+     * matching `[targetWidth] / [targetHeight]` (identical to `ContentScale.Crop`).
+     */
+    fun computeCenterCropRect(
+        srcWidth: Int,
+        srcHeight: Int,
+        targetWidth: Int,
+        targetHeight: Int,
+    ): Flux2CenterCropRect {
+        val sw = srcWidth.coerceAtLeast(1)
+        val sh = srcHeight.coerceAtLeast(1)
+        val tw = targetWidth.coerceAtLeast(1)
+        val th = targetHeight.coerceAtLeast(1)
+        val srcAspect = sw.toDouble() / sh.toDouble()
+        val dstAspect = tw.toDouble() / th.toDouble()
+        if (kotlin.math.abs(srcAspect - dstAspect) < 1e-4) {
+            return Flux2CenterCropRect(0, 0, sw, sh)
+        }
+        return if (srcAspect > dstAspect) {
+            val cropW = (sh.toDouble() * dstAspect).roundToInt().coerceIn(1, sw)
+            val left = ((sw - cropW) / 2).coerceAtLeast(0)
+            Flux2CenterCropRect(left = left, top = 0, width = cropW, height = sh)
+        } else {
+            val cropH = (sw.toDouble() / dstAspect).roundToInt().coerceIn(1, sh)
+            val top = ((sh - cropH) / 2).coerceAtLeast(0)
+            Flux2CenterCropRect(left = 0, top = top, width = sw, height = cropH)
+        }
+    }
+
+    /**
+     * Decodes any source image file (`.jpg` or `.png`), aspect-preserving center-crops to match
+     * `[targetWidth] / [targetHeight]` (1:1 with `ContentScale.Crop` preview, zero anisotropic
+     * stretching, preserving RGBA alpha on transparent cutouts, `#225` #1), and writes a lossless
+     * PNG (no AI XMP) so Engine PR `#308`'s `q4_img_read_png_rgb` ALWAYS sees exact `cw == dec_w && ch == dec_h`.
      */
     fun stageCanvasAsExactPng(
         sourceFile: File,
@@ -852,23 +949,20 @@ object Flux2InpaintCanvasPlanner {
         val dstW = targetWidth.coerceAtLeast(1)
         val dstH = targetHeight.coerceAtLeast(1)
         var decoded: Bitmap? = null
-        var scaled: Bitmap? = null
-        var opaque: Bitmap? = null
+        var rendered: Bitmap? = null
         return try {
             decoded = BitmapFactory.decodeFile(sourceFile.absolutePath) ?: return false
-            scaled = if (decoded.width != dstW || decoded.height != dstH) {
-                Bitmap.createScaledBitmap(decoded, dstW, dstH, true)
-            } else {
-                decoded
-            }
-            opaque = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(opaque)
-            canvas.drawColor(Color.WHITE)
-            canvas.drawBitmap(scaled, 0f, 0f, null)
+            val crop = computeCenterCropRect(decoded.width, decoded.height, dstW, dstH)
+            rendered = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(rendered)
+            val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
+            val srcRect = Rect(crop.left, crop.top, crop.left + crop.width, crop.top + crop.height)
+            val dstRect = Rect(0, 0, dstW, dstH)
+            canvas.drawBitmap(decoded, srcRect, dstRect, paint)
             outPngFile.parentFile?.mkdirs()
             val tmp = File(outPngFile.parentFile, "${outPngFile.name}.tmp")
             val ok = FileOutputStream(tmp).use { fos ->
-                opaque.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                rendered.compress(Bitmap.CompressFormat.PNG, 100, fos)
             }
             if (!ok) {
                 runCatching { tmp.delete() }
@@ -883,8 +977,7 @@ object Flux2InpaintCanvasPlanner {
             runCatching { outPngFile.delete() }
             false
         } finally {
-            opaque?.recycle()
-            if (scaled != null && scaled !== decoded) scaled.recycle()
+            rendered?.recycle()
             decoded?.recycle()
         }
     }
@@ -991,8 +1084,8 @@ object Flux2InpaintCanvasPlanner {
             val px = IntArray(count)
             scaled.getPixels(px, 0, dstW, 0, 0, dstW, dstH)
             for (i in 0 until count) {
-                val r = (px[i] ushr 16) and 0xFF
-                px[i] = if (r >= 128) Color.WHITE else Color.BLACK
+                val gray = Flux2SnapbackCompositor.computeMaskGrayLumaAlpha(px[i])
+                px[i] = if (gray >= 128) Color.WHITE else Color.BLACK
             }
             outBmp = Bitmap.createBitmap(px, dstW, dstH, Bitmap.Config.ARGB_8888)
             outPngFile.parentFile?.mkdirs()

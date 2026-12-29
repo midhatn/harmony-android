@@ -76,18 +76,21 @@ object MediaEncoder {
         return removed
     }
 
+    fun readExifOrientationFromUri(context: Context, uri: Uri): Int =
+        runCatching {
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                ExifInterface(stream).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            }
+        }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
+
     suspend fun encodeImageUri(context: Context, uri: Uri, maxDim: Int = 1024): Result<MediaAttachment> =
         withContext(Dispatchers.IO) {
             try {
                 val cr = context.contentResolver
-                val orientation = runCatching {
-                    cr.openInputStream(uri)?.use { stream ->
-                        ExifInterface(stream).getAttributeInt(
-                            ExifInterface.TAG_ORIENTATION,
-                            ExifInterface.ORIENTATION_NORMAL,
-                        )
-                    }
-                }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
+                val orientation = readExifOrientationFromUri(context, uri)
 
                 val decoded = decodeTwoPassFromStream(
                     openStream = { cr.openInputStream(uri) },
@@ -749,7 +752,7 @@ object MediaEncoder {
         )
     }
 
-    private fun applyExifOrientation(src: Bitmap, orientation: Int): Bitmap {
+    fun applyExifOrientation(src: Bitmap, orientation: Int): Bitmap {
         val m = Matrix()
         when (orientation) {
             ExifInterface.ORIENTATION_ROTATE_90 -> m.postRotate(90f)

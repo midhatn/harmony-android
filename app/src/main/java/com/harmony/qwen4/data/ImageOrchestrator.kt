@@ -758,9 +758,18 @@ object ImageOrchestrator {
             promptText: String,
             editMode: Boolean,
             useOriginalReference: Boolean = false,
+            stripInitialInpaintMask: Boolean = false,
         ): ImageRenderJob {
             val (w, h) = dimensionsForAspectRatio(bb.aspectRatio)
-            val flux2Cfg = bb.extras["flux2StudioConfig"] as? com.harmony.qwen4.image.Flux2StudioConfig
+            val rawFlux2Cfg = bb.extras["flux2StudioConfig"] as? com.harmony.qwen4.image.Flux2StudioConfig
+            // Downstream stages (`arabic_scene_blend`, `self_heal_surgical_edit`) MUST NOT inherit
+            // the original unedited canvas/mask/Snapback lock or `:image` would overwrite `slot_1` (`#225` #3).
+            val flux2Cfg = if (stripInitialInpaintMask) {
+                rawFlux2Cfg?.stripInpaintCanvasAndMask()
+                    ?: com.harmony.qwen4.image.Flux2StudioConfig(denoiseStrength = 0.0f, maskFeatherPx = 0)
+            } else {
+                rawFlux2Cfg
+            }
             val ref = if (editMode) {
                 if (useOriginalReference && bb.referenceImagePath.isNotBlank()) {
                     bb.referenceImagePath
@@ -1244,7 +1253,7 @@ object ImageOrchestrator {
                                     optionalSkippable = true,
                                     jobProvider = { b ->
                                         b.extras["preferredImagePackId"] = ImageModelCatalog.defaultOfficialPack().id
-                                        buildRenderJob(b, "slot_1", blendPrompt, true)
+                                        buildRenderJob(b, "slot_1", blendPrompt, true, stripInitialInpaintMask = true)
                                     },
                                 )
                                 StageDirective.InsertAllNext(
@@ -1270,7 +1279,9 @@ object ImageOrchestrator {
                                 stepTitleAr = "جاري تحسين التفاصيل الدقيقة…",
                                 requiredMemMb = requiredMemMb,
                                 optionalSkippable = true,
-                                jobProvider = { b -> buildRenderJob(b, "slot_1", outcome.refinedPrompt, true) },
+                                jobProvider = { b ->
+                                    buildRenderJob(b, "slot_1", outcome.refinedPrompt, true, stripInitialInpaintMask = true)
+                                },
                             )
                         } else {
                             AgentStage.ImageT2iStage(

@@ -2,16 +2,21 @@
 package com.harmony.qwen4
 
 import com.harmony.qwen4.data.ImageOrchestrator
+import com.harmony.qwen4.data.MediaCache
 import com.harmony.qwen4.data.PngProvenanceWriter
 import com.harmony.qwen4.engine.AgentStage
 import com.harmony.qwen4.engine.ImageDitCacheMode
+import com.harmony.qwen4.engine.ImageRenderSlotResult
 import com.harmony.qwen4.engine.PipelineBlackboard
+import com.harmony.qwen4.engine.StageDirective
 import com.harmony.qwen4.image.Flux2BrushPoint
 import com.harmony.qwen4.image.Flux2BrushStroke
+import com.harmony.qwen4.image.Flux2CenterCropRect
 import com.harmony.qwen4.image.Flux2InpaintCanvasPlanner
 import com.harmony.qwen4.image.Flux2MaskRasterizer
 import com.harmony.qwen4.image.Flux2SnapbackCompositor
 import com.harmony.qwen4.image.Flux2StudioConfig
+import kotlin.math.roundToInt
 import com.harmony.qwen4.models.HarmonyPackCatalog
 import com.harmony.qwen4.service.HarmonyImageService
 import com.harmony.qwen4.ui.ArabicStrings
@@ -520,5 +525,290 @@ class V42Flux2StudioUiUnitTest {
         )
         assertEquals("Matching 512x512 PNGs must be a zero-copy no-op", cfg, adapted)
         assertTrue("No temp files should be created when dimensions already match", temps.isEmpty())
+    }
+
+    @Test
+    fun issue225_bug1_centerCropRectMatchesContentScaleCropWithoutAnisotropicStretch() {
+        // 1) Exact same aspect ratio (16:9 -> 16:9): full source rect, zero crop
+        assertEquals(
+            Flux2CenterCropRect(left = 0, top = 0, width = 1600, height = 900),
+            Flux2InpaintCanvasPlanner.computeCenterCropRect(1600, 900, 1280, 720),
+        )
+        // 2) Wide panorama (2000x1000, 2:1) into 1:1 (1024x1024): horizontal center-crop -> 1000x1000
+        val wideCrop = Flux2InpaintCanvasPlanner.computeCenterCropRect(2000, 1000, 1024, 1024)
+        assertEquals(Flux2CenterCropRect(left = 500, top = 0, width = 1000, height = 1000), wideCrop)
+        assertEquals(1.0f, wideCrop.width.toFloat() / wideCrop.height.toFloat(), 0.002f)
+
+        // 3) Tall phone photo (720x1560) into 9:16 (720x1280): vertical center-crop -> 720x1280
+        val tallCrop = Flux2InpaintCanvasPlanner.computeCenterCropRect(720, 1560, 720, 1280)
+        assertEquals(Flux2CenterCropRect(left = 0, top = 140, width = 720, height = 1280), tallCrop)
+        assertEquals(720f / 1280f, tallCrop.width.toFloat() / tallCrop.height.toFloat(), 0.002f)
+
+        // Verify EXIF orientation + RGBA-preserving center-crop + BoxWithConstraints preview wiring in source
+        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        assertTrue(vmSrc.contains("MediaEncoder.readExifOrientationFromUri("))
+        assertTrue(vmSrc.contains("MediaEncoder.applyExifOrientation("))
+
+        val studioSrc = resolveAppFile("src/main/java/com/harmony/qwen4/image/Flux2StudioControls.kt").readText()
+        assertTrue(studioSrc.contains("computeCenterCropRect("))
+        assertFalse(
+            "stageCanvasAsExactPng must preserve transparent RGBA cutouts instead of painting solid Color.WHITE",
+            studioSrc.contains("canvas.drawColor(Color.WHITE)"),
+        )
+
+        val sheetSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/Flux2InpaintEditorSheet.kt").readText()
+        assertTrue(sheetSrc.contains("BoxWithConstraints("))
+        assertTrue(sheetSrc.contains("ContentScale.Crop"))
+        assertFalse("Preview must never use ContentScale.FillBounds", sheetSrc.contains("ContentScale.FillBounds"))
+    }
+
+    @Test
+    fun issue225_bug2_snapbackFullLumaAlphaNoDoubleFeatherHaloAndNativeClosedFirst() {
+        // Full luma x alpha parity with native q4_img_inpaint_snapback.c (not red-channel-only!)
+        assertEquals(255, Flux2SnapbackCompositor.computeMaskGrayLumaAlpha(0xFFFFFFFF.toInt()))
+        assertEquals(0, Flux2SnapbackCompositor.computeMaskGrayLumaAlpha(0xFF000000.toInt()))
+        assertEquals(77, Flux2SnapbackCompositor.computeMaskGrayLumaAlpha(0xFFFF0000.toInt()))
+        assertEquals(149, Flux2SnapbackCompositor.computeMaskGrayLumaAlpha(0xFF00FF00.toInt()))
+        assertEquals(29, Flux2SnapbackCompositor.computeMaskGrayLumaAlpha(0xFF0000FF.toInt()))
+        assertEquals(0, Flux2SnapbackCompositor.computeMaskGrayLumaAlpha(0x00FFFFFF))
+        assertEquals(128, Flux2SnapbackCompositor.computeMaskGrayLumaAlpha(0x80FFFFFF.toInt()))
+        assertEquals(128, Flux2SnapbackCompositor.computeMaskGrayLumaAlpha(0xFF808080.toInt()))
+
+        // Simulate native engine output that ALREADY applied smooth inward feathering at boundary pixels.
+        // Kotlin defense-in-depth MUST run with featherPx = 0 so interior feathered pixels are preserved 1:1
+        // (zero alpha -> alpha^2 halo darkening) while mask==0 remains bit-exact PSNR = +inf!
+        val w = 16
+        val h = 16
+        val orig = ByteArray(w * h * 3) { 20.toByte() }
+        val nativeFeatheredEdit = ByteArray(w * h * 3) { 200.toByte() }
+        val mask = ByteArray(w * h)
+        for (y in 4 until 12) {
+            for (x in 4 until 12) {
+                mask[y * w + x] = 255.toByte()
+            }
+        }
+        // Boundary pixel (4,4) was already pre-blended to alpha=0.5 (110) by native engine
+        val edgeIdx = 4 * w + 4
+        nativeFeatheredEdit[edgeIdx * 3] = 110.toByte()
+        nativeFeatheredEdit[edgeIdx * 3 + 1] = 110.toByte()
+        nativeFeatheredEdit[edgeIdx * 3 + 2] = 110.toByte()
+
+        val hardLocked = Flux2SnapbackCompositor.applySnapbackLockRgb(
+            originalRgb = orig,
+            editedRgb = nativeFeatheredEdit,
+            maskGray = mask,
+            width = w,
+            height = h,
+            featherPx = 0,
+        )
+        val metrics = Flux2SnapbackCompositor.verifyBackgroundLockRgb(orig, hardLocked, mask)
+        assertTrue("Background must remain bit-exact PSNR=+inf", metrics.isBitExact)
+        assertEquals(Double.POSITIVE_INFINITY, metrics.psnrDb, 0.0)
+        // Native pre-feathered boundary pixel MUST NOT be re-feathered (stays exact 110, NOT squared toward 20!)
+        assertEquals(110, hardLocked[edgeIdx * 3].toInt() and 0xFF)
+        assertEquals(110, hardLocked[edgeIdx * 3 + 1].toInt() and 0xFF)
+        assertEquals(110, hardLocked[edgeIdx * 3 + 2].toInt() and 0xFF)
+
+        // Verify HarmonyImageService closes native session BEFORE Snapback lock, passes featherPx = 0, and checks snapbackOk!
+        val svcSrc = resolveAppFile("src/main/java/com/harmony/qwen4/service/HarmonyImageService.kt").readText()
+        val closeIdx = svcSrc.indexOf("closeNativeIfOpened()")
+        val snapIdx = svcSrc.indexOf("Flux2SnapbackCompositor.applySnapbackLockToPngFile(")
+        assertTrue("closeNativeIfOpened() must exist before Snapback compositing", closeIdx in 1 until snapIdx)
+        val snapSnippet = svcSrc.substring(snapIdx, (snapIdx + 550).coerceAtMost(svcSrc.length))
+        assertTrue("HarmonyImageService must call applySnapbackLockToPngFile with featherPx = 0", snapSnippet.contains("featherPx = 0"))
+        assertTrue("HarmonyImageService must gate okSlot on snapbackOk", svcSrc.contains("val okSlot = hasOutput && snapbackOk &&"))
+    }
+
+    @Test
+    fun issue225_bug3_downstreamArabicBlendAndSelfHealStripInitialInpaintMaskAndCanvas() {
+        val initialCfg = Flux2StudioConfig(
+            snapbackBackgroundLock = true,
+            canvasImagePath = "/cache/original_unedited_canvas.png",
+            maskImagePath = "/cache/original_brush_mask.png",
+            denoiseStrength = 0.72f,
+            diffDiffusion = true,
+            maskFeatherPx = 16,
+            facefixEnabled = true,
+            facefixDenoise = 0.40f,
+            stream2SlotEnabled = true,
+            vaeTiledBpbEnabled = true,
+            vaeTilePx = 256,
+        )
+        val stripped = initialCfg.stripInpaintCanvasAndMask()
+        assertFalse(stripped.hasInpaintMask)
+        assertEquals("", stripped.canvasImagePath)
+        assertEquals("", stripped.maskImagePath)
+        assertEquals(0.0f, stripped.denoiseStrength, 0.0f)
+        assertFalse(stripped.diffDiffusion)
+        assertEquals(0, stripped.maskFeatherPx)
+        // Device runtime flags stay preserved
+        assertTrue(stripped.facefixEnabled)
+        assertEquals(0.40f, stripped.facefixDenoise, 0.001f)
+        assertTrue(stripped.stream2SlotEnabled)
+        assertTrue(stripped.vaeTiledBpbEnabled)
+        assertEquals(256, stripped.vaeTilePx)
+
+        val stages = ImageOrchestrator.buildImageStudioPipeline(
+            defaultSteps = 4,
+            requiredMemMb = 2048L,
+            includePromptDrafting = false,
+            enableArabicTypographyHarmonizer = false,
+            enableMingPromptEnhance = false,
+            transparentRgba = false,
+            canRunFlux2Blend = { true },
+        )
+        val criticStage = stages.filterIsInstance<AgentStage.LlmStage>()
+            .first { it.stageId == "vit_anatomy_critic" }
+        val renderedSlot1Path = "/cache/slot_1_edited.png"
+
+        // Case A: arabic_scene_blend inserted by vit_anatomy_critic MUST strip initial canvas/mask
+        val bbAr = PipelineBlackboard(
+            runId = 2251L,
+            userPrompt = "Add an Arabic sign reading \"مرحبا\" on the storefront",
+            isIncognito = false,
+            isArabicUi = false,
+            aspectRatio = "1:1",
+            isPhotoEdit = true,
+            referenceImagePath = "/cache/original_unedited_canvas.png",
+        ).apply {
+            expectedArabicText = "مرحبا"
+            extras["flux2StudioConfig"] = initialCfg
+            extras["vitCriticAttachmentCount"] = 1
+            renderedSlots["slot_1"] = ImageRenderSlotResult("slot_1", success = true, outPngPath = renderedSlot1Path)
+        }
+        val arDir = criticStage.onComplete(
+            bbAr,
+            """{"safety_ok":true,"arabic_text_ok":false,"anatomy_ok":true,"fix_mode":"arabic_flux_blend","sign_surface":"neon_3d","defect_summary":"garbled sign"}""",
+        )
+        assertTrue("Expected InsertAllNext with arabic_scene_blend", arDir is StageDirective.InsertAllNext)
+        val blendStage = (arDir as StageDirective.InsertAllNext).stages
+            .filterIsInstance<AgentStage.ImageEditStage>()
+            .first { it.stageId == "arabic_scene_blend" }
+        val blendJob = blendStage.jobProvider(bbAr)
+        assertEquals(renderedSlot1Path, blendJob.refImagePath)
+        val blendCfg = blendJob.flux2StudioConfig
+        assertNotNull("Downstream arabic_scene_blend must carry explicit non-null stripped config", blendCfg)
+        assertFalse("arabic_scene_blend MUST strip initial inpaint mask", blendCfg!!.hasInpaintMask)
+        assertEquals("", blendCfg.canvasImagePath)
+        assertEquals("", blendCfg.maskImagePath)
+        assertTrue("Device stream2Slot flag stays preserved", blendCfg.stream2SlotEnabled)
+
+        // Case B: self_heal_surgical_edit (FIX_MODE_EDIT) MUST strip initial canvas/mask
+        val bbHeal = PipelineBlackboard(
+            runId = 2252L,
+            userPrompt = "Replace jacket with wool coat",
+            isIncognito = false,
+            isArabicUi = false,
+            aspectRatio = "1:1",
+            isPhotoEdit = true,
+            referenceImagePath = "/cache/original_unedited_canvas.png",
+        ).apply {
+            extras["flux2StudioConfig"] = initialCfg
+            extras["vitCriticAttachmentCount"] = 1
+            renderedSlots["slot_1"] = ImageRenderSlotResult("slot_1", success = true, outPngPath = renderedSlot1Path)
+        }
+        val healDir = criticStage.onComplete(
+            bbHeal,
+            """{"safety_ok":true,"arabic_text_ok":true,"anatomy_ok":false,"fix_mode":"edit","defect_summary":"minor cuff seam","retry_prompt":"Fix wool coat cuff seam cleanly"}""",
+        )
+        assertTrue("Expected InsertAllNext with self_heal_surgical_edit", healDir is StageDirective.InsertAllNext)
+        val healStage = (healDir as StageDirective.InsertAllNext).stages
+            .filterIsInstance<AgentStage.ImageEditStage>()
+            .first { it.stageId == "self_heal_surgical_edit" }
+        val healJob = healStage.jobProvider(bbHeal)
+        assertEquals(renderedSlot1Path, healJob.refImagePath)
+        val healCfg = healJob.flux2StudioConfig
+        assertNotNull("Downstream self_heal_surgical_edit must carry explicit non-null stripped config", healCfg)
+        assertFalse("self_heal_surgical_edit MUST strip initial inpaint mask", healCfg!!.hasInpaintMask)
+        assertEquals("", healCfg.canvasImagePath)
+        assertEquals("", healCfg.maskImagePath)
+    }
+
+    @Test
+    fun issue225_bug4_smallMaskUnderHalfPercentEnablesApplyAndFormatsSubOnePercentBadges() {
+        // Tiny localized edit stroke (radiusNorm = 0.015f on 128x128 -> ~0.07% coverage, rounds to 0%)
+        val tinyStroke = Flux2BrushStroke(
+            points = listOf(Flux2BrushPoint(0.50f, 0.50f)),
+            radiusNorm = 0.015f,
+            isEraser = false,
+        )
+        val mask = Flux2MaskRasterizer.rasterizeMaskBytes(128, 128, listOf(tinyStroke))
+        val covPct = (Flux2MaskRasterizer.computeMaskedCoverageFraction(mask) * 100f).roundToInt()
+        assertEquals("Tiny localized stroke should round to 0%", 0, covPct)
+        assertTrue("hasPaintedPixels must be TRUE for non-empty tiny mask", Flux2MaskRasterizer.hasPaintedPixels(mask))
+
+        val enTiny = EnglishStrings.imageGen.flux2MaskCoverageBadge(
+            isArabic = false,
+            maskedPct = covPct,
+            snapbackLocked = true,
+            hasPaintedPixels = true,
+        )
+        assertTrue("EN tiny mask badge must display <1%, got: $enTiny", enTiny.contains("<1%"))
+        assertTrue("EN tiny mask badge must display >99% locked, got: $enTiny", enTiny.contains(">99%"))
+
+        val arTiny = ArabicStrings.imageGen.flux2MaskCoverageBadge(
+            isArabic = true,
+            maskedPct = covPct,
+            snapbackLocked = true,
+            hasPaintedPixels = true,
+        )
+        assertTrue("AR tiny mask badge must LTR-isolate <1%, got: $arTiny", arTiny.contains("\u2066<1%\u2069"))
+        assertTrue("AR tiny mask badge must LTR-isolate >99%, got: $arTiny", arTiny.contains("\u2066>99%\u2069"))
+
+        // Truly empty mask (hasPaintedPixels = false) still displays 0%
+        val enEmpty = EnglishStrings.imageGen.flux2MaskCoverageBadge(
+            isArabic = false,
+            maskedPct = 0,
+            snapbackLocked = true,
+            hasPaintedPixels = false,
+        )
+        assertTrue("Empty mask must display 0%, got: $enEmpty", enEmpty.startsWith("0%"))
+    }
+
+    @Test
+    fun issue225_bug5_eraserUsesOffscreenLayerWithBlendModeClearAndNoCyanOverlay() {
+        val sheetSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/Flux2InpaintEditorSheet.kt").readText()
+        assertTrue(sheetSrc.contains("CompositingStrategy.Offscreen"))
+        assertTrue(sheetSrc.contains("BlendMode.Clear"))
+        assertFalse("Eraser must not paint translucent cyan over the photo", sheetSrc.contains("0xFF00BCD4"))
+    }
+
+    @Test
+    fun issue225_bug6_streamingRawPhotoSaveAvoidsBase64OomAndAiXmpAndSheetCleansUpResources() {
+        val filesDir = tempFolder.newFolder("media_files")
+        val rawMinimalPng = byteArrayOf(
+            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90.toByte(), 0x77, 0x53, 0xDE.toByte(),
+            0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54,
+            0x08, 0xD7.toByte(), 0x63, 0xF8.toByte(), 0xCF.toByte(), 0xC0.toByte(), 0x00, 0x00, 0x03, 0x01, 0x01, 0x00,
+            0x18, 0xDD.toByte(), 0x8D.toByte(), 0xB0.toByte(),
+            0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
+            0xAE.toByte(), 0x42, 0x60, 0x82.toByte(),
+        )
+        val srcFile = File(tempFolder.root, "picked_photo.png").apply { writeBytes(rawMinimalPng) }
+        val savedName1 = MediaCache.saveRawUserImageFileToDirs(filesDir, srcFile, extension = "png")
+        val savedName2 = MediaCache.saveRawUserImageFileToDirs(filesDir, srcFile, extension = "png")
+        assertNotNull(savedName1)
+        assertEquals("Content-addressed SHA-256 save must deduplicate cleanly", savedName1, savedName2)
+        assertTrue(savedName1!!.endsWith(".png"))
+        val savedFile = File(File(filesDir, "media"), savedName1)
+        assertTrue(savedFile.isFile)
+        assertTrue(savedFile.readBytes().contentEquals(rawMinimalPng))
+        val prov = PngProvenanceWriter.verifyPngProvenance(savedFile.readBytes())
+        assertTrue(prov.validPng)
+        assertFalse("Streaming raw user photo save must NOT stamp trainedAlgorithmicMedia AI XMP", prov.hasTrainedAlgorithmicMediaXmp)
+
+        // Verify sheet cancellation rethrow, bitmap recycle via DisposableEffect, and IO-thread temp cleanup
+        val sheetSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/Flux2InpaintEditorSheet.kt").readText()
+        assertTrue(sheetSrc.contains("catch (ce: CancellationException)"))
+        assertTrue(sheetSrc.contains("DisposableEffect(sourceBitmap)"))
+        assertTrue(sheetSrc.contains("CoroutineScope(Dispatchers.IO).launch"))
+
+        // Verify ViewModel uses streaming raw file save + cleans up staged temp files on early exits
+        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        assertTrue(vmSrc.contains("MediaCache.saveRawUserImageFileToDisk("))
+        assertTrue(vmSrc.contains("fun cleanupStagedFlux2TempFiles("))
     }
 }
