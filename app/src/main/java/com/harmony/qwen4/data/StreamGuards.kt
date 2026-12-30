@@ -17,7 +17,10 @@ enum class ThinkingMode(
     val budgetTokens: Int,
 ) {
     FAST("Fast", "off", 0),
-    THINK("Think", "medium", 1536),
+    // Balanced stays on (`medium` → engine HIGH). 768 sits just above the engine HIGH
+    // think estimate (620) so everyday prompts still finish thinking naturally, while
+    // hard prompts cannot spend ~1536 think tokens (~70 s) before the first answer token.
+    THINK("Think", "medium", 768),
     DEEP("Deep", "high", 4096);
 
     fun next(): ThinkingMode = when (this) {

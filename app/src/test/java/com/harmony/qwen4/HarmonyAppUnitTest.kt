@@ -917,7 +917,7 @@ class HarmonyAppUnitTest {
 
         // Verify ThinkingMode budgets and payload serialization
         assertEquals(0, ThinkingMode.FAST.budgetTokens)
-        assertEquals(1536, ThinkingMode.THINK.budgetTokens)
+        assertEquals(768, ThinkingMode.THINK.budgetTokens)
         assertEquals(4096, ThinkingMode.DEEP.budgetTokens)
         assertEquals(64, VisionPreset.FAST.maxTokens)
         assertEquals(128, VisionPreset.BALANCED.maxTokens)
@@ -933,7 +933,7 @@ class HarmonyAppUnitTest {
                 visionMaxTokens = VisionPreset.BALANCED.maxTokens,
             ),
         )
-        assertEquals(1536, reqJson.getInt("thinking_budget"))
+        assertEquals(768, reqJson.getInt("thinking_budget"))
         assertTrue(reqJson.getJSONObject("chat_template_kwargs").getBoolean("enable_thinking"))
         assertFalse(reqJson.has("enable_thinking"))
         assertEquals(128, reqJson.getInt("vision_max_tokens"))
