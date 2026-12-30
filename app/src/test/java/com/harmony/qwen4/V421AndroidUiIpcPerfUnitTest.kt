@@ -690,10 +690,10 @@ class V421AndroidUiIpcPerfUnitTest {
         assertFalse("HarmonyEngineService must not allocate standalone OkHttpClient.Builder()", svcSrc.contains("OkHttpClient.Builder()"))
         assertTrue("broadcastState must emit explicit model_loaded boolean", svcSrc.contains("put(\"model_loaded\", modelLoaded)"))
 
-        // [P1-5] Baseline & Startup Profiles cover $** Kotlin/Compose lambdas and v4.2 hot classes
+        // [P1-5] Baseline Profile covers $** Kotlin/Compose lambdas; R8 Startup Profile requires exact class descriptors (no wildcards)
         val baselineProf = resolveAppFile("src/main/baseline-prof.txt").readText()
         val startupProf = resolveAppFile("src/main/baselineProfiles/startup-prof.txt").readText()
-        val requiredV42Rules = listOf(
+        val requiredBaselineRules = listOf(
             "Lcom/harmony/qwen4/MainActivity\$**;",
             "Lcom/harmony/qwen4/ui/ChatScreenKt\$**;",
             "Lcom/harmony/qwen4/ui/HarmonyViewModel\$**;",
@@ -703,9 +703,25 @@ class V421AndroidUiIpcPerfUnitTest {
             "Lcom/harmony/qwen4/engine/AdpfWorkDurationController;",
             "Lcom/harmony/qwen4/arabic/TashkeelKitabEngine;",
         )
-        for (rule in requiredV42Rules) {
+        for (rule in requiredBaselineRules) {
             assertTrue("baseline-prof.txt missing $rule", baselineProf.contains(rule))
-            assertTrue("startup-prof.txt missing $rule", startupProf.contains(rule))
+        }
+        val requiredStartupClasses = listOf(
+            "Lcom/harmony/qwen4/MainActivity;",
+            "Lcom/harmony/qwen4/ui/ChatScreenKt;",
+            "Lcom/harmony/qwen4/ui/HarmonyViewModel;",
+            "Lcom/harmony/qwen4/ui/MarkdownMessageKt;",
+            "Lcom/harmony/qwen4/ui/ActiveStreamingMessageState;",
+            "Lcom/harmony/qwen4/ui/ChatFeedItem;",
+            "Lcom/harmony/qwen4/engine/AdpfWorkDurationController;",
+            "Lcom/harmony/qwen4/arabic/TashkeelKitabEngine;",
+        )
+        for (cls in requiredStartupClasses) {
+            assertTrue("startup-prof.txt missing $cls", startupProf.contains(cls))
+        }
+        val startupRuleLines = startupProf.lineSequence().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }.toList()
+        for (line in startupRuleLines) {
+            assertFalse("startup-prof.txt must not contain R8-incompatible wildcard '*': $line", line.contains("*"))
         }
     }
 }
