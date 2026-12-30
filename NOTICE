@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ================================================================================
-CONNECTED HARMONY REPOSITORIES & THIRD-PARTY ATTRIBUTIONS (v4.2.0)
+CONNECTED HARMONY REPOSITORIES & THIRD-PARTY ATTRIBUTIONS (v4.2.1)
 ================================================================================
 
 This Android application repository is clean-room Apache-2.0 software with ZERO
@@ -22,7 +22,7 @@ GPL, LGPL, AGPL, BUSL, or proprietary tracking/ad/analytics SDKs.
 
 1. Harmony Bare-Metal Hexagon Engine (midhatn/harmony-hexagon-v81)
    - Source:   https://github.com/midhatn/harmony-hexagon-v81
-   - Release:  v4.2.0 (`5de81ff5c49c177f52a31462b842913e6da1831b`)
+   - Release:  v4.2.1 (`4c37a2a710c1129576347095a3ea0cee66d5611e`)
    - License:  Apache License, Version 2.0
    - Role:     Produces ARM64 JNI engines (`libharmony_engine.so`,
                `libharmony_image_engine.so`, `libharmony_ocr_engine.so`,
@@ -40,7 +40,7 @@ GPL, LGPL, AGPL, BUSL, or proprietary tracking/ad/analytics SDKs.
                checkpoints retain their respective Apache-2.0, MIT, BSD-2-Clause,
                CC BY 3.0, and BigScience Open RAIL-M 1.0 terms listed below)
    - Role:     Single official v4.1.0 Hugging Face catalog (`manifest.json` &
-               `manifests/SHA256SUMS.json`, unchanged for v4.2.0 — 100% APK-only
+               `manifests/SHA256SUMS.json`, unchanged for v4.2.1 — 100% APK-only
                upgrade with +0 B model re-downloads) for the 3-Option download packs:
                (1) Harmony V8 Core (`core/`, `20.58 GiB`, universal `2.02 bpw`),
                (2) Voice + AV Video Pack (`voice/`, `1.31 GiB`), and
