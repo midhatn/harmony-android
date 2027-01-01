@@ -93,18 +93,22 @@ interface MemoryStoreBackend {
  * Pure JVM in-memory FTS/BM25 backend used by unit tests (and defensive fallback).
  */
 class InMemoryMemoryStore : MemoryStoreBackend {
+    private val lock = Any()
     private val rows = LinkedHashMap<String, MemoryItem>()
 
     override fun upsertMemory(item: MemoryItem) {
-        rows[item.id] = item
+        synchronized(lock) {
+            rows[item.id] = item
+        }
     }
 
-    override fun getMemoryById(id: String): MemoryItem? = rows[id]
+    override fun getMemoryById(id: String): MemoryItem? = synchronized(lock) { rows[id] }
 
-    override fun findActiveMemoryByHash(contentHash: String): MemoryItem? =
+    override fun findActiveMemoryByHash(contentHash: String): MemoryItem? = synchronized(lock) {
         rows.values.firstOrNull { it.active && it.contentHash == contentHash }
+    }
 
-    override fun listActiveMemories(limit: Int): List<MemoryItem> =
+    override fun listActiveMemories(limit: Int): List<MemoryItem> = synchronized(lock) {
         rows.values
             .filter { it.active }
             .sortedWith(
@@ -113,12 +117,14 @@ class InMemoryMemoryStore : MemoryStoreBackend {
                     .thenBy { it.id },
             )
             .take(limit)
+    }
 
     override fun searchMemoriesFts(ftsQuery: String, rawQuery: String, limit: Int): List<FtsMemoryHit> {
-        val active = rows.values.filter { it.active }
+        val active = synchronized(lock) { rows.values.filter { it.active } }
         if (active.isEmpty()) return emptyList()
         val qTokens = ArabicTextNormalizer.tokenize(rawQuery)
-        val qGrams = ArabicTextNormalizer.charTrigrams(rawQuery, maxGrams = 16).map { "g_$it" }
+        val qGrams = ArabicTextNormalizer.charTrigrams(rawQuery, maxGrams = 16)
+            .map { "${ArabicTextNormalizer.TRIGRAM_PREFIX}$it" }
         val terms = (qTokens + qGrams).distinct()
         if (terms.isEmpty()) return emptyList()
 
@@ -149,41 +155,53 @@ class InMemoryMemoryStore : MemoryStoreBackend {
     }
 
     override fun softInvalidateMemory(id: String, supersededBy: String, nowMs: Long) {
-        val cur = rows[id] ?: return
-        rows[id] = cur.copy(active = false, supersededBy = supersededBy, updatedAtMs = nowMs)
+        synchronized(lock) {
+            val cur = rows[id] ?: return
+            rows[id] = cur.copy(active = false, supersededBy = supersededBy, updatedAtMs = nowMs)
+        }
     }
 
     override fun reactivateMemory(id: String, nowMs: Long) {
-        val cur = rows[id] ?: return
-        rows[id] = cur.copy(active = true, supersededBy = "", updatedAtMs = nowMs)
+        synchronized(lock) {
+            val cur = rows[id] ?: return
+            rows[id] = cur.copy(active = true, supersededBy = "", updatedAtMs = nowMs)
+        }
     }
 
     override fun markMemoriesUsed(ids: List<String>, nowMs: Long) {
-        for (id in ids) {
-            val cur = rows[id] ?: continue
-            if (!cur.active) continue
-            rows[id] = cur.copy(lastUsedAtMs = nowMs, useCount = cur.useCount + 1)
+        synchronized(lock) {
+            for (id in ids) {
+                val cur = rows[id] ?: continue
+                if (!cur.active) continue
+                rows[id] = cur.copy(lastUsedAtMs = nowMs, useCount = cur.useCount + 1)
+            }
         }
     }
 
     override fun deleteMemoryPermanently(id: String) {
-        rows.remove(id)
+        synchronized(lock) {
+            rows.remove(id)
+        }
     }
 
     override fun clearAllMemories() {
-        rows.clear()
+        synchronized(lock) {
+            rows.clear()
+        }
     }
 
     override fun pruneActiveMemoriesToCap(maxActive: Int) {
-        val active = rows.values.filter { it.active }
-        if (active.size <= maxActive) return
-        val overflow = active.size - maxActive
-        val victims = active
-            .filter { !it.pinned }
-            .sortedWith(compareBy<MemoryItem> { it.lastUsedAtMs }.thenBy { it.useCount }.thenBy { it.createdAtMs })
-            .take(overflow)
-        for (v in victims) {
-            rows[v.id] = v.copy(active = false, supersededBy = "cap_prune")
+        synchronized(lock) {
+            val active = rows.values.filter { it.active }
+            if (active.size <= maxActive) return
+            val overflow = active.size - maxActive
+            val victims = active
+                .filter { !it.pinned }
+                .sortedWith(compareBy<MemoryItem> { it.lastUsedAtMs }.thenBy { it.useCount }.thenBy { it.createdAtMs })
+                .take(overflow)
+            for (v in victims) {
+                rows[v.id] = v.copy(active = false, supersededBy = "cap_prune")
+            }
         }
     }
 }
@@ -199,15 +217,19 @@ class InMemoryMemoryStore : MemoryStoreBackend {
  */
 class MemoryRepository(private val store: MemoryStoreBackend) {
 
+    private val repoLock = Any()
+
     @Volatile
     private var lastUndo: MemoryUndoToken? = null
 
     fun listActive(limit: Int = MAX_ACTIVE_MEMORIES): List<MemoryItem> = store.listActiveMemories(limit)
 
-    fun lastUndoToken(): MemoryUndoToken? = lastUndo
+    fun lastUndoToken(): MemoryUndoToken? = synchronized(repoLock) { lastUndo }
 
     fun clearUndoToken() {
-        lastUndo = null
+        synchronized(repoLock) {
+            lastUndo = null
+        }
     }
 
     fun retrieveRelevant(
@@ -278,9 +300,12 @@ class MemoryRepository(private val store: MemoryStoreBackend) {
         explicitTargetId: String = "",
         nowMs: Long = System.currentTimeMillis(),
         recordUndo: Boolean = true,
-    ): MemoryMutationResult {
+    ): MemoryMutationResult = synchronized(repoLock) {
         val cleaned = rawContent.replace(Regex("\\s+"), " ").trim().take(MAX_MEMORY_CONTENT_CHARS)
-        if (cleaned.length < 3) return MemoryMutationResult(MemoryMutationKind.NOOP)
+        if (cleaned.length < 3) return@synchronized MemoryMutationResult(MemoryMutationKind.NOOP)
+        if (MemoryExtractor.containsSensitiveOrSecretContent(cleaned)) {
+            return@synchronized MemoryMutationResult(MemoryMutationKind.NOOP)
+        }
 
         val hash = ArabicTextNormalizer.contentHash(category, cleaned)
         val exact = store.findActiveMemoryByHash(hash)
@@ -288,9 +313,9 @@ class MemoryRepository(private val store: MemoryStoreBackend) {
             if (pinned && !exact.pinned) {
                 val updated = exact.copy(pinned = true, updatedAtMs = nowMs)
                 store.upsertMemory(updated)
-                return MemoryMutationResult(MemoryMutationKind.UPDATED, item = updated, summary = cleaned)
+                return@synchronized MemoryMutationResult(MemoryMutationKind.UPDATED, item = updated, summary = cleaned)
             }
-            return MemoryMutationResult(MemoryMutationKind.NOOP, item = exact)
+            return@synchronized MemoryMutationResult(MemoryMutationKind.NOOP, item = exact)
         }
 
         // Check explicit UPDATE target first, then top-3 FTS + same-category Jaccard >= 0.68
@@ -353,7 +378,7 @@ class MemoryRepository(private val store: MemoryStoreBackend) {
                 summary = cleaned.take(72),
             )
         }
-        return MemoryMutationResult(
+        MemoryMutationResult(
             kind = kind,
             item = newItem,
             supersededItem = superseded,
@@ -367,13 +392,13 @@ class MemoryRepository(private val store: MemoryStoreBackend) {
         newCategory: MemoryCategory,
         newPinned: Boolean,
         nowMs: Long = System.currentTimeMillis(),
-    ): MemoryMutationResult {
+    ): MemoryMutationResult = synchronized(repoLock) {
         val existing = store.getMemoryById(id)?.takeIf { it.active }
-            ?: return MemoryMutationResult(MemoryMutationKind.NOOP)
+            ?: return@synchronized MemoryMutationResult(MemoryMutationKind.NOOP)
         val cleaned = newContent.replace(Regex("\\s+"), " ").trim().take(MAX_MEMORY_CONTENT_CHARS)
-        if (cleaned.length < 3) return MemoryMutationResult(MemoryMutationKind.NOOP)
+        if (cleaned.length < 3) return@synchronized MemoryMutationResult(MemoryMutationKind.NOOP)
         if (MemoryExtractor.containsSensitiveOrSecretContent(cleaned)) {
-            return MemoryMutationResult(MemoryMutationKind.NOOP)
+            return@synchronized MemoryMutationResult(MemoryMutationKind.NOOP)
         }
         val hash = ArabicTextNormalizer.contentHash(newCategory, cleaned)
         val collision = store.findActiveMemoryByHash(hash)
@@ -385,7 +410,7 @@ class MemoryRepository(private val store: MemoryStoreBackend) {
                 updatedAtMs = nowMs,
             )
             store.upsertMemory(merged)
-            return MemoryMutationResult(MemoryMutationKind.UPDATED, item = merged, supersededItem = existing, summary = cleaned.take(72))
+            return@synchronized MemoryMutationResult(MemoryMutationKind.UPDATED, item = merged, supersededItem = existing, summary = cleaned.take(72))
         }
         val updated = existing.copy(
             category = newCategory,
@@ -396,14 +421,14 @@ class MemoryRepository(private val store: MemoryStoreBackend) {
             updatedAtMs = nowMs,
         )
         store.upsertMemory(updated)
-        return MemoryMutationResult(MemoryMutationKind.UPDATED, item = updated, summary = cleaned.take(72))
+        MemoryMutationResult(MemoryMutationKind.UPDATED, item = updated, summary = cleaned.take(72))
     }
 
-    fun setPinned(id: String, pinned: Boolean, nowMs: Long = System.currentTimeMillis()): MemoryItem? {
-        val existing = store.getMemoryById(id)?.takeIf { it.active } ?: return null
+    fun setPinned(id: String, pinned: Boolean, nowMs: Long = System.currentTimeMillis()): MemoryItem? = synchronized(repoLock) {
+        val existing = store.getMemoryById(id)?.takeIf { it.active } ?: return@synchronized null
         val updated = existing.copy(pinned = pinned, updatedAtMs = nowMs)
         store.upsertMemory(updated)
-        return updated
+        updated
     }
 
     fun softDeleteMemory(
@@ -411,9 +436,9 @@ class MemoryRepository(private val store: MemoryStoreBackend) {
         reason: String = "user_delete",
         nowMs: Long = System.currentTimeMillis(),
         recordUndo: Boolean = true,
-    ): MemoryMutationResult {
+    ): MemoryMutationResult = synchronized(repoLock) {
         val existing = store.getMemoryById(id)?.takeIf { it.active }
-            ?: return MemoryMutationResult(MemoryMutationKind.NOOP)
+            ?: return@synchronized MemoryMutationResult(MemoryMutationKind.NOOP)
         store.softInvalidateMemory(existing.id, supersededBy = reason, nowMs = nowMs)
         if (recordUndo) {
             lastUndo = MemoryUndoToken(
@@ -423,7 +448,7 @@ class MemoryRepository(private val store: MemoryStoreBackend) {
                 summary = existing.content.take(72),
             )
         }
-        return MemoryMutationResult(
+        MemoryMutationResult(
             kind = MemoryMutationKind.DELETED,
             supersededItem = existing,
             summary = existing.content.take(72),
@@ -432,42 +457,49 @@ class MemoryRepository(private val store: MemoryStoreBackend) {
 
     /**
      * Finds the strongest active memory matching a user "forget that ..." query and soft-deletes it.
+     * Guards against incidental single-token overlap using absolute lexical coverage rather than
+     * relying on self-normalized `bm25Norm` (#241.7).
      */
     fun forgetMatching(
         query: String,
         nowMs: Long = System.currentTimeMillis(),
-    ): MemoryMutationResult {
+    ): MemoryMutationResult = synchronized(repoLock) {
         val clean = query.trim()
-        if (clean.length < 2) return MemoryMutationResult(MemoryMutationKind.NOOP)
+        if (clean.length < 2) return@synchronized MemoryMutationResult(MemoryMutationKind.NOOP)
         val hits = retrieveRelevant(query = clean, limit = 1, nowMs = nowMs)
-        val best = hits.firstOrNull() ?: return MemoryMutationResult(MemoryMutationKind.NOOP)
+        val best = hits.firstOrNull() ?: return@synchronized MemoryMutationResult(MemoryMutationKind.NOOP)
         val qTokens = ArabicTextNormalizer.tokenize(clean).toSet()
-        val hasOverlap = hasMeaningfulTokenOverlap(qTokens, best.item.content)
-        if ((best.bm25Norm < 0.20 && best.jaccard < 0.25) || (!hasOverlap && best.jaccard < 0.25)) {
-            return MemoryMutationResult(MemoryMutationKind.NOOP)
+        val matchedCount = countMeaningfulTokenOverlaps(qTokens, best.item.content)
+        val queryCoverage = if (qTokens.isEmpty()) 0.0 else matchedCount.toDouble() / qTokens.size.toDouble()
+        val strongLexicalMatch = (matchedCount >= 1 && queryCoverage >= 0.34) || best.jaccard >= 0.25
+        if (!strongLexicalMatch) {
+            return@synchronized MemoryMutationResult(MemoryMutationKind.NOOP)
         }
-        return softDeleteMemory(best.item.id, reason = "user_forget", nowMs = nowMs, recordUndo = true)
+        softDeleteMemory(best.item.id, reason = "user_forget", nowMs = nowMs, recordUndo = true)
     }
 
-    private fun hasMeaningfulTokenOverlap(queryTokens: Set<String>, itemContent: String): Boolean {
-        if (queryTokens.isEmpty()) return false
+    private fun countMeaningfulTokenOverlaps(queryTokens: Set<String>, itemContent: String): Int {
+        if (queryTokens.isEmpty()) return 0
         val itemTokens = ArabicTextNormalizer.tokenize(itemContent).toSet()
-        if (itemTokens.isEmpty()) return false
-        return queryTokens.any { qt ->
+        if (itemTokens.isEmpty()) return 0
+        return queryTokens.count { qt ->
             qt in itemTokens ||
                 (qt.length >= 4 && itemTokens.any { it.startsWith(qt) || (it.length >= 4 && qt.startsWith(it)) })
         }
     }
 
+    private fun hasMeaningfulTokenOverlap(queryTokens: Set<String>, itemContent: String): Boolean =
+        countMeaningfulTokenOverlaps(queryTokens, itemContent) > 0
+
     /**
      * Instant 1-tap Undo reversing the most recent `ADDED`, `UPDATED`, or `DELETED` mutation.
      */
-    fun undoLastMemoryMutation(nowMs: Long = System.currentTimeMillis()): Boolean {
-        val token = lastUndo ?: return false
+    fun undoLastMemoryMutation(nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(repoLock) {
+        val token = lastUndo ?: return@synchronized false
         lastUndo = null
-        return when (token.kind) {
+        when (token.kind) {
             MemoryMutationKind.ADDED -> {
-                if (token.createdId.isBlank()) return false
+                if (token.createdId.isBlank()) return@synchronized false
                 store.softInvalidateMemory(token.createdId, supersededBy = "user_undo", nowMs = nowMs)
                 true
             }
@@ -481,7 +513,7 @@ class MemoryRepository(private val store: MemoryStoreBackend) {
                 true
             }
             MemoryMutationKind.DELETED -> {
-                if (token.previousId.isBlank()) return false
+                if (token.previousId.isBlank()) return@synchronized false
                 store.reactivateMemory(token.previousId, nowMs = nowMs)
                 true
             }
@@ -490,8 +522,10 @@ class MemoryRepository(private val store: MemoryStoreBackend) {
     }
 
     fun clearAll() {
-        lastUndo = null
-        store.clearAllMemories()
+        synchronized(repoLock) {
+            lastUndo = null
+            store.clearAllMemories()
+        }
     }
 
     fun exportActiveMemoriesJson(nowMs: Long = System.currentTimeMillis()): String {

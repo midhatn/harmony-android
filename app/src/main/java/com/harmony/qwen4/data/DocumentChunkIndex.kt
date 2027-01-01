@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.data
 
+import java.security.MessageDigest
 import java.util.UUID
 import kotlin.math.ln
 
@@ -60,8 +61,16 @@ class InMemoryDocumentChunkIndex(
                     droppedChunksCount++
                     continue
                 }
+                val existingList = byConv[compact.convId]
+                val dupIdx = existingList?.indexOfFirst { it.id == compact.id } ?: -1
+                val prevEntryBytes = if (dupIdx >= 0 && existingList != null) {
+                    estimateChunkBytes(existingList[dupIdx])
+                } else {
+                    0
+                }
+                val netDelta = entryBytes - prevEntryBytes
                 // Evict oldest OTHER conversations if needed before dropping chunks from the active one
-                while (estimatedBytes + entryBytes > maxRamBytes) {
+                while (estimatedBytes + netDelta > maxRamBytes) {
                     val evictKey = byConv.keys.firstOrNull { it != compact.convId } ?: break
                     val removed = byConv.remove(evictKey)
                     if (removed != null) {
@@ -70,13 +79,17 @@ class InMemoryDocumentChunkIndex(
                         }
                     }
                 }
-                if (estimatedBytes + entryBytes > maxRamBytes) {
+                if (estimatedBytes + netDelta > maxRamBytes) {
                     droppedChunksCount++
                     continue
                 }
-                val list = byConv.getOrPut(compact.convId) { ArrayList() }
-                list += compact
-                estimatedBytes += entryBytes
+                val list = existingList ?: byConv.getOrPut(compact.convId) { ArrayList() }
+                if (dupIdx >= 0) {
+                    list[dupIdx] = compact
+                } else {
+                    list += compact
+                }
+                estimatedBytes = (estimatedBytes + netDelta).coerceAtLeast(0)
             }
         }
     }
@@ -126,11 +139,13 @@ class InMemoryDocumentChunkIndex(
     companion object {
         // 8 MiB holds 100% of a 2 MiB text document's compact chunks (~3.7 MiB) with headroom while staying bounded on 8 GB phones.
         const val MAX_RAM_BYTES = 8 * 1024 * 1024
+        const val MAX_BM25_QUERY_TERMS = 64
 
         /**
          * Fast allocation-lean Okapi BM25 over bilingual normalized tokens & Arabic proclitic stems.
-         * Tracks TF/DF strictly for the `<= 16..32` query terms instead of materializing full corpus
-         * token maps, cutting 1,275-chunk search latency from `~3.4 s` to `< 40 ms`.
+         * Tracks TF/DF strictly for at most [MAX_BM25_QUERY_TERMS] distinct query terms instead of
+         * materializing unbounded per-chunk `IntArray`s (#241.5), cutting 1,275-chunk search latency
+         * from `~3.4 s` to `< 40 ms`.
          */
         fun scoreChunksBm25(
             docs: List<DocumentChunk>,
@@ -141,6 +156,10 @@ class InMemoryDocumentChunkIndex(
             if (docs.isEmpty()) return emptyList()
             val safeLimit = limit.coerceIn(1, 50)
             val queryTokens = ArabicTextNormalizer.tokenize(rawQuery)
+                .asSequence()
+                .distinct()
+                .take(MAX_BM25_QUERY_TERMS)
+                .toList()
             if (queryTokens.isEmpty()) {
                 return docs.take(safeLimit).mapIndexed { i, c -> ScoredDocumentChunk(c, 1.0 / (i + 1)) }
             }
@@ -285,6 +304,88 @@ object DocumentChunker {
 
     private val SECTION_MARKER_RE = Regex("^(?:\\[(?:Page|Slide|Sheet)[^\\]]+\\]|#{1,3}\\s+.+)$")
 
+    internal fun buildCollisionResistantDocKey(docId: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(docId.toByteArray(Charsets.UTF_8))
+        val hex = "0123456789abcdef"
+        val sb = StringBuilder(16)
+        for (i in 0 until 8) {
+            val b = digest[i].toInt() and 0xFF
+            sb.append(hex[b ushr 4])
+            sb.append(hex[b and 0x0F])
+        }
+        return sb.toString()
+    }
+
+    private fun isCombiningOrJoinerChar(ch: Char): Boolean {
+        val type = Character.getType(ch)
+        if (type == Character.NON_SPACING_MARK.toInt() ||
+            type == Character.ENCLOSING_MARK.toInt() ||
+            type == Character.COMBINING_SPACING_MARK.toInt()
+        ) {
+            return true
+        }
+        val code = ch.code
+        return code == 0x200D || (code in 0xFE00..0xFE0F)
+    }
+
+    private fun isUnsafeCutIndex(text: String, idx: Int): Boolean {
+        if (idx <= 0 || idx >= text.length) return false
+        val prev = text[idx - 1]
+        val next = text[idx]
+        if (Character.isHighSurrogate(prev) && Character.isLowSurrogate(next)) return true
+        if (isCombiningOrJoinerChar(next) || prev == '\u200D') return true
+        return false
+    }
+
+    internal fun safePrefix(text: String, maxChars: Int): String {
+        if (maxChars <= 0 || text.isEmpty()) return ""
+        if (text.length <= maxChars) return text
+        var end = maxChars
+        while (end > 0 && isUnsafeCutIndex(text, end)) {
+            end--
+        }
+        while (end > 0 && Character.isHighSurrogate(text[end - 1])) {
+            end--
+        }
+        return text.substring(0, end)
+    }
+
+    internal fun safeSuffix(text: String, maxChars: Int): String {
+        if (maxChars <= 0 || text.isEmpty()) return ""
+        if (text.length <= maxChars) return text
+        var start = text.length - maxChars
+        while (start < text.length && isUnsafeCutIndex(text, start)) {
+            start++
+        }
+        while (start < text.length && Character.isLowSurrogate(text[start])) {
+            start++
+        }
+        return text.substring(start)
+    }
+
+    internal fun adjustSliceStart(text: String, rawStart: Int): Int {
+        var s = rawStart.coerceIn(0, text.length)
+        while (s < text.length && (isUnsafeCutIndex(text, s) || Character.isLowSurrogate(text[s]))) {
+            s++
+        }
+        return s
+    }
+
+    internal fun adjustSliceEnd(text: String, start: Int, rawEnd: Int): Int {
+        var e = rawEnd.coerceIn(start, text.length)
+        while (e > start && (isUnsafeCutIndex(text, e) || Character.isHighSurrogate(text[e - 1]))) {
+            e--
+        }
+        if (e == start && rawEnd > start) {
+            // Advance past single oversized grapheme cluster so progress is strictly guaranteed.
+            e = rawEnd.coerceAtMost(text.length)
+            while (e < text.length && (isUnsafeCutIndex(text, e) || Character.isLowSurrogate(text[e]))) {
+                e++
+            }
+        }
+        return e
+    }
+
     fun chunkDocument(
         convId: String,
         doc: AttachedDocument,
@@ -295,6 +396,7 @@ object DocumentChunker {
         val text = doc.extractedText.trim()
         if (text.isEmpty()) return emptyList()
 
+        val docKey = buildCollisionResistantDocKey(doc.id)
         val paragraphs = text.split(Regex("\\n{2,}")).map { it.trim() }.filter { it.isNotEmpty() }
         val chunks = ArrayList<DocumentChunk>()
         val curBuf = StringBuilder()
@@ -306,7 +408,7 @@ object DocumentChunker {
             if (body.isEmpty()) return
             val labeled = if (body.startsWith("[") || body.startsWith("#")) body else "[$curSection]\n$body"
             chunks += DocumentChunk(
-                id = "${doc.id.take(8)}_$chunkIdx",
+                id = "${docKey}_$chunkIdx",
                 convId = convId,
                 docId = doc.id,
                 docName = doc.displayName,
@@ -316,7 +418,7 @@ object DocumentChunker {
                 normalizedText = ArabicTextNormalizer.buildIndexDocument(labeled),
                 createdAtMs = nowMs,
             )
-            val tail = if (body.length > overlapChars) body.takeLast(overlapChars).trimStart() else ""
+            val tail = if (body.length > overlapChars) safeSuffix(body, overlapChars).trimStart() else ""
             curBuf.setLength(0)
             if (tail.isNotEmpty()) {
                 curBuf.append(tail)
@@ -326,7 +428,10 @@ object DocumentChunker {
         for (para in paragraphs) {
             val firstLine = para.lineSequence().firstOrNull()?.trim().orEmpty()
             if (SECTION_MARKER_RE.matches(firstLine)) {
-                curSection = firstLine.removePrefix("[").removeSuffix("]").replace(Regex("^#+\\s*"), "").trim().take(64)
+                curSection = safePrefix(
+                    firstLine.removePrefix("[").removeSuffix("]").replace(Regex("^#+\\s*"), "").trim(),
+                    64,
+                )
             }
 
             if (para.length > targetChars) {
@@ -334,16 +439,19 @@ object DocumentChunker {
                 var pos = 0
                 val step = (targetChars - overlapChars).coerceAtLeast(200)
                 while (pos < para.length) {
-                    val end = minOf(para.length, pos + targetChars)
-                    val slice = para.substring(pos, end).trim()
+                    val safeStart = adjustSliceStart(para, pos)
+                    if (safeStart >= para.length) break
+                    val safeEnd = adjustSliceEnd(para, safeStart, minOf(para.length, safeStart + targetChars))
+                    val slice = para.substring(safeStart, safeEnd).trim()
                     if (slice.isNotEmpty()) {
                         curBuf.setLength(0)
                         curBuf.append(slice)
                         flushCurrent()
                         curBuf.setLength(0)
                     }
-                    if (end >= para.length) break
-                    pos += step
+                    if (safeEnd >= para.length) break
+                    val nextPos = maxOf(safeStart + step, safeStart + 1)
+                    pos = if (nextPos >= safeEnd) safeEnd else nextPos
                 }
                 continue
             }
@@ -361,7 +469,7 @@ object DocumentChunker {
             if (!alreadyTailOnly) {
                 val labeled = if (body.startsWith("[") || body.startsWith("#")) body else "[$curSection]\n$body"
                 chunks += DocumentChunk(
-                    id = "${doc.id.take(8)}_$chunkIdx",
+                    id = "${docKey}_$chunkIdx",
                     convId = convId,
                     docId = doc.id,
                     docName = doc.displayName,
@@ -386,7 +494,7 @@ object DocumentChunker {
             }
         }
         val maxChars = MAX_OUTLINE_TOKENS * 4
-        return if (raw.length > maxChars) raw.take(maxChars) + "…" else raw
+        return if (raw.length > maxChars) safePrefix(raw, maxChars) + "…" else raw
     }
 }
 

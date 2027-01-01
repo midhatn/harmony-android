@@ -1413,8 +1413,15 @@ object WebResearchEngine {
                         errorNotice = cls.userNotice,
                     )
                 }
-                val body = readBoundedTextFromBody(resp.body, resp.header("Content-Type"), MAX_PAGE_BYTES)
-                parseTavilySearchResponse(body, maxResults = maxResults)
+                val bounded = readBoundedTextFromBodyWithStatus(resp.body, resp.header("Content-Type"), MAX_PAGE_BYTES)
+                if (bounded.truncated) {
+                    return@use TavilySearchResponse(
+                        sources = emptyList(),
+                        httpCode = code,
+                        errorNotice = "Tavily response exceeded ${MAX_PAGE_BYTES / 1024} KiB limit (truncated) — falling back to DuckDuckGo",
+                    )
+                }
+                parseTavilySearchResponse(bounded.text, maxResults = maxResults)
             }
         }.getOrElse {
             TavilySearchResponse(
@@ -1459,8 +1466,16 @@ object WebResearchEngine {
                         errorNotice = cls.userNotice,
                     )
                 }
-                val body = readBoundedTextFromBody(resp.body, resp.header("Content-Type"), MAX_PAGE_BYTES)
-                parseTavilyExtractResponse(body, maxCharsPerUrl = maxCharsPerUrl)
+                val bounded = readBoundedTextFromBodyWithStatus(resp.body, resp.header("Content-Type"), MAX_PAGE_BYTES)
+                if (bounded.truncated) {
+                    return@use TavilyExtractResponse(
+                        extracted = emptyMap(),
+                        failedUrls = emptyMap(),
+                        httpCode = code,
+                        errorNotice = "Tavily extract response exceeded ${MAX_PAGE_BYTES / 1024} KiB limit (truncated)",
+                    )
+                }
+                parseTavilyExtractResponse(bounded.text, maxCharsPerUrl = maxCharsPerUrl)
             }
         }.getOrElse {
             TavilyExtractResponse(
@@ -1807,8 +1822,12 @@ object WebResearchEngine {
         runCatching {
             searxngClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use emptyList()
-                val boundedJson = readBoundedTextFromBody(resp.body, resp.header("Content-Type"), MAX_PAGE_BYTES)
-                deduplicateSources(parseSearxngJson(boundedJson, maxResults = maxResults), maxResults = maxResults)
+                val bounded = readBoundedTextFromBodyWithStatus(resp.body, resp.header("Content-Type"), MAX_PAGE_BYTES)
+                if (bounded.truncated) {
+                    runCatching { android.util.Log.w("WebResearchEngine", "SearXNG response exceeded ${MAX_PAGE_BYTES / 1024} KiB cap (truncated)") }
+                    return@use emptyList()
+                }
+                deduplicateSources(parseSearxngJson(bounded.text, maxResults = maxResults), maxResults = maxResults)
             }
         }.getOrDefault(emptyList())
     }
@@ -2253,6 +2272,69 @@ object WebResearchEngine {
         return String(bytes, metaCharset ?: StandardCharsets.UTF_8)
     }
 
+    internal data class BoundedBytesResult(
+        val bytes: ByteArray,
+        val truncated: Boolean,
+    )
+
+    internal data class BoundedTextResult(
+        val text: String,
+        val truncated: Boolean,
+    )
+
+    /**
+     * Strips 1..3 trailing bytes forming an incomplete multi-byte UTF-8 sequence when a raw byte
+     * stream was truncated at an arbitrary byte limit (#347).
+     */
+    internal fun trimTrailingIncompleteUtf8(bytes: ByteArray): ByteArray {
+        if (bytes.isEmpty()) return bytes
+        var end = bytes.size
+        var contCount = 0
+        while (end > 0 && contCount < 3 && (bytes[end - 1].toInt() and 0xC0) == 0x80) {
+            end--
+            contCount++
+        }
+        if (end == 0) return bytes
+        val lead = bytes[end - 1].toInt() and 0xFF
+        val expectedLen = when {
+            lead < 0x80 -> 1
+            lead in 0xC2..0xDF -> 2
+            lead in 0xE0..0xEF -> 3
+            lead in 0xF0..0xF4 -> 4
+            else -> 1
+        }
+        val actualLen = contCount + 1
+        return if (actualLen < expectedLen) {
+            bytes.copyOf(end - 1)
+        } else {
+            bytes
+        }
+    }
+
+    /**
+     * Reads up to [maxBytes] from [stream] and performs a `+1`-byte overflow probe so callers can
+     * distinguish an exact-length response from a truncated response (#347).
+     */
+    internal fun readBoundedBytesWithStatus(stream: InputStream, maxBytes: Int): BoundedBytesResult {
+        val safeMax = maxBytes.coerceAtLeast(0)
+        val buf = ByteArray(8192)
+        val out = ByteArrayOutputStream(minOf(safeMax, 16_384).coerceAtLeast(64))
+        var total = 0
+        while (total < safeMax) {
+            val toRead = minOf(buf.size, safeMax - total)
+            val n = stream.read(buf, 0, toRead)
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            total += n
+        }
+        val truncated = if (total == safeMax) {
+            runCatching { stream.read() != -1 }.getOrDefault(false)
+        } else {
+            false
+        }
+        return BoundedBytesResult(bytes = out.toByteArray(), truncated = truncated)
+    }
+
     private fun readBoundedBytes(stream: InputStream, maxBytes: Int): ByteArray {
         val buf = ByteArray(8192)
         val out = ByteArrayOutputStream(minOf(maxBytes, 16_384))
@@ -2267,11 +2349,31 @@ object WebResearchEngine {
         return out.toByteArray()
     }
 
-    private fun readBoundedTextFromBody(body: ResponseBody?, contentTypeHeader: String?, maxBytes: Int): String {
-        if (body == null) return ""
-        val bytes = readBoundedBytes(body.byteStream(), maxBytes)
-        return decodeResponseBytes(bytes, contentTypeHeader ?: body.contentType()?.toString())
+    internal fun readBoundedTextFromBodyWithStatus(
+        body: ResponseBody?,
+        contentTypeHeader: String?,
+        maxBytes: Int,
+    ): BoundedTextResult {
+        if (body == null) return BoundedTextResult(text = "", truncated = false)
+        val ct = contentTypeHeader ?: body.contentType()?.toString()
+        val res = readBoundedBytesWithStatus(body.byteStream(), maxBytes)
+        val resolvedCharset = ct?.let { header ->
+            header.toMediaTypeOrNull()?.charset()
+                ?: HEADER_CHARSET_RE.find(header)?.groupValues?.getOrNull(1)?.let { resolveSafeCharset(it) }
+        }
+        val safeBytes = if (res.truncated && (resolvedCharset == null || resolvedCharset == StandardCharsets.UTF_8)) {
+            trimTrailingIncompleteUtf8(res.bytes)
+        } else {
+            res.bytes
+        }
+        return BoundedTextResult(
+            text = decodeResponseBytes(safeBytes, ct),
+            truncated = res.truncated,
+        )
     }
+
+    private fun readBoundedTextFromBody(body: ResponseBody?, contentTypeHeader: String?, maxBytes: Int): String =
+        readBoundedTextFromBodyWithStatus(body, contentTypeHeader, maxBytes).text
 
     /**
      * Streaming O(N) zero-backtracking HTML byte filter that skips heavy `<script>`, `<style>`,
@@ -2533,16 +2635,16 @@ object WebResearchEngine {
                     val ctHeader = resp.header("Content-Type") ?: body.contentType()?.toString()
                     val ctLower = ctHeader.orEmpty().lowercase(Locale.ROOT)
                     val isHtmlLike = ctLower.isEmpty() || ctLower.contains("html") || ctLower.contains("xhtml")
-                    val rawBytes = if (isHtmlLike) {
-                        readBoundedHtmlFilteredBytes(
+                    val decoded = if (isHtmlLike) {
+                        val rawBytes = readBoundedHtmlFilteredBytes(
                             stream = body.byteStream(),
                             maxKeptBytes = MAX_PAGE_BYTES,
                             maxWireScanBytes = MAX_HTML_WIRE_SCAN_BYTES,
                         )
+                        decodeResponseBytes(rawBytes, ctHeader)
                     } else {
-                        readBoundedBytes(body.byteStream(), MAX_PAGE_BYTES)
+                        readBoundedTextFromBody(resp.body, resp.header("Content-Type"), MAX_PAGE_BYTES)
                     }
-                    val decoded = decodeResponseBytes(rawBytes, ctHeader)
                     Pair<String?, Pair<String, String>?>(null, finalUrl to decoded)
                 }
             }.getOrNull() ?: return null

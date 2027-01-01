@@ -8,6 +8,9 @@ import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Android 16 Background-Safe `.q4state` v2 / `Q4PC` Prefix Cache Manager.
@@ -53,9 +56,30 @@ object Q4pcCacheManager {
     const val BACKPRESSURE_SHRINK_FREE_BYTES: Long = 3L * 1024L * 1024L * 1024L
     const val BACKPRESSURE_PAUSE_FREE_BYTES: Long = 1536L * 1024L * 1024L // 1.5 GiB
     const val TTL_MS: Long = 14L * 24L * 60L * 60L * 1000L
+    const val DEFAULT_LIVE_ORPHAN_TMP_GRACE_MS: Long = 5L * 60L * 1000L
     const val STORAGE_STATS_UNKNOWN: Long = -1L
 
     private const val MIB: Long = 1024L * 1024L
+    private val activeTempPaths = ConcurrentHashMap.newKeySet<String>()
+
+    private data class SurvivorSnapshot(
+        val file: File,
+        val name: String,
+        val isPinned: Boolean,
+        val lastModified: Long,
+        val length: Long,
+    )
+
+    private fun canonicalKey(file: File): String =
+        runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
+
+    internal fun registerActiveTempFileForTest(file: File) {
+        activeTempPaths.add(canonicalKey(file))
+    }
+
+    internal fun unregisterActiveTempFileForTest(file: File) {
+        activeTempPaths.remove(canonicalKey(file))
+    }
 
     data class CacheBudgetDecision(
         val effectiveEnabled: Boolean,
@@ -275,6 +299,7 @@ object Q4pcCacheManager {
         nowMs: Long = System.currentTimeMillis(),
         pinnedSlotPrefix: String = "l0_sticky",
         activeSessionEpoch: Long? = null,
+        orphanTmpGraceMs: Long = DEFAULT_LIVE_ORPHAN_TMP_GRACE_MS,
     ): MaintenanceReport {
         val budget = resolveBudget(
             prefEnabled = true,
@@ -310,6 +335,17 @@ object Q4pcCacheManager {
             if (!f.isFile) continue
             val name = f.name
             if (isOrphanTempName(name)) {
+                // Never delete an in-flight writeAtomicSnapshot() temp file, and during live sessions
+                // apply an age grace window before sweeping external `.tmp` files (#241.3).
+                if (canonicalKey(f) in activeTempPaths) {
+                    continue
+                }
+                if (activeSessionEpoch != null && orphanTmpGraceMs > 0L) {
+                    val tmpAgeMs = nowMs - f.lastModified()
+                    if (tmpAgeMs < orphanTmpGraceMs) {
+                        continue
+                    }
+                }
                 val sz = f.length()
                 if (f.delete()) {
                     deletedOrphans++
@@ -384,21 +420,30 @@ object Q4pcCacheManager {
         } else {
             var totalBytes = survivors.sumOf { it.length() }
             if (totalBytes > budget.maxBytes) {
-                // Evict oldest-accessed non-pinned snapshots first, then oldest pinned if still over budget
-                val evictionOrder = survivors.sortedWith(
-                    compareBy<File> { isPinned(it) }
-                        .thenBy { it.lastModified() }
+                // Snapshot lastModified/length once BEFORE TimSort so concurrent mtime updates
+                // can never violate the comparator's strict weak ordering contract (#241.3).
+                val evictionOrder = survivors.map { f ->
+                    SurvivorSnapshot(
+                        file = f,
+                        name = f.name,
+                        isPinned = isPinned(f),
+                        lastModified = f.lastModified(),
+                        length = f.length(),
+                    )
+                }.sortedWith(
+                    compareBy<SurvivorSnapshot> { it.isPinned }
+                        .thenBy { it.lastModified }
                         .thenBy { it.name },
                 )
                 val evictedSet = HashSet<String>()
-                for (f in evictionOrder) {
+                for (snap in evictionOrder) {
                     if (totalBytes <= budget.maxBytes) break
-                    val sz = f.length()
-                    if (f.delete()) {
+                    val sz = snap.file.length().coerceAtLeast(0L)
+                    if (snap.file.delete()) {
                         deletedLru++
                         bytesFreed += sz
-                        totalBytes -= sz
-                        evictedSet += f.name
+                        totalBytes = (totalBytes - sz).coerceAtLeast(0L)
+                        evictedSet += snap.name
                     }
                 }
                 survivors.removeAll { it.name in evictedSet }
@@ -436,52 +481,89 @@ object Q4pcCacheManager {
         if (!q4pcDir.exists() && !q4pcDir.mkdirs()) return false
         val dest = File(q4pcDir, safeName)
         val tmp = File(q4pcDir, "$safeName.tmp.${System.nanoTime()}")
-        return runCatching {
+        val tmpKey = canonicalKey(tmp)
+        activeTempPaths.add(tmpKey)
+        return try {
             FileOutputStream(tmp).use { fos ->
                 fos.write(payload)
                 fos.flush()
                 runCatching { fos.fd.sync() }
             }
-            if (!tmp.renameTo(dest)) {
-                if (dest.exists()) dest.delete()
-                if (!tmp.renameTo(dest)) {
-                    runCatching { tmp.delete() }
-                    return@runCatching false
+            if (!tmp.isFile) return false
+            // Atomically replace destination without destructively deleting dest before verifying
+            // the replacement succeeds (#241.3).
+            val moved = runCatching {
+                Files.move(
+                    tmp.toPath(),
+                    dest.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+                true
+            }.getOrElse {
+                runCatching {
+                    Files.move(
+                        tmp.toPath(),
+                        dest.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                    true
+                }.getOrElse {
+                    tmp.isFile && tmp.renameTo(dest)
                 }
             }
-            true
-        }.getOrElse {
+            if (!moved) {
+                runCatching { tmp.delete() }
+            }
+            moved
+        } catch (_: Throwable) {
             runCatching { tmp.delete() }
             false
+        } finally {
+            activeTempPaths.remove(tmpKey)
         }
     }
 
     /**
-     * Deterministic conversation-scoped snapshot filename so chat deletion cascades cleanly.
+     * Deterministic conversation-scoped snapshot filename so chat deletion cascades cleanly
+     * without prefix collisions across conversation IDs sharing an underscore prefix (#241.3).
      */
     fun conversationSnapshotFilename(convId: String, anchorTag: String = "latest"): String {
         val safeConv = sanitizeToken(convId).ifBlank { "default" }
         val safeTag = sanitizeToken(anchorTag).ifBlank { "latest" }
-        return "conv_${safeConv}_${safeTag}.q4state"
+        return "conv_${safeConv}.${safeTag}.q4state"
     }
 
     /**
-     * Chat-delete cascade: deletes every `.q4state` / `.q4pc` / `.tmp` file belonging to [convId].
+     * Chat-delete cascade: deletes every `.q4state` / `.q4pc` / `.tmp` file belonging to [convId],
+     * using strict conversation-ID boundary matching so `"work"` never deletes `"work_2"` and
+     * `"l0"` never deletes pinned `"l0_sticky_system.q4state"` (#241.3).
      */
     fun deleteConversationSnapshots(q4pcDir: File, convId: String): Pair<Int, Long> {
         val safeConv = sanitizeToken(convId)
         if (safeConv.isBlank() || !q4pcDir.isDirectory) return 0 to 0L
         var removed = 0
         var freed = 0L
-        val exactPrefix = "conv_${safeConv}_"
+        val canonicalPrefix = "conv_${safeConv}."
+        val legacyPrefix = "conv_${safeConv}_"
+        val barePrefix = "${safeConv}."
         for (f in q4pcDir.listFiles().orEmpty()) {
             if (!f.isFile) continue
             val name = f.name
             if (!isStateOrPrefixArtifact(name)) continue
-            val matches = name.startsWith(exactPrefix, ignoreCase = true) ||
-                name.startsWith("${safeConv}.", ignoreCase = true) ||
-                name.startsWith("${safeConv}_", ignoreCase = true)
-            if (matches) {
+            if (isOrphanTempName(name) && canonicalKey(f) in activeTempPaths) continue
+            // Never delete pinned L0 sticky slots via conversation-delete cascade.
+            if (name.startsWith("l0_sticky", ignoreCase = true)) continue
+            val stem = stripSnapshotArtifactExtensions(name)
+            val matchesCanonical = stem.startsWith(canonicalPrefix, ignoreCase = true)
+            val matchesBare = stem.equals(safeConv, ignoreCase = true)
+            val matchesLegacy = if (!stem.contains('.') && stem.startsWith(legacyPrefix, ignoreCase = true)) {
+                val remainder = stem.substring(legacyPrefix.length)
+                remainder.isNotEmpty() && !remainder.contains('_')
+            } else {
+                false
+            }
+            if (matchesCanonical || matchesBare || matchesLegacy) {
                 val sz = f.length()
                 if (f.delete()) {
                     removed++
@@ -490,6 +572,21 @@ object Q4pcCacheManager {
             }
         }
         return removed to freed
+    }
+
+    private fun stripSnapshotArtifactExtensions(rawName: String): String {
+        var cur = rawName
+        val tmpIdx = cur.indexOf(".tmp", ignoreCase = true)
+        if (tmpIdx > 0) {
+            cur = cur.substring(0, tmpIdx)
+        }
+        val exts = arrayOf(".q4state.dlog", ".q4state", ".q4pc", ".q4ks", ".q4ae", ".q4ph")
+        for (ext in exts) {
+            if (cur.endsWith(ext, ignoreCase = true)) {
+                return cur.substring(0, cur.length - ext.length)
+            }
+        }
+        return cur
     }
 
     /**

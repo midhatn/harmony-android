@@ -44,8 +44,8 @@ data class ApiHubEndpoint(
     val modelId: String,
     val authRequired: Boolean,
     val lanReady: Boolean,
-    val mcpPort: Int = (port + 1).coerceIn(1024, 65535),
-    val mcpEndpointUrl: String = "http://$advertiseHost:${(port + 1).coerceIn(1024, 65535)}/mcp",
+    val mcpPort: Int = ApiHubConfig.defaultMcpPortFor(port),
+    val mcpEndpointUrl: String = "http://$advertiseHost:${ApiHubConfig.defaultMcpPortFor(port)}/mcp",
 )
 
 /**
@@ -64,6 +64,15 @@ object ApiHubConfig {
     const val MIN_BEARER_TOKEN_LENGTH: Int = HarmonyPreferences.MIN_LAN_KEY_LENGTH
     const val PERMISSION_ACCESS_LOCAL_NETWORK: String = "android.permission.ACCESS_LOCAL_NETWORK"
     const val ANDROID_17_API_LEVEL: Int = 37
+
+    /**
+     * Derives a non-colliding default local MCP port from [apiPort] (`port + 1`, or `65534` when
+     * `apiPort == 65535` so HTTP API and MCP servers never collide on port `65535`, #241.8).
+     */
+    fun defaultMcpPortFor(apiPort: Int): Int {
+        val safe = apiPort.coerceIn(1024, 65535)
+        return if (safe < 65535) safe + 1 else safe - 1
+    }
 
     /**
      * Pure JVM-testable Android 17 (`API 37+`) Local Network permission check policy:
@@ -127,12 +136,15 @@ object ApiHubConfig {
     }
 
     /**
-     * Enforces mandatory Bearer token strength for opt-in Local LAN exposure (never allow unauthenticated LAN).
+     * Enforces mandatory Bearer token strength and RFC 7230 HTTP header safety for opt-in Local
+     * LAN exposure: rejects raw CR/LF/NUL injection, control chars, whitespace, and non-ASCII
+     * codepoints (#241.8).
      */
     fun isValidLanBearerToken(token: String): Boolean {
+        if (token.any { it == '\r' || it == '\n' || it == '\u0000' }) return false
         val clean = token.trim()
         if (clean.length < MIN_BEARER_TOKEN_LENGTH) return false
-        return clean.none { it.isWhitespace() }
+        return clean.all { ch -> ch.code in 0x21..0x7E }
     }
 
     /**
@@ -164,13 +176,41 @@ object ApiHubConfig {
         isCharging: Boolean = false,
     ): Boolean = engineRunning && (isBusy || (apiHubKeepAwakeEnabled && isCharging))
 
+    private val EXCLUDED_LAN_INTERFACE_PREFIXES = listOf(
+        "lo",
+        "rmnet",
+        "v4-rmnet",
+        "ccmni",
+        "wwan",
+        "pdp",
+        "radio",
+        "clat",
+        "tun",
+        "tap",
+        "ppp",
+        "wg",
+        "ipsec",
+        "utun",
+        "tailscale",
+        "dummy",
+    )
+
+    internal fun isExcludedLanInterface(ifName: String): Boolean {
+        val lower = ifName.trim().lowercase()
+        if (lower.isEmpty()) return false
+        return EXCLUDED_LAN_INTERFACE_PREFIXES.any { prefix -> lower == prefix || lower.startsWith(prefix) }
+    }
+
     /**
      * Pure deterministic selector for LAN IPv4 addresses from `(interfaceName, hostAddress)` pairs,
      * preferring Wi-Fi (`wlan*`) and Ethernet (`eth*`) RFC1918 private LAN addresses while rejecting
-     * loopback (`127.*`) and link-local (`169.254.*`).
+     * cellular (`rmnet*`/`ccmni*`), VPN (`tun*`/`ppp*`), non-RFC1918 public IPs, loopback (`127.*`),
+     * link-local (`169.254.*`), multicast, and broadcast (#241.8).
      */
     fun selectPreferredLanIpv4(candidates: List<Pair<String, String>>): String {
-        val valid = candidates.filter { (_, ip) -> isUsableLanIpv4(ip) }
+        val valid = candidates.filter { (ifName, ip) ->
+            !isExcludedLanInterface(ifName) && isUsableLanIpv4(ip) && isRfc1918Ipv4(ip)
+        }
         if (valid.isEmpty()) return ""
         val ranked = valid.sortedBy { (ifName, ip) ->
             val lower = ifName.lowercase()
@@ -186,40 +226,73 @@ object ApiHubConfig {
         return ranked.first().second
     }
 
+    private fun parseStrictCanonicalIpv4Octets(ip: String): IntArray? {
+        val clean = ip.trim()
+        if (clean.isEmpty()) return null
+        val parts = clean.split('.')
+        if (parts.size != 4) return null
+        val out = IntArray(4)
+        for (i in 0 until 4) {
+            val part = parts[i]
+            if (part.isEmpty() || part.length > 3) return null
+            if (part.length > 1 && part[0] == '0') return null // reject octal/leading-zero octets
+            var value = 0
+            for (ch in part) {
+                if (ch !in '0'..'9') return null // reject '+', '-', spaces, non-ASCII digits
+                value = value * 10 + (ch - '0')
+            }
+            if (value !in 0..255) return null
+            out[i] = value
+        }
+        return out
+    }
+
     fun isUsableLanIpv4(ip: String): Boolean {
-        val parts = ip.trim().split('.')
-        if (parts.size != 4) return false
-        val octets = parts.map { it.toIntOrNull() ?: return false }
-        if (octets.any { it !in 0..255 }) return false
-        if (octets[0] == 127 || octets[0] == 0) return false
-        if (octets[0] == 169 && octets[1] == 254) return false // link-local
+        val octets = parseStrictCanonicalIpv4Octets(ip) ?: return false
+        val o0 = octets[0]
+        val o1 = octets[1]
+        val o3 = octets[3]
+        if (o0 == 0 || o0 == 127) return false // unspecified / loopback
+        if (o0 == 169 && o1 == 254) return false // link-local
+        if (o0 >= 224) return false // multicast (224..239), reserved & broadcast (240..255)
+        if (o3 == 255) return false // subnet/limited broadcast
         return true
     }
 
+    private fun isRfc1918Octets(octets: IntArray): Boolean =
+        octets[0] == 10 ||
+            (octets[0] == 172 && octets[1] in 16..31) ||
+            (octets[0] == 192 && octets[1] == 168)
+
     private fun isRfc1918Ipv4(ip: String): Boolean {
-        val parts = ip.split('.').mapNotNull { it.toIntOrNull() }
-        if (parts.size != 4) return false
-        return parts[0] == 10 ||
-            (parts[0] == 172 && parts[1] in 16..31) ||
-            (parts[0] == 192 && parts[1] == 168)
+        val octets = parseStrictCanonicalIpv4Octets(ip) ?: return false
+        return isRfc1918Octets(octets)
     }
 
     /**
-     * Enumerates local LAN IPv4 via standard Java `NetworkInterface` (ZERO Android location permissions!).
+     * Enumerates local LAN IPv4 via standard Java `NetworkInterface` (ZERO Android location permissions!),
+     * excluding cellular, VPN, loopback, virtual, and non-RFC1918 public interfaces (#241.8).
      */
     fun discoverLocalLanIpv4(): String = runCatching {
         val found = mutableListOf<Pair<String, String>>()
         val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching ""
         while (ifaces.hasMoreElements()) {
             val nif = ifaces.nextElement()
-            if (!nif.isUp || nif.isLoopback || nif.isVirtual) continue
+            if (!nif.isUp || nif.isLoopback || nif.isVirtual || nif.isPointToPoint) continue
+            val ifName = nif.name.orEmpty()
+            if (isExcludedLanInterface(ifName)) continue
             val addrs = nif.inetAddresses
             while (addrs.hasMoreElements()) {
                 val addr = addrs.nextElement()
-                if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                if (addr is Inet4Address &&
+                    !addr.isLoopbackAddress &&
+                    !addr.isLinkLocalAddress &&
+                    !addr.isMulticastAddress &&
+                    addr.isSiteLocalAddress
+                ) {
                     val host = addr.hostAddress?.trim().orEmpty()
                     if (host.isNotBlank()) {
-                        found += nif.name.orEmpty() to host
+                        found += ifName to host
                     }
                 }
             }

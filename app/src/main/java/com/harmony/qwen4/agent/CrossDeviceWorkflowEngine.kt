@@ -4,6 +4,8 @@ package com.harmony.qwen4.agent
 import androidx.compose.runtime.Immutable
 import com.harmony.qwen4.mcp.McpServerStore
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -291,6 +293,13 @@ class CrossDeviceWorkflowEngine(
             _activeConfirmation.value = confirmationQueue.firstOrNull()
             d
         }
+        val taskStatus = orchestrator.store.getTask(taskId)?.status
+        if (taskStatus != AgentTaskStatus.WAITING_APPROVAL) {
+            // Task was concurrently cancelled, paused, or escalated to RECONCILE_REQUIRED:
+            // fail closed and never approve a remote write on a non-waiting task (#241.2).
+            deferred.complete(false)
+            return false
+        }
         deferred.complete(approved)
         return true
     }
@@ -302,6 +311,16 @@ class CrossDeviceWorkflowEngine(
         targetHandle: String,
         preview: String,
     ): Boolean {
+        currentCoroutineContext().ensureActive()
+        val initialStatus = orchestrator.store.getTask(taskId)?.status
+        if (initialStatus == null ||
+            initialStatus.isTerminal ||
+            initialStatus == AgentTaskStatus.RECONCILE_REQUIRED ||
+            initialStatus == AgentTaskStatus.PAUSED_RESUMABLE ||
+            initialStatus == AgentTaskStatus.PAUSED_SCREEN_LOCK
+        ) {
+            return false
+        }
         val now = clockMs()
         val req = PendingCrossDeviceConfirmation(
             taskId = taskId,
@@ -329,6 +348,12 @@ class CrossDeviceWorkflowEngine(
         )
         return try {
             val ok = deferred.await()
+            currentCoroutineContext().ensureActive()
+            val afterStatus = orchestrator.store.getTask(taskId)?.status
+            if (afterStatus != AgentTaskStatus.WAITING_APPROVAL) {
+                // Never overwrite CANCELLED/PAUSED_RESUMABLE/RECONCILE_REQUIRED back to RUNNING (#241.2).
+                return false
+            }
             orchestrator.store.updateTaskStatus(taskId, AgentTaskStatus.RUNNING, nowMs = clockMs())
             ok
         } finally {
@@ -354,7 +379,9 @@ class CrossDeviceWorkflowEngine(
             .put("tool", toolName)
             .put("preview_len", preview.length)
             .toString()
-        val recorded = orchestrator.store.beginSideEffectingCall(
+        // beginSideEffectingCall atomically validates active task status and writes uncertain_call_id
+        // inside a single transaction/lock; avoid non-atomic getTask -> upsertTask clobbers (#241.2).
+        return orchestrator.store.beginSideEffectingCall(
             taskId = taskId,
             stepId = "${taskId}_step_3",
             callId = requestId,
@@ -363,15 +390,6 @@ class CrossDeviceWorkflowEngine(
             redactedPayloadJson = payloadJson,
             nowMs = now,
         )
-        if (!recorded) return false
-        val existing = orchestrator.store.getTask(taskId) ?: return true
-        orchestrator.store.upsertTask(
-            existing.copy(
-                uncertainCallId = requestId,
-                updatedAtMs = now,
-            ),
-        )
-        return true
     }
 
     private fun clearInFlightRemoteWrite(
@@ -380,18 +398,12 @@ class CrossDeviceWorkflowEngine(
         succeeded: Boolean,
     ) {
         val now = clockMs()
+        // completeSideEffectingCall atomically clears uncertain_call_id only where callId matches (#241.2).
         orchestrator.store.completeSideEffectingCall(
             taskId = taskId,
             callId = requestId,
             succeeded = succeeded,
             nowMs = now,
-        )
-        val existing = orchestrator.store.getTask(taskId) ?: return
-        orchestrator.store.upsertTask(
-            existing.copy(
-                uncertainCallId = null,
-                updatedAtMs = now,
-            ),
         )
     }
 

@@ -136,11 +136,31 @@ class ShareTrampolineActivity : Activity() {
             }
         }
 
+        // Support CharSequence/SpannableString EXTRA_TEXT & EXTRA_SUBJECT as well as
+        // ACTION_SEND_MULTIPLE EXTRA_TEXT CharSequence/String lists (#241.9).
+        val singleExtraText = runCatching { incoming.getCharSequenceExtra(Intent.EXTRA_TEXT) }.getOrNull()
+            ?: runCatching { incoming.getStringExtra(Intent.EXTRA_TEXT) }.getOrNull()
+        val multiExtraTexts: List<CharSequence> = if (action == Intent.ACTION_SEND_MULTIPLE) {
+            runCatching { incoming.getCharSequenceArrayListExtra(Intent.EXTRA_TEXT) }
+                .getOrNull()
+                ?.filterNotNull()
+                ?.takeIf { it.isNotEmpty() }
+                ?: runCatching { incoming.getStringArrayListExtra(Intent.EXTRA_TEXT) }
+                    .getOrNull()
+                    ?.filterNotNull()
+                    .orEmpty()
+        } else {
+            emptyList()
+        }
+        val extraSubject = runCatching { incoming.getCharSequenceExtra(Intent.EXTRA_SUBJECT) }.getOrNull()
+            ?: runCatching { incoming.getStringExtra(Intent.EXTRA_SUBJECT) }.getOrNull()
+
         return resolveSharePayload(
             action = action,
             mimeType = incoming.type,
-            extraText = runCatching { incoming.getStringExtra(Intent.EXTRA_TEXT) }.getOrNull(),
-            extraSubject = runCatching { incoming.getStringExtra(Intent.EXTRA_SUBJECT) }.getOrNull(),
+            extraText = singleExtraText,
+            extraTextMultiple = multiExtraTexts,
+            extraSubject = extraSubject,
             processText = runCatching { incoming.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT) }.getOrNull(),
             processTextReadOnly = runCatching {
                 incoming.getBooleanExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, true)
@@ -236,14 +256,40 @@ class ShareTrampolineActivity : Activity() {
         }
 
         /**
+         * Combines single `EXTRA_TEXT` (`CharSequence`/`SpannableString`), `ACTION_SEND_MULTIPLE`
+         * text lists, and `ClipData` text fallback into one sanitized string (#241.9).
+         */
+        internal fun combineSharedTexts(
+            extraText: CharSequence? = null,
+            extraTextMultiple: List<CharSequence> = emptyList(),
+            clipDataTexts: List<CharSequence> = emptyList(),
+        ): String {
+            val single = extraText?.toString()?.takeIf { it.isNotBlank() }
+            if (single != null) {
+                return IncomingIntentParser.sanitizeIncomingText(single)
+            }
+            val multiJoined = extraTextMultiple
+                .mapNotNull { it.toString().takeIf { s -> s.isNotBlank() } }
+                .joinToString("\n")
+            if (multiJoined.isNotBlank()) {
+                return IncomingIntentParser.sanitizeIncomingText(multiJoined)
+            }
+            val clipJoined = clipDataTexts
+                .mapNotNull { it.toString().takeIf { s -> s.isNotBlank() } }
+                .joinToString("\n")
+            return IncomingIntentParser.sanitizeIncomingText(clipJoined)
+        }
+
+        /**
          * Pure JVM-testable normalizer handling `EXTRA_STREAM` + `ClipData` fallback, `;`-authority
-         * filtering, `ACTION_PROCESS_TEXT`, and `harmony-mcp://pair` `ACTION_VIEW` links.
+         * filtering, `CharSequence`/`SpannableString` and `ACTION_SEND_MULTIPLE` text lists (#241.9),
+         * `ACTION_PROCESS_TEXT`, and `harmony-mcp://pair` `ACTION_VIEW` links.
          */
         fun resolveSharePayload(
             action: String?,
             mimeType: String?,
-            extraText: String? = null,
-            extraSubject: String? = null,
+            extraText: CharSequence? = null,
+            extraSubject: CharSequence? = null,
             processText: CharSequence? = null,
             processTextReadOnly: Boolean = true,
             extraStreamSingle: String? = null,
@@ -252,6 +298,7 @@ class ShareTrampolineActivity : Activity() {
             clipDataTexts: List<String> = emptyList(),
             dataUri: String? = null,
             ownPackageName: String = "com.harmony.qwen4",
+            extraTextMultiple: List<CharSequence> = emptyList(),
         ): NormalizedSharePayload? {
             val act = action?.trim().orEmpty()
             val mime = mimeType?.trim().orEmpty()
@@ -286,9 +333,10 @@ class ShareTrampolineActivity : Activity() {
                         .distinct()
                         .take(1)
 
-                    val resolvedText = IncomingIntentParser.sanitizeIncomingText(
-                        extraText?.takeIf { it.isNotBlank() }
-                            ?: clipDataTexts.firstOrNull { it.isNotBlank() },
+                    val resolvedText = combineSharedTexts(
+                        extraText = extraText,
+                        extraTextMultiple = emptyList(),
+                        clipDataTexts = clipDataTexts,
                     )
                     val resolvedSubject = IncomingIntentParser.sanitizeIncomingText(extraSubject, maxChars = 240)
                     if (safeUris.isEmpty() && resolvedText.isEmpty() && resolvedSubject.isEmpty()) {
@@ -313,9 +361,10 @@ class ShareTrampolineActivity : Activity() {
                         .distinct()
                         .take(IncomingIntentParser.MAX_MULTI_SHARE_ITEMS)
 
-                    val resolvedText = IncomingIntentParser.sanitizeIncomingText(
-                        extraText?.takeIf { it.isNotBlank() }
-                            ?: clipDataTexts.firstOrNull { it.isNotBlank() },
+                    val resolvedText = combineSharedTexts(
+                        extraText = extraText,
+                        extraTextMultiple = extraTextMultiple,
+                        clipDataTexts = clipDataTexts,
                     )
                     val resolvedSubject = IncomingIntentParser.sanitizeIncomingText(extraSubject, maxChars = 240)
                     if (safeUris.isEmpty() && resolvedText.isEmpty() && resolvedSubject.isEmpty()) {

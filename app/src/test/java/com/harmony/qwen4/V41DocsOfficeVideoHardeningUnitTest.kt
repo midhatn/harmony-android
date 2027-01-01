@@ -352,8 +352,10 @@ class V41DocsOfficeVideoHardeningUnitTest {
                 includeHarmonyExtensions = true,
             ),
         )
+        // Video turn (#304): emits video_max_tokens + video_max_pixels while preserving per-image vision_max_tokens!
         assertEquals(768, vidJson.getInt("video_max_tokens"))
-        assertEquals(768, vidJson.getInt("vision_max_tokens"))
+        assertEquals(768L * HarmonyApiClient.VIDEO_VOLUME_PIXELS_PER_TOKEN, vidJson.getLong("video_max_pixels"))
+        assertEquals(128, vidJson.getInt("vision_max_tokens"))
 
         // Still image turn: preserves exact still-image budget (128) and omits video_max_tokens
         val imgAtt = MediaAttachment(MediaAttachment.Kind.IMAGE, "Photo", listOf("data:image/jpeg;base64,IMG"))

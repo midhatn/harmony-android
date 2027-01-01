@@ -6695,8 +6695,24 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         _ui.update { it.copy(pendingUndoDeleteTitle = null) }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                val refs = historyStore.listAllReferencedMediaRefs()
-                MediaCache.pruneUnusedMedia(appContext, refs)
+                // Fail-closed (#318): listAllReferencedMediaRefs throws if any JSON column is corrupt,
+                // aborting prune instead of deleting valid media. Also union in-memory active/staged
+                // refs and apply the recency grace window (#346).
+                val persistedRefs = historyStore.listAllReferencedMediaRefs()
+                val cur = _ui.value
+                val activeInMemoryRefs = buildSet {
+                    addAll(persistedRefs)
+                    for (m in cur.messages) {
+                        addAll(m.mediaRefs)
+                        addAll(m.generatedImageRefs)
+                    }
+                    for (att in cur.pendingAttachments) {
+                        att.dataUris.forEach { uri ->
+                            if (MediaCache.isSafeMediaRef(uri)) add(uri)
+                        }
+                    }
+                }
+                MediaCache.pruneUnusedMedia(appContext, activeInMemoryRefs)
             }
         }
     }
@@ -8470,45 +8486,53 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                         val userPromptForMushaf = lastUserMsg?.content.orEmpty()
                         if (vlocrModelFile != null && WaraqaNativeBridge.isNativeAvailable) {
                             val firstRef = imageRefs.first()
-                            val mushafRes = runCatching {
+                            val mushafRes = try {
                                 val bmp = MediaCache.loadFullBitmapAsync(appContext, firstRef, maxDim = 2048)
-                                    ?: return@runCatching null
-                                try {
-                                    if (!QuranMushafPipeline.shouldAttemptMushafVlocr(bmp.width, bmp.height, userPromptForMushaf)) {
-                                        return@runCatching null
+                                if (bmp == null) {
+                                    null
+                                } else {
+                                    try {
+                                        if (!QuranMushafPipeline.shouldAttemptMushafVlocr(bmp.width, bmp.height, userPromptForMushaf)) {
+                                            null
+                                        } else {
+                                            val w = bmp.width
+                                            val h = bmp.height
+                                            // [P2-4] Row-striped RGBA extraction eliminates the 16 MiB full-frame IntArray double copy!
+                                            val rgba = extractBitmapToRgbaBytesStriped(
+                                                bitmap = bmp,
+                                                compositeAlphaOnWhite = true,
+                                            )
+                                            val localTajweedClient = if (state.telemetry.running) {
+                                                quranTajweedClient
+                                            } else {
+                                                QuranTajweedEndpointClient.Unavailable
+                                            }
+                                            val localVerifyClient = if (state.telemetry.running) {
+                                                quranVerifyClient
+                                            } else {
+                                                QuranVerifyEndpointClient.Unavailable
+                                            }
+                                            QuranMushafPipeline.runThreeStagePipeline(
+                                                vlocrModelPath = vlocrModelFile.absolutePath,
+                                                rgbaBytes = rgba,
+                                                width = w,
+                                                height = h,
+                                                userPrompt = userPromptForMushaf,
+                                                enginePort = state.port,
+                                                engineApiKey = effectiveLocalServiceApiKey(state),
+                                                verifyClient = localVerifyClient,
+                                                tajweedClient = localTajweedClient,
+                                            )
+                                        }
+                                    } finally {
+                                        if (!bmp.isRecycled) bmp.recycle()
                                     }
-                                    val w = bmp.width
-                                    val h = bmp.height
-                                    // [P2-4] Row-striped RGBA extraction eliminates the 16 MiB full-frame IntArray double copy!
-                                    val rgba = extractBitmapToRgbaBytesStriped(
-                                        bitmap = bmp,
-                                        compositeAlphaOnWhite = true,
-                                    )
-                                    val localTajweedClient = if (state.telemetry.running) {
-                                        quranTajweedClient
-                                    } else {
-                                        QuranTajweedEndpointClient.Unavailable
-                                    }
-                                    val localVerifyClient = if (state.telemetry.running) {
-                                        quranVerifyClient
-                                    } else {
-                                        QuranVerifyEndpointClient.Unavailable
-                                    }
-                                    QuranMushafPipeline.runThreeStagePipeline(
-                                        vlocrModelPath = vlocrModelFile.absolutePath,
-                                        rgbaBytes = rgba,
-                                        width = w,
-                                        height = h,
-                                        userPrompt = userPromptForMushaf,
-                                        enginePort = state.port,
-                                        engineApiKey = effectiveLocalServiceApiKey(state),
-                                        verifyClient = localVerifyClient,
-                                        tajweedClient = localTajweedClient,
-                                    )
-                                } finally {
-                                    if (!bmp.isRecycled) bmp.recycle()
                                 }
-                            }.getOrNull()
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (_: Throwable) {
+                                null
+                            }
                             if (mushafRes != null && mushafRes.triggered && activeTurnId.get() == turnId) {
                                 mushafTriggered = true
                                 finalWireMsgs = QuranMushafPipeline.enrichWireMessages(finalWireMsgs, mushafRes)
@@ -8530,7 +8554,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             }
                         }
                         if (!mushafTriggered) {
-                            val decision = runCatching {
+                            val decision = try {
                                 if (!WaraqaOcrService.isAvailable(appContext)) {
                                     WaraqaVisionGrounder.GroundingDecision(
                                         triggered = false,
@@ -8559,7 +8583,11 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                                         enabled = state.hybridArabicVisionGrounding,
                                     )
                                 }
-                            }.getOrNull()
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (_: Throwable) {
+                                null
+                            }
                             if (decision != null && decision.triggered && activeTurnId.get() == turnId) {
                                 finalWireMsgs = WaraqaVisionGrounder.enrichWireMessages(finalWireMsgs, decision)
                                 val isArUi = resolveIsArabic(state.appLanguage)
@@ -10796,14 +10824,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     val allowTashkeelMarks = tashkeelState.mode.isEnabled &&
                         tashkeelState.verifiedTtfFile?.isFile == true &&
                         !TashkeelKitabEngine.isSacredQuranOrTajweedText(targetArabic)
-                    kotlinx.coroutines.runBlocking {
-                        ArabicTypographyHarmonizer.verifySinglePngArabicWithOcr(
-                            context = appContext,
-                            expectedArabic = targetArabic,
-                            pngFile = f,
-                            allowAutoTashkeelDiacritics = allowTashkeelMarks,
-                        )
-                    }
+                    // Cooperative suspend invocation (zero blocking thread pinning, #243.7 / #248).
+                    ArabicTypographyHarmonizer.verifySinglePngArabicWithOcr(
+                        context = appContext,
+                        expectedArabic = targetArabic,
+                        pngFile = f,
+                        allowAutoTashkeelDiacritics = allowTashkeelMarks,
+                    )
                 },
             )
 
@@ -10944,7 +10971,13 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 ImageGenPhase.PREPARING_ENGINE
             }
             ImageHandoffPhase.RUNNING_IMAGE.wire -> {
-                NdGuardNpuLease.shared.syncFromRemoteProcess(remoteOwner = NpuTenant.IMAGE_DIT)
+                // Forward broadcast epoch if present; when absent (0L), NdGuardNpuLease's #329
+                // epoch fence ensures delayed progress broadcasts never clobber a fenced :engine state.
+                val progressEpoch = intent.getLongExtra(NdGuardNpuLease.JSON_KEY_EPOCH, 0L).coerceAtLeast(0L)
+                NdGuardNpuLease.shared.syncFromRemoteProcess(
+                    remoteOwner = NpuTenant.IMAGE_DIT,
+                    remoteEpoch = progressEpoch,
+                )
                 val isVaeStep = step >= total && total > 0
                 applyReflexLeasePacing(HardwareLeaseState.RUNNING_EPHEMERAL, isVaePhase = isVaeStep)
                 ImageGenPhase.CREATING_IMAGE
@@ -14938,7 +14971,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         val modelId = st.telemetry.modelProfile.ifBlank { ApiHubConfig.DEFAULT_MODEL_ID }
         val sb = StringBuilder()
         var streamError: String? = null
-        val completed = runCatching {
+        val completed = try {
             withTimeoutOrNull(90_000L) {
                 api.streamChatCompletion(
                     endpoint = ep,
@@ -14968,8 +15001,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
                 true
-            }
-        }.getOrNull() ?: false
+            } ?: false
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            false
+        }
 
         if (!completed || streamError != null) {
             val detail = streamError?.takeIf { it.isNotBlank() }
@@ -15065,7 +15102,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             },
             applyFix = { bundle, fb ->
                 val fixSb = StringBuilder()
-                runCatching {
+                try {
                     withTimeoutOrNull(45_000L) {
                         api.streamChatCompletion(
                             endpoint = ep,
@@ -15084,6 +15121,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                             if (ev is ChatStreamEvent.ContentDelta) fixSb.append(ev.text)
                         }
                     }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    Unit
                 }
                 val fixed = PictureToCodeEngine.parseLiveModelWebOutput(
                     rawModelOutput = fixSb.toString(),

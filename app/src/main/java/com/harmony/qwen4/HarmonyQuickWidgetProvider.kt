@@ -148,8 +148,35 @@ class HarmonyQuickWidgetProvider : AppWidgetProvider() {
         }
 
         /**
+         * Pure JVM-testable push-update transaction helper (#340): skips unchanged state, invokes
+         * [updatePinnedWidgets] BEFORE committing persisted dedupe state, and persists ONLY when
+         * either no widgets are pinned or the widget update succeeded (so transient Binder/IPC
+         * failures retry on the next push instead of being wedged by stale dedupe prefs).
+         */
+        internal fun executePushStatusUpdate(
+            readPersisted: () -> PersistedWidgetState,
+            writePersisted: (WidgetStatusMode, Int) -> Unit,
+            updatePinnedWidgets: (WidgetStatusMode, Int) -> Boolean,
+            mode: WidgetStatusMode,
+            activeAgents: Int = 0,
+        ): Boolean {
+            val safeAgents = activeAgents.coerceAtLeast(0)
+            val prev = readPersisted()
+            if (prev.mode == mode && prev.activeAgents == safeAgents) return false
+
+            val updatedOrNoWidgets = runCatching {
+                updatePinnedWidgets(mode, safeAgents)
+            }.getOrDefault(false)
+            if (updatedOrNoWidgets) {
+                writePersisted(mode, safeAgents)
+            }
+            return updatedOrNoWidgets
+        }
+
+        /**
          * Push-updates all pinned instances of Harmony's widget on explicit state transitions
-         * (no-op when no widget is pinned or state is unchanged).
+         * (no-op when state is unchanged; commits dedupe prefs only after widget update succeeds
+         * or when no widgets are currently pinned, #340).
          */
         fun pushStatusUpdate(
             context: Context,
@@ -157,24 +184,31 @@ class HarmonyQuickWidgetProvider : AppWidgetProvider() {
             activeAgents: Int = 0,
         ) {
             val appCtx = context.applicationContext
-            val safeAgents = activeAgents.coerceAtLeast(0)
             val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val prevMode = WidgetStatusMode.fromWire(prefs.getString(KEY_STATUS_MODE, null))
-            val prevAgents = prefs.getInt(KEY_ACTIVE_AGENTS, 0)
-            if (prevMode == mode && prevAgents == safeAgents) return
-
-            prefs.edit()
-                .putString(KEY_STATUS_MODE, mode.wire)
-                .putInt(KEY_ACTIVE_AGENTS, safeAgents)
-                .apply()
-
-            runCatching {
-                val manager = AppWidgetManager.getInstance(appCtx) ?: return@runCatching
-                val ids = manager.getAppWidgetIds(ComponentName(appCtx, HarmonyQuickWidgetProvider::class.java))
-                if (ids.isEmpty()) return@runCatching
-                val views = buildRemoteViews(appCtx, mode, safeAgents)
-                manager.updateAppWidget(ids, views)
-            }
+            executePushStatusUpdate(
+                readPersisted = {
+                    PersistedWidgetState(
+                        mode = WidgetStatusMode.fromWire(prefs.getString(KEY_STATUS_MODE, null)),
+                        activeAgents = prefs.getInt(KEY_ACTIVE_AGENTS, 0).coerceAtLeast(0),
+                    )
+                },
+                writePersisted = { nextMode, nextAgents ->
+                    prefs.edit()
+                        .putString(KEY_STATUS_MODE, nextMode.wire)
+                        .putInt(KEY_ACTIVE_AGENTS, nextAgents)
+                        .apply()
+                },
+                updatePinnedWidgets = { nextMode, nextAgents ->
+                    val manager = AppWidgetManager.getInstance(appCtx) ?: return@executePushStatusUpdate true
+                    val ids = manager.getAppWidgetIds(ComponentName(appCtx, HarmonyQuickWidgetProvider::class.java))
+                    if (ids.isEmpty()) return@executePushStatusUpdate true
+                    val views = buildRemoteViews(appCtx, nextMode, nextAgents)
+                    manager.updateAppWidget(ids, views)
+                    true
+                },
+                mode = mode,
+                activeAgents = activeAgents,
+            )
         }
 
         /**

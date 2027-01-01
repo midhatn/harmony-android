@@ -305,7 +305,8 @@ class ParallelAgentOrchestrator(
         for (task in store.listTasks(50)) {
             if (task.status == AgentTaskStatus.RUNNING ||
                 task.status == AgentTaskStatus.QUEUED ||
-                task.status == AgentTaskStatus.WAITING_DEPENDENCY
+                task.status == AgentTaskStatus.WAITING_DEPENDENCY ||
+                task.status == AgentTaskStatus.WAITING_APPROVAL
             ) {
                 val maxDone = store.listSteps(task.id)
                     .filter { it.status == AgentStepStatus.COMPLETED }
@@ -355,6 +356,7 @@ class ParallelAgentOrchestrator(
             if (task.status == AgentTaskStatus.RUNNING ||
                 task.status == AgentTaskStatus.QUEUED ||
                 task.status == AgentTaskStatus.WAITING_DEPENDENCY ||
+                task.status == AgentTaskStatus.WAITING_APPROVAL ||
                 task.status == AgentTaskStatus.PAUSED_SCREEN_LOCK
             ) {
                 if (!task.uncertainCallId.isNullOrBlank()) {

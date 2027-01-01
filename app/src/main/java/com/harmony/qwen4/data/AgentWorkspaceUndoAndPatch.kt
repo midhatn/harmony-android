@@ -836,6 +836,24 @@ object SafWorkspaceFileOps {
         return patch
     }
 
+    /**
+     * Pure JVM-testable bounded move helper (#243.8): opens the source stream FIRST (never creating
+     * an empty destination when source is missing), reads at most [maxBytes] to prevent OOM on huge
+     * files, writes the destination, and deletes the source only after the write succeeds.
+     */
+    internal fun moveBoundedViaOps(
+        openSource: () -> java.io.InputStream?,
+        writeDest: (ByteArray) -> Boolean,
+        deleteSource: () -> Boolean,
+        maxBytes: Int = AgentWorkspaceUndoStore.MAX_SNAPSHOT_BYTES,
+    ): Boolean {
+        val bytes = runCatching {
+            openSource()?.use { inp -> readBoundedBytesOrNull(inp, maxBytes) }
+        }.getOrNull() ?: return false
+        if (!writeDest(bytes)) return false
+        return deleteSource()
+    }
+
     fun undoLastBatchInSafWorkspace(
         context: Context,
         workspace: SafWorkspaceInfo,
@@ -876,10 +894,12 @@ object SafWorkspaceFileOps {
 
             override fun moveFile(fromRelativePath: String, toRelativePath: String): Boolean {
                 val srcUri = buildContainedChildDocUri(workspace, fromRelativePath) ?: return false
-                val bytes = runCatching { resolver.openInputStream(srcUri)?.use { it.readBytes() } }.getOrNull()
-                    ?: return false
-                if (!writeFileBytes(toRelativePath, "application/octet-stream", bytes)) return false
-                return deleteFile(fromRelativePath)
+                return moveBoundedViaOps(
+                    openSource = { resolver.openInputStream(srcUri) },
+                    writeDest = { bytes -> writeFileBytes(toRelativePath, "application/octet-stream", bytes) },
+                    deleteSource = { deleteFile(fromRelativePath) },
+                    maxBytes = AgentWorkspaceUndoStore.MAX_SNAPSHOT_BYTES,
+                )
             }
         }
         return undoStore.undoLastBatch(workspace, applicator)

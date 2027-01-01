@@ -651,24 +651,54 @@ object MediaCache {
         }
     }
 
+    const val DEFAULT_PRUNE_GRACE_MS: Long = 10L * 60_000L
+
     /**
      * Deletes any cached media/thumbnail files on disk that are no longer referenced by any
-     * saved conversation message.
+     * saved conversation message, protecting files written within [minAgeMs] (default 10 min)
+     * so concurrent in-flight image generation, user staging, or async DB persistence can never
+     * have newly written files pruned out from under them (#346).
      */
-    fun pruneUnusedMedia(context: Context, referencedFilenames: Set<String>): Int {
+    fun pruneUnusedMedia(
+        context: Context,
+        referencedFilenames: Set<String>,
+        minAgeMs: Long = DEFAULT_PRUNE_GRACE_MS,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Int = pruneUnusedMediaInDir(
+        mediaDir = File(context.filesDir, MEDIA_DIR),
+        referencedFilenames = referencedFilenames,
+        minAgeMs = minAgeMs,
+        nowMs = nowMs,
+    )
+
+    /**
+     * Pure JVM-testable directory-scoped media pruner enforcing [referencedFilenames] and
+     * [minAgeMs] recency grace protection (#346).
+     */
+    internal fun pruneUnusedMediaInDir(
+        mediaDir: File,
+        referencedFilenames: Set<String>,
+        minAgeMs: Long = DEFAULT_PRUNE_GRACE_MS,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Int {
+        val safeGraceMs = minAgeMs.coerceAtLeast(0L)
+        fun isOldEnoughToPrune(f: File): Boolean {
+            if (safeGraceMs == 0L) return true
+            val ageMs = nowMs - f.lastModified()
+            return ageMs >= safeGraceMs
+        }
         var removed = 0
-        val mDir = File(context.filesDir, MEDIA_DIR)
-        if (mDir.isDirectory) {
-            mDir.listFiles()?.forEach { f ->
-                if (f.isFile && f.name !in referencedFilenames && f.delete()) {
+        if (mediaDir.isDirectory) {
+            mediaDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name !in referencedFilenames && isOldEnoughToPrune(f) && f.delete()) {
                     removed++
                 }
             }
         }
-        val tDir = File(mDir, THUMBS_SUBDIR)
+        val tDir = File(mediaDir, THUMBS_SUBDIR)
         if (tDir.isDirectory) {
             tDir.listFiles()?.forEach { f ->
-                if (f.isFile && f.name !in referencedFilenames && f.delete()) {
+                if (f.isFile && f.name !in referencedFilenames && isOldEnoughToPrune(f) && f.delete()) {
                     removed++
                 }
             }

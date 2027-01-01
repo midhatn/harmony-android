@@ -147,6 +147,9 @@ class SpeculativeAttachmentPrewarmer(
     private val lock = Any()
     private val cache = object : LinkedHashMap<String, CacheEntry>(maxEntries + 1, 0.75f, true) {}
     private val inFlight = LinkedHashMap<String, InFlightEntry>()
+    private var cacheClearGeneration: Long = 0L
+    private val uriInvalidationGeneration = LinkedHashMap<String, Long>()
+    private val slotInvalidationGeneration = LinkedHashMap<String, Long>()
 
     private var hitsCount: Int = 0
     private var missesCount: Int = 0
@@ -245,9 +248,17 @@ class SpeculativeAttachmentPrewarmer(
         var joinedExisting = false
         var immediateHit: PrewarmedAttachmentPayload? = null
         var runUncachedDirect = false
+        val cleanUri = key.uriString.trim()
+        val slotKey = key.slotKey
+        var startClearGen = 0L
+        var startUriGen = 0L
+        var startSlotGen = 0L
         val targetDeferred: Deferred<PrewarmedAttachmentPayload?>? = synchronized(lock) {
             val now = clockMs()
             invalidateStaleForSlotLocked(key, toCancel)
+            startClearGen = cacheClearGeneration
+            startUriGen = uriInvalidationGeneration[cleanUri] ?: 0L
+            startSlotGen = slotInvalidationGeneration[slotKey] ?: 0L
 
             val cached = cache[key.keyHash]
             if (cached != null) {
@@ -296,7 +307,13 @@ class SpeculativeAttachmentPrewarmer(
         if (runUncachedDirect) {
             return withContext(ioDispatcher) {
                 currentCoroutineContext().ensureActive()
-                fallbackCompute()
+                try {
+                    fallbackCompute()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
             }
         }
 
@@ -308,9 +325,22 @@ class SpeculativeAttachmentPrewarmer(
             currentCoroutineContext().ensureActive()
             return withContext(ioDispatcher) {
                 currentCoroutineContext().ensureActive()
-                val recovered = fallbackCompute()
+                val recovered = try {
+                    fallbackCompute()
+                } catch (ce2: CancellationException) {
+                    throw ce2
+                } catch (_: Throwable) {
+                    null
+                }
                 if (recovered != null && retainInCache) {
-                    synchronized(lock) { putLruLocked(key, recovered) }
+                    synchronized(lock) {
+                        val stillValidToCache = cacheClearGeneration == startClearGen &&
+                            (uriInvalidationGeneration[cleanUri] ?: 0L) == startUriGen &&
+                            (slotInvalidationGeneration[slotKey] ?: 0L) == startSlotGen
+                        if (stillValidToCache) {
+                            putLruLocked(key, recovered)
+                        }
+                    }
                 }
                 recovered
             }
@@ -340,6 +370,7 @@ class SpeculativeAttachmentPrewarmer(
         if (cleanUri.isEmpty()) return
         val toCancel = ArrayList<Deferred<*>>()
         synchronized(lock) {
+            bumpGenerationMapLocked(uriInvalidationGeneration, cleanUri)
             val flightIt = inFlight.entries.iterator()
             while (flightIt.hasNext()) {
                 val e = flightIt.next()
@@ -373,6 +404,9 @@ class SpeculativeAttachmentPrewarmer(
             }
             inFlight.clear()
             if (clearCache) {
+                cacheClearGeneration++
+                uriInvalidationGeneration.clear()
+                slotInvalidationGeneration.clear()
                 cache.clear()
             }
         }
@@ -390,12 +424,14 @@ class SpeculativeAttachmentPrewarmer(
         incoming: AttachmentCacheKey,
         outToCancel: MutableList<Deferred<*>>,
     ) {
+        var invalidatedAny = false
         val cacheIt = cache.entries.iterator()
         while (cacheIt.hasNext()) {
             val e = cacheIt.next()
             if (e.value.key.slotKey == incoming.slotKey && e.key != incoming.keyHash) {
                 cacheIt.remove()
                 staleInvalidationsCount++
+                invalidatedAny = true
             }
         }
         val flightIt = inFlight.entries.iterator()
@@ -406,7 +442,20 @@ class SpeculativeAttachmentPrewarmer(
                 flightIt.remove()
                 staleInvalidationsCount++
                 cancellationsCount++
+                invalidatedAny = true
             }
+        }
+        if (invalidatedAny) {
+            bumpGenerationMapLocked(slotInvalidationGeneration, incoming.slotKey)
+        }
+    }
+
+    private fun bumpGenerationMapLocked(map: LinkedHashMap<String, Long>, key: String) {
+        val next = (map.remove(key) ?: 0L) + 1L
+        map[key] = next
+        while (map.size > MAX_TRACKED_GENERATION_KEYS) {
+            val eldest = map.entries.firstOrNull()?.key ?: break
+            map.remove(eldest)
         }
     }
 
@@ -463,6 +512,7 @@ class SpeculativeAttachmentPrewarmer(
         const val DEFAULT_MAX_CACHE_ENTRIES: Int = 2
         const val MAX_ALLOWED_CACHE_ENTRIES: Int = 2
         const val DEFAULT_ENTRY_TTL_MS: Long = 5L * 60_000L
+        private const val MAX_TRACKED_GENERATION_KEYS: Int = 512
 
         internal fun monotonicClockMs(): Long {
             val rt = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(0L)

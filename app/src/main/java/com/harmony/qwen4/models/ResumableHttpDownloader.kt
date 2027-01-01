@@ -341,11 +341,15 @@ object ResumableHttpDownloader {
         val chunkSize: Long,
         val completedChunks: Set<Int>,
         val sourceUrl: String = "",
+        val etag: String = "",
+        val lastModified: String = "",
     ) {
         fun toJson(): String = JSONObject().apply {
             put("total_bytes", totalBytes)
             put("chunk_size", chunkSize)
             put("source_url", sourceUrl)
+            if (etag.isNotBlank()) put("etag", etag)
+            if (lastModified.isNotBlank()) put("last_modified", lastModified)
             val arr = JSONArray()
             completedChunks.sorted().forEach { arr.put(it) }
             put("completed_chunks", arr)
@@ -357,6 +361,8 @@ object ResumableHttpDownloader {
                 val total = obj.optLong("total_bytes", 0L)
                 val csize = obj.optLong("chunk_size", DEFAULT_CHUNK_SIZE_BYTES)
                 val src = obj.optString("source_url", "")
+                val etag = obj.optString("etag", "")
+                val lastMod = obj.optString("last_modified", "")
                 val arr = obj.optJSONArray("completed_chunks")
                 val done = mutableSetOf<Int>()
                 if (arr != null) {
@@ -364,7 +370,7 @@ object ResumableHttpDownloader {
                         done += arr.optInt(i)
                     }
                 }
-                if (total > 0L && csize > 0L) ChunkMeta(total, csize, done, src) else null
+                if (total > 0L && csize > 0L) ChunkMeta(total, csize, done, src, etag, lastMod) else null
             } catch (_: Throwable) {
                 null
             }
@@ -425,12 +431,91 @@ object ResumableHttpDownloader {
         }
     }
 
+    internal data class ResumeValidatorMeta(
+        val sourceUrl: String,
+        val etag: String = "",
+        val lastModified: String = "",
+        val totalBytes: Long = -1L,
+    ) {
+        fun toJson(): String = JSONObject().apply {
+            put("source_url", sourceUrl)
+            if (etag.isNotBlank()) put("etag", etag)
+            if (lastModified.isNotBlank()) put("last_modified", lastModified)
+            put("total_bytes", totalBytes)
+        }.toString()
+
+        companion object {
+            fun load(file: File): ResumeValidatorMeta? {
+                if (!file.isFile) return null
+                return runCatching {
+                    val obj = JSONObject(file.readText(Charsets.UTF_8))
+                    ResumeValidatorMeta(
+                        sourceUrl = obj.optString("source_url", ""),
+                        etag = obj.optString("etag", ""),
+                        lastModified = obj.optString("last_modified", ""),
+                        totalBytes = obj.optLong("total_bytes", -1L),
+                    )
+                }.getOrNull()
+            }
+
+            fun save(file: File, meta: ResumeValidatorMeta) {
+                runCatching {
+                    val tmp = File(file.parentFile, "${file.name}.${UUID.randomUUID()}.tmp")
+                    FileOutputStream(tmp).use { fos ->
+                        fos.write(meta.toJson().toByteArray(Charsets.UTF_8))
+                        fos.flush()
+                        runCatching { fos.fd.sync() }
+                    }
+                    if (!tmp.renameTo(file)) {
+                        tmp.copyTo(file, overwrite = true)
+                        tmp.delete()
+                    }
+                }
+            }
+        }
+    }
+
+    internal fun isStrongEtag(etag: String?): Boolean {
+        val clean = etag?.trim().orEmpty()
+        if (clean.isEmpty() || clean.contains('\r') || clean.contains('\n')) return false
+        return !clean.startsWith("W/", ignoreCase = true)
+    }
+
+    internal fun selectIfRangeValidator(etag: String?, lastModified: String?): String? {
+        val cleanEtag = etag?.trim().orEmpty()
+        if (isStrongEtag(cleanEtag)) return cleanEtag
+        val cleanLm = lastModified?.trim().orEmpty()
+        if (cleanLm.isNotEmpty() && !cleanLm.contains('\r') && !cleanLm.contains('\n')) return cleanLm
+        return null
+    }
+
+    internal fun hasConflictingIdentityValidator(
+        savedEtag: String?,
+        savedLastModified: String?,
+        currentEtag: String?,
+        currentLastModified: String?,
+    ): Boolean {
+        val sEtag = savedEtag?.trim().orEmpty()
+        val cEtag = currentEtag?.trim().orEmpty()
+        if (isStrongEtag(sEtag) && isStrongEtag(cEtag)) {
+            return sEtag != cEtag
+        }
+        val sLm = savedLastModified?.trim().orEmpty()
+        val cLm = currentLastModified?.trim().orEmpty()
+        if (sLm.isNotEmpty() && cLm.isNotEmpty()) {
+            return sLm != cLm
+        }
+        return false
+    }
+
     data class ResolvedEndpoint(
         val resolvedUrl: String,
         val totalBytes: Long,
         val acceptsRanges: Boolean,
         val linkedSizeBytes: Long = -1L,
         val captivePortalHtmlDetected: Boolean = false,
+        val etag: String = "",
+        val lastModified: String = "",
     )
 
     data class Progress(
@@ -505,6 +590,12 @@ object ResumableHttpDownloader {
         return m.groupValues[1].toLongOrNull() ?: -1L
     }
 
+    fun parseContentRangeEnd(header: String?): Long {
+        if (header.isNullOrBlank()) return -1L
+        val m = Regex("""(?i)^bytes\s+(\d+)-(\d+)/(\d+|\*)$""").matchEntire(header.trim()) ?: return -1L
+        return m.groupValues[2].toLongOrNull() ?: -1L
+    }
+
     /**
      * Parses `X-Linked-Size` redirect headers (e.g. Hugging Face `/resolve/main/...` 302 responses)
      * declaring the exact expected artifact byte count before CDN redirection.
@@ -537,6 +628,15 @@ object ResumableHttpDownloader {
         ".q4rf",
         ".q4ep",
         ".q4p",
+        ".q4v",
+        ".q4t",
+        ".q4vo",
+        ".q4qr",
+        ".q4sc",
+        ".q4vp",
+        ".q4e",
+        ".q4vlocr",
+        ".q4ws",
         ".gguf",
         ".tflite",
         ".bin",
@@ -721,6 +821,8 @@ object ResumableHttpDownloader {
                         totalBytes = crTotal,
                         acceptsRanges = crTotal > 0L,
                         linkedSizeBytes = linkedSizeBytes,
+                        etag = resp.header("ETag").orEmpty().trim(),
+                        lastModified = resp.header("Last-Modified").orEmpty().trim(),
                     )
                 }
                 if (resp.isSuccessful) {
@@ -747,6 +849,8 @@ object ResumableHttpDownloader {
                         totalBytes = cl,
                         acceptsRanges = ar && cl > 0L,
                         linkedSizeBytes = linkedSizeBytes,
+                        etag = resp.header("ETag").orEmpty().trim(),
+                        lastModified = resp.header("Last-Modified").orEmpty().trim(),
                     )
                 }
                 return null
@@ -994,6 +1098,8 @@ object ResumableHttpDownloader {
                 requireExpectedSha256 = requireExpectedSha256,
                 stallTimeoutMs = stallTimeoutMs,
                 hasAlternateMirror = hasAlternateMirror,
+                resolvedEtag = resolved.etag,
+                resolvedLastModified = resolved.lastModified,
             )
         }
 
@@ -1016,6 +1122,8 @@ object ResumableHttpDownloader {
             hasAlternateMirror = hasAlternateMirror,
             expectedLinkedSizeBytes = resolved.linkedSizeBytes,
             metaFile = metaFile,
+            resolvedEtag = resolved.etag,
+            resolvedLastModified = resolved.lastModified,
         )
     }
 
@@ -1036,13 +1144,28 @@ object ResumableHttpDownloader {
         requireExpectedSha256: Boolean,
         stallTimeoutMs: Long = DownloadStallWatchdog.DEFAULT_STALL_TIMEOUT_MS,
         hasAlternateMirror: Boolean = false,
+        resolvedEtag: String = "",
+        resolvedLastModified: String = "",
     ): Result {
         val parent = destFile.parentFile ?: return Result(false, destFile, error = "Invalid parent dir")
         val chunks = computeChunkRanges(totalBytes, chunkSizeBytes)
 
-        // Load or initialize persistent 32 MiB chunk completion bitmap
-        val existingMeta = ChunkMeta.load(metaFile)?.takeIf {
-            it.totalBytes == totalBytes &&
+        // Load or initialize persistent 32 MiB chunk completion bitmap, invalidating stale progress
+        // when the same source rotated its strong ETag / Last-Modified validator (#305).
+        val loadedMeta = ChunkMeta.load(metaFile)
+        val sameSourceAsMeta = loadedMeta != null &&
+            (loadedMeta.sourceUrl.isBlank() || loadedMeta.sourceUrl == sourceUrl)
+        val identityMismatchWithMeta = loadedMeta != null &&
+            sameSourceAsMeta &&
+            hasConflictingIdentityValidator(
+                savedEtag = loadedMeta.etag,
+                savedLastModified = loadedMeta.lastModified,
+                currentEtag = resolvedEtag,
+                currentLastModified = resolvedLastModified,
+            )
+        val existingMeta = loadedMeta?.takeIf {
+            !identityMismatchWithMeta &&
+                it.totalBytes == totalBytes &&
                 it.chunkSize == chunkSizeBytes &&
                 partFile.isFile &&
                 partFile.length() == totalBytes
@@ -1052,6 +1175,20 @@ object ResumableHttpDownloader {
         if (existingMeta != null) {
             completedSet.addAll(existingMeta.completedChunks.filter { it in chunks.indices })
         }
+        val activeEtagRef = AtomicReference(
+            when {
+                isStrongEtag(resolvedEtag) -> resolvedEtag.trim()
+                existingMeta != null && sameSourceAsMeta && isStrongEtag(existingMeta.etag) -> existingMeta.etag.trim()
+                else -> ""
+            },
+        )
+        val activeLastModifiedRef = AtomicReference(
+            when {
+                resolvedLastModified.isNotBlank() -> resolvedLastModified.trim()
+                existingMeta != null && sameSourceAsMeta && existingMeta.lastModified.isNotBlank() -> existingMeta.lastModified.trim()
+                else -> ""
+            },
+        )
 
         // Sparse .part files created via RandomAccessFile.setLength() report logical length == totalBytes
         // with ~0 physical blocks allocated for uncompleted chunks; always preflight physical space for
@@ -1072,7 +1209,17 @@ object ResumableHttpDownloader {
                 RandomAccessFile(partFile, "rw").use { raf ->
                     raf.setLength(totalBytes)
                 }
-                ChunkMeta.save(metaFile, ChunkMeta(totalBytes, chunkSizeBytes, emptySet(), sourceUrl))
+                ChunkMeta.save(
+                    metaFile,
+                    ChunkMeta(
+                        totalBytes = totalBytes,
+                        chunkSize = chunkSizeBytes,
+                        completedChunks = emptySet(),
+                        sourceUrl = sourceUrl,
+                        etag = activeEtagRef.get(),
+                        lastModified = activeLastModifiedRef.get(),
+                    ),
+                )
             } catch (t: Throwable) {
                 runCatching { partFile.delete() }
                 runCatching { metaFile.delete() }
@@ -1199,6 +1346,10 @@ object ResumableHttpDownloader {
                                         var chunkBytesCommitted = 0L
                                         try {
                                             val targetUrl = cdnUrlRef.get()
+                                            val ifRangeVal = selectIfRangeValidator(
+                                                activeEtagRef.get(),
+                                                activeLastModifiedRef.get(),
+                                            )
                                             executeWithValidatedRedirects(
                                                 useParallelPool = true,
                                                 initialUrl = targetUrl,
@@ -1206,12 +1357,14 @@ object ResumableHttpDownloader {
                                                 networkProvider = networkProvider,
                                                 readTimeoutMsOverride = readTimeoutForMirror,
                                             ) { hopUrl ->
-                                                Request.Builder()
+                                                val rb = Request.Builder()
                                                     .url(hopUrl)
                                                     .header("User-Agent", "HarmonyQwen4-Android/1.0")
                                                     .header("Range", "bytes=${chunk.start}-${chunk.endInclusive}")
-                                                    .get()
-                                                    .build()
+                                                if (ifRangeVal != null) {
+                                                    rb.header("If-Range", ifRangeVal)
+                                                }
+                                                rb.get().build()
                                             }.use { resp ->
                                                 if ((resp.code == 401 || resp.code == 403) && !refreshedCdnOnce) {
                                                     refreshedCdnOnce = true
@@ -1261,8 +1414,57 @@ object ResumableHttpDownloader {
                                                     synchronized(queueLock) { queueLock.notifyAll() }
                                                     return@use
                                                 }
+                                                if (resp.code == 200 && chunks.size > 1 && ifRangeVal != null) {
+                                                    // Server rejected If-Range because the upstream artifact changed mid-download (#305).
+                                                    runCatching { partFile.delete() }
+                                                    runCatching { metaFile.delete() }
+                                                    fatalError.compareAndSet(
+                                                        null,
+                                                        "Upstream artifact changed mid-download (If-Range rejected on chunk ${chunk.index}) for ${destFile.name}. Partial download reset.",
+                                                    )
+                                                    synchronized(queueLock) { queueLock.notifyAll() }
+                                                    return@use
+                                                }
                                                 if (resp.code != 206 && !(resp.code == 200 && chunks.size == 1)) {
                                                     throw IllegalStateException("HTTP ${resp.code} on chunk ${chunk.index}")
+                                                }
+                                                val respEtag = resp.header("ETag").orEmpty().trim()
+                                                val respLastMod = resp.header("Last-Modified").orEmpty().trim()
+                                                if (hasConflictingIdentityValidator(
+                                                        savedEtag = activeEtagRef.get(),
+                                                        savedLastModified = activeLastModifiedRef.get(),
+                                                        currentEtag = respEtag,
+                                                        currentLastModified = respLastMod,
+                                                    )
+                                                ) {
+                                                    runCatching { partFile.delete() }
+                                                    runCatching { metaFile.delete() }
+                                                    fatalError.compareAndSet(
+                                                        null,
+                                                        "Upstream artifact ETag/Last-Modified changed mid-download on chunk ${chunk.index} for ${destFile.name}. Partial download reset.",
+                                                    )
+                                                    synchronized(queueLock) { queueLock.notifyAll() }
+                                                    return@use
+                                                }
+                                                if (isStrongEtag(respEtag)) {
+                                                    activeEtagRef.compareAndSet("", respEtag)
+                                                }
+                                                if (respLastMod.isNotBlank()) {
+                                                    activeLastModifiedRef.compareAndSet("", respLastMod)
+                                                }
+                                                if (resp.code == 206) {
+                                                    val crHeader = resp.header("Content-Range")
+                                                    val crStart = parseContentRangeStart(crHeader)
+                                                    val crEnd = parseContentRangeEnd(crHeader)
+                                                    val crTotal = parseContentRangeTotal(crHeader)
+                                                    if (crStart != chunk.start ||
+                                                        crEnd != chunk.endInclusive ||
+                                                        (crTotal > 0L && crTotal != totalBytes)
+                                                    ) {
+                                                        throw IllegalStateException(
+                                                            "Mismatched Content-Range on chunk ${chunk.index}: expected bytes ${chunk.start}-${chunk.endInclusive}/$totalBytes, got '${crHeader.orEmpty()}'",
+                                                        )
+                                                    }
                                                 }
                                                 val body = resp.body ?: throw IllegalStateException("Empty body on chunk ${chunk.index}")
                                                 var filePos = chunk.start
@@ -1361,7 +1563,17 @@ object ResumableHttpDownloader {
                                         synchronized(metaLock) {
                                             completedSet.add(chunk.index)
                                             try {
-                                                ChunkMeta.save(metaFile, ChunkMeta(totalBytes, chunkSizeBytes, completedSet.toSet(), sourceUrl))
+                                                ChunkMeta.save(
+                                                    metaFile,
+                                                    ChunkMeta(
+                                                        totalBytes = totalBytes,
+                                                        chunkSize = chunkSizeBytes,
+                                                        completedChunks = completedSet.toSet(),
+                                                        sourceUrl = sourceUrl,
+                                                        etag = activeEtagRef.get(),
+                                                        lastModified = activeLastModifiedRef.get(),
+                                                    ),
+                                                )
                                             } catch (t: Throwable) {
                                                 fatalError.compareAndSet(null, "Failed persisting chunk metadata: ${t.message ?: t::class.java.simpleName}")
                                             }
@@ -1463,8 +1675,11 @@ object ResumableHttpDownloader {
         hasAlternateMirror: Boolean = false,
         expectedLinkedSizeBytes: Long = -1L,
         metaFile: File? = null,
+        resolvedEtag: String = "",
+        resolvedLastModified: String = "",
     ): Result {
         val parent = destFile.parentFile ?: return Result(false, destFile, error = "Invalid target path")
+        val validatorFile = File("${partFile.absolutePath}.validator")
         var existingBytes = if (partFile.isFile) partFile.length() else 0L
         val hasParallelMetaInitially = metaFile?.exists() == true
         val existingExceedsExpectedInitially = hasParallelMetaInitially || (expectedSizeBytes > 0L && existingBytes > expectedSizeBytes)
@@ -1483,6 +1698,7 @@ object ResumableHttpDownloader {
         )
         val readTimeoutForMirror = if (hasAlternateMirror && stallTimeoutMs > 0L) stallTimeoutMs else 0L
         var allow416Reset = true
+        var allowIdentityReset = true
         var networkAttempts = 0
         while (true) {
             if (isCancelled()) {
@@ -1491,12 +1707,30 @@ object ResumableHttpDownloader {
             existingBytes = if (partFile.isFile) partFile.length() else 0L
             val parallelMeta = metaFile?.takeIf { it.exists() }
             val hasParallelMeta = parallelMeta != null
-            // Defer deleting an oversized or sparse parallel .part/.part.meta until AFTER validating
-            // the server response is not a captive-portal HTML page or X-Linked-Size mismatch!
-            val requestRangeOffset = if (hasParallelMeta || (expectedSizeBytes > 0L && existingBytes > expectedSizeBytes)) {
+            val savedValidator = if (existingBytes > 0L && !hasParallelMeta) ResumeValidatorMeta.load(validatorFile) else null
+            val sameSourceAsSaved = savedValidator != null &&
+                (savedValidator.sourceUrl.isBlank() || savedValidator.sourceUrl == sourceUrl)
+            val preflightIdentityMismatch = savedValidator != null && sameSourceAsSaved && hasConflictingIdentityValidator(
+                savedEtag = savedValidator.etag,
+                savedLastModified = savedValidator.lastModified,
+                currentEtag = resolvedEtag,
+                currentLastModified = resolvedLastModified,
+            )
+            // Defer deleting an oversized, stale-validator, or sparse parallel .part/.part.meta until
+            // AFTER validating the server response is not a captive-portal HTML page or X-Linked-Size mismatch!
+            val requestRangeOffset = if (
+                hasParallelMeta ||
+                preflightIdentityMismatch ||
+                (expectedSizeBytes > 0L && existingBytes > expectedSizeBytes)
+            ) {
                 0L
             } else {
                 existingBytes
+            }
+            val ifRangeHeader = if (requestRangeOffset > 0L && savedValidator != null && sameSourceAsSaved) {
+                selectIfRangeValidator(savedValidator.etag, savedValidator.lastModified)
+            } else {
+                null
             }
 
             var retryFromScratch = false
@@ -1514,6 +1748,9 @@ object ResumableHttpDownloader {
                         .header("User-Agent", "HarmonyQwen4-Android/1.0")
                     if (requestRangeOffset > 0L) {
                         reqBuilder.header("Range", "bytes=$requestRangeOffset-")
+                        if (ifRangeHeader != null) {
+                            reqBuilder.header("If-Range", ifRangeHeader)
+                        }
                     }
                     reqBuilder.build()
                 }.use { resp ->
@@ -1581,6 +1818,8 @@ object ResumableHttpDownloader {
                             )
                         }
                         val appendMode = resp.code == 206 && requestRangeOffset > 0L
+                        val respEtag = resp.header("ETag").orEmpty().trim()
+                        val respLastMod = resp.header("Last-Modified").orEmpty().trim()
                         if (appendMode) {
                             val crHeader = resp.header("Content-Range")
                             val crStart = parseContentRangeStart(crHeader)
@@ -1591,6 +1830,30 @@ object ResumableHttpDownloader {
                                     error = "Mismatched Content-Range start offset on HTTP 206 resume (expected $requestRangeOffset, got '${crHeader.orEmpty()}')",
                                     usedUrl = sourceUrl,
                                 )
+                            }
+                            if (savedValidator != null && sameSourceAsSaved && hasConflictingIdentityValidator(
+                                    savedEtag = savedValidator.etag,
+                                    savedLastModified = savedValidator.lastModified,
+                                    currentEtag = respEtag,
+                                    currentLastModified = respLastMod,
+                                )
+                            ) {
+                                // Server ignored If-Range and returned 206 for a rotated upstream file (#305):
+                                // reset stale .part and restart cleanly from byte 0 instead of splicing!
+                                if (!allowIdentityReset) {
+                                    return Result(
+                                        false,
+                                        destFile,
+                                        error = "Upstream artifact ETag/Last-Modified mismatch persisted on resume for ${destFile.name}",
+                                        usedUrl = sourceUrl,
+                                    )
+                                }
+                                allowIdentityReset = false
+                                runCatching { partFile.delete() }
+                                runCatching { validatorFile.delete() }
+                                existingBytes = 0L
+                                retryFromScratch = true
+                                return@use
                             }
                         }
                         val effectiveBaseBytes = if (appendMode) existingBytes else 0L
@@ -1636,10 +1899,24 @@ object ResumableHttpDownloader {
 
                             if (!appendMode) {
                                 parallelMeta?.let { runCatching { it.delete() } }
+                                runCatching { validatorFile.delete() }
                                 if (hasParallelMeta || existingBytes > 0L) {
                                     runCatching { partFile.delete() }
                                     existingBytes = 0L
                                 }
+                            }
+                            val effectiveValidatorEtag = respEtag.ifBlank { resolvedEtag.trim() }
+                            val effectiveValidatorLm = respLastMod.ifBlank { resolvedLastModified.trim() }
+                            if (effectiveValidatorEtag.isNotBlank() || effectiveValidatorLm.isNotBlank()) {
+                                ResumeValidatorMeta.save(
+                                    validatorFile,
+                                    ResumeValidatorMeta(
+                                        sourceUrl = sourceUrl,
+                                        etag = effectiveValidatorEtag,
+                                        lastModified = effectiveValidatorLm,
+                                        totalBytes = totalBytes,
+                                    ),
+                                )
                             }
 
                             var written = existingBytes
@@ -1807,6 +2084,7 @@ object ResumableHttpDownloader {
         chunksDownloaded: Int,
         requireExpectedSha256: Boolean = false,
     ): Result {
+        val validatorFile = File("${partFile.absolutePath}.validator")
         return try {
             val actualSha = computeSha256(partFile)
             val normExpected = expectedSha256.trim().lowercase(Locale.ROOT)
@@ -1815,6 +2093,7 @@ object ResumableHttpDownloader {
             if (requireExpectedSha256 && !SHA256_HEX_64_RE.matches(normExpected)) {
                 partFile.delete()
                 if (metaFile.exists()) metaFile.delete()
+                if (validatorFile.exists()) validatorFile.delete()
                 return Result(
                     success = false,
                     destFile = destFile,
@@ -1827,6 +2106,7 @@ object ResumableHttpDownloader {
             if (normExpected.isNotEmpty() && !SHA256_HEX_64_RE.matches(normExpected)) {
                 partFile.delete()
                 if (metaFile.exists()) metaFile.delete()
+                if (validatorFile.exists()) validatorFile.delete()
                 return Result(
                     success = false,
                     destFile = destFile,
@@ -1839,6 +2119,7 @@ object ResumableHttpDownloader {
             if (normExpected.length == 64 && actualSha != normExpected) {
                 partFile.delete()
                 if (metaFile.exists()) metaFile.delete()
+                if (validatorFile.exists()) validatorFile.delete()
                 return Result(
                     success = false,
                     destFile = destFile,
@@ -1857,6 +2138,7 @@ object ResumableHttpDownloader {
                 }
             }
             if (metaFile.exists()) metaFile.delete()
+            if (validatorFile.exists()) validatorFile.delete()
             Result(
                 success = true,
                 destFile = destFile,

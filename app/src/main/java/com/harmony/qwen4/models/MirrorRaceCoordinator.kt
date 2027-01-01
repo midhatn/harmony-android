@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.models
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
@@ -121,53 +124,69 @@ class MirrorProbeCoordinator(
             }
         }
 
-        // Single-flight CompletableDeferred coalescing
-        val newDeferred = CompletableDeferred<MirrorProbeOutcome>()
-        val existing = inFlight.putIfAbsent(key, newDeferred)
-        if (existing != null) {
-            val sharedRes = existing.await()
-            return if (sharedRes.url == url) {
-                sharedRes
-            } else {
-                sharedRes.copy(url = url, resolvedEndpoint = null)
-            }
-        }
-
-        return try {
-            val t0 = clockMs()
-            val timed = withTimeoutOrNull(probeTimeoutMs.coerceAtLeast(100L)) {
-                runCatching { probeFn(url) }.getOrElse { err ->
-                    MirrorProbeOutcome(
-                        url = url,
-                        host = hostOf(url),
-                        reachable = false,
-                        latencyMs = (clockMs() - t0).coerceAtLeast(0L),
-                        error = err.message ?: err::class.java.simpleName,
-                    )
+        // Single-flight CompletableDeferred coalescing (loop so if a cancelled leader aborts its
+        // deferred while a coalesced waiter is still active, the waiter seamlessly retries without
+        // poisoning the mirror's failure cooldown, #242.7).
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val newDeferred = CompletableDeferred<MirrorProbeOutcome>()
+            val existing = inFlight.putIfAbsent(key, newDeferred)
+            if (existing != null) {
+                val sharedRes = try {
+                    existing.await()
+                } catch (ce: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    continue
+                }
+                return if (sharedRes.url == url) {
+                    sharedRes
+                } else {
+                    sharedRes.copy(url = url, resolvedEndpoint = null)
                 }
             }
-            val outcome = timed ?: MirrorProbeOutcome(
-                url = url,
-                host = hostOf(url),
-                reachable = false,
-                latencyMs = probeTimeoutMs,
-                error = "Mirror probe timed out after ${probeTimeoutMs}ms",
-            )
-            val finishNow = clockMs()
-            if (outcome.reachable) {
-                failedUntilByKey.remove(key)
-                recentOkByKey[key] = CachedProbe(outcome, finishNow)
-            } else {
-                recentOkByKey.remove(key)
-                failedUntilByKey[key] = finishNow + failTtlMs
+
+            return try {
+                val t0 = clockMs()
+                val timed = withTimeoutOrNull(probeTimeoutMs.coerceAtLeast(100L)) {
+                    try {
+                        probeFn(url)
+                    } catch (ce: CancellationException) {
+                        // Never swallow CancellationException into reachable=false / 10-min cooldown (#242.7).
+                        throw ce
+                    } catch (err: Throwable) {
+                        MirrorProbeOutcome(
+                            url = url,
+                            host = hostOf(url),
+                            reachable = false,
+                            latencyMs = (clockMs() - t0).coerceAtLeast(0L),
+                            error = err.message ?: err::class.java.simpleName,
+                        )
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+                val outcome = timed ?: MirrorProbeOutcome(
+                    url = url,
+                    host = hostOf(url),
+                    reachable = false,
+                    latencyMs = probeTimeoutMs,
+                    error = "Mirror probe timed out after ${probeTimeoutMs}ms",
+                )
+                val finishNow = clockMs()
+                if (outcome.reachable) {
+                    failedUntilByKey.remove(key)
+                    recentOkByKey[key] = CachedProbe(outcome, finishNow)
+                } else {
+                    recentOkByKey.remove(key)
+                    failedUntilByKey[key] = finishNow + failTtlMs
+                }
+                newDeferred.complete(outcome)
+                outcome
+            } catch (t: Throwable) {
+                newDeferred.completeExceptionally(t)
+                throw t
+            } finally {
+                inFlight.remove(key, newDeferred)
             }
-            newDeferred.complete(outcome)
-            outcome
-        } catch (t: Throwable) {
-            newDeferred.completeExceptionally(t)
-            throw t
-        } finally {
-            inFlight.remove(key, newDeferred)
         }
     }
 

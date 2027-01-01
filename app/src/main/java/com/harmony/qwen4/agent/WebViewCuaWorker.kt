@@ -739,6 +739,7 @@ class AndroidSandboxedWebViewDriver(
 ) : WebViewTabDriver {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val tabStateLock = Any()
     private val activeTabs = ConcurrentHashMap<String, WebView>()
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -769,11 +770,22 @@ class AndroidSandboxedWebViewDriver(
                         deferred.completeExceptionally(err)
                     },
                 )
-                if (cancelledBeforeInit.get() || deferred.isCompleted) {
+                // Atomically check cancellation and publish into activeTabs under tabStateLock
+                // to prevent permanent WebView leak on concurrent timeout/cancel TOCTOU (#242.6).
+                var shouldDestroyNew = false
+                var replacedOld: WebView? = null
+                synchronized(tabStateLock) {
+                    if (cancelledBeforeInit.get() || deferred.isCompleted) {
+                        shouldDestroyNew = true
+                    } else {
+                        replacedOld = activeTabs.put(tabId, wv)
+                    }
+                }
+                if (shouldDestroyNew) {
                     destroyWebViewOnMain(wv)
                     return@post
                 }
-                activeTabs.put(tabId, wv)?.let { destroyWebViewOnMain(it) }
+                replacedOld?.let { destroyWebViewOnMain(it) }
                 wv.loadUrl(url)
             } catch (t: Throwable) {
                 deferred.completeExceptionally(t)
@@ -782,8 +794,13 @@ class AndroidSandboxedWebViewDriver(
         return try {
             withTimeout(TAB_LOAD_TIMEOUT_MS) { deferred.await() }
         } finally {
-            cancelledBeforeInit.set(true)
-            cancelTab(tabId)
+            val removed = synchronized(tabStateLock) {
+                cancelledBeforeInit.set(true)
+                activeTabs.remove(tabId)
+            }
+            if (removed != null) {
+                mainHandler.post { destroyWebViewOnMain(removed) }
+            }
         }
     }
 
@@ -845,11 +862,21 @@ class AndroidSandboxedWebViewDriver(
                         deferred.completeExceptionally(err)
                     },
                 )
-                if (cancelledBeforeInit.get() || deferred.isCompleted) {
+                // Atomically check cancellation and publish into activeTabs under tabStateLock (#242.6).
+                var shouldDestroyNew = false
+                var replacedOld: WebView? = null
+                synchronized(tabStateLock) {
+                    if (cancelledBeforeInit.get() || deferred.isCompleted) {
+                        shouldDestroyNew = true
+                    } else {
+                        replacedOld = activeTabs.put(tabId, wv)
+                    }
+                }
+                if (shouldDestroyNew) {
                     destroyWebViewOnMain(wv)
                     return@post
                 }
-                activeTabs.put(tabId, wv)?.let { destroyWebViewOnMain(it) }
+                replacedOld?.let { destroyWebViewOnMain(it) }
                 wv.loadUrl(url)
             } catch (t: Throwable) {
                 deferred.completeExceptionally(t)
@@ -858,19 +885,40 @@ class AndroidSandboxedWebViewDriver(
         return try {
             withTimeout(TAB_LOAD_TIMEOUT_MS) { deferred.await() }
         } finally {
-            cancelledBeforeInit.set(true)
-            cancelTab(tabId)
+            val removed = synchronized(tabStateLock) {
+                cancelledBeforeInit.set(true)
+                activeTabs.remove(tabId)
+            }
+            if (removed != null) {
+                mainHandler.post { destroyWebViewOnMain(removed) }
+            }
         }
     }
 
     override fun cancelTab(tabId: String) {
-        val wv = activeTabs.remove(tabId) ?: return
+        val wv = synchronized(tabStateLock) { activeTabs.remove(tabId) } ?: return
         mainHandler.post { destroyWebViewOnMain(wv) }
     }
 
     override fun cancelAllTabs() {
-        val keys = activeTabs.keys.toList()
-        for (k in keys) cancelTab(k)
+        // Drain safely under tabStateLock instead of ConcurrentHashMap.keys.toList(), which can
+        // throw NoSuchElementException on concurrent removal of the sole entry (#242.6).
+        val toDestroy = synchronized(tabStateLock) {
+            val drained = ArrayList<WebView>(activeTabs.size)
+            val it = activeTabs.values.iterator()
+            while (it.hasNext()) {
+                drained.add(it.next())
+            }
+            activeTabs.clear()
+            drained
+        }
+        if (toDestroy.isNotEmpty()) {
+            mainHandler.post {
+                for (wv in toDestroy) {
+                    destroyWebViewOnMain(wv)
+                }
+            }
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
