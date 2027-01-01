@@ -89,27 +89,26 @@ class SimplifiedThreePackUxUnitTest {
         assertFalse("Core AI must NOT include Image Generation files", core.any { it.role == ModelRole.IMAGE_PACK })
         assertFalse("Core AI must NOT include Voice files", core.any { it.role == ModelRole.AUDIO_PACK })
 
-        // Voice Pack (7 files): Cohere Transcribe 2.0 2B + Supertonic-3 Q8 + Smart Turn v3.2 +
-        // 4 v4.1 Audio-Visual Video Pack Q4AU v1 artifacts (14.394 MiB transparently bundled under Option 2)
-        assertEquals(7, voice.size)
+        // Voice, AV-Video & Quran Hifz Pack (9 files, 344.27 MiB, 100% Apache-2.0/MIT/BSD/CC-BY-3.0):
+        // Cohere 2.0 Nano + Smart Turn v3.2 + 4 AV-Video (FaceDetector-small) + 3 Tilawa v3.2.0
+        assertEquals(9, voice.size)
         assertTrue(voice.all { it.role == ModelRole.AUDIO_PACK })
         assertEquals(
             setOf(
-                AudioModelCatalog.V4_COHERE_2B_FILENAME,
-                AudioModelCatalog.V4_SUPERTONIC3_Q8_FILENAME,
+                AudioModelCatalog.V5_COHERE_NANO_FILENAME,
                 AudioModelCatalog.SMART_TURN_V3_FILENAME,
                 AudioModelCatalog.V41_AV_CED_TINY_FILENAME,
                 AudioModelCatalog.V41_AV_CAMPP_FILENAME,
-                AudioModelCatalog.V41_AV_YUNET_FILENAME,
+                AudioModelCatalog.V5_AV_FACEDET_FILENAME,
                 AudioModelCatalog.V41_AV_LRASD_FILENAME,
+                AudioModelCatalog.V42_TILAWA_STREAM_FILENAME,
+                AudioModelCatalog.V42_TILAWA_VERIFIER_FILENAME,
+                AudioModelCatalog.V42_TILAWA_REF_FILENAME,
             ),
             voice.map { it.filename }.toSet(),
         )
         assertEquals(
-            AudioModelCatalog.V4_COHERE_2B_SIZE_BYTES +
-                AudioModelCatalog.V4_SUPERTONIC3_Q8_SIZE_BYTES +
-                AudioModelCatalog.V4_SMART_TURN_SIZE_BYTES +
-                AudioModelCatalog.AV_VIDEO_PACK_TOTAL_BYTES,
+            AudioModelCatalog.DEFAULT_VOICE_BUNDLE_TOTAL_BYTES,
             voice.sumOf { it.sizeBytes },
         )
 
@@ -146,8 +145,9 @@ class SimplifiedThreePackUxUnitTest {
             assertTrue("Expected 64-hex sha256 for ${art.filename}", hex64.matches(art.sha256))
             assertTrue("Expected allowlisted official URL for ${art.filename}", ModelCatalog.isAllowedDownloadUrl(art.downloadUrl))
             assertTrue(
-                "v4.0.0 artifact MUST point exclusively to MidhatN/Harmony-v4: ${art.downloadUrl}",
-                art.downloadUrl.startsWith(ModelCatalog.HF_BASE_URL),
+                "Catalog artifact MUST point exclusively to allowlisted Harmony-v5 or Harmony-v4: ${art.downloadUrl}",
+                art.downloadUrl.startsWith(ModelCatalog.HF_V5_BASE_URL) ||
+                    art.downloadUrl.startsWith(ModelCatalog.HF_BASE_URL),
             )
         }
     }
@@ -244,7 +244,7 @@ class SimplifiedThreePackUxUnitTest {
     @Test
     fun unifiedPackProgressComputesNotInstalledDownloadingPausedAndInstalledAccurately() {
         val voiceArts = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.VOICE)
-        assertEquals(7, voiceArts.size)
+        assertEquals(9, voiceArts.size)
         val total = voiceArts.sumOf { it.sizeBytes }
         val asr = voiceArts[0]
         val tts = voiceArts[1]
@@ -277,19 +277,20 @@ class SimplifiedThreePackUxUnitTest {
         )
         assertEquals(HarmonyPackStatus.DOWNLOADING, pDl.status)
         assertEquals(asr.sizeBytes + halfTts, pDl.downloadedBytes)
-        assertTrue(pDl.percent in 90..98)
+        assertTrue("Expected Cohere Nano + 50% Smart Turn progress in 78..98%, got ${pDl.percent}", pDl.percent in 78..98)
         assertTrue(pDl.etaSeconds > 0L)
 
-        // 3. Paused partial (ASR done, TTS paused with partial chunk)
+        // 3. Paused partial (ASR done, second artifact paused with partial chunk)
+        val partialSecond = (tts.sizeBytes / 2L).coerceAtLeast(1L)
         val pPaused = HarmonyPackCatalog.computePackProgress(
             packId = HarmonyPackId.VOICE,
             artifacts = voiceArts,
             installedSizesByFilename = mapOf(asr.filename to asr.sizeBytes),
-            partialSizesByFilename = mapOf(tts.filename to 50_000_000L),
+            partialSizesByFilename = mapOf(tts.filename to partialSecond),
         )
         assertEquals(HarmonyPackStatus.PAUSED_PARTIAL, pPaused.status)
-        assertEquals(asr.sizeBytes + 50_000_000L, pPaused.downloadedBytes)
-        assertEquals(total - (asr.sizeBytes + 50_000_000L), pPaused.remainingBytes)
+        assertEquals(asr.sizeBytes + partialSecond, pPaused.downloadedBytes)
+        assertEquals(total - (asr.sizeBytes + partialSecond), pPaused.remainingBytes)
 
         // 4. Installed (all 7 Option 2 Voice & Video Audio Pack files present)
         val pDone = HarmonyPackCatalog.computePackProgress(

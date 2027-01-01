@@ -68,6 +68,7 @@ import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.PrefixCacheSummary
 import com.harmony.qwen4.models.StorageSummary
 import com.harmony.qwen4.ocr.WaraqaOcrPackChoice
+import com.harmony.qwen4.quran.TilawaPassage
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -202,6 +203,7 @@ data class ChatMessage(
     val flagCategory: String = "",
     val recalledContext: String = "",
     val visionGroundingBadge: String = "",
+    val mushafPassageRef: String = "",
     val generatedImageRefs: List<String> = emptyList(),
     val generatedImageAspect: String = "1:1",
     val imageGenState: ImageGenerationUiState? = null,
@@ -435,6 +437,9 @@ data class HarmonyUiState(
     val flagCount: Int = 0,
     val activeArtifact: WebArtifact? = null,
     val showLiveVoice: Boolean = false,
+    val liveVoiceInitialHifzMode: Boolean = false,
+    val hifzInitialPassage: TilawaPassage? = null,
+    val lastMushafPassage: TilawaPassage? = null,
     // On-device Self-Improving Memory & Rules + Temporary/Incognito Chat
     val memoryEnabled: Boolean = HarmonyPreferences.DEFAULT_MEMORY_ENABLED,
     val memoryAutoLearn: Boolean = HarmonyPreferences.DEFAULT_MEMORY_AUTO_LEARN,
@@ -463,11 +468,13 @@ data class HarmonyUiState(
     val lastWorkspaceUndoSummary: String = "",
     // Day-One Offline Creative Studio (Slide -> Editable PPTX & Picture -> Live Code)
     val creativeStudio: CreativeStudioUiState = CreativeStudioUiState(),
-    // Wave v2.2 / v3.0 Offline Bilingual Audio (Cohere Transcribe 2.0 Nano + SILMA TTS) & Cross-Device Workflows
+    // Harmony v5.0 Clean-License Offline Bilingual Voice (Cohere 2.0 Nano + Android Native Offline TTS + Smart Turn v3.2 + Tilawa v3.2.0)
     val neuralVoiceTtsEnabled: Boolean = HarmonyPreferences.DEFAULT_NEURAL_VOICE_TTS_ENABLED,
     val audioAsrPackInstalled: Boolean = false,
-    val audioTtsPackInstalled: Boolean = false,
+    val audioTtsPackInstalled: Boolean = true,
     val audioSmartTurnInstalled: Boolean = false,
+    val audioTilawaPackInstalled: Boolean = false,
+    val tilawaMemoryTrimNonce: Long = 0L,
     val audioNativeEngineLoaded: Boolean = false,
     val isTranscribingAudioNote: Boolean = false,
     val audioNoteVerbatimMode: Boolean = false,

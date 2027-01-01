@@ -254,6 +254,7 @@ fun ModelsScreen(
         state.audioAsrPackInstalled,
         state.audioTtsPackInstalled,
         state.audioSmartTurnInstalled,
+        state.audioTilawaPackInstalled,
     ) {
         HarmonyPackCatalog.USER_VISIBLE_PACKS.associate { desc ->
             val arts = packArtifactsMap[desc.id].orEmpty()
@@ -270,8 +271,8 @@ fun ModelsScreen(
                     HarmonyPackId.CORE_AI -> false
                     HarmonyPackId.IMAGE_GENERATION -> ImageModelCatalog.defaultOfficialPack().id in state.installedImagePackIds
                     HarmonyPackId.VOICE -> state.audioAsrPackInstalled &&
-                        state.audioTtsPackInstalled &&
-                        state.audioSmartTurnInstalled
+                        state.audioSmartTurnInstalled &&
+                        state.audioTilawaPackInstalled
                 }
             }
             desc.id to HarmonyPackCatalog.computePackProgress(

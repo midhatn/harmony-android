@@ -509,10 +509,10 @@ class V41A11yArabicBidiPermsUnitTest {
         assertTrue(hasBalancedBidiIsolates(cpuNoticeAr))
 
         val voiceSubAr = ArabicStrings.packVoiceSubtitle
-        assertTrue(voiceSubAr.contains("${BIDI_LRI}Cohere Transcribe 2.0${BIDI_PDI}"))
-        assertTrue(voiceSubAr.contains("و ${BIDI_LRI}Supertonic-3${BIDI_PDI}"))
+        assertTrue(voiceSubAr.contains("${BIDI_LRI}Cohere Transcribe 2.0 Nano${BIDI_PDI}"))
         assertTrue(voiceSubAr.contains("و ${BIDI_LRI}Smart Turn v3.2${BIDI_PDI}"))
-        assertFalse(voiceSubAr.contains("وSupertonic"))
+        assertTrue(voiceSubAr.contains("و ${BIDI_LRI}Tilawa v3.2.0${BIDI_PDI}"))
+        assertFalse(voiceSubAr.contains("Supertonic"))
         assertFalse(voiceSubAr.contains("وSmart"))
         assertTrue(hasBalancedBidiIsolates(voiceSubAr))
 

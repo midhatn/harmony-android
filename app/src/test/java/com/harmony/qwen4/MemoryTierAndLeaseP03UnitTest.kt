@@ -420,9 +420,6 @@ class MemoryTierAndLeaseP03UnitTest {
         val asrFile = File(audioDir, AudioModelCatalog.BYOM_COHERE_CUSTOM_FILENAME).apply {
             writeBytes(buildSyntheticQ4auBytes(AudioModelKind.COHERE_ASR2.headerCode, sampleRate = 16_000))
         }
-        val ttsFile = File(audioDir, AudioModelCatalog.BYOM_AUDAR_CUSTOM_FILENAME).apply {
-            writeBytes(buildSyntheticQ4auBytes(AudioModelKind.AUDAR_TTS_NEUCODEC.headerCode, sampleRate = 24_000))
-        }
         val openedPairs = mutableListOf<Pair<String, String>>()
         var closeCount = 0
         val fakeBackend = object : HarmonyAudioBackend {
@@ -462,19 +459,18 @@ class MemoryTierAndLeaseP03UnitTest {
         assertEquals(asrFile.absolutePath to "", openedPairs.last())
         assertFalse("8 GB turn-taking must auto-release ASR immediately after transcribe", orch8.hasActiveNativeSession)
 
-        val sp = orch8.speakOrFallback("Hello 8 GB world", neuralVoiceEnabled = true) { }
-        assertTrue("Neural TTS must succeed on 8 GB turn-taking", sp.usedNeuralEngine)
-        assertTrue("Playback must complete cleanly after releasing TTS weights", playbackInvoked)
-        assertEquals("" to ttsFile.absolutePath, openedPairs.last())
-        assertFalse("8 GB turn-taking must release TTS weights immediately after synthesis", orch8.hasActiveNativeSession)
-        assertTrue("Both single-component sessions must have closed cleanly", closeCount >= 2)
+        var systemTtsFallbackCalled = false
+        val sp = orch8.speakOrFallback("Hello 8 GB world", neuralVoiceEnabled = true) { systemTtsFallbackCalled = true }
+        assertFalse("v5.0 uses Android native offline TTS (no neural .q4aud TTS)", sp.usedNeuralEngine)
+        assertTrue("v5.0 must route TTS cleanly to Android native offline TextToSpeech", sp.fellBackToSystemTts && systemTtsFallbackCalled)
+        assertFalse("8 GB turn-taking must keep native session closed after TTS", orch8.hasActiveNativeSession)
+        assertTrue("ASR session must have closed cleanly", closeCount >= 1)
 
-        // Phase-aware handle resolver strictly isolates ASR_LISTENING vs LLM_THINKING (0L) vs TTS_SPEAKING on 8 GB
+        // Phase-aware handle resolver strictly isolates ASR_LISTENING vs LLM_THINKING (0L) vs TTS_SPEAKING (0L native TTS) on 8 GB
         assertEquals(0L, orch8.getOrOpenSessionHandleForPhase(VoiceTurnPhase.LLM_THINKING))
         assertEquals(101L, orch8.getOrOpenSessionHandleForPhase(VoiceTurnPhase.ASR_LISTENING))
         assertEquals(asrFile.absolutePath to "", openedPairs.last())
-        assertEquals(101L, orch8.getOrOpenSessionHandleForPhase(VoiceTurnPhase.TTS_SPEAKING))
-        assertEquals("" to ttsFile.absolutePath, openedPairs.last())
+        assertEquals(0L, orch8.getOrOpenSessionHandleForPhase(VoiceTurnPhase.TTS_SPEAKING))
         orch8.releaseNativeSession()
 
         // Contrast: 12 GB uses ELASTIC_SHRINK_COEXIST; healthy 16 GB+ preserves LeaseRequirement.NONE (GAP-A02)
@@ -744,9 +740,6 @@ class MemoryTierAndLeaseP03UnitTest {
         File(audioDir, AudioModelCatalog.BYOM_COHERE_CUSTOM_FILENAME).apply {
             writeBytes(buildSyntheticQ4auBytes(AudioModelKind.COHERE_ASR2.headerCode, sampleRate = 16_000))
         }
-        File(audioDir, AudioModelCatalog.BYOM_AUDAR_CUSTOM_FILENAME).apply {
-            writeBytes(buildSyntheticQ4auBytes(AudioModelKind.AUDAR_TTS_NEUCODEC.headerCode, sampleRate = 24_000))
-        }
 
         val nextHandleId = AtomicLong(200L)
         val liveHandles = ConcurrentHashMap<Long, Pair<String, String>>()
@@ -878,6 +871,7 @@ class MemoryTierAndLeaseP03UnitTest {
             override fun flushImmediately() {}
             override fun release() {}
         }
+        val fallbackClauses = CopyOnWriteArrayList<String>()
         val session = FullDuplexVoiceSession(
             backend = trackingBackend,
             playbackSink = sink,
@@ -886,7 +880,10 @@ class MemoryTierAndLeaseP03UnitTest {
                     bargeInCount.incrementAndGet()
                 }
                 override fun onUtteranceTranscribed(epoch: Long, transcript: String, language: String) {}
-                override fun onFallbackToSystemTts(epoch: Long, clauseText: String) {}
+                override fun onFallbackToSystemTts(epoch: Long, clauseText: String) {
+                    fallbackClauses += clauseText
+                    ttsEnteredLatchRef.get().countDown()
+                }
                 override fun onAssistantPlaybackDrained(epoch: Long) {
                     drainedEpochs += epoch
                 }
@@ -906,13 +903,12 @@ class MemoryTierAndLeaseP03UnitTest {
         assertFalse("No audio weights may remain mapped during LLM_THINKING", orch8.hasActiveNativeSession)
 
         // Step B: Multi-threaded barge-in + concurrent release + ASR swap stress (4 cycles, 0 UAF, 0 ASR+TTS overlap!)
-        holdTtsUntilAborted.set(true)
         repeat(4) { cycle ->
             val enteredLatch = CountDownLatch(1)
             ttsEnteredLatchRef.set(enteredLatch)
             val ep = if (cycle == 0) epThink else session.beginAssistantTurn()
             session.onAssistantTokenDelta(ep, "Streaming clause number $cycle for UAF concurrency proof. ")
-            assertTrue("TTS worker must enter synthesizePcm16Streaming on cycle $cycle", enteredLatch.await(2_000L, TimeUnit.MILLISECONDS))
+            assertTrue("Android native offline TTS callback must fire on cycle $cycle", enteredLatch.await(2_000L, TimeUnit.MILLISECONDS))
 
             // Concurrently run 20 ms VAD ticks, barge-in, weight release, AND an ASR borrow swap!
             val asrResult = arrayOf<String?>(null)
@@ -933,7 +929,7 @@ class MemoryTierAndLeaseP03UnitTest {
         assertEquals("Zero native UAF violations permitted across concurrent barge-in/swap/close", 0, uafViolations.get())
         assertEquals("Zero ASR+TTS co-residence permitted on 8 GB turn-taking", 0, coResidenceViolations.get())
         assertEquals("Zero double-close violations permitted", 0, doubleCloseViolations.get())
-        assertTrue("Barge-in must invoke abortTts safely under ref-count", abortCalls.get() >= 4)
+        assertTrue("Android native offline TTS clauses must be delivered across all 4 cycles", fallbackClauses.size >= 4)
         assertTrue("Barge-in callback must fire on each interrupt", bargeInCount.get() >= 4)
 
         // Step C: Normal StreamDone fires onAssistantPlaybackDrained(epoch), and stop() opens 0 .q4aud files!

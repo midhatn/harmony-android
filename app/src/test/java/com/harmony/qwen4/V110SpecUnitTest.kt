@@ -109,11 +109,11 @@ class V110SpecUnitTest {
         assertTrue(flagship.isDefault)
         assertEquals("Apache-2.0", flagship.licenseSpdx)
         assertEquals(4, flagship.defaultSteps)
-        assertEquals(4_668_816_318L, flagship.totalDiskBytes)
+        assertEquals(4_625_501_118L, flagship.totalDiskBytes)
         assertEquals("4.3 GB", ImageModelCatalog.formatPackSizeGb(flagship.totalDiskBytes))
         assertEquals("flux2_klein_4b_dit_v8_universal_8gb_etn2.q4img", flagship.ditFilename)
         assertEquals("qwen3_4b_te27_v8_w4g64_cv2_etn2_q8emb.q4img", flagship.teFilename)
-        assertEquals("vae_flux2_v8_bf16.q4img", flagship.vaeFilename)
+        assertEquals("vae_flux2_v5_small_dec_bf16.q4img", flagship.vaeFilename)
         assertEquals("flux2_qwen3_tokenizer.json", flagship.tokenizerFilename)
 
         // Legacy Ming-Image-0.2-Design hidden from default consumer catalog picker while preserving legacy compat metadata
@@ -141,7 +141,7 @@ class V110SpecUnitTest {
             flagship.totalDiskBytes,
             fluxArts.sumOf { it.sizeBytes + (it.companionArtifact?.sizeBytes ?: 0L) },
         )
-        assertTrue(fluxArts.all { it.sha256.length == 64 && it.downloadUrl.startsWith(com.harmony.qwen4.models.ModelCatalog.HF_BASE_URL) })
+        assertTrue(fluxArts.all { it.sha256.length == 64 && com.harmony.qwen4.models.ModelCatalog.isAllowedDownloadUrl(it.downloadUrl) })
         assertEquals(ImageModelCatalog.FLUX2_DIT_SHA256, fluxArts.first { it.filename == flagship.ditFilename }.sha256)
     }
 

@@ -8,7 +8,6 @@ import com.harmony.qwen4.data.FullDuplexVoiceSession
 import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.data.OfflineAudioOrchestrator
 import com.harmony.qwen4.data.OfflineTtsController
-import com.harmony.qwen4.data.Supertonic3StepMode
 import com.harmony.qwen4.data.TtsVoiceQualityMode
 import com.harmony.qwen4.data.WireChatMessage
 import com.harmony.qwen4.engine.HarmonyEngineService
@@ -235,66 +234,52 @@ class V400V8SuperAppIntegrationUnitTest {
         assertTrue(Modifier.isStatic(mUnload.modifiers) && Modifier.isNative(mUnload.modifiers))
         assertEquals(Void.TYPE, mUnload.returnType)
 
-        // Supertonic-3 Alif Wasla safety (U+0671 -> U+0627) while keeping Harakat intact
+        // v5.0 Sacred Quran 100% TTS bypass & Smart Turn v3.2 Q4ST auto-detection in AudioModelCatalog
         val uthmaniPhrase = "بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ"
-        val sanitized = HarmonyAudioNative.sanitizeTextForSupertonic3(uthmaniPhrase)
-        assertFalse("Supertonic-3 sanitized text must not contain U+0671 Alif Wasla", sanitized.contains('\u0671'))
-        assertTrue("Standard Alif U+0627 must replace Alif Wasla", sanitized.contains("اللَّهِ"))
-        assertTrue("Harakat must remain intact", sanitized.contains('\u0651'))
+        assertEquals(
+            "Pure Sacred Quran MUST be bypassed 100% before Android native offline TTS",
+            "",
+            OfflineTtsController.filterSacredQuranForSpeech(uthmaniPhrase),
+        )
+        val mixedSpeech = "تفسير الآية الكريمة: ﴿بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ﴾ يعني الاستعانة بالله."
+        val filteredMixed = OfflineTtsController.filterSacredQuranForSpeech(mixedSpeech)
+        assertFalse("Ornate Quranic quote must be stripped from TTS", filteredMixed.contains("بِسْمِ"))
+        assertTrue("Surrounding Arabic commentary prose must stay spoken", filteredMixed.contains("الاستعانة بالله"))
 
-        // Supertonic-3 model_kind=5 (44.1 kHz) & Smart Turn v3 Q4ST auto-detection in AudioModelCatalog
-        // (Use unpinned BYOM Supertonic-3 filename for synthetic test bytes; official supertonic3_q8.q4aud is SHA-256 pinned fail-closed.)
         val audioDir = tempFolder.newFolder("audio_v8")
-        val st3File = File(audioDir, AudioModelCatalog.BYOM_SUPERTONIC3_Q4_FILENAME).apply {
+        // Purged OpenRAIL-M model_kind=5 MUST be rejected fail-closed!
+        File(audioDir, "supertonic3_q8.q4aud").apply {
             writeBytes(buildSyntheticQ4auBytes(modelKind = 5, sampleRate = 44_100))
         }
         val smartTurnFile = File(audioDir, AudioModelCatalog.SMART_TURN_V3_FILENAME).apply {
             writeBytes("Q4ST\u0001\u0000\u0000\u0000smartturnweights".toByteArray(Charsets.US_ASCII))
         }
         val installed = AudioModelCatalog.inspectInstalledPacks(audioDir)
-        assertTrue(installed.ttsValid)
-        assertTrue(installed.isSupertonic3Tts)
-        assertEquals(AudioModelKind.SUPERTONIC3_TTS, installed.ttsModelKind)
-        assertEquals(5, AudioModelKind.SUPERTONIC3_TTS.headerCode)
-        assertEquals(44_100, installed.ttsSampleRateHz)
-        assertEquals(st3File, installed.ttsPackFile)
+        assertNull("Purged Supertonic-3 pack MUST NOT validate as a neural TTS file in v5.0", installed.ttsPackFile)
+        assertNull("Purged Supertonic-3 pack MUST NOT bind a neural TTS model kind in v5.0", installed.ttsModelKind)
         assertTrue(installed.smartTurnValid)
         assertEquals(smartTurnFile, installed.smartTurnModelFile)
 
-        // Capabilities JSON parsing for Supertonic-3 + Smart Turn v3
+        // Capabilities JSON parsing for Smart Turn v3 + Eager Duplex
         val caps = HarmonyAudioNative.parseCapabilitiesJson(
-            """{"native_loaded":true,"asr_ready":true,"tts_ready":true,"supertonic3":true,"smart_turn_v3":true,"eager_duplex":true,"default_steps_st3":5,"sample_rate_tts":44100,"tts_model":"supertonic-3","jni_exports":14}""",
+            """{"native_loaded":true,"asr_ready":true,"tts_ready":false,"smart_turn_v3":true,"eager_duplex":true,"jni_exports":14}""",
         )
-        assertTrue(caps.supertonic3Supported)
         assertTrue(caps.smartTurnV3Supported)
         assertTrue(caps.eagerDuplexSupported)
-        assertTrue(caps.isSupertonic3Active)
-        assertEquals(5, caps.defaultStepsSupertonic3)
-        assertEquals(44_100, caps.sampleRateTts)
 
-        // Step resolution: 5 Fast default vs 8 HQ for Supertonic-3
+        // Step resolution uses legacyQualityMode cleanly
         assertEquals(
-            5,
+            TtsVoiceQualityMode.CONVERSATIONAL_10.odeSteps,
             OfflineAudioOrchestrator.resolveEffectiveTtsSteps(
-                AudioModelKind.SUPERTONIC3_TTS,
+                null,
                 TtsVoiceQualityMode.CONVERSATIONAL_10,
-                HarmonyAudioNative.SUPERTONIC3_DEFAULT_STEPS,
-            ),
-        )
-        assertEquals(
-            8,
-            OfflineAudioOrchestrator.resolveEffectiveTtsSteps(
-                AudioModelKind.SUPERTONIC3_TTS,
-                TtsVoiceQualityMode.CONVERSATIONAL_10,
-                HarmonyAudioNative.SUPERTONIC3_HQ_STEPS,
             ),
         )
     }
 
     @Test
-    fun fullDuplexSessionWiresSmartTurnV3AndSupertonic3StepsAndAlifWaslaSafety() {
-        val capturedSteps = AtomicInteger(-1)
-        val capturedTtsText = AtomicReference("")
+    fun fullDuplexSessionWiresSmartTurnV3AndNativeOfflineTtsWithSacredQuranBypass() {
+        val fallbackSpoken = mutableListOf<String>()
         val smartTurnCalls = AtomicInteger(0)
         val transcribed = AtomicReference("")
 
@@ -311,21 +296,6 @@ class V400V8SuperAppIntegrationUnitTest {
             override fun vadReset(handle: Long) {}
             override fun transcribePcm16(handle: Long, pcm16: ShortArray, sampleRate: Int, langHint: String): String =
                 """{"ok":true,"text":"اقرأ الآية","language":"ar"}"""
-            override fun synthesizePcm16Streaming(
-                handle: Long,
-                text: String,
-                langHint: String,
-                speed: Float,
-                odeSteps: Int,
-                useMidpoint: Boolean,
-                outSampleRate: Int,
-                callback: PcmChunkCallback,
-            ): Int {
-                capturedSteps.set(odeSteps)
-                capturedTtsText.set(text)
-                callback.onPcmChunk(ShortArray(320), outSampleRate, true)
-                return HarmonyAudioNative.RC_OK
-            }
             override fun smartTurnPredict(handle: Long, pcm16: ShortArray, sampleRate: Int, threshold: Float): Float {
                 smartTurnCalls.incrementAndGet()
                 return 0.92f // High end-of-turn confidence -> endpoints cleanly without waiting full 950 ms tail!
@@ -347,15 +317,15 @@ class V400V8SuperAppIntegrationUnitTest {
                 override fun onUtteranceTranscribed(epoch: Long, transcript: String, language: String) {
                     transcribed.set(transcript)
                 }
-                override fun onFallbackToSystemTts(epoch: Long, clauseText: String) {}
+                override fun onFallbackToSystemTts(epoch: Long, clauseText: String) {
+                    fallbackSpoken += clauseText
+                }
             },
             audioEngineHandleProvider = { 77L },
             smartTurnHandleProvider = { 88L },
             ttsDispatcher = Dispatchers.Unconfined,
         )
         try {
-            session.setActiveTtsModelKind(AudioModelKind.SUPERTONIC3_TTS)
-            session.setSupertonic3StepMode(Supertonic3StepMode.HQ_8)
             session.startFullDuplex(aecActive = true, noiseSuppressorActive = true)
 
             // Speech onset (5 frames) + short pause (10 frames = 200 ms) -> Smart Turn v3 commits turn!
@@ -369,14 +339,14 @@ class V400V8SuperAppIntegrationUnitTest {
             assertTrue(session.snapshot.value.smartTurnActive)
             assertEquals(0.92f, session.snapshot.value.lastSmartTurnProb, 0.01f)
 
-            // Assistant reply through Supertonic-3 HQ 8-step + Alif Wasla sanitization
+            // Sacred Quran reply MUST be 100% bypassed (zero TTS emission!), while normal prose routes to Android native offline TTS
             val ep = session.beginAssistantTurn()
             session.onAssistantTokenDelta(ep, "ٱللَّهُ نُورُ ٱلسَّمَٰوَٰتِ. ")
+            session.onAssistantTokenDelta(ep, "هذا شرح مبسط للآية الكريمة. ")
             session.onAssistantStreamDone(ep)
             assertTrue(session.awaitPendingTtsIdle())
-            assertEquals(8, capturedSteps.get())
-            assertFalse("Alif Wasla U+0671 must be folded before Supertonic-3", capturedTtsText.get().contains('\u0671'))
-            assertTrue(capturedTtsText.get().contains("اللَّهُ"))
+            assertTrue("Sacred Quran clause must be 100% bypassed", fallbackSpoken.none { it.contains("نُورُ") })
+            assertTrue("Normal prose clause must route cleanly to Android native offline TTS", fallbackSpoken.any { it.contains("شرح مبسط") })
         } finally {
             session.stop()
         }
@@ -714,18 +684,10 @@ class V400V8SuperAppIntegrationUnitTest {
     }
 
     @Test
-    fun round2Fix5_supertonic3EightStepHqAppliesInNonFullDuplexSpeakOrFallback() {
-        val audioDir = tempFolder.newFolder("audio_st3_8step")
-        val scratchDir = tempFolder.newFolder("audio_st3_scratch")
-        File(audioDir, AudioModelCatalog.BYOM_SUPERTONIC3_Q4_FILENAME).apply {
-            writeBytes(buildSyntheticQ4auBytes(modelKind = 5, sampleRate = 44_100))
-        }
-
-        val capturedSteps = AtomicInteger(-1)
-        val capturedSr = AtomicInteger(-1)
-        val capturedText = AtomicReference("")
-        val wavFallbackCalls = AtomicInteger(0)
-        val playedSr = AtomicInteger(-1)
+    fun round2Fix5_v5NativeOfflineTtsBypassesSacredQuranAndRoutesNonQuranProse() {
+        val audioDir = tempFolder.newFolder("audio_v5_tts")
+        val scratchDir = tempFolder.newFolder("audio_v5_scratch")
+        val systemTtsSpoken = mutableListOf<String>()
 
         val fakeBackend = object : HarmonyAudioBackend {
             override val isAvailable: Boolean = true
@@ -733,24 +695,7 @@ class V400V8SuperAppIntegrationUnitTest {
             override fun open(asrModelPath: String, ttsModelPath: String, nThreads: Int): Long = 555L
             override fun close(handle: Long) {}
             override fun transcribeWav(handle: Long, wavPath: String, langHint: String): String = "{}"
-            override fun synthesizeToWav(handle: Long, text: String, langHint: String, outWavPath: String, speed: Float): Int {
-                wavFallbackCalls.incrementAndGet()
-                return 0
-            }
-            override fun synthesizePcm16(
-                handle: Long,
-                text: String,
-                langHint: String,
-                speed: Float,
-                odeSteps: Int,
-                useMidpoint: Boolean,
-                outSampleRate: Int,
-            ): ShortArray {
-                capturedSteps.set(odeSteps)
-                capturedSr.set(outSampleRate)
-                capturedText.set(text)
-                return ShortArray(441) { 1200 }
-            }
+            override fun synthesizeToWav(handle: Long, text: String, langHint: String, outWavPath: String, speed: Float): Int = 0
             override fun getCapabilities(handle: Long): String = "{}"
         }
 
@@ -758,25 +703,30 @@ class V400V8SuperAppIntegrationUnitTest {
             audioModelsDir = audioDir,
             scratchDir = scratchDir,
             backend = fakeBackend,
-            pcmPlayer = { parsed, _ ->
-                playedSr.set(parsed.sampleRateHz)
-                true
-            },
         )
-        orchestrator.setSupertonic3Steps(HarmonyAudioNative.SUPERTONIC3_HQ_STEPS)
-        val outcome = orchestrator.speakOrFallback(
-            text = "بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ",
+
+        // 1. Pure Sacred Quran MUST be bypassed 100% (never spoken by synthetic TTS)
+        val quranOutcome = orchestrator.speakOrFallback(
+            text = "بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ",
             neuralVoiceEnabled = true,
             isArabicUi = true,
-            onFallbackToSystemTts = { error("Should not fall back to system TTS") },
+            onFallbackToSystemTts = { systemTtsSpoken += it },
         )
-        assertTrue(outcome.usedNeuralEngine)
-        assertFalse(outcome.fellBackToSystemTts)
-        assertEquals("Supertonic-3 8-step HQ MUST reach non-full-duplex synthesizePcm16", 8, capturedSteps.get())
-        assertEquals(44_100, capturedSr.get())
-        assertEquals(44_100, playedSr.get())
-        assertEquals("Supertonic-3 path must NOT silently fall through to hardcoded 5-step synthesizeToWav", 0, wavFallbackCalls.get())
-        assertFalse("Alif Wasla U+0671 must be folded safely", capturedText.get().contains('\u0671'))
+        assertFalse(quranOutcome.usedNeuralEngine)
+        assertFalse(quranOutcome.fellBackToSystemTts)
+        assertTrue("Sacred Quran MUST NOT be emitted to Android TTS", systemTtsSpoken.isEmpty())
+
+        // 2. Normal Arabic prose routes cleanly to Android native offline TextToSpeech
+        val proseOutcome = orchestrator.speakOrFallback(
+            text = "أهلاً وسهلاً بك في هارموني",
+            neuralVoiceEnabled = true,
+            isArabicUi = true,
+            onFallbackToSystemTts = { systemTtsSpoken += it },
+        )
+        assertFalse(proseOutcome.usedNeuralEngine)
+        assertTrue(proseOutcome.fellBackToSystemTts)
+        assertEquals(1, systemTtsSpoken.size)
+        assertTrue(systemTtsSpoken.first().contains("هارموني"))
     }
 
     @Test

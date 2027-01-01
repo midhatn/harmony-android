@@ -80,6 +80,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -138,6 +140,7 @@ fun LiveVoiceDialog(
     vm: HarmonyViewModel,
     onToast: (String) -> Unit,
     onDismiss: () -> Unit,
+    onOpenModels: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val view = LocalView.current
@@ -148,6 +151,9 @@ fun LiveVoiceDialog(
     val adaptive = LocalHarmonyAdaptiveSpec.current
 
     var isListening by remember { mutableStateOf(false) }
+    var hifzMode by rememberSaveable(state.liveVoiceInitialHifzMode) { mutableStateOf(state.liveVoiceInitialHifzMode) }
+    var isSwitchingFromHifz by remember { mutableStateOf(false) }
+    val hifzTeardownHandle = remember { mutableStateOf<(suspend () -> Unit)?>(null) }
     var autoListen by rememberSaveable { mutableStateOf(true) }
     var fullDuplexPaused by rememberSaveable { mutableStateOf(false) }
     var showCaptions by rememberSaveable { mutableStateOf(true) }
@@ -195,7 +201,9 @@ fun LiveVoiceDialog(
         if (granted) {
             showMicPermanentDenialDialog = false
             pendingMicSettingsReturn = false
-            vm.startFullDuplexLiveVoice()
+            if (!hifzMode) {
+                vm.startFullDuplexLiveVoice()
+            }
         } else {
             // Zero-friction fallback to zero-permission RecognizerIntent + SAF audio import
             vm.markFullDuplexPermissionDeclined()
@@ -221,7 +229,9 @@ fun LiveVoiceDialog(
             PermissionRequestAction.ALREADY_GRANTED -> {
                 showMicPermanentDenialDialog = false
                 pendingMicSettingsReturn = false
-                vm.startFullDuplexLiveVoice()
+                if (!hifzMode) {
+                    vm.startFullDuplexLiveVoice()
+                }
             }
             PermissionRequestAction.SHOW_PERMANENT_DENIAL_SETTINGS_DIALOG -> {
                 vm.markFullDuplexPermissionDeclined()
@@ -263,7 +273,7 @@ fun LiveVoiceDialog(
                 val returningFromSettings = pendingMicSettingsReturn
                 pendingMicSettingsReturn = false
                 val liveSnap = vm.ui.value.fullDuplexSnapshot
-                if (RuntimePermissionPolicy.shouldAutoUpgradeFullDuplexOnResume(
+                if (!hifzMode && RuntimePermissionPolicy.shouldAutoUpgradeFullDuplexOnResume(
                         hasRecordAudioPermission = hasRecordAudioPermission(),
                         usingFullDuplex = liveSnap.usingFullDuplex,
                         fullDuplexPaused = fullDuplexPaused,
@@ -292,11 +302,18 @@ fun LiveVoiceDialog(
         }
     }
 
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+
     LaunchedEffect(Unit) {
-        if (hasRecordAudioPermission()) {
-            vm.startFullDuplexLiveVoice()
-        } else if (!state.fullDuplexMicConsentAccepted) {
-            showFullDuplexMicConsentDialog = true
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+        if (!hifzMode) {
+            if (hasRecordAudioPermission()) {
+                vm.startFullDuplexLiveVoice()
+            } else if (!state.fullDuplexMicConsentAccepted) {
+                showFullDuplexMicConsentDialog = true
+            }
         }
     }
 
@@ -619,7 +636,7 @@ fun LiveVoiceDialog(
                         }
 
                         // Play 2026 mandatory offline AI-content flag button stays reachable even when captions (CC) are hidden!
-                        if (!showCaptions && state.liveVoiceCaptionAssistant.isNotBlank()) {
+                        if (!hifzMode && !showCaptions && state.liveVoiceCaptionAssistant.isNotBlank()) {
                             Surface(
                                 color = Color(0xFF14171F),
                                 shape = CircleShape,
@@ -644,31 +661,52 @@ fun LiveVoiceDialog(
                             }
                         }
 
-                        // Live Captions toggle (CC) — >= 48dp WCAG 2.2 touch target
-                        Surface(
-                            color = if (showCaptions) Color(0xFF1E293B) else Color(0xFF14171F),
-                            shape = CircleShape,
-                            border = BorderStroke(
-                                1.dp,
-                                if (showCaptions) Color(0xFF38BDF8).copy(alpha = 0.65f) else Color(0xFF3B4254),
-                            ),
-                            onClick = { showCaptions = !showCaptions },
-                        ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                        // Live Captions toggle (CC) in Voice Chat, or Close (X) in Quran Hifz — >= 48dp WCAG 2.2 touch target
+                        if (hifzMode) {
+                            Surface(
+                                color = Color(0xFF14171F),
+                                shape = CircleShape,
+                                border = BorderStroke(1.dp, Color(0xFF3B4254)),
+                                onClick = closeLiveVoiceNow,
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.ClosedCaption,
-                                    contentDescription = if (showCaptions) strings.hideCaptionsDesc else strings.showCaptionsDesc,
-                                    tint = if (showCaptions) Color(0xFF38BDF8) else Color(0xFF94A3B8),
-                                    modifier = Modifier.size(20.dp),
-                                )
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = strings.endLiveVoiceDesc,
+                                        tint = Color(0xFFF8FAFC),
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                            }
+                        } else {
+                            Surface(
+                                color = if (showCaptions) Color(0xFF1E293B) else Color(0xFF14171F),
+                                shape = CircleShape,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (showCaptions) Color(0xFF38BDF8).copy(alpha = 0.65f) else Color(0xFF3B4254),
+                                ),
+                                onClick = { showCaptions = !showCaptions },
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ClosedCaption,
+                                        contentDescription = if (showCaptions) strings.hideCaptionsDesc else strings.showCaptionsDesc,
+                                        tint = if (showCaptions) Color(0xFF38BDF8) else Color(0xFF94A3B8),
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
                             }
                         }
                     }
 
-                    // Row 2: Secondary controls in a clean horizontally scrollable pill strip (never squeezes title!)
+                    // Row 2: Mode toggle pill (Voice Chat | Quran Hifz) + secondary controls in a clean scrollable strip
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -676,7 +714,79 @@ fun LiveVoiceDialog(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        if (fontScale >= 1.45f && (!liveVoiceGate.usingSystemFallback || state.isIncognito)) {
+                        // Segmented mode switch: Voice Chat | Quran Hifz (0 new Settings items / 0 new top-level tabs)
+                        Surface(
+                            color = Color(0xFF14171F),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, Color(0xFF3B4254)),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(2.dp),
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .sizeIn(minHeight = 40.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .background(if (!hifzMode) Color(0xFF1E293B) else Color.Transparent)
+                                        .clickable(role = Role.Button, enabled = !isSwitchingFromHifz) {
+                                            if (hifzMode && !isSwitchingFromHifz) {
+                                                // Await full Tilawa AudioRecord stop + LiteRT 0-MiB teardown BEFORE
+                                                // starting Full-Duplex Voice Chat so mic & RAM never collide (#224 P1-5).
+                                                isSwitchingFromHifz = true
+                                                dialogScope.launch {
+                                                    try {
+                                                        hifzTeardownHandle.value?.invoke()
+                                                    } finally {
+                                                        hifzMode = false
+                                                        isSwitchingFromHifz = false
+                                                    }
+                                                    if (hasRecordAudioPermission()) {
+                                                        vm.startFullDuplexLiveVoice()
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        text = if (isArabic) "صوت مباشر" else "Voice Chat",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (!hifzMode) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = if (!hifzMode) Color(0xFF38BDF8) else Color(0xFF94A3B8),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .sizeIn(minHeight = 40.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .background(if (hifzMode) Color(0xFF0F2922) else Color.Transparent)
+                                        .clickable(role = Role.Button) {
+                                            if (!hifzMode) {
+                                                vm.stopFullDuplexLiveVoice()
+                                                vm.releaseAudioNativeSession()
+                                                vm.stopSpeaking()
+                                                hifzMode = true
+                                            }
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        text = if (isArabic) "تسميع القرآن" else "Quran Hifz",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (hifzMode) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = if (hifzMode) Color(0xFF6EE7B7) else Color(0xFF94A3B8),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
+                        }
+                        if (!hifzMode && fontScale >= 1.45f && (!liveVoiceGate.usingSystemFallback || state.isIncognito)) {
                             Surface(
                                 color = Color(0xFF14171F),
                                 shape = RoundedCornerShape(50),
@@ -692,6 +802,7 @@ fun LiveVoiceDialog(
                                 )
                             }
                         }
+                        if (!hifzMode) {
                         // Import Audio / Voice Note (SAF audio/* — zero RECORD_AUDIO permission!)
                         Box(
                             contentAlignment = Alignment.Center,
@@ -729,7 +840,7 @@ fun LiveVoiceDialog(
                             }
                         }
 
-                        // Built-in synthetic voice persona cycler (6 consent-safe Audar-TTS voices: M1..M3, F1..F3)
+                        // Voice persona preference cycler (on-device offline TTS)
                         val personaDesc = strings.voicePersonaDesc(state.neuralVoicePreset.displayLabel(isArabic))
                         Box(
                             contentAlignment = Alignment.Center,
@@ -762,7 +873,7 @@ fun LiveVoiceDialog(
                             }
                         }
 
-                        // Legacy SILMA ODE step pill shown ONLY when Developer HUD is active and legacy SILMA is installed without Audar-TTS
+                        // Optional cadence preset pill when Developer HUD is active
                         if (state.showPerformanceStats && showLegacyOdePill) {
                             val isStudioMode = state.ttsVoiceQualityMode == TtsVoiceQualityMode.STUDIO_16
                             val stepDesc = strings.voiceQualityStepDesc(
@@ -843,9 +954,38 @@ fun LiveVoiceDialog(
                                 }
                             }
                         }
+                        }
                     }
                 }
 
+                if (hifzMode) {
+                    Spacer(Modifier.height(8.dp))
+                    QuranHifzModeContent(
+                        state = state,
+                        vm = vm,
+                        initialPassage = state.hifzInitialPassage,
+                        onRequestMicPermission = {
+                            if (state.fullDuplexMicConsentAccepted) {
+                                launchRecordAudioPromptOrSettings()
+                            } else {
+                                showFullDuplexMicConsentDialog = true
+                            }
+                        },
+                        onAskHarmonyRule = { prompt ->
+                            closeLiveVoiceNow()
+                            vm.sendMessageWithPrompt(prompt)
+                        },
+                        onOpenVoicePackModels = {
+                            closeLiveVoiceNow()
+                            onOpenModels()
+                        },
+                        onNotice = showDialogNotice,
+                        onRegisterTeardown = { action -> hifzTeardownHandle.value = action },
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                    )
+                } else {
                 // Live Full-Duplex Barge-In + Hardware AEC status strip (or half-duplex fallback)
                 Row(
                     modifier = Modifier
@@ -1319,6 +1459,7 @@ fun LiveVoiceDialog(
                         }
                     }
                 }
+                }
             }
             SnackbarHost(
                 hostState = dialogSnackbarHostState,
@@ -1472,13 +1613,7 @@ internal fun reconcileFullDuplexConsentBody(body: String, cancelLabel: String): 
     body.replace("If you choose Not now", "If you choose $cancelLabel")
 
 /**
- * Hides the legacy SILMA Euler ODE step-count pill (`10-step` / `16-step`) whenever default
- * `Supertonic-3` or legacy `Audar-TTS-V1-Flash` is active.
+ * Harmony v5.0 uses Android native offline `TextToSpeech` exclusively (all legacy neural `.q4aud`
+ * TTS packs purged), so the legacy ODE step-count pill is always hidden.
  */
-internal fun shouldShowLegacyOdeStepChip(localFiles: List<LocalModelFile>): Boolean {
-    val installedNames = localFiles.filter { !it.isPartial }.map { it.file.name.lowercase() }
-    val hasSilma = installedNames.any { it.contains("silma_tts") }
-    val hasSupertonic = installedNames.any { it.contains("supertonic") }
-    val hasAudar = installedNames.any { it.contains("audar_tts") }
-    return hasSilma && !hasSupertonic && !hasAudar
-}
+internal fun shouldShowLegacyOdeStepChip(localFiles: List<LocalModelFile>): Boolean = false

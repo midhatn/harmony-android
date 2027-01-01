@@ -201,7 +201,9 @@ import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -265,6 +267,7 @@ import com.harmony.qwen4.models.ImageModelCatalog
 import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
 import com.harmony.qwen4.office.OfficeFormat
+import com.harmony.qwen4.quran.QuranWordSpanMapper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
@@ -290,6 +293,8 @@ fun ChatScreen(
     val clipboard = LocalClipboard.current
     val context = LocalContext.current
     val view = LocalView.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
     val strings = LocalAppStrings.current
     val isArabic = LocalIsArabic.current
     val isDark = LocalHarmonyDarkTheme.current
@@ -1325,6 +1330,20 @@ fun ChatScreen(
                                                 scrollLock.detachForAnchorHold()
                                                 stickToBottom = false
                                             },
+                                            onOpenQuranHifz = if (
+                                                msg.role == "user" &&
+                                                (
+                                                    msg.visionGroundingBadge.contains("Mushaf", ignoreCase = true) ||
+                                                        msg.visionGroundingBadge.contains("مصحف")
+                                                    )
+                                            ) {
+                                                val msgPassage = QuranWordSpanMapper
+                                                    .parseHifzPassageArg(msg.mushafPassageRef)
+                                                    ?: state.lastMushafPassage
+                                                { vm.openQuranHifz(msgPassage) }
+                                            } else {
+                                                null
+                                            },
                                         )
                                         if (showCompactedDividerAfter) {
                                             CompactedMemoryDividerPill(
@@ -1506,8 +1525,16 @@ fun ChatScreen(
                 onSlashCommand = { cmd ->
                     when (cmd) {
                         SlashCommand.LIVE -> {
+                            focusManager.clearFocus(force = true)
+                            keyboardController?.hide()
                             vm.updateComposerText("")
                             requireVoiceConsent { vm.openLiveVoice() }
+                        }
+                        SlashCommand.HIFZ -> {
+                            focusManager.clearFocus(force = true)
+                            keyboardController?.hide()
+                            vm.updateComposerText("")
+                            vm.openQuranHifz(state.lastMushafPassage)
                         }
                         SlashCommand.SNAP -> {
                             vm.updateComposerText("")
@@ -1574,8 +1601,17 @@ fun ChatScreen(
                         val (cmd, arg) = parsedSlash
                         when (cmd) {
                             SlashCommand.LIVE -> {
+                                focusManager.clearFocus(force = true)
+                                keyboardController?.hide()
                                 vm.updateComposerText("")
                                 requireVoiceConsent { vm.openLiveVoice() }
+                            }
+                            SlashCommand.HIFZ -> {
+                                focusManager.clearFocus(force = true)
+                                keyboardController?.hide()
+                                vm.updateComposerText("")
+                                val parsedPassage = QuranWordSpanMapper.parseHifzPassageArg(arg) ?: state.lastMushafPassage
+                                vm.openQuranHifz(parsedPassage)
                             }
                             SlashCommand.SNAP -> {
                                 vm.updateComposerText("")
@@ -2003,6 +2039,10 @@ fun ChatScreen(
             vm = vm,
             onToast = onToast,
             onDismiss = { vm.closeLiveVoice() },
+            onOpenModels = {
+                vm.closeLiveVoice()
+                onOpenModels()
+            },
         )
     }
 
@@ -5263,6 +5303,7 @@ private fun ChatMessageCard(
     onFollowUpClick: (String) -> Unit,
     onQuote: (ChatMessage) -> Unit = {},
     onExpandProcessAnchorHold: () -> Unit = {},
+    onOpenQuranHifz: (() -> Unit)? = null,
 ) {
     val isDark = LocalHarmonyDarkTheme.current
     val strings = LocalAppStrings.current
@@ -5363,6 +5404,36 @@ private fun ChatMessageCard(
                                     text = msg.visionGroundingBadge,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = bubbleFg.copy(alpha = 0.85f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                    if (onOpenQuranHifz != null) {
+                        val isAr = LocalIsArabic.current
+                        Surface(
+                            color = Color(0xFF10B981).copy(alpha = if (isDark) 0.22f else 0.14f),
+                            shape = RoundedCornerShape(999.dp),
+                            border = BorderStroke(1.dp, Color(0xFF10B981).copy(alpha = 0.55f)),
+                            onClick = onOpenQuranHifz,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Mic,
+                                    contentDescription = null,
+                                    tint = if (isDark) Color(0xFF6EE7B7) else Color(0xFF047857),
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = if (isAr) "تسميع المقطع" else "Recite & Check Passage",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isDark) Color(0xFFECFDF5) else Color(0xFF065F46),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )

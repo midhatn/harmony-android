@@ -441,14 +441,11 @@ class V41TashkeelTtsFluxContribUnitTest {
         )
         assertEquals("كتب الطالب", fallbackOnError)
 
-        // (b) OfflineAudioOrchestrator.speakOrFallback runs pre-diacritizer before sanitizeTextForSupertonic3 & backend
-        val modelsDir = Files.createTempDirectory("st3_orch_models").toFile()
-        val scratchDir = Files.createTempDirectory("st3_orch_scratch").toFile()
+        // (b) OfflineAudioOrchestrator.speakOrFallback runs Arabic pre-diacritizer before Android native offline TTS
+        val modelsDir = Files.createTempDirectory("v5_orch_models").toFile()
+        val scratchDir = Files.createTempDirectory("v5_orch_scratch").toFile()
         try {
-            val st3Pack = File(modelsDir, "byom_supertonic3_test.q4aud")
-            st3Pack.writeBytes(buildValidQ4AuHeaderBytes(modelKind = AudioModelKind.SUPERTONIC3_TTS.headerCode, sampleRate = 44_100))
-
-            var capturedBackendText = ""
+            var capturedSystemTtsText = ""
             val fakeBackend = object : HarmonyAudioBackend {
                 override val isAvailable: Boolean = true
                 override val unavailableReason: String = ""
@@ -460,45 +457,32 @@ class V41TashkeelTtsFluxContribUnitTest {
                 override fun vadStep(handle: Long, pcm16: ShortArray, sampleRate: Int): Float = 0f
                 override fun vadReset(handle: Long) {}
                 override fun transcribePcm16(handle: Long, pcm16: ShortArray, sampleRate: Int, langHint: String): String = "{}"
-                override fun synthesizePcm16(
-                    handle: Long,
-                    text: String,
-                    langHint: String,
-                    speed: Float,
-                    odeSteps: Int,
-                    useMidpoint: Boolean,
-                    outSampleRate: Int,
-                ): ShortArray {
-                    capturedBackendText = text
-                    return ShortArray(441) { 42 }
-                }
             }
 
             val orchestrator = OfflineAudioOrchestrator(
                 audioModelsDir = modelsDir,
                 scratchDir = scratchDir,
                 backend = fakeBackend,
-                pcmPlayer = { _, _ -> true },
                 arabicPreDiacritizer = { input ->
-                    // Simulates TashkeelKitab output with Alif Wasla + dagger alif + standard harakat
-                    if (input.contains("كتب")) "كَتَبَ ٱلطَّالِبُ الدَّرْسَ بِرَحْمَٰنٍ" else input
+                    if (input.contains("كتب")) "كَتَبَ الطَّالِبُ الدَّرْسَ" else input
                 },
             )
             val outcome = orchestrator.speakOrFallback(
                 text = "**كتب الطالب الدرس**",
                 neuralVoiceEnabled = true,
-                onFallbackToSystemTts = {},
+                onFallbackToSystemTts = { capturedSystemTtsText = it },
             )
-            assertTrue(outcome.usedNeuralEngine)
-            assertEquals("Supertonic-3 must receive pre-diacritized text with U+0671 folded to U+0627", "كَتَبَ الطَّالِبُ الدَّرْسَ بِرَحْمَٰنٍ", capturedBackendText)
-            assertTrue(TashkeelKitabPreDiacritizer.hasOnlySupertonic3CoveredDiacritics(capturedBackendText))
+            assertFalse(outcome.usedNeuralEngine)
+            assertTrue(outcome.fellBackToSystemTts)
+            assertEquals("Android native offline TTS receives pre-diacritized non-Quran prose", "كَتَبَ الطَّالِبُ الدَّرْسَ", capturedSystemTtsText)
+            assertTrue(TashkeelKitabPreDiacritizer.hasOnlySupertonic3CoveredDiacritics(capturedSystemTtsText))
             orchestrator.close()
         } finally {
             modelsDir.deleteRecursively()
             scratchDir.deleteRecursively()
         }
 
-        // (c) FullDuplexVoiceSession applies pre-diacritizer ahead of Supertonic-3 synthesis while keeping raw caption text
+        // (c) FullDuplexVoiceSession applies pre-diacritizer ahead of Android native offline TTS while keeping raw caption text
         var capturedDuplexText = ""
         val duplexBackend = object : HarmonyAudioBackend {
             override val isAvailable: Boolean = true
@@ -511,20 +495,6 @@ class V41TashkeelTtsFluxContribUnitTest {
             override fun vadStep(handle: Long, pcm16: ShortArray, sampleRate: Int): Float = 0f
             override fun vadReset(handle: Long) {}
             override fun transcribePcm16(handle: Long, pcm16: ShortArray, sampleRate: Int, langHint: String): String = "{}"
-            override fun synthesizePcm16Streaming(
-                handle: Long,
-                text: String,
-                langHint: String,
-                speed: Float,
-                odeSteps: Int,
-                useMidpoint: Boolean,
-                outSampleRate: Int,
-                callback: PcmChunkCallback,
-            ): Int {
-                capturedDuplexText = text
-                callback.onPcmChunk(ShortArray(320) { 10 }, outSampleRate, true)
-                return HarmonyAudioNative.RC_OK
-            }
         }
         val sink = object : FullDuplexPlaybackSink {
             override fun writePcm16(epoch: Long, pcm: ShortArray): Boolean = true
@@ -543,14 +513,15 @@ class V41TashkeelTtsFluxContribUnitTest {
                 }
 
                 override fun onUtteranceTranscribed(epoch: Long, transcript: String, language: String) {}
-                override fun onFallbackToSystemTts(epoch: Long, clauseText: String) {}
+                override fun onFallbackToSystemTts(epoch: Long, clauseText: String) {
+                    capturedDuplexText = clauseText
+                }
             },
             audioEngineHandleProvider = { 11L },
             arabicPreDiacritizer = { clause ->
                 if (clause.contains("مرحبا")) "مَرْحَباً بِكُمْ فِي هَارْمُونِي!" else clause
             },
         )
-        session.setActiveTtsModelKind(AudioModelKind.SUPERTONIC3_TTS)
         session.startFullDuplex(aecActive = true, noiseSuppressorActive = true)
         val ep = session.beginAssistantTurn()
         session.onAssistantTokenDelta(ep, "مرحبا بكم في هارموني! ")
@@ -765,7 +736,7 @@ class V41TashkeelTtsFluxContribUnitTest {
             "CONTRIBUTORS.md",
             "MidhatN/Harmony-v4",
             "iEasyBooks / Tashkeel Kitab",
-            "Supertone/supertonic-3",
+            "metrika-labs/FaceDetector-small",
             "tanzil.net",
         )) {
             assertTrue("NOTICE must contain '$req'", noticeText.contains(req))

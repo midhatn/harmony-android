@@ -318,14 +318,14 @@ class V41AndroidAlignmentUnitTest {
             HarmonyPackCatalog.USER_VISIBLE_PACKS.map { it.id },
         )
 
-        // Option 2 locked defaults: Cohere uniform_q4_decq8 + exact 14.394 MiB AV Video Pack
-        assertEquals("cohere_2b_uniform_q4_decq8.q4aud", AudioModelCatalog.V4_COHERE_2B_FILENAME)
-        assertEquals(15_093_440L, AudioModelCatalog.AV_VIDEO_PACK_TOTAL_BYTES)
+        // Option 2 locked v5.0 defaults: Cohere 2.0 Nano + exact 14.42 MiB AV Video Pack (FaceDetector-small) + Tilawa v3.2.0
+        assertEquals("cohere_transcribe_2_nano_q4q8.q4aud", AudioModelCatalog.V5_COHERE_NANO_FILENAME)
+        assertEquals(15_116_608L, AudioModelCatalog.AV_VIDEO_PACK_TOTAL_BYTES)
         val voiceArts = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.VOICE)
-        assertTrue(voiceArts.any { it.filename == AudioModelCatalog.V4_COHERE_2B_FILENAME })
+        assertTrue(voiceArts.any { it.filename == AudioModelCatalog.V5_COHERE_NANO_FILENAME })
         assertTrue(voiceArts.any { it.filename == AudioModelCatalog.V41_AV_CED_TINY_FILENAME })
         assertTrue(voiceArts.any { it.filename == AudioModelCatalog.V41_AV_CAMPP_FILENAME })
-        assertTrue(voiceArts.any { it.filename == AudioModelCatalog.V41_AV_YUNET_FILENAME })
+        assertTrue(voiceArts.any { it.filename == AudioModelCatalog.V5_AV_FACEDET_FILENAME })
         assertTrue(voiceArts.any { it.filename == AudioModelCatalog.V41_AV_LRASD_FILENAME })
 
         // v4.1 Core pack manifest (~9.02 GiB 2.02 bpw s_row-180 .q4rm + .q4ep + .q4p) parses as live downloadable
@@ -607,18 +607,18 @@ class V41AndroidAlignmentUnitTest {
         assertTrue(com.harmony.qwen4.models.ModelDownloadWorker.validateDownloadedArtifact(q4acFile, ModelRole.PROFILE).valid)
         assertTrue(ModelRepository.scanLocalModelFiles(dir).any { it.file.name == ModelCatalog.V8_ACE_GSP_FILENAME && it.role == ModelRole.PROFILE })
 
-        val yunetBytes = ByteArray(64)
-        val ybb = ByteBuffer.wrap(yunetBytes).order(ByteOrder.LITTLE_ENDIAN)
+        val faceDetBytes = ByteArray(64)
+        val ybb = ByteBuffer.wrap(faceDetBytes).order(ByteOrder.LITTLE_ENDIAN)
         ybb.putInt(0, HarmonyBinaryValidator.MAGIC_Q4AU)
         ybb.putInt(4, AudioModelCatalog.Q4AU_VERSION_1)
-        ybb.putInt(8, com.harmony.qwen4.models.AudioModelKind.AV_YUNET.headerCode)
+        ybb.putInt(8, com.harmony.qwen4.models.AudioModelKind.AV_FACEDET.headerCode)
         ybb.putInt(12, 11) // Q8_0
         ybb.putInt(16, 106) // n_tensors
-        ybb.putInt(20, 0) // sampleRate == 0 for YuNet face detector
-        val yunetFile = File(dir, AudioModelCatalog.V41_AV_YUNET_FILENAME).apply { writeBytes(yunetBytes) }
+        ybb.putInt(20, 0) // sampleRate == 0 for FaceDetector-small visual detector
+        val faceDetFile = File(dir, AudioModelCatalog.V5_AV_FACEDET_FILENAME).apply { writeBytes(faceDetBytes) }
         assertTrue(
-            "ModelDownloadWorker must accept yunet_q8.q4aud with sampleRate=0",
-            com.harmony.qwen4.models.ModelDownloadWorker.validateDownloadedArtifact(yunetFile, ModelRole.AUDIO_PACK).valid,
+            "ModelDownloadWorker must accept facedet_metrika_small_q8.q4aud with sampleRate=0",
+            com.harmony.qwen4.models.ModelDownloadWorker.validateDownloadedArtifact(faceDetFile, ModelRole.AUDIO_PACK).valid,
         )
 
         // (e) PR #193 P2-1 source guard: StartConfig.fromIntent skips resolveTrunkSidecarPaths when both extras are supplied

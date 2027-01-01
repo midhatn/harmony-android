@@ -108,73 +108,40 @@ class OfflineAudioAndCrossDeviceWorkflowUnitTest {
 
     @Test
     fun audioModelCatalogDefinesFlagshipCohereAudarBundlePinsVerifiedShaAndAcceptsFallbacks() {
-        assertEquals(2, AudioModelCatalog.OFFICIAL_PACKS.size)
+        assertEquals(1, AudioModelCatalog.OFFICIAL_PACKS.size)
         for (pack in AudioModelCatalog.ALL_KNOWN_PACKS) {
             assertTrue("Pack ${pack.id} must be Play commercial-allowed", AudioModelCatalog.isPlayCommercialAllowed(pack))
             assertTrue(pack.supportsArabic && pack.supportsEnglish && pack.supportsTashkeel)
         }
-        // Exact pinned verified Cohere Transcribe 2.0 2B (v4.0.0 default ASR) & Supertonic-3 Q8 (v4.0.0 default TTS)
-        assertEquals(AudioModelKind.COHERE_ASR2, AudioModelCatalog.COHERE_TRANSCRIBE_2_2B_PRO_PACK.kind)
+        // Exact pinned verified Cohere Transcribe 2.0 Nano (v5.0 default ASR) & 2B Pro (BYOM compat)
+        assertEquals(AudioModelKind.COHERE_ASR2, AudioModelCatalog.COHERE_TRANSCRIBE_2_NANO_PACK.kind)
         assertEquals(3, AudioModelKind.COHERE_ASR2.headerCode)
+        assertEquals("cohere_transcribe_2_nano_q4q8.q4aud", AudioModelCatalog.COHERE_TRANSCRIBE_2_NANO_PACK.filename)
+        assertEquals(294_189_952L, AudioModelCatalog.COHERE_TRANSCRIBE_2_NANO_PACK.sizeBytes)
+        assertEquals(
+            "9ecae1abe10dc36f623bed8d510c00c9d9cdde2d5e862e7585ee050844c1d392",
+            AudioModelCatalog.COHERE_TRANSCRIBE_2_NANO_PACK.expectedSha256,
+        )
+        assertEquals(16_000, AudioModelCatalog.COHERE_TRANSCRIBE_2_NANO_PACK.sampleRateHz)
+
+        assertEquals(AudioModelKind.COHERE_ASR2, AudioModelCatalog.COHERE_TRANSCRIBE_2_2B_PRO_PACK.kind)
         assertEquals("cohere_2b_uniform_q4_decq8.q4aud", AudioModelCatalog.COHERE_TRANSCRIBE_2_2B_PRO_PACK.filename)
         assertEquals(1_279_792_000L, AudioModelCatalog.COHERE_TRANSCRIBE_2_2B_PRO_PACK.sizeBytes)
         assertEquals(
             "e4727d504b5c17f153d132410b0fc3075344ec52cc9a9d6a0ab5dba26d6d215f",
             AudioModelCatalog.COHERE_TRANSCRIBE_2_2B_PRO_PACK.expectedSha256,
         )
-        assertEquals(
-            "https://huggingface.co/MidhatN/Harmony-v4/resolve/main/voice/cohere_2b_uniform_q4_decq8.q4aud",
-            AudioModelCatalog.COHERE_TRANSCRIBE_2_2B_PRO_PACK.downloadUrl,
-        )
         assertEquals(16_000, AudioModelCatalog.COHERE_TRANSCRIBE_2_2B_PRO_PACK.sampleRateHz)
-
-        assertEquals(AudioModelKind.SUPERTONIC3_TTS, AudioModelCatalog.SUPERTONIC3_Q8_V4_PACK.kind)
-        assertEquals(5, AudioModelKind.SUPERTONIC3_TTS.headerCode)
-        assertEquals("supertonic3_q8.q4aud", AudioModelCatalog.SUPERTONIC3_Q8_V4_PACK.filename)
-        assertEquals(107_584_448L, AudioModelCatalog.SUPERTONIC3_Q8_V4_PACK.sizeBytes)
-        assertEquals(
-            "9fe058765a44fb6c8477a9e6188a0e1b6b31d978a026c288fc12ebadf8610be3",
-            AudioModelCatalog.SUPERTONIC3_Q8_V4_PACK.expectedSha256,
-        )
-        assertEquals(
-            "https://huggingface.co/MidhatN/Harmony-v4/resolve/main/voice/supertonic3_q8.q4aud",
-            AudioModelCatalog.SUPERTONIC3_Q8_V4_PACK.downloadUrl,
-        )
-        assertEquals(44_100, AudioModelCatalog.SUPERTONIC3_Q8_V4_PACK.sampleRateHz)
-
-        // Legacy Nano & Audar-TTS-V1-Flash remain in ALL_KNOWN_PACKS for local BYOM verification
-        assertEquals("cohere_transcribe_2_nano_q4q8.q4aud", AudioModelCatalog.COHERE_TRANSCRIBE_2_NANO_PACK.filename)
-        assertEquals(294_189_952L, AudioModelCatalog.COHERE_TRANSCRIBE_2_NANO_PACK.sizeBytes)
-        assertEquals("audar_tts_v1_flash_neucodec_q8.q4aud", AudioModelCatalog.AUDAR_TTS_V1_FLASH_NEUCODEC_PACK.filename)
-        assertEquals(788_900_352L, AudioModelCatalog.AUDAR_TTS_V1_FLASH_NEUCODEC_PACK.sizeBytes)
-        assertEquals(2, AudioModelKind.SILMA_TTS_V1_VOCOS.headerCode)
-        assertEquals("silma_tts_v1_vocos_q8.q4aud", AudioModelCatalog.LEGACY_SILMA_TTS_Q8_FILENAME)
 
         val dir = Files.createTempDirectory("harmony_audio_catalog_test").toFile()
         try {
             val nanoFile = File(dir, AudioModelCatalog.COHERE_TRANSCRIBE_2_NANO_PACK.filename)
-            val audarOfficialFile = File(dir, AudioModelCatalog.AUDAR_TTS_V1_FLASH_NEUCODEC_PACK.filename)
-            val audarByomFile = File(dir, AudioModelCatalog.BYOM_AUDAR_CUSTOM_FILENAME)
-            val silmaOfficialFile = File(dir, AudioModelCatalog.LEGACY_SILMA_TTS_Q8_FILENAME)
-            val silmaLegacyFile = File(dir, AudioModelCatalog.LEGACY_SILMA_TTS_FILENAME)
             nanoFile.writeBytes(buildSyntheticQ4auBytes(kindCode = AudioModelKind.COHERE_ASR2.headerCode, sampleRate = 16_000, nFft = 512))
-            audarOfficialFile.writeBytes(buildSyntheticQ4auBytes(kindCode = AudioModelKind.AUDAR_TTS_NEUCODEC.headerCode, sampleRate = 24_000, nMelBins = 0, nFft = 1920, hopLength = 480))
-            audarByomFile.writeBytes(buildSyntheticQ4auBytes(kindCode = AudioModelKind.AUDAR_TTS_NEUCODEC.headerCode, sampleRate = 24_000, nMelBins = 0, nFft = 1920, hopLength = 480))
-            silmaOfficialFile.writeBytes(buildSyntheticQ4auBytes(kindCode = AudioModelKind.SILMA_TTS_V1_VOCOS.headerCode, sampleRate = 24_000, nMelBins = 100, nFft = 1024, hopLength = 256))
-            silmaLegacyFile.writeBytes(buildSyntheticQ4auBytes(kindCode = AudioModelKind.SILMA_TTS_V1_VOCOS.headerCode, sampleRate = 24_000, nMelBins = 100, nFft = 1024, hopLength = 256))
 
             // Tampered / unverified synthetic files using official pinned filenames MUST be rejected by pinned SHA-256!
             assertFalse(
                 "Official Nano filename with non-matching SHA-256 MUST fail pinned digest check",
                 AudioModelCatalog.validateAsrPackFile(nanoFile).valid,
-            )
-            assertFalse(
-                "Official Audar Q8 filename with non-matching SHA-256 MUST fail pinned digest check",
-                AudioModelCatalog.validateTtsPackFile(audarOfficialFile).valid,
-            )
-            assertTrue(
-                "Legacy BYOM SILMA Q8 file stays accepted locally via header validation",
-                AudioModelCatalog.validateTtsPackFile(silmaOfficialFile).valid,
             )
 
             val nanoSha = AudioModelCatalog.computeFileSha256(nanoFile)
@@ -183,17 +150,7 @@ class OfflineAudioAndCrossDeviceWorkflowUnitTest {
             assertEquals(16_000, nanoOk.header?.sampleRate)
             assertEquals(AudioModelKind.COHERE_ASR2, nanoOk.header?.modelKind)
 
-            val audarSha = AudioModelCatalog.computeFileSha256(audarOfficialFile)
-            val audarOverrideOk = AudioModelCatalog.validateTtsPackFile(audarOfficialFile, expectedSha256Override = audarSha)
-            assertTrue("Explicit matching SHA-256 override passes TTS gate", audarOverrideOk.valid)
-            assertEquals(AudioModelKind.AUDAR_TTS_NEUCODEC, audarOverrideOk.header?.modelKind)
-
-            val silmaSha = AudioModelCatalog.computeFileSha256(silmaOfficialFile)
-            val silmaOverrideOk = AudioModelCatalog.validateTtsPackFile(silmaOfficialFile, expectedSha256Override = silmaSha)
-            assertTrue("Explicit matching SHA-256 override passes official SILMA TTS gate", silmaOverrideOk.valid)
-            assertEquals(AudioModelKind.SILMA_TTS_V1_VOCOS, silmaOverrideOk.header?.modelKind)
-
-            // Official v4 Cohere 2B & Supertonic-3 Q8 filenames enforce pinned SHA-256 fail-closed!
+            // Official Cohere 2B BYOM filename enforces pinned SHA-256 fail-closed!
             val pro2bOfficialFile = File(dir, AudioModelCatalog.V4_COHERE_2B_FILENAME).apply {
                 writeBytes(buildSyntheticQ4auBytes(kindCode = AudioModelKind.COHERE_ASR2.headerCode, sampleRate = 16_000, nFft = 512))
             }
@@ -205,14 +162,13 @@ class OfflineAudioAndCrossDeviceWorkflowUnitTest {
             assertTrue("Explicit matching SHA-256 override passes official Cohere 2B gate", pro2bOverrideOk.valid)
             assertEquals(AudioModelKind.COHERE_ASR2, pro2bOverrideOk.header?.modelKind)
 
-            val st3OfficialFile = File(dir, AudioModelCatalog.V4_SUPERTONIC3_Q8_FILENAME).apply {
-                writeBytes(buildSyntheticQ4auBytes(kindCode = AudioModelKind.SUPERTONIC3_TTS.headerCode, sampleRate = 44_100, nFft = 1024))
+            // Purged OpenRAIL-M / AudarAI / legacy neural TTS packs MUST fail closed (v5.0 uses Android native offline TTS)!
+            val st3LegacyFile = File(dir, "supertonic3_q8.q4aud").apply {
+                writeBytes(buildSyntheticQ4auBytes(kindCode = 5, sampleRate = 44_100, nFft = 1024))
             }
-            val st3ShaFail = AudioModelCatalog.validateTtsPackFile(st3OfficialFile)
-            assertFalse("Pinned official Supertonic-3 Q8 pack MUST fail on wrong SHA-256", st3ShaFail.valid)
-            assertTrue(st3ShaFail.error.contains("SHA-256 mismatch"))
+            assertFalse("Purged Supertonic-3 (model_kind=5) MUST be rejected fail-closed", AudioModelCatalog.validateTtsPackFile(st3LegacyFile).valid)
 
-            // Validator seamlessly accepts BOTH custom BYOM model_kind=3 AND model_kind=1 (legacy Qwen3-ASR)
+            // Custom BYOM Cohere (model_kind=3) passes ASR validator without hitting Nano/2B pinned SHAs
             val byomCohereFile = File(dir, AudioModelCatalog.BYOM_COHERE_CUSTOM_FILENAME).apply {
                 writeBytes(buildSyntheticQ4auBytes(kindCode = AudioModelKind.COHERE_ASR2.headerCode, sampleRate = 16_000, nFft = 512))
             }
@@ -220,51 +176,21 @@ class OfflineAudioAndCrossDeviceWorkflowUnitTest {
             assertTrue("Custom BYOM Cohere (model_kind=3) must pass ASR validator without hitting Nano/2B pinned SHAs", byomCohereOk.valid)
             assertEquals(AudioModelKind.COHERE_ASR2, byomCohereOk.header?.modelKind)
 
-            val legacyQwen3File = File(dir, AudioModelCatalog.LEGACY_QWEN3_ASR_06B_FILENAME).apply {
-                writeBytes(buildSyntheticQ4auBytes(kindCode = AudioModelKind.QWEN3_ASR_06B.headerCode, sampleRate = 16_000, nFft = 400))
-            }
-            val legacyQwen3Ok = AudioModelCatalog.validateAsrPackFile(legacyQwen3File)
-            assertTrue("Legacy Qwen3-ASR (model_kind=1) must remain accepted for ASR packs", legacyQwen3Ok.valid)
-            assertEquals(AudioModelKind.QWEN3_ASR_06B, legacyQwen3Ok.header?.modelKind)
-
-            // TTS validator seamlessly accepts BOTH BYOM model_kind=4 (Audar-TTS) AND legacy SILMA (model_kind=2) without hitting official SHAs
-            val audarByomOk = AudioModelCatalog.validateTtsPackFile(audarByomFile)
-            assertTrue("BYOM Audar-TTS + NeuCodec (model_kind=4) must pass TTS validator without hitting official Q8 SHA", audarByomOk.valid)
-            assertEquals(AudioModelKind.AUDAR_TTS_NEUCODEC, audarByomOk.header?.modelKind)
-            val silmaOk = AudioModelCatalog.validateTtsPackFile(silmaLegacyFile)
-            assertTrue("Legacy SILMA TTS v1 + Vocos (model_kind=2) fallback must pass TTS validator", silmaOk.valid)
-            assertEquals(AudioModelKind.SILMA_TTS_V1_VOCOS, silmaOk.header?.modelKind)
-
-            // Cross-role rejection (ASR != TTS)
+            // Cross-role rejection & bad magic fail-closed
             assertFalse("ASR pack validated as TTS MUST be rejected", AudioModelCatalog.validateTtsPackFile(byomCohereFile).valid)
-            assertFalse("TTS pack validated as ASR MUST be rejected", AudioModelCatalog.validateAsrPackFile(audarByomFile).valid)
-            assertFalse("SILMA TTS validated as ASR MUST be rejected", AudioModelCatalog.validateAsrPackFile(silmaLegacyFile).valid)
-
             val badMagicFile = File(dir, "bad.q4aud").apply {
-                writeBytes(buildSyntheticQ4auBytes(kindCode = 4, magic = "NOPE"))
+                writeBytes(buildSyntheticQ4auBytes(kindCode = 3, magic = "NOPE"))
             }
-            assertFalse(AudioModelCatalog.validateTtsPackFile(badMagicFile).valid)
+            assertFalse(AudioModelCatalog.validateAsrPackFile(badMagicFile).valid)
 
-            // Priority check: BYOM Cohere (model_kind=3) & BYOM Audar (model_kind=4) preferred over legacy while fake official packs are rejected
+            // Priority check: BYOM Cohere (model_kind=3) selected cleanly; neural TTS pack is purged (Android native offline TTS is built-in)
             val installed = AudioModelCatalog.inspectInstalledPacks(dir)
             assertTrue(installed.asrValid)
-            assertTrue(installed.ttsValid)
+            assertTrue("Android native offline TTS is always ready without a neural TTS file", installed.ttsValid)
+            assertNull("v5.0 has no bundled neural TTS .q4aud file", installed.ttsPackFile)
+            assertNull("v5.0 has no neural TTS model kind", installed.ttsModelKind)
             assertEquals(byomCohereFile, installed.asrPackFile)
             assertEquals(AudioModelKind.COHERE_ASR2, installed.asrModelKind)
-            assertEquals(audarByomFile, installed.ttsPackFile)
-            assertEquals(AudioModelKind.AUDAR_TTS_NEUCODEC, installed.ttsModelKind)
-
-            // When BYOM Audar & Cohere are absent, inspectInstalledPacks seamlessly falls back to legacy SILMA (kind=2) + Qwen3-ASR (kind=1)
-            audarByomFile.delete()
-            byomCohereFile.delete()
-            pro2bOfficialFile.delete()
-            val fallbackInstalled = AudioModelCatalog.inspectInstalledPacks(dir)
-            assertTrue(fallbackInstalled.asrValid)
-            assertTrue(fallbackInstalled.ttsValid)
-            assertEquals(legacyQwen3File, fallbackInstalled.asrPackFile)
-            assertEquals(AudioModelKind.QWEN3_ASR_06B, fallbackInstalled.asrModelKind)
-            assertEquals(silmaOfficialFile, fallbackInstalled.ttsPackFile)
-            assertEquals(AudioModelKind.SILMA_TTS_V1_VOCOS, fallbackInstalled.ttsModelKind)
         } finally {
             dir.deleteRecursively()
         }
@@ -375,12 +301,9 @@ class OfflineAudioAndCrossDeviceWorkflowUnitTest {
             assertTrue(fallbackOutcome.fellBackToSystemTts)
             assertEquals("مرحباً بكم", systemTtsFallbackText)
 
-            // 2. Stage valid Q4AU v1 Cohere2 (model_kind=3 BYOM) + Audar-TTS-V1-Flash (model_kind=4 BYOM) -> offline ASR & 24 kHz TTS succeed
+            // 2. Stage valid Q4AU v1 Cohere2 (model_kind=3 BYOM) -> offline ASR succeeds; TTS routes cleanly to Android native offline TextToSpeech
             File(modelsDir, AudioModelCatalog.BYOM_COHERE_CUSTOM_FILENAME).writeBytes(
                 buildSyntheticQ4auBytes(AudioModelKind.COHERE_ASR2.headerCode, sampleRate = 16_000, nFft = 512),
-            )
-            File(modelsDir, AudioModelCatalog.BYOM_AUDAR_CUSTOM_FILENAME).writeBytes(
-                buildSyntheticQ4auBytes(AudioModelKind.AUDAR_TTS_NEUCODEC.headerCode, sampleRate = 24_000, nMelBins = 0, nFft = 1920, hopLength = 480),
             )
 
             // Duration-aware auto:ar + clean default & verbatim SAF option + immediate releaseAfterTranscribe
@@ -398,28 +321,25 @@ class OfflineAudioAndCrossDeviceWorkflowUnitTest {
             assertFalse("releaseAfterTranscribe must immediately unmap audio weights for 0 MB idle RAM", orch.hasActiveNativeSession)
             assertEquals(1, closeCalls.get())
 
-            var fallbackCalledWhenNeuralReady = false
-            val neuralOutcome = orch.speakOrFallback(
+            var systemTtsCalledText = ""
+            val nativeTtsOutcome = orch.speakOrFallback(
                 text = "أهلاً وسهلاً في هارموني",
                 neuralVoiceEnabled = true,
                 speed = 1.0f,
                 isArabicUi = true,
                 voicePreset = NeuralVoicePreset.DEMO_FEMALE_2,
-                onFallbackToSystemTts = { fallbackCalledWhenNeuralReady = true },
+                onFallbackToSystemTts = { systemTtsCalledText = it },
             )
-            assertTrue("Expected offline Audar-TTS neural playback", neuralOutcome.usedNeuralEngine)
-            assertFalse(neuralOutcome.fellBackToSystemTts)
-            assertFalse(fallbackCalledWhenNeuralReady)
-            assertEquals(24_000, playedSampleRate)
-            assertEquals(listOf("ar;voice=demo_female_2"), capturedTtsLangHints)
-            assertTrue(orch.hasActiveNativeSession)
+            assertFalse("v5.0 purges OpenRAIL-M neural TTS and uses Android native offline TTS", nativeTtsOutcome.usedNeuralEngine)
+            assertTrue(nativeTtsOutcome.fellBackToSystemTts)
+            assertTrue(systemTtsCalledText.contains("هارموني"))
 
-            // 12 GB RAM coexistence: explicit releaseNativeSession() immediately closes native handle -> 0 MB RAM overhead
+            // 12 GB RAM coexistence: explicit releaseNativeSession() is idempotent
             orch.releaseNativeSession()
             assertFalse(orch.hasActiveNativeSession)
-            assertEquals(2, closeCalls.get())
-            orch.releaseNativeSession() // Idempotent
-            assertEquals(2, closeCalls.get())
+            val closesAfterRelease = closeCalls.get()
+            orch.releaseNativeSession()
+            assertEquals(closesAfterRelease, closeCalls.get())
 
             // 3. When user turns off Neural Voice toggle -> routes directly to system TTS
             var offToggleFallback = false
@@ -528,20 +448,18 @@ class OfflineAudioAndCrossDeviceWorkflowUnitTest {
         assertTrue("Long unpunctuated text must split into multiple chunks", chunks.size >= 2)
         assertTrue("Every emitted clause must respect <= 220 char Audar cap", chunks.all { it.length <= ClauseStreamSplitter.DEFAULT_MAX_CLAUSE_CHARS })
 
-        // Mandatory v4.0.0 Voice Pack + Legacy BYOM AudarAI Open License v1.0 compliance across NOTICE & Settings UI
+        // Mandatory v5.0 Clean-License Voice Pack compliance across NOTICE & Settings UI (zero OpenRAIL-M / AudarAI / YuNet)
         val noticeText = locateRepoFile("NOTICE").readText()
-        assertTrue(noticeText.contains("Supertone/supertonic-3"))
-        assertTrue(noticeText.contains("BIGSCIENCE_OPEN_RAIL_M.txt"))
+        assertFalse(noticeText.contains("Supertone/supertonic-3"))
+        assertFalse(noticeText.contains("BIGSCIENCE_OPEN_RAIL_M.txt"))
+        assertFalse(noticeText.contains("AUDARAI_OPEN_LICENSE_1_0.txt"))
         assertTrue(noticeText.contains("pipecat-ai/smart-turn-v3"))
-        assertTrue(noticeText.contains(AudioModelCatalog.V4_COHERE_2B_SHA256))
-        assertTrue(noticeText.contains(AudioModelCatalog.V4_SUPERTONIC3_Q8_SHA256))
-        assertTrue(noticeText.contains(AudioModelCatalog.V4_SMART_TURN_SHA256))
-        assertTrue(noticeText.contains("Audar-TTS-V1-Flash"))
-        assertTrue(noticeText.contains(AudioModelCatalog.AUDARAI_OPEN_LICENSE_V1_URL))
-        assertTrue(noticeText.contains("neuphonic/neucodec"))
+        assertTrue(noticeText.contains(AudioModelCatalog.COHERE_NANO_VERIFIED_SHA256))
+        assertTrue(noticeText.contains(AudioModelCatalog.V5_SMART_TURN_SHA256))
+        assertTrue(noticeText.contains("metrika-labs/FaceDetector"))
 
         val settingsSrc = locateAppFile("src/main/java/com/harmony/qwen4/ui/ApiIntegrationsScreen.kt").readText()
-        assertTrue(settingsSrc.contains("AUDARAI_OPEN_LICENSE_V1_URL"))
+        assertFalse(settingsSrc.contains("AUDARAI_OPEN_LICENSE_V1_URL"))
         assertTrue(settingsSrc.contains("NeuralVoicePreset.entries"))
         assertTrue(liveSrc.contains("cycleNeuralVoicePreset()"))
     }

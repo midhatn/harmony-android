@@ -72,13 +72,15 @@ class OnboardingEngramChoiceV072UnitTest {
             includeVoicePack = true,
         )
         assertEquals(expectedCoreCount + com.harmony.qwen4.models.AudioModelCatalog.VOICE_PACK_ARTIFACTS.size, optInWithVoice.size)
-        assertTrue(optInWithVoice.any { it.role == ModelRole.AUDIO_PACK && it.filename == com.harmony.qwen4.models.AudioModelCatalog.V4_COHERE_2B_FILENAME })
-        assertTrue(optInWithVoice.any { it.role == ModelRole.AUDIO_PACK && it.filename == com.harmony.qwen4.models.AudioModelCatalog.V4_SUPERTONIC3_Q8_FILENAME })
+        assertTrue(optInWithVoice.any { it.role == ModelRole.AUDIO_PACK && it.filename == com.harmony.qwen4.models.AudioModelCatalog.V5_COHERE_NANO_FILENAME })
         assertTrue(optInWithVoice.any { it.role == ModelRole.AUDIO_PACK && it.filename == com.harmony.qwen4.models.AudioModelCatalog.SMART_TURN_V3_FILENAME })
         assertTrue(optInWithVoice.any { it.role == ModelRole.AUDIO_PACK && it.filename == com.harmony.qwen4.models.AudioModelCatalog.V41_AV_CED_TINY_FILENAME })
         assertTrue(optInWithVoice.any { it.role == ModelRole.AUDIO_PACK && it.filename == com.harmony.qwen4.models.AudioModelCatalog.V41_AV_CAMPP_FILENAME })
-        assertTrue(optInWithVoice.any { it.role == ModelRole.AUDIO_PACK && it.filename == com.harmony.qwen4.models.AudioModelCatalog.V41_AV_YUNET_FILENAME })
+        assertTrue(optInWithVoice.any { it.role == ModelRole.AUDIO_PACK && it.filename == com.harmony.qwen4.models.AudioModelCatalog.V5_AV_FACEDET_FILENAME })
         assertTrue(optInWithVoice.any { it.role == ModelRole.AUDIO_PACK && it.filename == com.harmony.qwen4.models.AudioModelCatalog.V41_AV_LRASD_FILENAME })
+        assertTrue(optInWithVoice.any { it.role == ModelRole.AUDIO_PACK && it.filename == com.harmony.qwen4.models.AudioModelCatalog.V42_TILAWA_STREAM_FILENAME })
+        assertTrue(optInWithVoice.any { it.role == ModelRole.AUDIO_PACK && it.filename == com.harmony.qwen4.models.AudioModelCatalog.V42_TILAWA_VERIFIER_FILENAME })
+        assertTrue(optInWithVoice.any { it.role == ModelRole.AUDIO_PACK && it.filename == com.harmony.qwen4.models.AudioModelCatalog.V42_TILAWA_REF_FILENAME })
 
         // Legacy I8_MAX compat when an existing catalog supplies ENGRAM_I8_FILENAME
         val legacyI8Catalog = ModelCatalog.defaultArtifacts + com.harmony.qwen4.models.ModelArtifact(

@@ -325,6 +325,7 @@ internal class HarmonyDownloadStorageController(private val vm: HarmonyViewModel
                             audioAsrPackInstalled = audioStatus?.asrValid ?: cur.audioAsrPackInstalled,
                             audioTtsPackInstalled = audioStatus?.ttsValid ?: cur.audioTtsPackInstalled,
                             audioSmartTurnInstalled = audioStatus?.smartTurnValid ?: cur.audioSmartTurnInstalled,
+                            audioTilawaPackInstalled = audioStatus?.tilawaPack?.isCompletePackReady ?: cur.audioTilawaPackInstalled,
                             audioNativeEngineLoaded = audioNativeReady,
                             audioNpuHmxSupported = audioCaps?.npuAudioHmxSupported ?: cur.audioNpuHmxSupported,
                             audioBackendName = audioCaps?.backend ?: cur.audioBackendName,

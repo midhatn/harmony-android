@@ -1833,6 +1833,15 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun openLiveVoice() = voiceSessionController.openLiveVoice()
 
+    fun openQuranHifz(passage: com.harmony.qwen4.quran.TilawaPassage? = null) =
+        voiceSessionController.openQuranHifz(passage)
+
+    suspend fun lookupQuranHifzAyahs(surah: Int, fromAyah: Int, toAyah: Int): Map<Int, String> =
+        voiceSessionController.lookupQuranHifzAyahs(surah, fromAyah, toAyah)
+
+    suspend fun annotateQuranHifzTajweed(uthmaniText: String): List<com.harmony.qwen4.quran.QuranTajweedByteSpan> =
+        voiceSessionController.annotateQuranHifzTajweed(uthmaniText)
+
     fun closeLiveVoice() = voiceSessionController.closeLiveVoice()
 
     fun appendVoiceTranscript(text: String) = voiceSessionController.appendVoiceTranscript(text)
@@ -3305,11 +3314,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val lower = filename.orEmpty().trim().lowercase()
             return lower.endsWith(".q4aud") ||
                 lower.endsWith(".q4st") ||
+                lower.endsWith(".tflite") ||
+                lower == com.harmony.qwen4.models.AudioModelCatalog.V42_TILAWA_REF_FILENAME.lowercase() ||
+                lower.contains("tilawa") ||
                 lower.contains("cohere_2b") ||
-                lower.contains("supertonic") ||
                 lower.contains("smart_turn") ||
-                lower.contains("audar_tts") ||
-                lower.contains("silma_tts") ||
+                lower.contains("facedet") ||
                 lower.contains("cohere_transcribe")
         }
 

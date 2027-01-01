@@ -108,7 +108,7 @@ class And03Fix09Ocr02UnitTest {
         assertFalse(ModelCatalog.defaultArtifacts.any { it.filename == ModelCatalog.V6B_TRUNK_FILENAME })
         assertFalse(ModelCatalog.defaultArtifacts.any { it.filename == ModelCatalog.V5A_TRUNK_FILENAME })
         assertFalse(ModelCatalog.defaultArtifacts.any { it.filename == ModelCatalog.V4_TRUNK_FILENAME })
-        assertTrue(ModelCatalog.defaultArtifacts.all { it.downloadUrl.startsWith(ModelCatalog.HF_BASE_URL) })
+        assertTrue(ModelCatalog.defaultArtifacts.all { ModelCatalog.isAllowedDownloadUrl(it.downloadUrl) })
 
         // Local pairing helper still matches V6-B Swift overlay when provided in a synthetic catalog
         val syntheticV6b = listOf(

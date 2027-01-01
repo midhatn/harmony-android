@@ -29,7 +29,7 @@ import kotlin.math.min
  * Execution mode actually used by [AudioVisualVideoAnalyzer] for a video clip.
  */
 enum class AvVideoAnalysisMode {
-    /** Full native `CED-Tiny` + `CAM++` + `YuNet` + `LR-ASD` (+ optional offline `Cohere 2.0` ASR). */
+    /** Full native `CED-Tiny` + `CAM++` + `FaceDetector-small` + `LR-ASD` (+ optional offline `Cohere 2.0` ASR). */
     FULL_AUDIO_VISUAL,
     /** Native `CAM++` (+ optional `CED-Tiny`) diarization & soundscape without visual burst binding. */
     AUDIO_DIARIZATION_ONLY,
@@ -89,7 +89,7 @@ fun interface AvVideoBurstFrameExtractor {
 }
 
 /**
- * Single grounded speaker turn fusing `CAM++` speaker cluster, fail-closed `YuNet + LR-ASD`
+ * Single grounded speaker turn fusing `CAM++` speaker cluster, fail-closed `FaceDetector-small + LR-ASD`
  * visual attribution (`left`/`right`/`center` only when confidence passes), SNR-gated prosody,
  * `CED-Tiny` allowlisted soundscape tags, and offline `Cohere 2.0` speech text.
  */
@@ -125,7 +125,7 @@ data class AvVideoAnalysisResult(
  * - Runs `CED-Tiny` soundscape event tagging + Speech-VAD, `CAM++` spectral speaker diarization +
  *   SNR-gated prosody via `nativeAnalyzeWavJson`.
  * - Samples up to `2` cluster-anchored `1.0 s` (`25 fps`) RGB/BGR micro-bursts and invokes
- *   `YuNet + LR-ASD` via `nativeAttributeBurstJson` with strict fail-closed abstention.
+ *   `FaceDetector-small + LR-ASD` via `nativeAttributeBurstJson` with strict fail-closed abstention.
  * - Fuses speaker clusters, visual `left`/`right` attribution, SNR-gated prosody cues, soundscape
  *   tags (`[Music]`, `[Clapping]`, `[Siren]`, `[Laughter]`, etc.), and `VideoAudioTrackTranscriber`'s
  *   offline `Cohere 2.0` speech text into crisp grounded lines:
@@ -517,7 +517,7 @@ object AudioVisualVideoAnalyzer {
         val session = HarmonyAvVideoSession.openOrNull(
             cedPath = packStatus.cedFile?.absolutePath,
             camppPath = packStatus.camppFile?.absolutePath,
-            yunetPath = if (packStatus.isVisualAttributionReady) packStatus.yunetFile?.absolutePath else null,
+            faceDetPath = if (packStatus.isVisualAttributionReady) packStatus.faceDetFile?.absolutePath else null,
             lrasdPath = if (packStatus.isVisualAttributionReady) packStatus.lrasdFile?.absolutePath else null,
             nThreads = config.nThreads,
             backend = backend,
@@ -634,7 +634,7 @@ object AudioVisualVideoAnalyzer {
      *   WAV extraction completely and degrades cleanly to [VideoAudioTrackTranscriber.transcribeVideoUri].
      * - Otherwise extracts a `0600` temporary `16 kHz` mono PCM16 WAV (deleted unconditionally in
      *   `finally`), runs `CED-Tiny` + `CAM++` diarization, samples up to `2` cluster-anchored `1.0 s`
-     *   RGB bursts via `MediaMetadataRetriever` for `YuNet + LR-ASD` attribution, transcribes each
+     *   RGB bursts via `MediaMetadataRetriever` for `FaceDetector-small + LR-ASD` attribution, transcribes each
      *   diarized turn via [speechTranscriber], and releases native weights (`0 MB` idle RAM).
      */
     suspend fun analyzeVideoUri(

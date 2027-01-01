@@ -35,6 +35,7 @@ object HarmonyBinaryValidator {
     const val MAGIC_Q4IM: Int = 0x4D493451 // "Q4IM" (.q4img Maximum-Quality Image Container)
     const val MAGIC_Q4AU: Int = 0x55413451 // "Q4AU" (.q4aud Offline Audio Container)
     const val MAGIC_Q4ST: Int = 0x54533451 // "Q4ST" (.q4st Smart Turn v3 Semantic VAD Container)
+    const val MAGIC_TFL3: Int = 0x334C4654 // "TFL3" (.tflite FlatBuffer identifier at bytes 4..7)
     const val MAGIC_Q4VO: Int = 0x4F563451 // "Q4VO" (.q4vo/.q4vlocr V8 Vision-Language OCR Container)
     const val MAGIC_HQUR: Int = 0x52555148 // "HQUR" (.q4qr Canonical Hafs Uthmani Quran DB)
     const val MAGIC_Q4WS: Int = 0x53573451 // "Q4WS" (ple_warmseed_*.bin Q4WS v1 Engram Warm-Seed)
@@ -628,10 +629,22 @@ object HarmonyBinaryValidator {
                     } else {
                         mismatchError(expected = "Q4ST (.q4st Smart Turn pack)", actualMagic = magic, fileName = fileName)
                     }
+                } else if (fileName.endsWith(".tflite", ignoreCase = true)) {
+                    val tflMagic = if (headerBytes.size >= 8) readU32Le(headerBytes, 4) else 0
+                    if (tflMagic == MAGIC_TFL3) {
+                        ValidationResult(
+                            valid = true,
+                            detectedRole = ModelRole.AUDIO_PACK,
+                            magicTag = "TFL3",
+                            badgeLabel = "LiteRT TFL3 Model (.tflite)",
+                        )
+                    } else {
+                        mismatchError(expected = "TFL3 (.tflite LiteRT model)", actualMagic = tflMagic, fileName = fileName)
+                    }
                 } else if (!fileName.endsWith(".q4aud", ignoreCase = true)) {
                     ValidationResult(
                         valid = false,
-                        errorMessage = "Audio pack must use .q4aud or .q4st container extension: $fileName",
+                        errorMessage = "Audio pack must use .q4aud, .q4st, .tflite, or .json container extension: $fileName",
                     )
                 } else {
                     val hdr = AudioModelCatalog.parseQ4auHeader(headerBytes)

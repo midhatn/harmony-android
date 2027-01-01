@@ -63,7 +63,7 @@ class V400CatalogAndComplianceUnitTest {
             HarmonyPackCatalog.resolvePackArtifacts(pack.id)
         }
         val combined = (ModelCatalog.defaultArtifacts + allPackArtifacts).distinctBy { it.filename }
-        assertEquals("Expected exact 24 primary MidhatN/Harmony-v4 artifacts (13 Core + 7 Voice/AV Video + 4 Image, plus 1 .q4sc.json companion = 25 files)", 24, combined.size)
+        assertEquals("Expected exact 26 primary catalog artifacts (13 Core + 9 Voice/AV/Tilawa + 4 Image, plus 1 .q4sc.json companion = 27 files)", 26, combined.size)
         assertTrue("HarmonyPackCatalog.CORE_PACK must be 100% live downloadable", HarmonyPackCatalog.CORE_PACK.isLiveDownloadable)
 
         val trunk = combined.firstOrNull { it.filename == "Qwen4-35B-A3B-Harmony-V41-2.02bpw-srow180.q4rm" }
@@ -111,19 +111,25 @@ class V400CatalogAndComplianceUnitTest {
         val hex64 = Regex("^[0-9a-f]{64}$")
         for (art in combined) {
             assertTrue(
-                "v4.0.0 artifact MUST use MidhatN/Harmony-v4 URL: ${art.downloadUrl}",
-                art.downloadUrl.startsWith("https://huggingface.co/MidhatN/Harmony-v4/resolve/main/"),
+                "Catalog artifact MUST use official allowlisted Harmony-v5 or Harmony-v4 URL: ${art.downloadUrl}",
+                art.downloadUrl.startsWith("https://huggingface.co/MidhatN/Harmony-v5/resolve/main/") ||
+                    art.downloadUrl.startsWith("https://huggingface.co/MidhatN/Harmony-v4/resolve/main/"),
+            )
+            assertTrue(
+                "Catalog artifact downloadUrl must pass ModelCatalog.isAllowedDownloadUrl: ${art.downloadUrl}",
+                ModelCatalog.isAllowedDownloadUrl(art.downloadUrl),
             )
             assertFalse(
-                "v4.0.0 artifact MUST NEVER reference legacy Qwen4-35B-A3B-HexagonV81 repo: ${art.downloadUrl}",
+                "Catalog artifact MUST NEVER reference legacy Qwen4-35B-A3B-HexagonV81 repo: ${art.downloadUrl}",
                 art.downloadUrl.contains("Qwen4-35B-A3B-HexagonV81"),
             )
             assertTrue("Expected positive byte size for ${art.filename}", art.sizeBytes > 0L)
             assertTrue("Expected 64-hex SHA-256 for ${art.filename}", hex64.matches(art.sha256))
             art.companionArtifact?.let { comp ->
                 assertTrue(
-                    "Companion MUST use MidhatN/Harmony-v4 URL: ${comp.downloadUrl}",
-                    comp.downloadUrl.startsWith("https://huggingface.co/MidhatN/Harmony-v4/resolve/main/"),
+                    "Companion MUST use official allowlisted Harmony-v5 or Harmony-v4 URL: ${comp.downloadUrl}",
+                    comp.downloadUrl.startsWith("https://huggingface.co/MidhatN/Harmony-v5/resolve/main/") ||
+                        comp.downloadUrl.startsWith("https://huggingface.co/MidhatN/Harmony-v4/resolve/main/"),
                 )
                 assertTrue("Companion size must be positive: ${comp.filename}", comp.sizeBytes > 0L)
                 assertTrue("Companion SHA-256 must be 64-hex: ${comp.filename}", hex64.matches(comp.sha256))
@@ -290,13 +296,11 @@ class V400CatalogAndComplianceUnitTest {
             "Qwen/Qwen3-4B",
             "FLUX.2-klein-4B",
             "CohereLabs/cohere-transcribe-2.0",
-            "Supertone/supertonic-3",
-            "BigScience Open RAIL-M 1.0",
-            "Attachment A",
-            "BIGSCIENCE_OPEN_RAIL_M.txt",
             "pipecat-ai/smart-turn-v3",
             "BSD 2-Clause",
-            "Nuqta-Arabic-OCR-0.8B",
+            "metrika-labs/FaceDetector-small",
+            "FLUX.2-small-decoder",
+            "yazinsai/tilawa",
             "tanzil.net",
             "CC BY 3.0",
             "ieasybooks/poetry-kitab",
@@ -304,6 +308,8 @@ class V400CatalogAndComplianceUnitTest {
         )) {
             assertTrue("NOTICE must cover '$required'", notice.contains(required))
         }
+        assertFalse("NOTICE must not reference purged Supertone/supertonic-3", notice.contains("Supertone/supertonic-3"))
+        assertFalse("NOTICE must not reference purged BIGSCIENCE_OPEN_RAIL_M.txt", notice.contains("BIGSCIENCE_OPEN_RAIL_M.txt"))
         assertFalse("NOTICE must not point official hub at legacy Qwen4-35B-A3B-HexagonV81", notice.contains("Qwen4-35B-A3B-HexagonV81"))
 
         val railmExists = File("src/main/assets/licenses/BIGSCIENCE_OPEN_RAIL_M.txt").exists() ||

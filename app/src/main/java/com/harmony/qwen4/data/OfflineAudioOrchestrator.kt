@@ -368,9 +368,6 @@ class OfflineAudioOrchestrator(
     private val localPackCacheEpoch = AtomicLong(0L)
 
     @Volatile
-    private var supertonic3Steps: Int = HarmonyAudioNative.SUPERTONIC3_DEFAULT_STEPS
-
-    @Volatile
     private var voiceHexagonNpuOffloadEnabled: Boolean = HarmonyPreferences.DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD
 
     @Volatile
@@ -379,12 +376,6 @@ class OfflineAudioOrchestrator(
     private val voiceNpuLeaseLock = Any()
     private var voiceNpuLeaseToken: NpuLeaseToken? = null
     private val activeNativeOpenOps = AtomicInteger(0)
-
-    fun setSupertonic3Steps(steps: Int) {
-        supertonic3Steps = HarmonyAudioNative.clampSupertonic3Steps(steps)
-    }
-
-    fun currentSupertonic3Steps(): Int = supertonic3Steps
 
     /**
      * Updates the v4.1/v4.2 Voice Hexagon NPU Offload (CDSP Hypervisor) preference (`1` vs `0`)
@@ -1207,7 +1198,7 @@ class OfflineAudioOrchestrator(
                 ok = false,
                 displayName = displayName,
                 packMissing = true,
-                error = "Download the optional Voice Pack (Cohere Transcribe 2.0 2B, Apache-2.0) to transcribe voice notes offline.",
+                error = "Download the optional Voice Pack (Cohere Transcribe 2.0 Nano, Apache-2.0) to transcribe voice notes offline.",
             )
         }
         if (!backend.isAvailable) {
@@ -1306,10 +1297,9 @@ class OfflineAudioOrchestrator(
     }
 
     /**
-     * Synthesizes spoken text via offline `Audar-TTS-V1-Flash + NeuCodec` (`model_kind = 4`, 6
-     * built-in synthetic voices) or `SILMA TTS v1 + Vocos 24 kHz` (`model_kind = 2`) + `AudioTrack`
-     * when [neuralVoiceEnabled] is true and the pack + native library are ready; otherwise
-     * seamlessly delegates to [onFallbackToSystemTts] with zero error UX.
+     * Synthesizes spoken text offline via Android native `TextToSpeech` (with 100% Sacred Quran
+     * bypass) in Harmony v5.0 — OpenRAIL-M Supertonic-3 and legacy neural `.q4aud` TTS packs are
+     * purged.
      */
     fun speakOrFallback(
         text: String,
@@ -1317,10 +1307,15 @@ class OfflineAudioOrchestrator(
         speed: Float = HarmonyPreferences.DEFAULT_TTS_SPEECH_RATE,
         isArabicUi: Boolean = false,
         voicePreset: NeuralVoicePreset = NeuralVoicePreset.DEFAULT,
-        supertonic3StepsOverride: Int? = null,
         onFallbackToSystemTts: (cleanedText: String) -> Unit,
     ): SpeechSynthesisOutcome {
-        val cleaned = OfflineTtsController.stripMarkdownForSpeech(text)
+        val quranSafe = OfflineTtsController.filterSacredQuranForSpeech(text)
+        val stripped = OfflineTtsController.stripMarkdownForSpeech(quranSafe)
+        val cleaned = if (stripped.isBlank() || !OfflineTtsController.hasSpokenText(stripped)) {
+            ""
+        } else {
+            runCatching { arabicPreDiacritizer(stripped) }.getOrDefault(stripped)
+        }
         val langHint = buildTtsLangHint(cleaned, isArabicUi, voicePreset)
         if (cleaned.isBlank() || !OfflineTtsController.hasSpokenText(cleaned)) {
             return SpeechSynthesisOutcome(
@@ -1329,139 +1324,11 @@ class OfflineAudioOrchestrator(
                 languageHint = langHint,
             )
         }
-        if (!neuralVoiceEnabled || !backend.isAvailable) {
-            onFallbackToSystemTts(cleaned)
-            return SpeechSynthesisOutcome(
-                usedNeuralEngine = false,
-                fellBackToSystemTts = true,
-                languageHint = langHint,
-            )
-        }
-        val packs = inspectPacks()
-        val ttsFile = packs.ttsPackFile
-        if (!packs.ttsValid || ttsFile == null) {
-            onFallbackToSystemTts(cleaned)
-            return SpeechSynthesisOutcome(
-                usedNeuralEngine = false,
-                fellBackToSystemTts = true,
-                languageHint = langHint,
-            )
-        }
-
-        val clampedSpeed = HarmonyPreferences.clampSpeechRate(speed)
-        val preDiacritized = runCatching { arabicPreDiacritizer(cleaned) }.getOrDefault(cleaned)
-        val ttsText = if (packs.isSupertonic3Tts) {
-            HarmonyAudioNative.sanitizeTextForSupertonic3(preDiacritized)
-        } else {
-            preDiacritized
-        }
-        val effectiveSt3Steps = HarmonyAudioNative.clampSupertonic3Steps(
-            supertonic3StepsOverride ?: this.supertonic3Steps,
-        )
-        val turnTaking = isTurnTakingSingleComponentMode
-        val asrPath = if (turnTaking) "" else packs.asrPackFile?.absolutePath.orEmpty()
-
-        // For Supertonic-3 (model_kind=5, 44.1 kHz), synthesize via nativeSynthesizePcm16 so the
-        // Developer Options step knob (5 fast vs 8 HQ) is honored faithfully (nativeSynthesizeToWav
-        // hardcodes steps=0u -> 5 in C). Falls back to synthesizeToWav if PCM16 symbol is absent.
-        var outWav: File? = null
-        var wavBytes: ByteArray? = null
-        var rc = HarmonyAudioNative.RC_OK
-        withBorrowedHandle(asrPath, ttsFile.absolutePath, VoiceTurnPhase.TTS_SPEAKING) { handle ->
-            if (handle == 0L) {
-                rc = HarmonyAudioNative.RC_INVALID_HANDLE
-            } else {
-                var synthesizedViaPcm = false
-                if (packs.isSupertonic3Tts) {
-                    val pcm16 = runCatching {
-                        backend.synthesizePcm16(
-                            handle = handle,
-                            text = ttsText,
-                            langHint = langHint,
-                            speed = clampedSpeed,
-                            odeSteps = effectiveSt3Steps,
-                            useMidpoint = false,
-                            outSampleRate = packs.ttsSampleRateHz,
-                        )
-                    }.getOrNull()
-                    if (pcm16 != null && pcm16.isNotEmpty()) {
-                        wavBytes = encodePcm16MonoToWavBytes(pcm16, packs.ttsSampleRateHz)
-                        rc = HarmonyAudioNative.RC_OK
-                        synthesizedViaPcm = true
-                    }
-                }
-                if (!synthesizedViaPcm) {
-                    scratchDir.mkdirs()
-                    val tempWav = File(scratchDir, "neural_tts_${UUID.randomUUID().toString().take(8)}.wav")
-                    outWav = tempWav
-                    rc = backend.synthesizeToWav(
-                        handle = handle,
-                        text = ttsText,
-                        langHint = langHint,
-                        outWavPath = tempWav.absolutePath,
-                        speed = clampedSpeed,
-                    )
-                }
-            }
-        }
-        if (turnTaking) {
-            // Release 752 MiB TTS weights immediately after synthesizing WAV on 8 GB turn-taking devices
-            // without tripping AudioTrack playback cancellation!
-            releaseNativeWeightsOnly()
-        }
-        if (wavBytes == null) {
-            val file = outWav
-            if (rc != HarmonyAudioNative.RC_OK || file == null || !file.isFile) {
-                file?.let { runCatching { it.delete() } }
-                onFallbackToSystemTts(cleaned)
-                return SpeechSynthesisOutcome(
-                    usedNeuralEngine = false,
-                    fellBackToSystemTts = true,
-                    languageHint = langHint,
-                    error = "Neural TTS synthesis rc=$rc; fell back to system TTS",
-                )
-            }
-            wavBytes = runCatching { file.readBytes() }.getOrNull()
-        }
-        val finalWavBytes = wavBytes
-        val parsed = finalWavBytes?.let { parsePcm16Wav(it) }
-        // Native neural TTS backends (Audar WSOLA, Supertonic-3 duration predictor, SILMA) already
-        // time-scale synthesized PCM by `clampedSpeed`; play at unity 1.0f on AudioTrack so speech
-        // rate is never squared (`speed^2`) and PERFORMANCE_MODE_LOW_LATENCY stays active (#204).
-        requestedPlaybackSpeed.set(resolveNeuralAudioTrackPlaybackSpeed(clampedSpeed))
-        val played = try {
-            if (finalWavBytes != null && parsed != null) {
-                runCatching { pcmPlayer(parsed, finalWavBytes) }.getOrDefault(false)
-            } else {
-                false
-            }
-        } finally {
-            requestedPlaybackSpeed.set(HarmonyPreferences.DEFAULT_TTS_SPEECH_RATE)
-        }
-        outWav?.let { runCatching { it.delete() } }
-
-        if (!played) {
-            if (wasLastPlaybackCancelled()) {
-                return SpeechSynthesisOutcome(
-                    usedNeuralEngine = false,
-                    fellBackToSystemTts = false,
-                    languageHint = langHint,
-                    error = "Playback stopped by user",
-                )
-            }
-            onFallbackToSystemTts(cleaned)
-            return SpeechSynthesisOutcome(
-                usedNeuralEngine = false,
-                fellBackToSystemTts = true,
-                languageHint = langHint,
-                error = "AudioTrack playback unavailable; fell back to system TTS",
-            )
-        }
+        onFallbackToSystemTts(cleaned)
         return SpeechSynthesisOutcome(
-            usedNeuralEngine = true,
-            fellBackToSystemTts = false,
+            usedNeuralEngine = false,
+            fellBackToSystemTts = true,
             languageHint = langHint,
-            wavFilePath = "",
         )
     }
 
@@ -1932,20 +1799,13 @@ class OfflineAudioOrchestrator(
         }
 
         /**
-         * Resolves effective ODE step count for TTS synthesis:
-         * - `Supertonic-3` (`model_kind = 5`, `44.1 kHz`): uses `5` steps (Fast default) or `8` steps (HQ)
-         * - Legacy `SILMA TTS v1` (`model_kind = 2`): uses `10` or `16` Sway Sampling steps
-         * - `Audar-TTS-V1-Flash` (`model_kind = 4`): ignores ODE steps (autoregressive codec)
+         * Resolves effective step count for compatibility callers (Harmony v5.0 uses Android native
+         * offline `TextToSpeech` for Voice Mouth).
          */
         fun resolveEffectiveTtsSteps(
             ttsKind: AudioModelKind?,
             legacyQualityMode: TtsVoiceQualityMode,
-            supertonic3Steps: Int = HarmonyAudioNative.SUPERTONIC3_DEFAULT_STEPS,
-        ): Int = if (ttsKind == AudioModelKind.SUPERTONIC3_TTS) {
-            HarmonyAudioNative.clampSupertonic3Steps(supertonic3Steps)
-        } else {
-            legacyQualityMode.odeSteps
-        }
+        ): Int = legacyQualityMode.odeSteps
 
         /**
          * Encodes language + selected synthetic voice preset (`demo_male_1..3` / `demo_female_1..3`)

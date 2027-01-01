@@ -11,38 +11,35 @@ import java.security.MessageDigest
 import java.util.Locale
 
 /**
- * Kind of offline `.q4aud` audio model matching canonical `Q4AU` v1 binary header `model_kind`.
+ * Kind of offline `.q4aud` audio/video model matching canonical `Q4AU` v1 binary header `model_kind`.
+ *
+ * Harmony v5.0 License Firewall: strictly Apache-2.0 / MIT containers ONLY
+ * (OpenRAIL-M Supertonic-3, AudarAI Open v1.0, WIDER-FACE YuNet, and legacy SILMA/Qwen3-ASR purged).
  */
 enum class AudioModelKind(val headerCode: Int, val wire: String) {
-    QWEN3_ASR_06B(1, "qwen3_asr_06b"),
-    SILMA_TTS_V1_VOCOS(2, "silma_tts_v1_vocos"),
     COHERE_ASR2(3, "cohere_asr2"),
-    AUDAR_TTS_NEUCODEC(4, "audar_tts_neucodec"),
-    SUPERTONIC3_TTS(5, "supertonic3_tts"),
     AV_CED_TINY(6, "av_ced_tiny"),
     AV_CAMPP(7, "av_campp"),
-    AV_YUNET(8, "av_yunet"),
-    AV_LRASD(9, "av_lrasd");
+    AV_LRASD(9, "av_lrasd"),
+    AV_FACEDET(10, "av_facedet");
 
     val isAsr: Boolean
-        get() = this == COHERE_ASR2 || this == QWEN3_ASR_06B
+        get() = this == COHERE_ASR2
 
     val isTts: Boolean
-        get() = this == AUDAR_TTS_NEUCODEC || this == SILMA_TTS_V1_VOCOS || this == SUPERTONIC3_TTS
+        get() = false
 
     val isAvVideo: Boolean
-        get() = this == AV_CED_TINY || this == AV_CAMPP || this == AV_YUNET || this == AV_LRASD
+        get() = this == AV_CED_TINY || this == AV_CAMPP || this == AV_LRASD || this == AV_FACEDET
 
-    /** Visual-only `Q4AU` v1 containers (YuNet face detector) intentionally store `sample_rate = 0`. */
+    /** Visual-only `Q4AU` v1 containers (FaceDetector-small) intentionally store `sample_rate = 0`. */
     val requiresPositiveSampleRate: Boolean
-        get() = this != AV_YUNET
+        get() = this != AV_FACEDET
 
     val nativeSampleRateHz: Int
         get() = when (this) {
-            SUPERTONIC3_TTS -> 44_100
-            AUDAR_TTS_NEUCODEC, SILMA_TTS_V1_VOCOS -> 24_000
-            COHERE_ASR2, QWEN3_ASR_06B, AV_CED_TINY, AV_CAMPP, AV_LRASD -> 16_000
-            AV_YUNET -> 0
+            COHERE_ASR2, AV_CED_TINY, AV_CAMPP, AV_LRASD -> 16_000
+            AV_FACEDET -> 0
         }
 
     companion object {
@@ -73,7 +70,14 @@ data class AudioModelPack(
     val supportsTashkeel: Boolean,
     val description: String,
     val remoteRelativePath: String = "",
-    val downloadUrl: String = "${BuildConfig.HF_BASE_URL}${remoteRelativePath.trim().trimStart('/').ifBlank { filename }}",
+    val hfRepoId: String = ModelCatalog.HF_V5_REPO_ID,
+    val downloadUrl: String = "${
+        if (hfRepoId.equals(ModelCatalog.HF_V4_LEGACY_REPO_ID, ignoreCase = true)) {
+            ModelCatalog.HF_V4_LEGACY_BASE_URL
+        } else {
+            ModelCatalog.HF_V5_BASE_URL
+        }
+    }${remoteRelativePath.trim().trimStart('/').ifBlank { filename }}",
     val recommended: Boolean = true,
     val minRamMib: Int = 0,
 )
@@ -104,55 +108,70 @@ data class AudioPackValidationResult(
 data class InstalledAvVideoPackStatus(
     val cedFile: File? = null,
     val camppFile: File? = null,
-    val yunetFile: File? = null,
+    val faceDetFile: File? = null,
     val lrasdFile: File? = null,
     val cedValid: Boolean = false,
     val camppValid: Boolean = false,
-    val yunetValid: Boolean = false,
+    val faceDetValid: Boolean = false,
     val lrasdValid: Boolean = false,
 ) {
     /** Minimum audio-only diarization readiness (`CAM++` required; `CED-Tiny` adds events + Speech-VAD). */
     val isDiarizationReady: Boolean
         get() = camppValid && camppFile != null
 
-    /** Visual left/right active-speaker burst attribution readiness (`YuNet` + `LR-ASD`). */
+    /** Visual left/right active-speaker burst attribution readiness (`FaceDetector-small` + `LR-ASD`). */
     val isVisualAttributionReady: Boolean
-        get() = yunetValid && yunetFile != null && lrasdValid && lrasdFile != null
+        get() = faceDetValid && faceDetFile != null && lrasdValid && lrasdFile != null
 
-    /** Complete 4-file `14.394 MiB` Audio-Visual Video Pack verified on disk. */
+    /** Complete 4-file `14.42 MiB` Audio-Visual Video Pack verified on disk. */
     val isCompletePackReady: Boolean
-        get() = cedValid && camppValid && yunetValid && lrasdValid &&
-            cedFile != null && camppFile != null && yunetFile != null && lrasdFile != null
+        get() = cedValid && camppValid && faceDetValid && lrasdValid &&
+            cedFile != null && camppFile != null && faceDetFile != null && lrasdFile != null
+}
+
+data class InstalledTilawaPackStatus(
+    val streamModelFile: File? = null,
+    val verifierModelFile: File? = null,
+    val referenceFile: File? = null,
+    val streamValid: Boolean = false,
+    val verifierValid: Boolean = false,
+    val referenceValid: Boolean = false,
+) {
+    /** Complete 3-file Tilawa v3.2.0 LiteRT pack (`41.39 MiB`) SHA-256 verified on disk. */
+    val isCompletePackReady: Boolean
+        get() = streamValid && verifierValid && referenceValid &&
+            streamModelFile != null && verifierModelFile != null && referenceFile != null
 }
 
 data class InstalledAudioPacksStatus(
     val asrPackFile: File? = null,
     val ttsPackFile: File? = null,
     val asrValid: Boolean = false,
-    val ttsValid: Boolean = false,
+    val ttsValid: Boolean = true, // Android native offline TextToSpeech (0 B download, 100% Sacred Quran bypass)
     val asrModelKind: AudioModelKind? = null,
     val ttsModelKind: AudioModelKind? = null,
     val ttsSampleRateHz: Int = 24_000,
     val smartTurnModelFile: File? = null,
     val smartTurnValid: Boolean = false,
     val avVideoPack: InstalledAvVideoPackStatus = InstalledAvVideoPackStatus(),
-) {
-    val isSupertonic3Tts: Boolean
-        get() = ttsValid && ttsModelKind == AudioModelKind.SUPERTONIC3_TTS
-}
+    val tilawaPack: InstalledTilawaPackStatus = InstalledTilawaPackStatus(),
+)
 
 /**
- * Harmony v4.0.0 Full-Duplex Offline Bilingual Voice Pack (`MidhatN/Harmony-v4/voice/`, `~1.30 GiB`):
- * - **Voice Ears (ASR):** `CohereLabs/cohere-transcribe-2.0` (`2B`, `Apache-2.0`, `model_kind = 3`,
- *   `voice/cohere_2b_uniform_q4_decq8.q4aud`, exact verified `1,279,792,000 B`, pinned SHA-256)
- * - **Voice Mouth (TTS):** `Supertone/supertonic-3` (`BigScience Open RAIL-M`, `model_kind = 5`,
- *   `44.1 kHz`, `voice/supertonic3_q8.q4aud`, exact verified `107,584,448 B`, pinned SHA-256)
+ * Harmony v5.0 Clean-License Offline Voice, AV-Video & Quran Hifz Pack (`MidhatN/Harmony-v5/voice/`, `~344.3 MiB`):
+ * - **Voice Ears (ASR):** `CohereLabs/cohere-transcribe-2.0-nano` (`Apache-2.0`, `model_kind = 3`,
+ *   `voice/cohere_transcribe_2_nano_q4q8.q4aud`, `294,189,952 B` / `280.56 MiB`, `-940 MiB` vs v4 2B)
+ * - **Voice Mouth (TTS):** Android native offline `TextToSpeech` (`0 B` download, `0` license risk,
+ *   `100%` Sacred Quran bypass)
  * - **Semantic Turn Detector (VAD/EOT):** `pipecat-ai/smart-turn-v3` (`BSD-2-Clause`, `Q4ST` v1,
- *   `voice/smart_turn_v32_i8.q4st`, exact verified `8,289,280 B`, pinned SHA-256)
+ *   `voice/smart_turn_v32_i8.q4st`, `8,289,344 B` / `7.91 MiB`, FP32-source per-row I8 `#50` fix)
+ * - **Audio-Visual Video Pack (`14.42 MiB`):** `CED-Tiny` (`Apache-2.0`) + `CAM++` (`Apache-2.0`) +
+ *   `metrika-labs/FaceDetector-small` (`Apache-2.0`, 160K Google Open Images, ZERO WIDER FACE,
+ *   `model_kind = 10`) + `LR-ASD` (`MIT`)
+ * - **Quran Recitation & Hifz (`41.39 MiB`):** `yazinsai/tilawa v3.2.0` + `LiteRT 2.5.0` (`MIT` +
+ *   Tanzil `CC-BY-3.0`)
  *
- * The `Q4AU` v1 validator also preserves backward compatibility for already-installed local or BYOM
- * `.q4aud` packs (`Cohere Transcribe 2.0 Nano`, `Audar-TTS-V1-Flash + NeuCodec`, `SILMA TTS`,
- * and `Qwen3-ASR`).
+ * Preserves clean local BYOM compatibility for already-installed `Cohere Transcribe 2.0 2B` (`Apache-2.0`).
  */
 object AudioModelCatalog {
     const val AUDIO_MODELS_SUBDIR: String = "models/audio"
@@ -160,29 +179,34 @@ object AudioModelCatalog {
     const val Q4ST_MAGIC: String = "Q4ST"
     const val Q4AU_VERSION_1: Int = 1
     const val MIN_Q4AU_HEADER_BYTES: Int = 40
-    const val SUPERTONIC3_SAMPLE_RATE_HZ: Int = 44_100
 
-    // Harmony v4.0.0 official MidhatN/Harmony-v4 voice/ artifacts (verified HEAD 28b918a4)
+    // Harmony v5.0 official MidhatN/Harmony-v5 voice/ artifacts (verified commit 7a10270f)
+    const val V5_COHERE_NANO_FILENAME: String = "cohere_transcribe_2_nano_q4q8.q4aud"
+    const val V5_COHERE_NANO_RELPATH: String = "voice/cohere_transcribe_2_nano_q4q8.q4aud"
+    const val COHERE_NANO_VERIFIED_SIZE_BYTES: Long = 294_189_952L
+    const val COHERE_NANO_VERIFIED_SHA256: String =
+        "9ecae1abe10dc36f623bed8d510c00c9d9cdde2d5e862e7585ee050844c1d392"
+
+    // Optional local/BYOM Cohere 2B compatibility (Apache-2.0, never downloaded by default in v5.0)
     const val V4_COHERE_2B_FILENAME: String = "cohere_2b_uniform_q4_decq8.q4aud"
     const val V4_COHERE_2B_RELPATH: String = "voice/cohere_2b_uniform_q4_decq8.q4aud"
     const val V4_COHERE_2B_SIZE_BYTES: Long = 1_279_792_000L
     const val V4_COHERE_2B_SHA256: String =
         "e4727d504b5c17f153d132410b0fc3075344ec52cc9a9d6a0ab5dba26d6d215f"
-
-    const val V4_SUPERTONIC3_Q8_FILENAME: String = "supertonic3_q8.q4aud"
-    const val V4_SUPERTONIC3_Q8_RELPATH: String = "voice/supertonic3_q8.q4aud"
-    const val V4_SUPERTONIC3_Q8_SIZE_BYTES: Long = 107_584_448L
-    const val V4_SUPERTONIC3_Q8_SHA256: String =
-        "9fe058765a44fb6c8477a9e6188a0e1b6b31d978a026c288fc12ebadf8610be3"
+    const val COHERE_2B_PRO_VERIFIED_SIZE_BYTES: Long = V4_COHERE_2B_SIZE_BYTES
+    const val COHERE_2B_PRO_VERIFIED_SHA256: String = V4_COHERE_2B_SHA256
 
     const val SMART_TURN_V3_FILENAME: String = "smart_turn_v32_i8.q4st"
-    const val V4_SMART_TURN_RELPATH: String = "voice/smart_turn_v32_i8.q4st"
-    const val V4_SMART_TURN_SIZE_BYTES: Long = 8_289_280L
-    const val V4_SMART_TURN_SHA256: String =
-        "2f000ecd8adcd964efd01f54f4a73b99f721f2f43922803ebaf9c716260fed0d"
+    const val V5_SMART_TURN_RELPATH: String = "voice/smart_turn_v32_i8.q4st"
+    const val V4_SMART_TURN_RELPATH: String = V5_SMART_TURN_RELPATH
+    const val V5_SMART_TURN_SIZE_BYTES: Long = 8_289_344L
+    const val V4_SMART_TURN_SIZE_BYTES: Long = V5_SMART_TURN_SIZE_BYTES
+    const val V5_SMART_TURN_SHA256: String =
+        "d39a355175913171b0e1de5438c249aaa33051437b763429b43668256bfe0024"
+    const val V4_SMART_TURN_SHA256: String = V5_SMART_TURN_SHA256
     const val LEGACY_SMART_TURN_V3_FILENAME: String = "smart_turn_v3.q4st"
 
-    // Harmony v4.1 Pure-C11 Audio-Visual Video Understanding Pack (14.394 MiB, 100% Apache-2.0/MIT)
+    // Harmony v5.0 Pure-C11 Audio-Visual Video Understanding Pack (14.42 MiB, 100% Apache-2.0/MIT)
     // Transparently bundled inside Option 2 (Voice Pack) while keeping USER_VISIBLE_PACKS.size == 3.
     const val V41_AV_CED_TINY_FILENAME: String = "ced_tiny_q8.q4aud"
     const val V41_AV_CED_TINY_RELPATH: String = "voice/ced_tiny_q8.q4aud"
@@ -196,11 +220,12 @@ object AudioModelCatalog {
     const val V41_AV_CAMPP_SHA256: String =
         "4e84ab9ac0a4a5acb0c2d406448fc993253325118bdb1f3a7947fea4c028cc5d"
 
-    const val V41_AV_YUNET_FILENAME: String = "yunet_q8.q4aud"
-    const val V41_AV_YUNET_RELPATH: String = "voice/yunet_q8.q4aud"
-    const val V41_AV_YUNET_SIZE_BYTES: Long = 85_376L
-    const val V41_AV_YUNET_SHA256: String =
-        "525bff803fb28a8db79f1cd91ae15538286ed39c66ef34e6447bb2406f5f769e"
+    // Apache-2.0 metrika-labs/FaceDetector-small (160K Google Open Images, ZERO WIDER FACE, model_kind=10)
+    const val V5_AV_FACEDET_FILENAME: String = "facedet_metrika_small_q8.q4aud"
+    const val V5_AV_FACEDET_RELPATH: String = "voice/facedet_metrika_small_q8.q4aud"
+    const val V5_AV_FACEDET_SIZE_BYTES: Long = 108_544L
+    const val V5_AV_FACEDET_SHA256: String =
+        "4f31e02511978cbe30480c56fe5ca6f7e98ed34f5334010f69d312b9d3c2b182"
 
     const val V41_AV_LRASD_FILENAME: String = "lrasd_q8.q4aud"
     const val V41_AV_LRASD_RELPATH: String = "voice/lrasd_q8.q4aud"
@@ -208,58 +233,78 @@ object AudioModelCatalog {
     const val V41_AV_LRASD_SHA256: String =
         "4ca04a4be659a91ec94b618db142a1e00661365fd8e27c8607e441938a50f7a3"
 
-    /** Exact total byte size of the 4-file v4.1 Audio-Visual Video Pack (`15,093,440 B` / `14.394 MiB`). */
+    /** Exact total byte size of the 4-file v5.0 Audio-Visual Video Pack (`15,116,608 B` / `14.42 MiB`). */
     const val AV_VIDEO_PACK_TOTAL_BYTES: Long =
         V41_AV_CED_TINY_SIZE_BYTES +
             V41_AV_CAMPP_SIZE_BYTES +
-            V41_AV_YUNET_SIZE_BYTES +
+            V5_AV_FACEDET_SIZE_BYTES +
             V41_AV_LRASD_SIZE_BYTES
 
-    const val BYOM_SUPERTONIC3_FILENAME: String = V4_SUPERTONIC3_Q8_FILENAME
-    const val BYOM_SUPERTONIC3_Q4_FILENAME: String = "supertonic3_q4.q4aud"
+    // Harmony v5.0 Live Offline Quran Recitation & Hifz Pack (Tilawa v3.2.0 + LiteRT 2.5.0, MIT + CC-BY-3.0)
+    const val V42_TILAWA_STREAM_FILENAME: String = "tilawa_v6_stream_int8.tflite"
+    const val V42_TILAWA_STREAM_RELPATH: String = "voice/tilawa_v6_stream_int8.tflite"
+    const val V42_TILAWA_STREAM_SIZE_BYTES: Long = 25_249_016L
+    const val V42_TILAWA_STREAM_SHA256: String =
+        "71ff0407482452babb535259f5c0c28eec0a4103c024a56ebcba5f0e00919f6e"
 
-    const val BIGSCIENCE_OPEN_RAIL_M_URL: String = "https://huggingface.co/MidhatN/Harmony-v4/blob/main/LICENSES/BIGSCIENCE_OPEN_RAIL_M.txt"
-    const val AUDARAI_OPEN_LICENSE_V1_URL: String = "https://www.audarai.com/license/audarai-open-license-v1.0/"
+    const val V42_TILAWA_VERIFIER_FILENAME: String = "tilawa_v6_verifier_multi_int8.tflite"
+    const val V42_TILAWA_VERIFIER_RELPATH: String = "voice/tilawa_v6_verifier_multi_int8.tflite"
+    const val V42_TILAWA_VERIFIER_SIZE_BYTES: Long = 15_874_984L
+    const val V42_TILAWA_VERIFIER_SHA256: String =
+        "893fd982fe8cc3c34fb8059c333b11179f95c60c2720597662d7d250cebdcf2e"
 
-    // Legacy v3 local/BYOM verification digests (never downloaded from MidhatN/Harmony-v4)
-    const val COHERE_NANO_VERIFIED_SIZE_BYTES: Long = 294_189_952L
-    const val COHERE_NANO_VERIFIED_SHA256: String =
-        "9ecae1abe10dc36f623bed8d510c00c9d9cdde2d5e862e7585ee050844c1d392"
-    const val AUDAR_Q8_VERIFIED_SIZE_BYTES: Long = 788_900_352L
-    const val AUDAR_Q8_VERIFIED_SHA256: String =
-        "32f378913fdeeee71f7f723327ba318abd6244245449f2bc068001b2105e225b"
-    const val SILMA_TTS_VERIFIED_SIZE_BYTES: Long = 186_738_368L
-    const val SILMA_TTS_VERIFIED_SHA256: String =
-        "ab2b7ca20c1c9f87be7bc93207c020681da60b7f9ab040974967cfbd1430879a"
-    const val COHERE_2B_PRO_VERIFIED_SIZE_BYTES: Long = V4_COHERE_2B_SIZE_BYTES
-    const val COHERE_2B_PRO_VERIFIED_SHA256: String = V4_COHERE_2B_SHA256
+    const val V42_TILAWA_REF_FILENAME: String = "tilawa_ref_v6_45.json"
+    const val V42_TILAWA_REF_RELPATH: String = "voice/tilawa_ref_v6_45.json"
+    const val V42_TILAWA_REF_SIZE_BYTES: Long = 2_274_422L
+    const val V42_TILAWA_REF_SHA256: String =
+        "09d628ac59dde4dd5f2c6cb159a3019f1ac95761c012d2eea347991aadc8ee08"
+
+    /** Exact total byte size of the 3-file Tilawa v3.2.0 LiteRT Quran Hifz Pack (`43,398,422 B` / `41.39 MiB`). */
+    const val TILAWA_PACK_TOTAL_BYTES: Long =
+        V42_TILAWA_STREAM_SIZE_BYTES +
+            V42_TILAWA_VERIFIER_SIZE_BYTES +
+            V42_TILAWA_REF_SIZE_BYTES
 
     const val BYOM_COHERE_2B_FILENAME: String = "cohere_transcribe_2_2b_q4q8.q4aud"
     const val BYOM_COHERE_CUSTOM_FILENAME: String = "cohere_transcribe_2_byom.q4aud"
-    const val BYOM_AUDAR_CUSTOM_FILENAME: String = "audar_tts_v1_flash_neucodec_byom.q4aud"
-    const val LEGACY_QWEN3_ASR_06B_FILENAME: String = "qwen3_asr_06b_q4.q4aud"
-    const val LEGACY_SILMA_TTS_Q8_FILENAME: String = "silma_tts_v1_vocos_q8.q4aud"
-    const val LEGACY_SILMA_TTS_FILENAME: String = "silma_tts_v1_vocos24k_q8.q4aud"
 
     val ACCEPTED_ASR_KINDS: Set<AudioModelKind> = setOf(
         AudioModelKind.COHERE_ASR2,
-        AudioModelKind.QWEN3_ASR_06B,
     )
 
-    val ACCEPTED_TTS_KINDS: Set<AudioModelKind> = setOf(
-        AudioModelKind.SUPERTONIC3_TTS,
-        AudioModelKind.AUDAR_TTS_NEUCODEC,
-        AudioModelKind.SILMA_TTS_V1_VOCOS,
+    val ACCEPTED_TTS_KINDS: Set<AudioModelKind> = emptySet()
+
+    /**
+     * Harmony v5.0 Flagship Voice Ears: `CohereLabs/cohere-transcribe-2.0-nano` (`Apache-2.0`,
+     * `model_kind = 3`, `voice/cohere_transcribe_2_nano_q4q8.q4aud`, `294,189,952 B` / `280.56 MiB`).
+     */
+    val COHERE_TRANSCRIBE_2_NANO_PACK = AudioModelPack(
+        id = "cohere_transcribe_2_nano_q4aud",
+        kind = AudioModelKind.COHERE_ASR2,
+        displayName = "Voice Ears: Cohere Transcribe 2.0 Nano (281 MiB · Apache-2.0)",
+        licenseSpdx = "Apache-2.0",
+        commercialAllowed = true,
+        filename = V5_COHERE_NANO_FILENAME,
+        sizeBytes = COHERE_NANO_VERIFIED_SIZE_BYTES,
+        expectedSha256 = COHERE_NANO_VERIFIED_SHA256,
+        sampleRateHz = 16_000,
+        supportsArabic = true,
+        supportsEnglish = true,
+        supportsTashkeel = true,
+        description = "100% offline 14-language bilingual ASR (Arabic, English & code-switching; Cohere Transcribe 2.0 Nano Q4/Q8, Apache-2.0, 280.56 MiB verified, 8 GB RAM friendly).",
+        remoteRelativePath = V5_COHERE_NANO_RELPATH,
+        hfRepoId = ModelCatalog.HF_V5_REPO_ID,
+        recommended = true,
     )
 
     /**
-     * Harmony v4.0.0 Flagship Voice Ears: `CohereLabs/cohere-transcribe-2.0` (`2B`, `Apache-2.0`,
-     * `model_kind = 3`, `voice/cohere_2b_uniform_q4_decq8.q4aud`, `1,279,792,000 B` / `1,220.5 MiB`).
+     * Optional local/BYOM compatibility descriptor for `CohereLabs/cohere-transcribe-2.0` (`2B`,
+     * `Apache-2.0`, `model_kind = 3`, `1.19 GiB`) if already installed on-device.
      */
     val COHERE_TRANSCRIBE_2_2B_V4_PACK = AudioModelPack(
         id = "cohere_2b_uniform_q4_decq8",
         kind = AudioModelKind.COHERE_ASR2,
-        displayName = "Voice Ears: Cohere Transcribe 2.0 (2B · 1.19 GiB)",
+        displayName = "Voice Ears: Cohere Transcribe 2.0 (2B · Local BYOM Compat)",
         licenseSpdx = "Apache-2.0",
         commercialAllowed = true,
         filename = V4_COHERE_2B_FILENAME,
@@ -269,97 +314,41 @@ object AudioModelCatalog {
         supportsArabic = true,
         supportsEnglish = true,
         supportsTashkeel = true,
-        description = "100% offline 14-language bilingual ASR (Arabic, English & code-switching; Cohere Transcribe 2.0 2B Q4/Q8, Apache-2.0, 1,220.5 MiB verified).",
+        description = "Optional local BYOM 14-language bilingual ASR (Cohere Transcribe 2.0 2B Q4/Q8, Apache-2.0, 1,220.5 MiB).",
         remoteRelativePath = V4_COHERE_2B_RELPATH,
-        recommended = true,
+        hfRepoId = ModelCatalog.HF_V4_LEGACY_REPO_ID,
+        recommended = false,
+        minRamMib = 12_288,
     )
 
     /**
-     * Harmony v4.0.0 Flagship 44.1 kHz Voice Mouth: `Supertone/supertonic-3`
-     * (`BigScience Open RAIL-M`, `model_kind = 5`, `voice/supertonic3_q8.q4aud`,
-     * `107,584,448 B` / `102.6 MiB`, 5-step Fast / 8-step HQ flow-matching synthesis).
-     */
-    val SUPERTONIC3_Q8_V4_PACK = AudioModelPack(
-        id = "supertonic3_q8",
-        kind = AudioModelKind.SUPERTONIC3_TTS,
-        displayName = "Voice Mouth: Supertonic-3 Q8 (44.1 kHz · 103 MiB)",
-        licenseSpdx = "BigScience-Open-RAIL-M",
-        commercialAllowed = true,
-        filename = V4_SUPERTONIC3_Q8_FILENAME,
-        sizeBytes = V4_SUPERTONIC3_Q8_SIZE_BYTES,
-        expectedSha256 = V4_SUPERTONIC3_Q8_SHA256,
-        sampleRateHz = SUPERTONIC3_SAMPLE_RATE_HZ,
-        supportsArabic = true,
-        supportsEnglish = true,
-        supportsTashkeel = true,
-        description = "100% offline 44.1 kHz flow-matching bilingual neural TTS (Supertone/supertonic-3 Q8, BigScience Open RAIL-M License + Attachment A, 102.6 MiB verified).",
-        remoteRelativePath = V4_SUPERTONIC3_Q8_RELPATH,
-        recommended = true,
-    )
-
-    /**
-     * Harmony v4.0.0 Semantic End-of-Turn Detector (`pipecat-ai/smart-turn-v3`, `BSD-2-Clause`,
-     * `Q4ST` v1, `voice/smart_turn_v32_i8.q4st`, `8,289,280 B` / `7.9 MiB`).
+     * Harmony v5.0 Semantic End-of-Turn Detector (`pipecat-ai/smart-turn-v3`, `BSD-2-Clause`,
+     * `Q4ST` v1, `voice/smart_turn_v32_i8.q4st`, `8,289,344 B` / `7.91 MiB`, FP32-source `I8_PER_ROW`
+     * + C11 per-64 dynamic activation quant addressing `#50`).
      */
     val SMART_TURN_V32_ARTIFACT = ModelArtifact(
         id = "smart_turn_v32_i8",
         name = "Smart Turn v3.2 Semantic Turn Detector (7.9 MiB · BSD-2-Clause)",
         filename = SMART_TURN_V3_FILENAME,
         role = ModelRole.AUDIO_PACK,
-        sizeBytes = V4_SMART_TURN_SIZE_BYTES,
-        sha256 = V4_SMART_TURN_SHA256,
-        description = "100% offline pure-C11 semantic end-of-turn detector (pipecat-ai/smart-turn-v3, BSD-2-Clause, 7.9 MiB verified) preventing mid-thought cut-offs during Full-Duplex Voice.",
+        sizeBytes = V5_SMART_TURN_SIZE_BYTES,
+        sha256 = V5_SMART_TURN_SHA256,
+        description = "100% offline pure-C11 semantic end-of-turn detector (pipecat-ai/smart-turn-v3, BSD-2-Clause, 7.91 MiB verified, #50 accuracy fix) preventing mid-thought cut-offs during Full-Duplex Voice.",
         required = false,
         recommended = false,
-        generation = ModelGeneration.V8,
-        remoteRelativePath = V4_SMART_TURN_RELPATH,
+        generation = ModelGeneration.V50,
+        remoteRelativePath = V5_SMART_TURN_RELPATH,
+        hfRepoId = ModelCatalog.HF_V5_REPO_ID,
     )
 
-    /** Legacy v3 compatibility descriptor (kept strictly for already-installed local/BYOM files). */
-    val COHERE_TRANSCRIBE_2_NANO_PACK = AudioModelPack(
-        id = "cohere_transcribe_2_nano_q4aud",
-        kind = AudioModelKind.COHERE_ASR2,
-        displayName = "Voice Ears: Cohere Transcribe 2.0 Nano (Legacy Local Compat)",
-        licenseSpdx = "Apache-2.0",
-        commercialAllowed = true,
-        filename = "cohere_transcribe_2_nano_q4q8.q4aud",
-        sizeBytes = COHERE_NANO_VERIFIED_SIZE_BYTES,
-        expectedSha256 = COHERE_NANO_VERIFIED_SHA256,
-        sampleRateHz = 16_000,
-        supportsArabic = true,
-        supportsEnglish = true,
-        supportsTashkeel = true,
-        description = "Legacy v3 local compatibility pack (Cohere Transcribe 2.0 Nano, Apache-2.0).",
-        recommended = false,
-    )
-
-    /** Legacy v3 compatibility descriptor (kept strictly for already-installed local/BYOM files). */
-    val AUDAR_TTS_V1_FLASH_NEUCODEC_PACK = AudioModelPack(
-        id = "audar_tts_v1_flash_neucodec_q4aud",
-        kind = AudioModelKind.AUDAR_TTS_NEUCODEC,
-        displayName = "Voice Mouth: Audar-TTS-V1-Flash + NeuCodec Q8 (Legacy Local Compat)",
-        licenseSpdx = "AudarAI Open v1.0 / Apache-2.0",
-        commercialAllowed = true,
-        filename = "audar_tts_v1_flash_neucodec_q8.q4aud",
-        sizeBytes = AUDAR_Q8_VERIFIED_SIZE_BYTES,
-        expectedSha256 = AUDAR_Q8_VERIFIED_SHA256,
-        sampleRateHz = 24_000,
-        supportsArabic = true,
-        supportsEnglish = true,
-        supportsTashkeel = true,
-        description = "Legacy v3 local compatibility pack (Audar-TTS-V1-Flash + NeuCodec Q8, AudarAI Open License v1.0 / Apache-2.0).",
-        recommended = false,
-    )
-
-    /** Compatibility alias pointing to Harmony v4's official Cohere Transcribe 2.0 2B pack. */
+    /** Compatibility alias pointing to Cohere Transcribe 2.0 2B local/BYOM compat pack. */
     val COHERE_TRANSCRIBE_2_2B_PRO_PACK: AudioModelPack = COHERE_TRANSCRIBE_2_2B_V4_PACK
 
-    val DEFAULT_ASR_PACK: AudioModelPack = COHERE_TRANSCRIBE_2_2B_V4_PACK
-    val DEFAULT_TTS_PACK: AudioModelPack = SUPERTONIC3_Q8_V4_PACK
+    val DEFAULT_ASR_PACK: AudioModelPack = COHERE_TRANSCRIBE_2_NANO_PACK
 
     /**
-     * Harmony v4.1 Audio-Visual Video Pack (4 `Q4AU v1` files, `15,093,440 B` / `14.394 MiB`,
-     * 100% Apache-2.0 / MIT) transparently bundled inside Option 2 (Voice & Video Audio Pack).
+     * Harmony v5.0 Audio-Visual Video Pack (4 `Q4AU v1` files, `15,116,608 B` / `14.42 MiB`,
+     * 100% Apache-2.0 / MIT — ZERO WIDER FACE) transparently bundled inside Option 2.
      */
     val V41_AV_CED_TINY_ARTIFACT = ModelArtifact(
         id = "av_ced_tiny_q8",
@@ -382,25 +371,26 @@ object AudioModelCatalog {
         role = ModelRole.AUDIO_PACK,
         sizeBytes = V41_AV_CAMPP_SIZE_BYTES,
         sha256 = V41_AV_CAMPP_SHA256,
-        description = "100% offline speaker embedding & spectral diarization model (3D-Speaker CAM++, Apache-2.0, Q4AU v1 model_kind=7).",
+        description = "100% offline speaker embedding & spectral diarization model (3D-Speaker CAM++ VoxCeleb2, Apache-2.0, Q4AU v1 model_kind=7).",
         required = false,
         recommended = false,
         generation = ModelGeneration.V8,
         remoteRelativePath = V41_AV_CAMPP_RELPATH,
     )
 
-    val V41_AV_YUNET_ARTIFACT = ModelArtifact(
-        id = "av_yunet_q8",
-        name = "Audio-Visual Face Detector: YuNet Q8 (83.4 KiB · MIT)",
-        filename = V41_AV_YUNET_FILENAME,
+    val V5_AV_FACEDET_ARTIFACT = ModelArtifact(
+        id = "av_facedet_metrika_small_q8",
+        name = "Audio-Visual Face Detector: FaceDetector-small Q8 (106 KiB · Apache-2.0)",
+        filename = V5_AV_FACEDET_FILENAME,
         role = ModelRole.AUDIO_PACK,
-        sizeBytes = V41_AV_YUNET_SIZE_BYTES,
-        sha256 = V41_AV_YUNET_SHA256,
-        description = "100% offline 5-landmark face detector for active-speaker localization (OpenCV Zoo YuNet, MIT, Q4AU v1 model_kind=8).",
+        sizeBytes = V5_AV_FACEDET_SIZE_BYTES,
+        sha256 = V5_AV_FACEDET_SHA256,
+        description = "100% offline face detector for active-speaker localization (metrika-labs/FaceDetector-small, Apache-2.0, 160K Google Open Images, zero WIDER FACE, Q4AU v1 model_kind=10).",
         required = false,
         recommended = false,
-        generation = ModelGeneration.V8,
-        remoteRelativePath = V41_AV_YUNET_RELPATH,
+        generation = ModelGeneration.V50,
+        remoteRelativePath = V5_AV_FACEDET_RELPATH,
+        hfRepoId = ModelCatalog.HF_V5_REPO_ID,
     )
 
     val V41_AV_LRASD_ARTIFACT = ModelArtifact(
@@ -417,78 +407,120 @@ object AudioModelCatalog {
         remoteRelativePath = V41_AV_LRASD_RELPATH,
     )
 
-    /** The 4 verified `Q4AU v1` Audio-Visual Video Pack artifacts (`15,093,440 B` / `14.394 MiB`). */
+    /** The 4 verified `Q4AU v1` Audio-Visual Video Pack artifacts (`15,116,608 B` / `14.42 MiB`). */
     val AV_VIDEO_PACK_ARTIFACTS: List<ModelArtifact> = listOf(
         V41_AV_CED_TINY_ARTIFACT,
         V41_AV_CAMPP_ARTIFACT,
-        V41_AV_YUNET_ARTIFACT,
+        V5_AV_FACEDET_ARTIFACT,
         V41_AV_LRASD_ARTIFACT,
     )
 
     /**
-     * Combined size of Option 2 (Voice & Video Audio Pack):
-     * `1,279,792,000 + 107,584,448 + 8,289,280 + 15,093,440 = 1,410,759,168 B` (`~1.31 GiB`).
+     * Harmony v5.0 Live Offline Quran Recitation & Hifz Pack (`Tilawa v3.2.0` + `LiteRT 2.5.0`,
+     * `43,398,422 B` / `41.39 MiB`, MIT + Tanzil CC-BY-3.0) transparently bundled inside Option 2.
      */
-    val DEFAULT_VOICE_BUNDLE_TOTAL_BYTES: Long =
-        COHERE_TRANSCRIBE_2_2B_V4_PACK.sizeBytes +
-            SUPERTONIC3_Q8_V4_PACK.sizeBytes +
-            SMART_TURN_V32_ARTIFACT.sizeBytes +
-            AV_VIDEO_PACK_TOTAL_BYTES
+    val V42_TILAWA_STREAM_ARTIFACT = ModelArtifact(
+        id = "tilawa_v6_stream_int8",
+        name = "Quran Hifz Streamer: Tilawa v6 Zipformer2 INT8 (24.1 MiB · MIT)",
+        filename = V42_TILAWA_STREAM_FILENAME,
+        role = ModelRole.AUDIO_PACK,
+        sizeBytes = V42_TILAWA_STREAM_SIZE_BYTES,
+        sha256 = V42_TILAWA_STREAM_SHA256,
+        description = "100% offline streaming Quran recitation tracker (yazinsai/tilawa v3.2.0 / Abdelkareem/tilawa-v6-litert, MIT, LiteRT 2.5.0 XNNPACK INT8).",
+        required = false,
+        recommended = false,
+        generation = ModelGeneration.V50,
+        remoteRelativePath = V42_TILAWA_STREAM_RELPATH,
+        hfRepoId = ModelCatalog.HF_V5_REPO_ID,
+    )
 
-    /**
-     * Official v4.0.0 `.q4aud` Voice Packs (`Cohere Transcribe 2.0 2B` ASR + `Supertonic-3 Q8` TTS).
-     * Paired with [SMART_TURN_V32_ARTIFACT] and [AV_VIDEO_PACK_ARTIFACTS] in [VOICE_PACK_ARTIFACTS].
-     */
-    val OFFICIAL_PACKS: List<AudioModelPack> = listOf(
-        COHERE_TRANSCRIBE_2_2B_V4_PACK,
-        SUPERTONIC3_Q8_V4_PACK,
+    val V42_TILAWA_VERIFIER_ARTIFACT = ModelArtifact(
+        id = "tilawa_v6_verifier_multi_int8",
+        name = "Quran Hifz Verifier: Tilawa v6 Multi-Bucket INT8 (15.1 MiB · MIT)",
+        filename = V42_TILAWA_VERIFIER_FILENAME,
+        role = ModelRole.AUDIO_PACK,
+        sizeBytes = V42_TILAWA_VERIFIER_SIZE_BYTES,
+        sha256 = V42_TILAWA_VERIFIER_SHA256,
+        description = "100% offline Quran memorization & optional Tajweed verifier (yazinsai/tilawa v3.2.0, MIT, LiteRT 2.5.0 INT8).",
+        required = false,
+        recommended = false,
+        generation = ModelGeneration.V50,
+        remoteRelativePath = V42_TILAWA_VERIFIER_RELPATH,
+        hfRepoId = ModelCatalog.HF_V5_REPO_ID,
+    )
+
+    val V42_TILAWA_REF_ARTIFACT = ModelArtifact(
+        id = "tilawa_ref_v6_45",
+        name = "Quran Hifz Reference: Hafs 45-Phoneme Table (2.2 MiB · MIT + CC-BY-3.0)",
+        filename = V42_TILAWA_REF_FILENAME,
+        role = ModelRole.AUDIO_PACK,
+        sizeBytes = V42_TILAWA_REF_SIZE_BYTES,
+        sha256 = V42_TILAWA_REF_SHA256,
+        description = "Packed canonical Hafs Uthmani word & 45-phoneme alignment reference table (yazinsai/tilawa v3.2.0 MIT + Tanzil CC-BY-3.0).",
+        required = false,
+        recommended = false,
+        generation = ModelGeneration.V50,
+        remoteRelativePath = V42_TILAWA_REF_RELPATH,
+        hfRepoId = ModelCatalog.HF_V5_REPO_ID,
+    )
+
+    /** The 3 verified Tilawa v3.2.0 LiteRT Quran Hifz artifacts (`43,398,422 B` / `41.39 MiB`). */
+    val TILAWA_PACK_ARTIFACTS: List<ModelArtifact> = listOf(
+        V42_TILAWA_STREAM_ARTIFACT,
+        V42_TILAWA_VERIFIER_ARTIFACT,
+        V42_TILAWA_REF_ARTIFACT,
     )
 
     /**
-     * Complete 7-file Option 2 (Voice & Video Audio Pack) downloaded atomically under one button
-     * (keeping `HarmonyPackCatalog.USER_VISIBLE_PACKS.size == 3` strictly unchanged):
-     * - `Cohere Transcribe 2.0` (ASR) + `Supertonic-3 Q8` (TTS) + `Smart Turn v3.2` (EoT)
-     * - `CED-Tiny` + `CAM++` + `YuNet` + `LR-ASD` (`14.394 MiB` Audio-Visual Video Pack)
+     * Combined size of Option 2 (Voice, AV-Video & Quran Hifz Pack):
+     * `294,189,952 + 8,289,344 + 15,116,608 + 43,398,422 = 360,994,326 B` (`~344.27 MiB`, `-1.00 GiB` vs v4.2.2!).
+     */
+    val DEFAULT_VOICE_BUNDLE_TOTAL_BYTES: Long =
+        COHERE_TRANSCRIBE_2_NANO_PACK.sizeBytes +
+            SMART_TURN_V32_ARTIFACT.sizeBytes +
+            AV_VIDEO_PACK_TOTAL_BYTES +
+            TILAWA_PACK_TOTAL_BYTES
+
+    /**
+     * Official v5.0 `.q4aud` Voice Pack (`Cohere Transcribe 2.0 Nano` ASR, Apache-2.0).
+     * Voice Mouth uses Android native offline `TextToSpeech` (`0 B`, `100%` Sacred Quran bypass).
+     */
+    val OFFICIAL_PACKS: List<AudioModelPack> = listOf(
+        COHERE_TRANSCRIBE_2_NANO_PACK,
+    )
+
+    /**
+     * Complete 9-file Option 2 (Voice, AV-Video & Quran Hifz Pack, `344.27 MiB`, 100% Apache-2.0/MIT/BSD/CC-BY-3.0)
+     * downloaded atomically under one button (keeping `HarmonyPackCatalog.USER_VISIBLE_PACKS.size == 3`):
+     * - `Cohere Transcribe 2.0 Nano` (ASR) + `Smart Turn v3.2 #50` (EoT)
+     * - `CED-Tiny` + `CAM++` + `FaceDetector-small` + `LR-ASD` (`14.42 MiB` Audio-Visual Video Pack)
+     * - `Tilawa v3.2.0` stream + verifier + `ref-v6-45` (`41.39 MiB` Live Offline Quran Hifz)
      */
     val VOICE_PACK_ARTIFACTS: List<ModelArtifact> = listOf(
         ModelArtifact(
-            id = COHERE_TRANSCRIBE_2_2B_V4_PACK.id,
-            name = COHERE_TRANSCRIBE_2_2B_V4_PACK.displayName,
-            filename = COHERE_TRANSCRIBE_2_2B_V4_PACK.filename,
+            id = COHERE_TRANSCRIBE_2_NANO_PACK.id,
+            name = COHERE_TRANSCRIBE_2_NANO_PACK.displayName,
+            filename = COHERE_TRANSCRIBE_2_NANO_PACK.filename,
             role = ModelRole.AUDIO_PACK,
-            sizeBytes = COHERE_TRANSCRIBE_2_2B_V4_PACK.sizeBytes,
-            sha256 = COHERE_TRANSCRIBE_2_2B_V4_PACK.expectedSha256,
-            description = COHERE_TRANSCRIBE_2_2B_V4_PACK.description,
+            sizeBytes = COHERE_TRANSCRIBE_2_NANO_PACK.sizeBytes,
+            sha256 = COHERE_TRANSCRIBE_2_NANO_PACK.expectedSha256,
+            description = COHERE_TRANSCRIBE_2_NANO_PACK.description,
             required = false,
             recommended = false,
-            generation = ModelGeneration.V8,
-            remoteRelativePath = COHERE_TRANSCRIBE_2_2B_V4_PACK.remoteRelativePath,
-        ),
-        ModelArtifact(
-            id = SUPERTONIC3_Q8_V4_PACK.id,
-            name = SUPERTONIC3_Q8_V4_PACK.displayName,
-            filename = SUPERTONIC3_Q8_V4_PACK.filename,
-            role = ModelRole.AUDIO_PACK,
-            sizeBytes = SUPERTONIC3_Q8_V4_PACK.sizeBytes,
-            sha256 = SUPERTONIC3_Q8_V4_PACK.expectedSha256,
-            description = SUPERTONIC3_Q8_V4_PACK.description,
-            required = false,
-            recommended = false,
-            generation = ModelGeneration.V8,
-            remoteRelativePath = SUPERTONIC3_Q8_V4_PACK.remoteRelativePath,
+            generation = ModelGeneration.V50,
+            remoteRelativePath = COHERE_TRANSCRIBE_2_NANO_PACK.remoteRelativePath,
+            hfRepoId = COHERE_TRANSCRIBE_2_NANO_PACK.hfRepoId,
         ),
         SMART_TURN_V32_ARTIFACT,
-    ) + AV_VIDEO_PACK_ARTIFACTS
+    ) + AV_VIDEO_PACK_ARTIFACTS + TILAWA_PACK_ARTIFACTS
 
-    /** No separate sub-pack picker in v4.0.0 — Cohere 2B is already the single unified Voice Pack ASR! */
+    /** No separate sub-pack picker in v5.0 — Cohere 2.0 Nano is the single unified default Voice ASR! */
     val PRO_OPTIONAL_PACKS: List<AudioModelPack> = emptyList()
 
-    /** All known audio packs (v4 official first, followed by legacy local/BYOM compat packs). */
+    /** All known clean-license audio packs (v5 official Nano first, followed by optional local BYOM 2B). */
     val ALL_KNOWN_PACKS: List<AudioModelPack> = listOf(
-        COHERE_TRANSCRIBE_2_2B_V4_PACK,
-        SUPERTONIC3_Q8_V4_PACK,
         COHERE_TRANSCRIBE_2_NANO_PACK,
-        AUDAR_TTS_V1_FLASH_NEUCODEC_PACK,
+        COHERE_TRANSCRIBE_2_2B_V4_PACK,
     )
 
     fun audioModelsDir(context: Context): File = File(context.noBackupFilesDir, AUDIO_MODELS_SUBDIR)
@@ -502,20 +534,19 @@ object AudioModelCatalog {
         ALL_KNOWN_PACKS.firstOrNull { it.kind == kind }
 
     fun findByKind(kind: AudioModelKind): AudioModelPack =
-        findByKindOrNull(kind) ?: if (kind.isAsr) DEFAULT_ASR_PACK else DEFAULT_TTS_PACK
+        findByKindOrNull(kind) ?: DEFAULT_ASR_PACK
 
+    /** Strict Harmony v5.0 License Firewall: strictly Apache-2.0 / MIT / BSD / CC-BY-3.0 ONLY. */
     fun isPlayCommercialAllowed(pack: AudioModelPack): Boolean =
         pack.commercialAllowed &&
             (pack.licenseSpdx.contains("Apache-2.0", ignoreCase = true) ||
                 pack.licenseSpdx.contains("MIT", ignoreCase = true) ||
-                pack.licenseSpdx.contains("BigScience", ignoreCase = true) ||
-                pack.licenseSpdx.contains("RAIL-M", ignoreCase = true) ||
                 pack.licenseSpdx.contains("BSD-2-Clause", ignoreCase = true) ||
-                pack.licenseSpdx.contains("AudarAI Open", ignoreCase = true))
+                pack.licenseSpdx.contains("BSD-3-Clause", ignoreCase = true) ||
+                pack.licenseSpdx.contains("CC-BY-3.0", ignoreCase = true))
 
     /**
-     * Validates an ASR `.q4aud` pack, seamlessly accepting BOTH `model_kind = 3` (`COHERE_ASR2`:
-     * default Nano & optional BYOM 2B) AND `model_kind = 1` (`QWEN3_ASR_06B` legacy compatibility).
+     * Validates an ASR `.q4aud` pack (`model_kind = 3` `COHERE_ASR2`: default Nano or optional BYOM 2B).
      */
     fun validateAsrPackFile(
         file: File,
@@ -527,17 +558,16 @@ object AudioModelCatalog {
     )
 
     /**
-     * Validates a TTS `.q4aud` pack, seamlessly accepting BOTH `model_kind = 4`
-     * (`AUDAR_TTS_NEUCODEC` flagship) AND `model_kind = 2` (`SILMA_TTS_V1_VOCOS` ultra-compact
-     * fallback) while strictly rejecting ASR or unknown model kinds.
+     * Harmony v5.0 removes all neural `.q4aud` TTS packs in favor of Android native offline
+     * `TextToSpeech`; any legacy `.q4aud` TTS file fails closed here.
      */
     fun validateTtsPackFile(
         file: File,
         expectedSha256Override: String = "",
-    ): AudioPackValidationResult = validatePackFile(
+    ): AudioPackValidationResult = AudioPackValidationResult(
+        valid = false,
         file = file,
-        expectedKind = AudioModelKind.AUDAR_TTS_NEUCODEC,
-        expectedSha256Override = expectedSha256Override,
+        error = "Legacy neural TTS .q4aud packs are removed in Harmony v5.0 (uses Android native offline TextToSpeech)",
     )
 
     /**
@@ -573,12 +603,7 @@ object AudioModelCatalog {
     /**
      * Validates a staged `.q4aud` file against `Q4AU` v1 magic/version/kind/sample-rate rules and
      * enforces exact SHA-256 verification whenever [expectedSha256Override] or the matched
-     * official filename's [AudioModelPack.expectedSha256] is non-blank.
-     *
-     * - When [expectedKind] is an ASR role (`COHERE_ASR2` or `QWEN3_ASR_06B`), accepts BOTH
-     *   `model_kind = 3` (`COHERE_ASR2`, Nano & BYOM 2B) AND `model_kind = 1` (`QWEN3_ASR_06B`).
-     * - When [expectedKind] is a TTS role (`AUDAR_TTS_NEUCODEC` or `SILMA_TTS_V1_VOCOS`), accepts
-     *   BOTH `model_kind = 4` (`AUDAR_TTS_NEUCODEC`) AND `model_kind = 2` (`SILMA_TTS_V1_VOCOS`).
+     * official filename's pinned SHA-256 is non-blank.
      */
     fun validatePackFile(
         file: File,
@@ -620,7 +645,6 @@ object AudioModelCatalog {
         val actualKind = header.modelKind
         val kindCompatible = when {
             expectedKind.isAsr -> actualKind != null && actualKind in ACCEPTED_ASR_KINDS
-            expectedKind.isTts -> actualKind != null && actualKind in ACCEPTED_TTS_KINDS
             else -> actualKind == expectedKind
         }
         if (!kindCompatible || actualKind == null) {
@@ -628,7 +652,7 @@ object AudioModelCatalog {
                 valid = false,
                 file = file,
                 header = header,
-                error = "Q4AU model_kind mismatch: expected ${expectedKind.wire}, got ${actualKind?.wire ?: "unknown"}",
+                error = "Q4AU model_kind mismatch: expected ${expectedKind.wire}, got ${actualKind?.wire ?: "unknown/disallowed"}",
             )
         }
         if ((actualKind.requiresPositiveSampleRate && header.sampleRate <= 0) ||
@@ -643,8 +667,6 @@ object AudioModelCatalog {
             )
         }
 
-        // Enforce pinned SHA-256 strictly on exact official filenames (both ASR/TTS packs and v4.1
-        // AV Video Pack artifacts) so BYOM packs sharing a model_kind are never falsely rejected.
         val exactOfficialPackSha = ALL_KNOWN_PACKS.firstOrNull {
             it.kind == actualKind && it.filename.equals(file.name, ignoreCase = true)
         }?.expectedSha256 ?: AV_VIDEO_PACK_ARTIFACTS.firstOrNull {
@@ -680,18 +702,15 @@ object AudioModelCatalog {
     }
 
     /**
-     * Inspects `audioDir` for installed ASR & TTS `.q4aud` packs in priority order:
-     * - ASR: when [preferPro2BAsr] is `true` (default), prefers the optional 16 GB Pro Pack
-     *   `cohere_transcribe_2_2b_q4q8.q4aud` if the user explicitly installed it alongside Nano,
-     *   falling back to default `cohere_transcribe_2_nano_q4q8.q4aud` (`model_kind = 3`, pinned
-     *   SHA-256) -> custom BYOM -> legacy `qwen3_asr_06b_q4.q4aud` (`model_kind = 1`).
-     * - TTS: flagship `audar_tts_v1_flash_neucodec_q8.q4aud` (`model_kind = 4`, pinned SHA-256) ->
-     *   optional BYOM `model_kind = 4` `.q4aud` -> ultra-compact fallback `silma_tts_v1_vocos_q8.q4aud`
-     *   / `silma_tts_v1_vocos24k_q8.q4aud` (`model_kind = 2`) -> any other valid TTS `.q4aud` BYOM pack.
+     * Inspects `audioDir` for installed ASR `.q4aud` packs, Smart Turn v3.2 `.q4st`, AV-Video packs,
+     * and Tilawa v3.2.0 LiteRT Quran Hifz packs.
+     * - ASR default priority (`preferPro2BAsr = false`): prefers default `Cohere 2.0 Nano`
+     *   (`280.56 MiB`, safe on 8 GB phones) before optional local BYOM `Cohere 2B`.
+     * - TTS: Android native offline `TextToSpeech` is always available (`ttsValid = true`, `0 B` pack).
      */
     fun inspectInstalledPacks(
         audioDir: File,
-        preferPro2BAsr: Boolean = true,
+        preferPro2BAsr: Boolean = false,
     ): InstalledAudioPacksStatus {
         val extraQ4audFiles = audioDir.listFiles { f ->
             f.isFile && f.name.endsWith(".q4aud", ignoreCase = true)
@@ -703,7 +722,6 @@ object AudioModelCatalog {
                 File(audioDir, BYOM_COHERE_2B_FILENAME),
                 File(audioDir, COHERE_TRANSCRIBE_2_NANO_PACK.filename),
                 File(audioDir, BYOM_COHERE_CUSTOM_FILENAME),
-                File(audioDir, LEGACY_QWEN3_ASR_06B_FILENAME),
             )
         } else {
             linkedSetOf(
@@ -711,18 +729,8 @@ object AudioModelCatalog {
                 File(audioDir, V4_COHERE_2B_FILENAME),
                 File(audioDir, BYOM_COHERE_2B_FILENAME),
                 File(audioDir, BYOM_COHERE_CUSTOM_FILENAME),
-                File(audioDir, LEGACY_QWEN3_ASR_06B_FILENAME),
             )
         }.apply { addAll(extraQ4audFiles) }
-
-        val ttsCandidates = linkedSetOf(
-            File(audioDir, V4_SUPERTONIC3_Q8_FILENAME),
-            File(audioDir, BYOM_SUPERTONIC3_Q4_FILENAME),
-            File(audioDir, AUDAR_TTS_V1_FLASH_NEUCODEC_PACK.filename),
-            File(audioDir, BYOM_AUDAR_CUSTOM_FILENAME),
-            File(audioDir, LEGACY_SILMA_TTS_Q8_FILENAME),
-            File(audioDir, LEGACY_SILMA_TTS_FILENAME),
-        ).apply { addAll(extraQ4audFiles) }
 
         var chosenAsr: File? = null
         var chosenAsrKind: AudioModelKind? = null
@@ -736,41 +744,27 @@ object AudioModelCatalog {
             }
         }
 
-        var chosenTts: File? = null
-        var chosenTtsKind: AudioModelKind? = null
-        var chosenTtsSampleRate = 24_000
-        for (candidate in ttsCandidates) {
-            if (!candidate.isFile) continue
-            val res = validateTtsPackFile(candidate)
-            if (res.valid) {
-                chosenTts = candidate
-                chosenTtsKind = res.header?.modelKind
-                chosenTtsSampleRate = res.header?.sampleRate?.takeIf { it > 0 }
-                    ?: chosenTtsKind?.nativeSampleRateHz
-                    ?: 24_000
-                break
-            }
-        }
-
         val smartTurnFile = findValidSmartTurnModel(audioDir)
         val avVideoPack = inspectInstalledAvVideoPack(audioDir)
+        val tilawaPack = inspectInstalledTilawaPack(audioDir)
 
         return InstalledAudioPacksStatus(
             asrPackFile = chosenAsr,
-            ttsPackFile = chosenTts,
+            ttsPackFile = null,
             asrValid = chosenAsr != null,
-            ttsValid = chosenTts != null,
+            ttsValid = true,
             asrModelKind = chosenAsrKind,
-            ttsModelKind = chosenTtsKind,
-            ttsSampleRateHz = chosenTtsSampleRate,
+            ttsModelKind = null,
+            ttsSampleRateHz = 24_000,
             smartTurnModelFile = smartTurnFile,
             smartTurnValid = smartTurnFile != null,
             avVideoPack = avVideoPack,
+            tilawaPack = tilawaPack,
         )
     }
 
     /**
-     * Validates one of the 4 v4.1 Audio-Visual Video Pack `.q4aud` files (`model_kind = 6..9`),
+     * Validates one of the 4 v5.0 Audio-Visual Video Pack `.q4aud` files (`model_kind = 6, 7, 9, 10`),
      * enforcing exact `Q4AU v1` header kind and pinned SHA-256 on official filenames.
      */
     fun validateAvVideoPackFile(
@@ -793,8 +787,8 @@ object AudioModelCatalog {
     }
 
     /**
-     * Inspects [audioDir] for the 4 verified v4.1 Audio-Visual Video Pack `.q4aud` artifacts
-     * (`ced_tiny_q8.q4aud`, `campp_voxceleb_q8.q4aud`, `yunet_q8.q4aud`, `lrasd_q8.q4aud`).
+     * Inspects [audioDir] for the 4 verified v5.0 Audio-Visual Video Pack `.q4aud` artifacts
+     * (`ced_tiny_q8.q4aud`, `campp_voxceleb_q8.q4aud`, `facedet_metrika_small_q8.q4aud`, `lrasd_q8.q4aud`).
      */
     fun inspectInstalledAvVideoPack(audioDir: File): InstalledAvVideoPackStatus {
         if (!audioDir.isDirectory) return InstalledAvVideoPackStatus()
@@ -805,17 +799,112 @@ object AudioModelCatalog {
         }
         val ced = verifyOfficial(V41_AV_CED_TINY_FILENAME, AudioModelKind.AV_CED_TINY)
         val campp = verifyOfficial(V41_AV_CAMPP_FILENAME, AudioModelKind.AV_CAMPP)
-        val yunet = verifyOfficial(V41_AV_YUNET_FILENAME, AudioModelKind.AV_YUNET)
+        val faceDet = verifyOfficial(V5_AV_FACEDET_FILENAME, AudioModelKind.AV_FACEDET)
         val lrasd = verifyOfficial(V41_AV_LRASD_FILENAME, AudioModelKind.AV_LRASD)
         return InstalledAvVideoPackStatus(
             cedFile = ced,
             camppFile = campp,
-            yunetFile = yunet,
+            faceDetFile = faceDet,
             lrasdFile = lrasd,
             cedValid = ced != null,
             camppValid = campp != null,
-            yunetValid = yunet != null,
+            faceDetValid = faceDet != null,
             lrasdValid = lrasd != null,
+        )
+    }
+
+    /**
+     * Fail-closed validator for Tilawa v3.2.0 LiteRT `.tflite` model binaries (`TFL3` magic at bytes
+     * `4..7`, exact size, and pinned SHA-256).
+     */
+    fun validateTilawaBinaryFile(
+        file: File,
+        expectedSizeBytes: Long,
+        expectedSha256: String,
+    ): AudioPackValidationResult {
+        if (!file.isFile || file.length() != expectedSizeBytes) {
+            return AudioPackValidationResult(
+                valid = false,
+                file = file,
+                error = "Tilawa LiteRT model missing or size mismatch (${file.name}: ${file.length()} != $expectedSizeBytes)",
+            )
+        }
+        val head = ByteArray(8)
+        val read = runCatching { FileInputStream(file).use { it.read(head) } }.getOrDefault(0)
+        if (read < 8 || String(head, 4, 4, Charsets.US_ASCII) != "TFL3") {
+            return AudioPackValidationResult(
+                valid = false,
+                file = file,
+                error = "Invalid TFL3 FlatBuffer magic in ${file.name}",
+            )
+        }
+        val observed = computeFileSha256Cached(file)
+        if (!observed.equals(expectedSha256.trim(), ignoreCase = true)) {
+            return AudioPackValidationResult(
+                valid = false,
+                file = file,
+                observedSha256 = observed,
+                error = "SHA-256 mismatch for ${file.name}",
+            )
+        }
+        return AudioPackValidationResult(valid = true, file = file, observedSha256 = observed)
+    }
+
+    /**
+     * Fail-closed validator for Tilawa v3.2.0 packed Hafs reference `tilawa_ref_v6_45.json`
+     * (exact size + pinned SHA-256 + JSON `{` header).
+     */
+    fun validateTilawaReferenceFile(file: File): AudioPackValidationResult {
+        if (!file.isFile || file.length() != V42_TILAWA_REF_SIZE_BYTES) {
+            return AudioPackValidationResult(
+                valid = false,
+                file = file,
+                error = "Tilawa ref-v6-45 missing or size mismatch (${file.name})",
+            )
+        }
+        val head = ByteArray(16)
+        val read = runCatching { FileInputStream(file).use { it.read(head) } }.getOrDefault(0)
+        if (read <= 0 || !HarmonyBinaryValidator.hasValidJsonHeader(head.copyOf(read))) {
+            return AudioPackValidationResult(
+                valid = false,
+                file = file,
+                error = "Invalid JSON header in ${file.name}",
+            )
+        }
+        val observed = computeFileSha256Cached(file)
+        if (!observed.equals(V42_TILAWA_REF_SHA256, ignoreCase = true)) {
+            return AudioPackValidationResult(
+                valid = false,
+                file = file,
+                observedSha256 = observed,
+                error = "SHA-256 mismatch for ${file.name}",
+            )
+        }
+        return AudioPackValidationResult(valid = true, file = file, observedSha256 = observed)
+    }
+
+    /**
+     * Inspects [audioDir] for the 3 verified Tilawa v3.2.0 LiteRT Quran Hifz files
+     * (`tilawa_v6_stream_int8.tflite`, `tilawa_v6_verifier_multi_int8.tflite`, `tilawa_ref_v6_45.json`).
+     */
+    fun inspectInstalledTilawaPack(audioDir: File): InstalledTilawaPackStatus {
+        if (!audioDir.isDirectory) return InstalledTilawaPackStatus()
+        val stream = File(audioDir, V42_TILAWA_STREAM_FILENAME).takeIf {
+            validateTilawaBinaryFile(it, V42_TILAWA_STREAM_SIZE_BYTES, V42_TILAWA_STREAM_SHA256).valid
+        }
+        val verifier = File(audioDir, V42_TILAWA_VERIFIER_FILENAME).takeIf {
+            validateTilawaBinaryFile(it, V42_TILAWA_VERIFIER_SIZE_BYTES, V42_TILAWA_VERIFIER_SHA256).valid
+        }
+        val ref = File(audioDir, V42_TILAWA_REF_FILENAME).takeIf {
+            validateTilawaReferenceFile(it).valid
+        }
+        return InstalledTilawaPackStatus(
+            streamModelFile = stream,
+            verifierModelFile = verifier,
+            referenceFile = ref,
+            streamValid = stream != null,
+            verifierValid = verifier != null,
+            referenceValid = ref != null,
         )
     }
 

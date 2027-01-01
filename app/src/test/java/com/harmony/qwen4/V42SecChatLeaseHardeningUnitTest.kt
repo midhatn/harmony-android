@@ -730,16 +730,16 @@ class V42SecChatLeaseHardeningUnitTest {
             }
             assertFalse(HarmonyBinaryValidator.validateQ4ImgFile(shortQ4Img, requireCommercialLicense = false).valid)
 
-            // 3. Official yunet_q8.q4aud (sampleRate == 0, kind = YUNET) MUST pass SAF validation!
-            val yunetHdr = ByteArray(64)
-            val bb = ByteBuffer.wrap(yunetHdr).order(ByteOrder.LITTLE_ENDIAN)
+            // 3. Official facedet_metrika_small_q8.q4aud (sampleRate == 0, kind = AV_FACEDET) MUST pass SAF validation!
+            val faceDetHdr = ByteArray(64)
+            val bb = ByteBuffer.wrap(faceDetHdr).order(ByteOrder.LITTLE_ENDIAN)
             bb.put(AudioModelCatalog.Q4AU_MAGIC.toByteArray(Charsets.US_ASCII)) // 0..3
             bb.putInt(AudioModelCatalog.Q4AU_VERSION_1) // 4..7
-            bb.putInt(AudioModelKind.AV_YUNET.headerCode) // 8..11
+            bb.putInt(AudioModelKind.AV_FACEDET.headerCode) // 8..11
             bb.putInt(0) // 12..15 flags
             bb.putInt(64) // 16..19 nTensors > 0
-            bb.putInt(0) // 20..23 sampleRate == 0 for visual YuNet detector!
-            assertTrue(ModelRepository.validateSafImportBytes(yunetHdr, "yunet_q8.q4aud").valid)
+            bb.putInt(0) // 20..23 sampleRate == 0 for visual FaceDetector!
+            assertTrue(ModelRepository.validateSafImportBytes(faceDetHdr, AudioModelCatalog.V5_AV_FACEDET_FILENAME).valid)
 
             // 4. q4ac_v7_gsp.bin (MAGIC_Q4AC) & manifest JSONs (.q4aud.manifest.json, .q4qr.manifest.json)
             val q4ac = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putInt(HarmonyBinaryValidator.MAGIC_Q4AC).array()

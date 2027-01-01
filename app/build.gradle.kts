@@ -93,6 +93,12 @@ android {
             abiFilters += listOf("arm64-v8a")
         }
 
+        externalNativeBuild {
+            cmake {
+                arguments += "-DTILAWA_NATIVE_SEARCH=ON"
+            }
+        }
+
         buildConfigField(
             "String",
             "GITHUB_REPO_URL",
@@ -167,6 +173,13 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/tilawa/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     bundle {
@@ -511,6 +524,9 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.1")
+    // Official Google AI Edge LiteRT 2.5.0 (Apache-2.0, 16 KB PT_LOAD aligned, arm64-v8a via abiFilters,
+    // 0 GMS/Firebase deps) — sole permitted external ML runtime, strictly for Tilawa v3.2.0 Quran Hifz.
+    implementation("com.google.ai.edge.litert:litert:2.5.0")
     // Zero-CAMERA Google Play Services QR code scanner (Play flavor ONLY; 0 CAMERA permission in Play manifest,
     // and ZERO GMS / ML Kit / Firebase / DataTransport modules in the sideload APK!).
     "playImplementation"("com.google.android.gms:play-services-code-scanner:16.1.0")

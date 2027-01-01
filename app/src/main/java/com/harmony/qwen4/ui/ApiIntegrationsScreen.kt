@@ -1207,7 +1207,7 @@ fun DeveloperOptionsScreen(
                             )
                         }
 
-                        // Legacy SILMA ODE step chips shown ONLY when legacy SILMA TTS is active without Audar-TTS
+                        // Clean Android native offline TTS quality selector (optional cadence preset)
                         if (showLegacyOdeSettings) {
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(
@@ -1243,7 +1243,7 @@ fun DeveloperOptionsScreen(
                             }
                         }
 
-                        // 6 Built-In Synthetic Voices (Audar-TTS-V1-Flash: demo_male_1..3, demo_female_1..3)
+                        // Voice cadence preset (retained for clean UI preference continuity)
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
                                 text = strings.audioWorkflow.voicePresetLabel,
@@ -2194,24 +2194,6 @@ fun DeveloperOptionsScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                OutlinedButton(
-                                    onClick = {
-                                        runCatching {
-                                            context.startActivity(
-                                                Intent(Intent.ACTION_VIEW, Uri.parse(AudioModelCatalog.AUDARAI_OPEN_LICENSE_V1_URL)),
-                                            )
-                                        }.onFailure {
-                                            onToast(AudioModelCatalog.AUDARAI_OPEN_LICENSE_V1_URL)
-                                        }
-                                    },
-                                ) {
-                                    Text(strings.audioWorkflow.openAudarLicenseBtn)
-                                }
-                            }
                         }
 
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)

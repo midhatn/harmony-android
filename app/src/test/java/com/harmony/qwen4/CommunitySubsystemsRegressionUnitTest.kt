@@ -728,8 +728,8 @@ class CommunitySubsystemsRegressionUnitTest {
         assertTrue("Arabic badge must use Arabic 'نص' and 'كلمة'", arBadge.contains("نص") && arBadge.contains("كلمة"))
         assertTrue("Arabic badge must isolate numbers with LRI/PDI", arBadge.contains("\u206614\u2069"))
 
-        // [LIVE-AR-6] Arabic Supertonic-3 isolation & Clear Session Cache + ETA helpers
-        assertTrue(ArabicStrings.audioWorkflow.neuralVoiceTitle.contains("\u2066Supertonic-3\u2069"))
+        // [LIVE-AR-6] Arabic Native Offline TTS title & Clear Session Cache + ETA helpers
+        assertTrue(ArabicStrings.audioWorkflow.neuralVoiceTitle.contains("النطق الصوتي المحلي"))
         assertTrue(ArabicStrings.imageGen.installPackWifiHint.contains("\u2066~4.3 GiB\u2069"))
         assertTrue(ArabicStrings.clearSessionCacheMbBtn(410.0).contains("مسح ذاكرة الجلسة المؤقتة"))
         assertTrue(ArabicStrings.clearSessionCacheMbBtn(410.0).contains("\u2066410 MB\u2069"))

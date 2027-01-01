@@ -48,6 +48,12 @@
     public static <methods>;
 }
 
+# Keep exact JNI entrypoints and host callback for in-tree libtilawa.so (QuickJS + C Fbank + native search)
+-keep,includedescriptorclasses class com.harmony.qwen4.quran.TilawaQuickJs {
+    native <methods>;
+    private java.lang.Object host(java.lang.String, java.lang.String, java.nio.ByteBuffer[]);
+}
+
 # Keep WorkManager worker constructor required for reflection instantiation
 -keep class com.harmony.qwen4.models.ModelDownloadWorker {
     public <init>(android.content.Context, androidx.work.WorkerParameters);

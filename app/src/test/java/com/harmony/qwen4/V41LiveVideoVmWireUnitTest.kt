@@ -265,11 +265,11 @@ class V41LiveVideoVmWireUnitTest {
         val fakePack = InstalledAvVideoPackStatus(
             cedFile = File(tempFolder.root, AudioModelCatalog.V41_AV_CED_TINY_FILENAME),
             camppFile = File(tempFolder.root, AudioModelCatalog.V41_AV_CAMPP_FILENAME),
-            yunetFile = File(tempFolder.root, AudioModelCatalog.V41_AV_YUNET_FILENAME),
+            faceDetFile = File(tempFolder.root, AudioModelCatalog.V5_AV_FACEDET_FILENAME),
             lrasdFile = File(tempFolder.root, AudioModelCatalog.V41_AV_LRASD_FILENAME),
             cedValid = true,
             camppValid = true,
-            yunetValid = true,
+            faceDetValid = true,
             lrasdValid = true,
         )
         val lines = listOf("Let's walk through the benchmark slide.", "Notice the latency cut at twelve seconds.")

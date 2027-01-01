@@ -558,12 +558,13 @@ class WaveV31Mcp04Aud02Img01UnitTest {
         assertEquals(16_000 * 2 * 2 + 16_000, seekOff)
         assertEquals(0, seekOff % 2)
 
-        // Official v4.0.0 Cohere Transcribe 2.0 (2B) default Voice Pack ASR entry
+        // Optional local/BYOM Cohere Transcribe 2.0 (2B) compat entry (v5.0 default ASR is Cohere 2.0 Nano)
         val cohere2b = AudioModelCatalog.COHERE_TRANSCRIBE_2_2B_PRO_PACK
         assertEquals(AudioModelKind.COHERE_ASR2, cohere2b.kind)
         assertEquals("Apache-2.0", cohere2b.licenseSpdx)
         assertTrue(cohere2b.commercialAllowed)
-        assertTrue(cohere2b.recommended)
+        assertFalse(cohere2b.recommended)
+        assertTrue(AudioModelCatalog.COHERE_TRANSCRIBE_2_NANO_PACK.recommended)
         assertEquals(AudioModelCatalog.V4_COHERE_2B_FILENAME, cohere2b.filename)
         assertEquals(1_279_792_000L, cohere2b.sizeBytes)
         assertEquals(
@@ -572,9 +573,8 @@ class WaveV31Mcp04Aud02Img01UnitTest {
         )
         assertEquals(64, cohere2b.expectedSha256.length)
         assertEquals(cohere2b, AudioModelCatalog.findById(cohere2b.id))
-        assertEquals(AudioModelCatalog.COHERE_TRANSCRIBE_2_2B_PRO_PACK, AudioModelCatalog.DEFAULT_ASR_PACK)
-        assertEquals(AudioModelCatalog.SUPERTONIC3_Q8_V4_PACK, AudioModelCatalog.DEFAULT_TTS_PACK)
-        assertEquals(2, AudioModelCatalog.OFFICIAL_PACKS.size)
+        assertEquals(AudioModelCatalog.COHERE_TRANSCRIBE_2_NANO_PACK, AudioModelCatalog.DEFAULT_ASR_PACK)
+        assertEquals(1, AudioModelCatalog.OFFICIAL_PACKS.size)
     }
 
     // ---- 6. IMG-01: FLUX.2-klein-4B v4 Flagship & Legacy Ming-Image-0.2-Design-Layer Compat ----
@@ -607,7 +607,7 @@ class WaveV31Mcp04Aud02Img01UnitTest {
             ImageModelCatalog.FLUX2_TE_SHA256,
         )
         assertEquals(
-            "4fe8b27cd8fb22c2411c915328603986ccff8ea72697c9de4afc0c75d2e092d5",
+            "0e928e473b26360feb729dccdfc67cfc5bf3a3542846a6dda28bf9158067cef0",
             ImageModelCatalog.FLUX2_VAE_SHA256,
         )
     }
@@ -649,26 +649,26 @@ class WaveV31Mcp04Aud02Img01UnitTest {
     fun v300ProMultimodalAndDfly2Q4dyPacksExactSha256AndSizePinned() {
         val hex64 = Regex("^[0-9a-f]{64}$")
 
-        // 1. Option 2 Voice Pack exact sizes & SHA-256s
-        val cohere2b = AudioModelCatalog.COHERE_TRANSCRIBE_2_2B_PRO_PACK
-        assertEquals("cohere_2b_uniform_q4_decq8.q4aud", cohere2b.filename)
-        assertEquals(1_279_792_000L, cohere2b.sizeBytes)
-        assertEquals("e4727d504b5c17f153d132410b0fc3075344ec52cc9a9d6a0ab5dba26d6d215f", cohere2b.expectedSha256)
-        assertTrue(hex64.matches(cohere2b.expectedSha256))
+        // 1. Option 2 Voice Pack exact v5.0 sizes & SHA-256s (Cohere 2.0 Nano + Smart Turn v3.2 #50 + FaceDetector-small)
+        val cohereNano = AudioModelCatalog.COHERE_TRANSCRIBE_2_NANO_PACK
+        assertEquals("cohere_transcribe_2_nano_q4q8.q4aud", cohereNano.filename)
+        assertEquals(294_189_952L, cohereNano.sizeBytes)
+        assertEquals("9ecae1abe10dc36f623bed8d510c00c9d9cdde2d5e862e7585ee050844c1d392", cohereNano.expectedSha256)
+        assertTrue(hex64.matches(cohereNano.expectedSha256))
 
-        val st3 = AudioModelCatalog.SUPERTONIC3_Q8_V4_PACK
-        assertEquals("supertonic3_q8.q4aud", st3.filename)
-        assertEquals(107_584_448L, st3.sizeBytes)
-        assertEquals("9fe058765a44fb6c8477a9e6188a0e1b6b31d978a026c288fc12ebadf8610be3", st3.expectedSha256)
-        assertTrue(hex64.matches(st3.expectedSha256))
+        val faceDet = AudioModelCatalog.V5_AV_FACEDET_ARTIFACT
+        assertEquals("facedet_metrika_small_q8.q4aud", faceDet.filename)
+        assertEquals(108_544L, faceDet.sizeBytes)
+        assertEquals("4f31e02511978cbe30480c56fe5ca6f7e98ed34f5334010f69d312b9d3c2b182", faceDet.sha256)
+        assertTrue(hex64.matches(faceDet.sha256))
 
         val smartTurn = AudioModelCatalog.SMART_TURN_V32_ARTIFACT
         assertEquals("smart_turn_v32_i8.q4st", smartTurn.filename)
-        assertEquals(8_289_280L, smartTurn.sizeBytes)
-        assertEquals("2f000ecd8adcd964efd01f54f4a73b99f721f2f43922803ebaf9c716260fed0d", smartTurn.sha256)
+        assertEquals(8_289_344L, smartTurn.sizeBytes)
+        assertEquals("d39a355175913171b0e1de5438c249aaa33051437b763429b43668256bfe0024", smartTurn.sha256)
         assertTrue(hex64.matches(smartTurn.sha256))
 
-        // 2. Option 3 Image Generation Pack (FLUX.2-klein-4B Universal 8G/16G ET_N/2) exact sizes & SHA-256s
+        // 2. Option 3 Image Generation Pack (FLUX.2-klein-4B + FLUX.2-small-decoder v5 VAE) exact sizes & SHA-256s
         val fluxArts = ImageModelCatalog.builtInVerifiedArtifactsForPack(ImageModelCatalog.FLUX2_KLEIN_4B_PACK)
         assertEquals(4, fluxArts.size)
         val fluxDit = fluxArts.first { it.filename == "flux2_klein_4b_dit_v8_universal_8gb_etn2.q4img" }
@@ -681,9 +681,9 @@ class WaveV31Mcp04Aud02Img01UnitTest {
         assertEquals("8a6022e9f4e4a3551f9c9eaa9c1ee3d4daee34a8b5fd8f5620c083f59c1ca764", fluxTe.sha256)
         assertNull(fluxTe.companionArtifact)
 
-        val fluxVae = fluxArts.first { it.filename == "vae_flux2_v8_bf16.q4img" }
-        assertEquals(168_734_720L, fluxVae.sizeBytes)
-        assertEquals("4fe8b27cd8fb22c2411c915328603986ccff8ea72697c9de4afc0c75d2e092d5", fluxVae.sha256)
+        val fluxVae = fluxArts.first { it.filename == "vae_flux2_v5_small_dec_bf16.q4img" }
+        assertEquals(125_419_520L, fluxVae.sizeBytes)
+        assertEquals("0e928e473b26360feb729dccdfc67cfc5bf3a3542846a6dda28bf9158067cef0", fluxVae.sha256)
         assertNull(fluxVae.companionArtifact)
 
         val fluxTok = fluxArts.first { it.filename == "flux2_qwen3_tokenizer.json" }
@@ -693,8 +693,8 @@ class WaveV31Mcp04Aud02Img01UnitTest {
         // 3. Optional packs are NEVER pulled silently into Option 1 Core AI bundle
         val defaultBundleFilenames = ModelCatalog.defaultBundleArtifacts().map { it.filename }.toSet()
         for (optName in listOf(
-            cohere2b.filename,
-            st3.filename,
+            cohereNano.filename,
+            faceDet.filename,
             smartTurn.filename,
             fluxDit.filename,
             fluxTe.filename,

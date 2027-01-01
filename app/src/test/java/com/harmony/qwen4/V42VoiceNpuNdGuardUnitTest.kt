@@ -70,15 +70,14 @@ class V42VoiceNpuNdGuardUnitTest {
     private fun makeFakePackStatus(): InstalledAudioPacksStatus {
         val dir = tempFolder.newFolder("voice_ndguard_packs_${System.nanoTime()}")
         val asr = File(dir, "cohere_asr.q4aud").apply { writeBytes(ByteArray(16)) }
-        val tts = File(dir, "supertonic3_q8.q4aud").apply { writeBytes(ByteArray(16)) }
         val st = File(dir, "smart_turn_v32_i8.q4st").apply { writeBytes(ByteArray(16)) }
         return InstalledAudioPacksStatus(
             asrPackFile = asr,
-            ttsPackFile = tts,
+            ttsPackFile = null,
             asrValid = true,
-            ttsValid = true,
+            ttsValid = false,
             asrModelKind = AudioModelKind.COHERE_ASR2,
-            ttsModelKind = AudioModelKind.SUPERTONIC3_TTS,
+            ttsModelKind = null,
             smartTurnModelFile = st,
             smartTurnValid = true,
         )
@@ -104,7 +103,7 @@ class V42VoiceNpuNdGuardUnitTest {
         assertTrue("Idle NPU should remain free until audio handle actually opens", lease.isIdle())
 
         var observedHandle = 0L
-        orch.withTtsHandle { h ->
+        orch.withAsrHandle { h ->
             observedHandle = h
             assertTrue("VOICE_NPU lease must be held while native audio handle is open", lease.isOwnedBy(NpuTenant.VOICE_NPU))
             assertTrue(orch.isVoiceNpuLeaseHeld())
@@ -142,8 +141,8 @@ class V42VoiceNpuNdGuardUnitTest {
         orch.setVoiceHexagonNpuOffloadEnabled(enabled = true, forceCpuFallback = false)
         assertEquals(VoiceNpuStatusResolver.ENV_CPU_ONLY, env[HarmonyEngineService.ENV_VOICE_NPU_OFFLOAD])
 
-        // Both nativeOpen (TTS/ASR) and nativeSmartTurnLoad MUST see HARMONY_VOICE_NPU_OFFLOAD="0"!
-        orch.withTtsHandle { h -> assertTrue(h > 0L) }
+        // Both nativeOpen (ASR) and nativeSmartTurnLoad MUST see HARMONY_VOICE_NPU_OFFLOAD="0"!
+        orch.withAsrHandle { h -> assertTrue(h > 0L) }
         orch.withSmartTurnHandle { h -> assertTrue(h > 0L) }
 
         assertEquals(listOf(VoiceNpuStatusResolver.ENV_CPU_ONLY), backend.envAtOpen)
@@ -194,7 +193,7 @@ class V42VoiceNpuNdGuardUnitTest {
             envSetter = { k, v -> env[k] = v },
         )
         failOrch.setVoiceHexagonNpuOffloadEnabled(enabled = true, forceCpuFallback = false)
-        failOrch.withTtsHandle { h -> assertEquals(0L, h) }
+        failOrch.withAsrHandle { h -> assertEquals(0L, h) }
         assertTrue("Failed nativeOpen must release VOICE_NPU lease immediately", lease.isIdle())
 
         // Thermal SEVERE -> NDGuard HIGH_CONTENTION forces CPU "0"
@@ -209,7 +208,7 @@ class V42VoiceNpuNdGuardUnitTest {
             envSetter = { k, v -> env[k] = v },
         )
         thermOrch.setVoiceHexagonNpuOffloadEnabled(enabled = true, forceCpuFallback = false)
-        thermOrch.withTtsHandle { h -> assertTrue(h > 0L) }
+        thermOrch.withAsrHandle { h -> assertTrue(h > 0L) }
         assertEquals(listOf(VoiceNpuStatusResolver.ENV_CPU_ONLY), okBackend.envAtOpen)
         assertFalse(thermOrch.isVoiceNpuLeaseHeld())
         thermOrch.close()
