@@ -6,13 +6,10 @@ import com.harmony.qwen4.data.FullDuplexState
 import com.harmony.qwen4.data.FullDuplexTurnCallbacks
 import com.harmony.qwen4.data.FullDuplexVoiceSession
 import com.harmony.qwen4.data.HarmonyPreferences
-import com.harmony.qwen4.data.LocalScrubbingNotesStore
 import com.harmony.qwen4.data.OfflineAudioOrchestrator
 import com.harmony.qwen4.data.OfflineTtsController
 import com.harmony.qwen4.data.Supertonic3StepMode
 import com.harmony.qwen4.data.TtsVoiceQualityMode
-import com.harmony.qwen4.data.UserNotesClient
-import com.harmony.qwen4.data.UserNotesHttpTransport
 import com.harmony.qwen4.data.WireChatMessage
 import com.harmony.qwen4.engine.HarmonyEngineService
 import com.harmony.qwen4.models.AudioModelCatalog
@@ -31,32 +28,14 @@ import com.harmony.qwen4.service.HarmonyImageService
 import com.harmony.qwen4.service.PcmChunkCallback
 import com.harmony.qwen4.ui.ArabicStrings
 import com.harmony.qwen4.ui.EnglishStrings
-import com.harmony.qwen4.ui.devSupertonic3Fast5Label
-import com.harmony.qwen4.ui.devSupertonic3Hq8Label
-import com.harmony.qwen4.ui.devSupertonic3StepsSubtitle
-import com.harmony.qwen4.ui.devSupertonic3StepsTitle
 import com.harmony.qwen4.ui.devV8AutoEffortSubtitle
 import com.harmony.qwen4.ui.devV8AutoEffortTitle
 import com.harmony.qwen4.ui.devV8NoiseGateSubtitle
 import com.harmony.qwen4.ui.devV8NoiseGateTitle
-import com.harmony.qwen4.ui.devV8NotesDbSubtitle
-import com.harmony.qwen4.ui.devV8NotesDbTitle
-import com.harmony.qwen4.ui.devV8ReflexFastpathSubtitle
-import com.harmony.qwen4.ui.devV8ReflexFastpathTitle
 import com.harmony.qwen4.ui.devV8SectionSubtitle
 import com.harmony.qwen4.ui.devV8SectionTitle
 import com.harmony.qwen4.ui.quranMushafPipelineLabel
 import com.harmony.qwen4.ui.quranMushafStatusPill
-import com.harmony.qwen4.ui.userNotesAddBtn
-import com.harmony.qwen4.ui.userNotesDrawerSubtitle
-import com.harmony.qwen4.ui.userNotesEmptyTitle
-import com.harmony.qwen4.ui.userNotesOpenBtn
-import com.harmony.qwen4.ui.userNotesPrivacyBadge
-import com.harmony.qwen4.ui.userNotesRetryBtn
-import com.harmony.qwen4.ui.userNotesScrubConfirmTitle
-import com.harmony.qwen4.ui.userNotesScrubEraseBtn
-import com.harmony.qwen4.ui.userNotesSearchPlaceholder
-import com.harmony.qwen4.ui.userNotesTitle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -138,19 +117,16 @@ class V400V8SuperAppIntegrationUnitTest {
     // =========================================================================
 
     @Test
-    fun waraqaNativeBridgePreservesAll7LegacyAndAdds5VlocrJniSignatures() {
+    fun waraqaNativeBridgePreservesAll7PureC11JniSignatures() {
         val cls = WaraqaNativeBridge::class.java
         val nativeMethods = cls.declaredMethods.filter { Modifier.isNative(it.modifiers) }
-        assertEquals(7, WaraqaNativeBridge.LEGACY_OCR_JNI_EXPORT_COUNT)
-        assertEquals(5, WaraqaNativeBridge.ADDITIVE_VLOCR_JNI_EXPORT_COUNT)
-        assertEquals(12, WaraqaNativeBridge.TOTAL_OCR_JNI_EXPORT_COUNT)
+        assertEquals(7, WaraqaNativeBridge.OCR_JNI_EXPORT_COUNT)
         assertEquals(
-            "WaraqaNativeBridge must declare exactly 7 legacy + 5 V8 Q4VLOCR = 12 native JNI methods",
-            12,
+            "WaraqaNativeBridge must declare exactly 7 pure-C11 Waraqa OCR native JNI methods",
+            7,
             nativeMethods.size,
         )
 
-        // Verify all 7 legacy signatures verbatim (LEGACY_JNI_SIG_DIFF = 0)
         val mInit = cls.getDeclaredMethod("nativeInit", String::class.java, Int::class.javaPrimitiveType)
         assertEquals(Long::class.javaPrimitiveType, mInit.returnType)
 
@@ -193,125 +169,39 @@ class V400V8SuperAppIntegrationUnitTest {
 
         val mDestroy = cls.getDeclaredMethod("nativeDestroy", Long::class.javaPrimitiveType)
         assertEquals(Void.TYPE, mDestroy.returnType)
-
-        // Verify all 5 V8 Q4VLOCR signatures verbatim against src_ocr/harmony_ocr_jni.c (12e92ed)
-        val mVlocrOpen = cls.getDeclaredMethod(
-            "nativeVlocrOpen",
-            String::class.java,
-            Int::class.javaPrimitiveType,
-            Boolean::class.javaPrimitiveType,
-        )
-        assertTrue(Modifier.isStatic(mVlocrOpen.modifiers) && Modifier.isNative(mVlocrOpen.modifiers))
-        assertEquals(Long::class.javaPrimitiveType, mVlocrOpen.returnType)
-
-        val mVlocrRec = cls.getDeclaredMethod(
-            "nativeVlocrRecognizeRgba",
-            Long::class.javaPrimitiveType,
-            ByteArray::class.java,
-            Int::class.javaPrimitiveType,
-            Int::class.javaPrimitiveType,
-            Int::class.javaPrimitiveType,
-        )
-        assertTrue(Modifier.isStatic(mVlocrRec.modifiers) && Modifier.isNative(mVlocrRec.modifiers))
-        assertEquals(String::class.java, mVlocrRec.returnType)
-
-        val mVlocrTiled = cls.getDeclaredMethod(
-            "nativeVlocrRecognizeTiledRgba",
-            Long::class.javaPrimitiveType,
-            ByteArray::class.java,
-            Int::class.javaPrimitiveType,
-            Int::class.javaPrimitiveType,
-            Int::class.javaPrimitiveType,
-            Int::class.javaPrimitiveType,
-        )
-        assertTrue(Modifier.isStatic(mVlocrTiled.modifiers) && Modifier.isNative(mVlocrTiled.modifiers))
-        assertEquals(String::class.java, mVlocrTiled.returnType)
-
-        val mVlocrClose = cls.getDeclaredMethod("nativeVlocrClose", Long::class.javaPrimitiveType)
-        assertTrue(Modifier.isStatic(mVlocrClose.modifiers) && Modifier.isNative(mVlocrClose.modifiers))
-        assertEquals(Void.TYPE, mVlocrClose.returnType)
-
-        val mVlocrCaps = cls.getDeclaredMethod("nativeVlocrCapabilities", Long::class.javaPrimitiveType)
-        assertTrue(Modifier.isStatic(mVlocrCaps.modifiers) && Modifier.isNative(mVlocrCaps.modifiers))
-        assertEquals(String::class.java, mVlocrCaps.returnType)
     }
 
     @Test
-    fun q4vlocrContainerDetectionAndMushafTallPageAutoTilingMatchEngine12e92ed() {
-        // Exact integer aspect-ratio parity with q4_vlocr_should_auto_tile: h * 100 > w * 135
-        assertFalse(WaraqaNativeBridge.shouldAutoTileMushaf(1000, 1350))
-        assertTrue(WaraqaNativeBridge.shouldAutoTileMushaf(1000, 1351))
-        assertTrue(WaraqaNativeBridge.shouldAutoTileMushaf(1080, 1920))
-        assertFalse(WaraqaNativeBridge.shouldAutoTileMushaf(1920, 1080))
-        assertFalse(WaraqaNativeBridge.shouldAutoTileMushaf(0, 1000))
-
+    fun waraqaTurathContainerDetectionAndDispatchWorksCleanly() {
         val dir = tempFolder.newFolder("ocr_containers")
-        val q4voFile = File(dir, "nuqta_arabic_ocr_08b_q4.q4vlocr").apply {
-            writeBytes("Q4VO\u0001\u0000\u0000\u0000payload".toByteArray(Charsets.US_ASCII))
-        }
-        val legacyFile = File(dir, "waraqa_v1_q8.q4ocr").apply {
+        val turathFile = File(dir, "waraqa_turath_h96_q8.q4ocr").apply {
             writeBytes("Q4OCR001payload".toByteArray(Charsets.US_ASCII))
         }
-        val elfFile = File(dir, "fake_elf.q4vlocr").apply {
+        val elfFile = File(dir, "fake_elf.q4ocr").apply {
             writeBytes(byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte(), 0, 0, 0, 0))
         }
 
-        assertEquals(OcrContainerFormat.Q4VLOCR, WaraqaNativeBridge.detectContainerFormat(q4voFile))
-        assertEquals(OcrContainerFormat.LEGACY_Q4OCR, WaraqaNativeBridge.detectContainerFormat(legacyFile))
+        assertEquals(OcrContainerFormat.Q4OCR, WaraqaNativeBridge.detectContainerFormat(turathFile))
         assertEquals(OcrContainerFormat.UNKNOWN, WaraqaNativeBridge.detectContainerFormat(elfFile))
-        assertEquals(q4voFile, WaraqaOcrService.findInstalledVlocrModelInDir(dir))
+        assertEquals(turathFile, WaraqaOcrService.findInstalledTurathModelInDir(dir))
 
-        // Auto-dispatch dispatches tiled Q4VLOCR for tall Mushaf pages, untiled for wide pages, and legacy for .q4ocr
-        val tiledCalls = AtomicInteger(0)
-        val untiledCalls = AtomicInteger(0)
-        val legacyCalls = AtomicInteger(0)
+        val pageCalls = AtomicInteger(0)
         val fakeBackend = object : WaraqaOcrBackend {
             override val isAvailable: Boolean = true
             override val unavailableReason: String = ""
             override fun init(q4ocrPath: String, numThreads: Int): Long = 10L
             override fun recognizePageRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, autoOrient: Boolean): String {
-                legacyCalls.incrementAndGet()
+                pageCalls.incrementAndGet()
                 return """{"text":"نص حديث","lines":[{"text":"نص حديث","conf":0.95}],"elapsed_ms":40.0,"backend":"arm64_i8mm"}"""
             }
             override fun recognizeLineRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int): String = "{}"
             override fun destroy(handle: Long) {}
-            override fun vlocrOpen(q4vlocrPath: String, numThreads: Int, verifyCrc32: Boolean): Long = 20L
-            override fun vlocrRecognizeRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, maxTokens: Int): String {
-                untiledCalls.incrementAndGet()
-                return """{"text":"بسم الله","lines":[{"text":"بسم الله","conf":0.99}],"elapsed_ms":90.0,"backend":"q4vlocr","family":"nuqta","tile_count":1}"""
-            }
-            override fun vlocrRecognizeTiledRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, maxTokens: Int, maxStrips: Int): String {
-                tiledCalls.incrementAndGet()
-                return """{"text":"ٱللَّهُ لَآ إِلَٰهَ إِلَّا هُوَ","lines":[{"text":"ٱللَّهُ لَآ إِلَٰهَ إِلَّا هُوَ","conf":0.99}],"elapsed_ms":210.0,"backend":"q4vlocr","family":"nuqta","tile_count":4}"""
-            }
-            override fun vlocrClose(handle: Long) {}
         }
 
         val session = WaraqaOcrSessionManager(backend = fakeBackend)
-        val tallRes = session.recognizeAutoFormatRgba(q4voFile.absolutePath, ByteArray(10 * 20 * 4), 10, 20)
-        assertTrue(tallRes.isSuccess)
-        assertTrue(tallRes.isVlocr)
-        assertEquals(4, tallRes.tileCount)
-        assertEquals("nuqta", tallRes.family)
-        assertEquals(1, tiledCalls.get())
-        assertEquals(0, untiledCalls.get())
-
-        val wideRes = session.recognizeAutoFormatRgba(q4voFile.absolutePath, ByteArray(20 * 10 * 4), 20, 10)
-        assertTrue(wideRes.isSuccess)
-        assertEquals(1, untiledCalls.get())
-
-        val legacyRes = session.recognizeAutoFormatRgba(legacyFile.absolutePath, ByteArray(10 * 10 * 4), 10, 10)
-        assertTrue(legacyRes.isSuccess)
-        assertEquals(1, legacyCalls.get())
-
-        val caps = WaraqaNativeBridge.parseVlocrCapabilitiesJson(
-            """{"engine":"q4vlocr","version":1,"container_magic":"Q4VO","legacy_magic":"Q4OCR001","auto_dispatch":true,"mushaf_strip_tiling":true,"auto_tile_aspect_ratio":1.35,"uthmani_nfc_preserve":true,"loaded":true,"family":"nuqta","arch":"qwen2_vl","cpu_backend":"arm64_i8mm"}""",
-        )
-        assertTrue(caps.loaded)
-        assertTrue(caps.mushafStripTiling)
-        assertTrue(caps.uthmaniNfcPreserve)
-        assertEquals("nuqta", caps.family)
-        assertEquals(1.35f, caps.autoTileAspectRatio, 0.001f)
+        val res = session.recognizePageRgba(turathFile.absolutePath, ByteArray(10 * 10 * 4), 10, 10)
+        assertTrue(res.isSuccess)
+        assertEquals(1, pageCalls.get())
     }
 
     // =========================================================================
@@ -388,7 +278,7 @@ class V400V8SuperAppIntegrationUnitTest {
             OfflineAudioOrchestrator.resolveEffectiveTtsSteps(
                 AudioModelKind.SUPERTONIC3_TTS,
                 TtsVoiceQualityMode.CONVERSATIONAL_10,
-                HarmonyPreferences.DEFAULT_SUPERTONIC3_STEPS,
+                HarmonyAudioNative.SUPERTONIC3_DEFAULT_STEPS,
             ),
         )
         assertEquals(
@@ -396,7 +286,7 @@ class V400V8SuperAppIntegrationUnitTest {
             OfflineAudioOrchestrator.resolveEffectiveTtsSteps(
                 AudioModelKind.SUPERTONIC3_TTS,
                 TtsVoiceQualityMode.CONVERSATIONAL_10,
-                HarmonyPreferences.HQ_SUPERTONIC3_STEPS,
+                HarmonyAudioNative.SUPERTONIC3_HQ_STEPS,
             ),
         )
     }
@@ -497,13 +387,12 @@ class V400V8SuperAppIntegrationUnitTest {
     // =========================================================================
 
     @Test
-    fun quranMushafPipelineRunsTiledNuqtaAndInjectsTajweedForAyatAlKursiAndSurahAlMulk() = runBlocking {
-        val dir = tempFolder.newFolder("vlocr_mushaf")
-        val nuqtaModel = File(dir, "nuqta_arabic_ocr_08b_q4.q4vlocr").apply {
-            writeBytes("Q4VO\u0001\u0000\u0000\u0000nuqta08b".toByteArray(Charsets.US_ASCII))
+    fun quranMushafPipelineRunsWaraqaTurathAndInjectsTajweedForAyatAlKursiAndSurahAlMulk() = runBlocking {
+        val dir = tempFolder.newFolder("turath_mushaf")
+        val turathModel = File(dir, "waraqa_turath_h96_q8.q4ocr").apply {
+            writeBytes("Q4OCR001turath_h96".toByteArray(Charsets.US_ASCII))
         }
 
-        // Real Uthmani Ayat Al-Kursi (Al-Baqarah 2:255) excerpt with Dagger Alif, Alif Wasla, Waqf ۚ & ۖ
         val ayatAlKursiUthmani =
             "ٱللَّهُ لَآ إِلَٰهَ إِلَّا هُوَ ٱلْحَىُّ ٱلْقَيُّومُ ۚ لَا تَأْخُذُهُۥ سِنَةٌ وَلَا نَوْمٌ ۚ لَّهُۥ مَا فِى ٱلسَّمَٰوَٰتِ وَمَا فِى ٱلْأَرْضِ ۗ مَن ذَا ٱلَّذِى يَشْفَعُ عِندَهُۥٓ إِلَّا بِإِذْنِهِۦ ۚ"
         val ayatAlKursiTajweedBlock = """
@@ -512,21 +401,15 @@ class V400V8SuperAppIntegrationUnitTest {
             </quran_tajweed_analysis>
         """.trimIndent()
 
-        val usedTiled = AtomicBoolean(false)
         val receivedTajweedText = AtomicReference("")
         val fakeBackend = object : WaraqaOcrBackend {
             override val isAvailable: Boolean = true
             override val unavailableReason: String = ""
-            override fun init(q4ocrPath: String, numThreads: Int): Long = 0L
-            override fun recognizePageRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, autoOrient: Boolean): String = "{}"
+            override fun init(q4ocrPath: String, numThreads: Int): Long = 501L
+            override fun recognizePageRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, autoOrient: Boolean): String =
+                """{"text":"$ayatAlKursiUthmani","lines":[{"text":"$ayatAlKursiUthmani","conf":0.99}],"elapsed_ms":340.5,"backend":"arm64_i8mm"}"""
             override fun recognizeLineRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int): String = "{}"
             override fun destroy(handle: Long) {}
-            override fun vlocrOpen(q4vlocrPath: String, numThreads: Int, verifyCrc32: Boolean): Long = 501L
-            override fun vlocrRecognizeTiledRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, maxTokens: Int, maxStrips: Int): String {
-                usedTiled.set(true)
-                return """{"text":"$ayatAlKursiUthmani","lines":[{"text":"$ayatAlKursiUthmani","conf":0.99}],"elapsed_ms":340.5,"backend":"q4vlocr","family":"nuqta","tile_count":5}"""
-            }
-            override fun vlocrClose(handle: Long) {}
         }
         val fakeTajweedClient = object : QuranTajweedEndpointClient {
             override suspend fun annotateUthmani(
@@ -547,9 +430,8 @@ class V400V8SuperAppIntegrationUnitTest {
             }
         }
 
-        // Tall 15-line Mushaf page (1000 x 1600 -> height > 1.35 * width)
         val resKursi = QuranMushafPipeline.runTwoStagePipeline(
-            vlocrModelPath = nuqtaModel.absolutePath,
+            ocrModelPath = turathModel.absolutePath,
             rgbaBytes = ByteArray(10 * 16 * 4),
             width = 10,
             height = 16,
@@ -559,15 +441,11 @@ class V400V8SuperAppIntegrationUnitTest {
             tajweedClient = fakeTajweedClient,
         )
         assertTrue(resKursi.triggered)
-        assertTrue("Tall Mushaf page must invoke nativeVlocrRecognizeTiledRgba", usedTiled.get())
-        assertTrue(resKursi.usedTiledVlocr)
-        assertEquals(5, resKursi.tileCount)
         assertTrue(resKursi.tajweedEndpointUsed)
         assertFalse(resKursi.usedFallbackWithoutTajweed)
         assertEquals(22, resKursi.wordCount)
         assertEquals(4, resKursi.waqfCount)
         assertEquals(9, resKursi.ruleCount)
-        // Must preserve exact Uthmani Unicode (Dagger Alif, Alif Wasla, Waqf ۚ) without NFC corruption
         assertTrue(receivedTajweedText.get().contains('\u0670'))
         assertTrue(receivedTajweedText.get().contains('\u0671'))
         assertTrue(receivedTajweedText.get().contains('\u06DA'))
@@ -581,12 +459,11 @@ class V400V8SuperAppIntegrationUnitTest {
         assertTrue(enrichedMsgs.single().content.contains("<quran_tajweed_analysis>"))
         assertTrue(enrichedMsgs.single().content.contains("</quran_tajweed_analysis>"))
 
-        // Surah Al-Mulk (67:1-2) with structured words/waqf/rules JSON AND endpoint-unavailable fallback
         val surahAlMulkUthmani =
             "تَبَٰرَكَ ٱلَّذِى بِيَدِهِ ٱلْمُلْكُ وَهُوَ عَلَىٰ كُلِّ شَىْءٍ قَدِيرٌ ۝١ ٱلَّذِى خَلَقَ ٱلْمَوْتَ وَٱلْحَيَوٰةَ لِيَبْلُوَكُمْ أَيُّكُمْ أَحْسَنُ عَمَلًا ۚ وَهُوَ ٱلْعَزِيزُ ٱلْغَفُورُ ۝٢"
         val mulkBackend = object : WaraqaOcrBackend by fakeBackend {
-            override fun vlocrRecognizeTiledRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, maxTokens: Int, maxStrips: Int): String =
-                """{"text":"$surahAlMulkUthmani","lines":[{"text":"$surahAlMulkUthmani","conf":0.98}],"elapsed_ms":295.0,"backend":"q4vlocr","family":"nuqta","tile_count":4}"""
+            override fun recognizePageRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, autoOrient: Boolean): String =
+                """{"text":"$surahAlMulkUthmani","lines":[{"text":"$surahAlMulkUthmani","conf":0.98}],"elapsed_ms":295.0,"backend":"arm64_i8mm"}"""
         }
         val structuredMulkClient = object : QuranTajweedEndpointClient {
             override suspend fun annotateUthmani(uthmaniText: String, port: Int, apiKey: String, maxBytes: Int): QuranTajweedAnnotationResult =
@@ -595,7 +472,7 @@ class V400V8SuperAppIntegrationUnitTest {
                 )
         }
         val resMulk = QuranMushafPipeline.runTwoStagePipeline(
-            vlocrModelPath = nuqtaModel.absolutePath,
+            ocrModelPath = turathModel.absolutePath,
             rgbaBytes = ByteArray(10 * 16 * 4),
             width = 10,
             height = 16,
@@ -609,13 +486,12 @@ class V400V8SuperAppIntegrationUnitTest {
         assertTrue(resMulk.injectedBlock.contains("ikhfa_haqiqi"))
         assertTrue(resMulk.injectedBlock.contains("تَبَٰرَكَ"))
 
-        // Graceful fallback when /v1/harmony/quran/tajweed is offline/404
         val offlineClient = object : QuranTajweedEndpointClient {
             override suspend fun annotateUthmani(uthmaniText: String, port: Int, apiKey: String, maxBytes: Int): QuranTajweedAnnotationResult =
                 QuranTajweedAnnotationResult(ok = false, endpointAvailable = false, error = "HTTP 404")
         }
         val resFallback = QuranMushafPipeline.runTwoStagePipeline(
-            vlocrModelPath = nuqtaModel.absolutePath,
+            ocrModelPath = turathModel.absolutePath,
             rgbaBytes = ByteArray(10 * 16 * 4),
             width = 10,
             height = 16,
@@ -632,87 +508,11 @@ class V400V8SuperAppIntegrationUnitTest {
     }
 
     // =========================================================================
-    // 3. UserNotesClient + LocalScrubbingNotesStore + UserNotesSheet
-    // =========================================================================
-
-    @Test
-    fun userNotesClientSupportsEngineCrudBilingualSearchAndPermanentDiskScrubErase() = runBlocking {
-        // 3A. Engine-connected CRUD + Bearer auth
-        val requests = mutableListOf<Triple<String, String, String>>()
-        val mockTransport = object : UserNotesHttpTransport {
-            override suspend fun request(method: String, url: String, apiKey: String, jsonBody: String?): Pair<Int, String> {
-                requests += Triple(method, url, apiKey)
-                return when {
-                    method == "GET" -> 200 to """{"notes":[{"id":1,"subject":"Coffee","body":"Prefers Arabic qahwa with cardamom","tags":"drink,ar"}],"live_count":1,"journal_bytes":512}"""
-                    method == "POST" && url.endsWith("/query") -> 200 to """{"hits":[{"id":1,"subject":"Coffee","body":"Prefers Arabic qahwa with cardamom","tags":"drink,ar"}],"prompt_block":"<user_notes>\n- Coffee: Prefers Arabic qahwa with cardamom\n</user_notes>"}"""
-                    method == "POST" -> 200 to """{"ok":true,"id":2}"""
-                    method == "PUT" -> 200 to """{"ok":true,"id":2}"""
-                    method == "DELETE" -> 200 to """{"ok":true,"scrubbed":true}"""
-                    else -> 404 to "{}"
-                }
-            }
-        }
-        val engineClient = UserNotesClient(transport = mockTransport)
-        val listed = engineClient.listNotes(port = 8080, apiKey = "tok_test_123")
-        assertTrue(listed.fromEngine)
-        assertEquals(1, listed.notes.size)
-        assertEquals("Coffee", listed.notes.first().subject)
-        assertEquals("tok_test_123", requests.first().third)
-
-        val added = engineClient.addNote(8080, "tok_test_123", "اللغة", "أفضل الإجابات المختصرة بالعربية", "لغة")
-        assertTrue(added.ok && added.fromEngine)
-        assertEquals(2L, added.id)
-
-        val edited = engineClient.editNote(8080, "tok_test_123", 2L, "اللغة", "أفضل العربية الفصحى", "لغة")
-        assertTrue(edited.ok && edited.fromEngine && edited.scrubbedOnDisk)
-
-        val queried = engineClient.searchNotes(8080, "tok_test_123", "qahwa")
-        assertTrue(queried.fromEngine)
-        assertEquals(1, queried.notes.size)
-        assertTrue(queried.promptBlock.contains("<user_notes>"))
-
-        val erased = engineClient.eraseNotePermanently(8080, "tok_test_123", 2L)
-        assertTrue(erased.ok && erased.fromEngine && erased.scrubbedOnDisk)
-        assertTrue(requests.any { it.first == "DELETE" && it.second.endsWith("/v1/harmony/notes?id=2") })
-
-        // 3B. Offline fallback store: bilingual Arabic+English search + permanent zero-overwrite disk scrub!
-        val fallbackFile = File(tempFolder.newFolder("notes_fallback"), "harmony_notes_fallback.json")
-        val offlineClient = UserNotesClient(
-            transport = object : UserNotesHttpTransport {
-                override suspend fun request(method: String, url: String, apiKey: String, jsonBody: String?): Pair<Int, String>? = null
-            },
-            fallbackStore = LocalScrubbingNotesStore(fallbackFile),
-        )
-        val secretPhrase = "SENSITIVE_PRIVATE_NOTE_ZXQ_9941"
-        val r1 = offlineClient.addNote(8080, "", "إعدادات القراءة", "أُحب تلاوة القرآن برواية حفص", "قرآن")
-        val r2 = offlineClient.addNote(8080, "", "Secret", secretPhrase, "private")
-        assertTrue(r1.ok && !r1.fromEngine)
-        assertTrue(r2.ok && !r2.fromEngine)
-
-        // Bilingual Arabic search without diacritics matches diacritized Arabic note!
-        val arHits = offlineClient.searchNotes(8080, "", "القران حفص")
-        assertFalse(arHits.fromEngine)
-        assertEquals(1, arHits.notes.size)
-        assertEquals(r1.id, arHits.notes.first().id)
-
-        // Permanently scrub-erase note 2 -> zero trace of secretPhrase on disk!
-        val scrubRes = offlineClient.eraseNotePermanently(8080, "", r2.id)
-        assertTrue(scrubRes.ok && scrubRes.scrubbedOnDisk)
-        val rawDiskText = if (fallbackFile.isFile) fallbackFile.readText(Charsets.UTF_8) else ""
-        assertFalse("Erased note bytes must be scrubbed from disk", rawDiskText.contains(secretPhrase))
-
-        // Erase remaining note -> backing file deleted after zero overwrite
-        assertTrue(offlineClient.eraseNotePermanently(8080, "", r1.id).ok)
-        assertFalse("Empty fallback file must be removed after scrub", fallbackFile.exists())
-    }
-
-    // =========================================================================
-    // 4. V8 Engine CLI/Env Wiring, 8 GB Image Env Override & DevOps Placement
+    // 4. Engine CLI/Env Wiring, 8 GB Image Env Override & DevOps Placement
     // =========================================================================
 
     @Test
     fun v8EngineStartConfigWiresAllOptInFlagsAnd8GbImageStudioSetsDitCacheMinusOne() {
-        val notesPath = "/data/user/0/com.harmony.qwen4/files/harmony_notes.q4n"
         val enabledCfg = HarmonyEngineService.StartConfig(
             modelPath = "/tmp/model.q4rm",
             engramPath = "",
@@ -726,82 +526,58 @@ class V400V8SuperAppIntegrationUnitTest {
             ramBudgetMb = 0,
             enableShortlist = true,
             moeTier2Mode = "dma40",
-            v8ReflexFastpathEnabled = true,
             v8AutoEffortEnabled = true,
             v8NoiseGateEnabled = true,
-            notesDbPath = notesPath,
         )
         val envOn = HarmonyEngineService.buildV11EnvPlan(enabledCfg, memTotalMb = 15_500L)
-        assertEquals("1", envOn[HarmonyEngineService.ENV_V8_REFLEX_FASTPATH])
         assertEquals("1", envOn[HarmonyEngineService.ENV_V8_AUTO_EFFORT])
         assertEquals("1", envOn[HarmonyEngineService.ENV_V8_NOISE_GATE])
-        assertEquals(notesPath, envOn[HarmonyEngineService.ENV_NOTES_DB])
 
         val cliOn = HarmonyEngineService.buildV8CliFlagsPreview(enabledCfg)
-        assertTrue(cliOn.contains("--v8-reflex-fastpath"))
         assertTrue(cliOn.contains("--auto-effort"))
         assertTrue(cliOn.contains("--v8-noise-gate"))
-        val notesIdx = cliOn.indexOf("--notes-db")
-        assertTrue(notesIdx >= 0 && cliOn.getOrNull(notesIdx + 1) == notesPath)
         val fullCliOn = HarmonyEngineService.buildFullCliFlagsPreview(enabledCfg)
         assertTrue(fullCliOn.containsAll(cliOn))
 
-        // All 4 V8 flags individually toggleable OFF
         val disabledCfg = enabledCfg.copy(
-            v8ReflexFastpathEnabled = false,
             v8AutoEffortEnabled = false,
             v8NoiseGateEnabled = false,
-            notesDbPath = "",
         )
         val envOff = HarmonyEngineService.buildV11EnvPlan(disabledCfg, memTotalMb = 15_500L)
-        assertEquals("0", envOff[HarmonyEngineService.ENV_V8_REFLEX_FASTPATH])
         assertEquals("0", envOff[HarmonyEngineService.ENV_V8_AUTO_EFFORT])
         assertEquals("0", envOff[HarmonyEngineService.ENV_V8_NOISE_GATE])
-        assertNull(envOff[HarmonyEngineService.ENV_NOTES_DB])
 
         val cliOff = HarmonyEngineService.buildV8CliFlagsPreview(disabledCfg)
         assertTrue(cliOff.isEmpty())
 
-        // Auto-effort helper honors "auto" effort and explicit "off"
         assertTrue(HarmonyPreferences.resolveEffectiveV8AutoEffort("auto", prefAutoEffortEnabled = false))
         assertFalse(HarmonyPreferences.resolveEffectiveV8AutoEffort("off", prefAutoEffortEnabled = true))
         assertTrue(HarmonyPreferences.resolveEffectiveV8AutoEffort("low", prefAutoEffortEnabled = true))
 
-        // 8 GB RAM tier phone automatically forces HARMONY_IMG_DIT_CACHE_MB=-1 (#198)
         val cache8Gb = HarmonyImageService.resolveEffectiveDitCacheMb(requestedDitCacheMb = 0, memTotalMb = 7_600L)
         assertEquals(-1, cache8Gb)
         val imgEnv8Gb = HarmonyImageService.buildImageRuntimeEnvPlan(ditCacheMb = cache8Gb, enableGpuVae = true)
         assertEquals("-1", imgEnv8Gb[HarmonyImageService.ENV_IMG_DIT_CACHE_MB])
         assertNull(imgEnv8Gb[HarmonyImageService.ENV_IMG_DISABLE_GPU_VAE])
 
-        // 16 GB flagship preserves auto RAM cache (null)
         val cache16Gb = HarmonyImageService.resolveEffectiveDitCacheMb(requestedDitCacheMb = 0, memTotalMb = 15_600L)
         assertEquals(0, cache16Gb)
         val imgEnv16Gb = HarmonyImageService.buildImageRuntimeEnvPlan(ditCacheMb = cache16Gb, enableGpuVae = true)
         assertNull(imgEnv16Gb[HarmonyImageService.ENV_IMG_DIT_CACHE_MB])
 
-        // All V8 DevOps controls live strictly inside DeveloperOptionsScreen, NOT normal 5-item Settings!
         val apiScr = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ApiIntegrationsScreen.kt").readText()
         val normalStart = apiScr.indexOf("fun ApiIntegrationsScreen(")
         val devStart = apiScr.indexOf("fun DeveloperOptionsScreen(")
         val normalBody = apiScr.substring(normalStart, devStart)
         val devBody = apiScr.substring(devStart)
         for (v8Token in listOf(
-            "setSupertonic3Steps(",
-            "setV8ReflexFastpathEnabled(",
             "setV8AutoEffortEnabled(",
             "setV8NoiseGateEnabled(",
-            "setV8NotesDbEnabled(",
-            "openUserNotesSheet(",
         )) {
-            assertFalse("V8 knob '$v8Token' must NOT clutter 5-item Settings", normalBody.contains(v8Token))
-            assertTrue("V8 knob '$v8Token' must live inside DeveloperOptionsScreen", devBody.contains(v8Token))
+            assertFalse("Engine knob '$v8Token' must NOT clutter 5-item Settings", normalBody.contains(v8Token))
+            assertTrue("Engine knob '$v8Token' must live inside DeveloperOptionsScreen", devBody.contains(v8Token))
         }
     }
-
-    // =========================================================================
-    // 5. v4.0.0 Version Bump, NOTICE Attributions & Bilingual EN + AR Strings
-    // =========================================================================
 
     @Test
     fun v400ReleaseVersionNoticeAttributionsAndBilingualStringsAreComplete() {
@@ -815,11 +591,6 @@ class V400V8SuperAppIntegrationUnitTest {
             "MIT License",
             "pipecat-ai/smart-turn-v3",
             "BSD 2-Clause",
-            "Supertone/supertonic-3",
-            "BigScience Open RAIL-M 1.0",
-            "Attachment A",
-            "Nuqta-Arabic-OCR-0.8B",
-            "OvisOCR3",
             "FLUX.2-klein-4B",
             "Cohere Transcribe 2.0",
             "Apache License, Version 2.0",
@@ -827,38 +598,16 @@ class V400V8SuperAppIntegrationUnitTest {
             assertTrue("NOTICE must include attribution for '$requiredNotice'", notice.contains(requiredNotice))
         }
 
-        // Bilingual EN + AR localization parity for all new V8 strings
         val pairs = listOf(
             EnglishStrings.quranMushafPipelineLabel to ArabicStrings.quranMushafPipelineLabel,
             EnglishStrings.quranMushafStatusPill(320.0, true) to ArabicStrings.quranMushafStatusPill(320.0, true),
             EnglishStrings.quranMushafStatusPill(320.0, false) to ArabicStrings.quranMushafStatusPill(320.0, false),
-            EnglishStrings.userNotesTitle to ArabicStrings.userNotesTitle,
-            EnglishStrings.userNotesDrawerSubtitle to ArabicStrings.userNotesDrawerSubtitle,
-            EnglishStrings.userNotesPrivacyBadge to ArabicStrings.userNotesPrivacyBadge,
-            EnglishStrings.userNotesSearchPlaceholder to ArabicStrings.userNotesSearchPlaceholder,
-            EnglishStrings.userNotesAddBtn to ArabicStrings.userNotesAddBtn,
-            EnglishStrings.userNotesEmptyTitle to ArabicStrings.userNotesEmptyTitle,
-            EnglishStrings.userNotesScrubConfirmTitle to ArabicStrings.userNotesScrubConfirmTitle,
-            EnglishStrings.userNotesScrubEraseBtn to ArabicStrings.userNotesScrubEraseBtn,
-            EnglishStrings.userNotesOpenBtn to ArabicStrings.userNotesOpenBtn,
             EnglishStrings.devV8SectionTitle to ArabicStrings.devV8SectionTitle,
             EnglishStrings.devV8SectionSubtitle to ArabicStrings.devV8SectionSubtitle,
-            EnglishStrings.devSupertonic3StepsTitle to ArabicStrings.devSupertonic3StepsTitle,
-            EnglishStrings.devSupertonic3StepsSubtitle to ArabicStrings.devSupertonic3StepsSubtitle,
-            EnglishStrings.devSupertonic3Fast5Label to ArabicStrings.devSupertonic3Fast5Label,
-            EnglishStrings.devSupertonic3Hq8Label to ArabicStrings.devSupertonic3Hq8Label,
-            EnglishStrings.devV8ReflexFastpathTitle to ArabicStrings.devV8ReflexFastpathTitle,
-            EnglishStrings.devV8ReflexFastpathSubtitle to ArabicStrings.devV8ReflexFastpathSubtitle,
             EnglishStrings.devV8AutoEffortTitle to ArabicStrings.devV8AutoEffortTitle,
             EnglishStrings.devV8AutoEffortSubtitle to ArabicStrings.devV8AutoEffortSubtitle,
             EnglishStrings.devV8NoiseGateTitle to ArabicStrings.devV8NoiseGateTitle,
             EnglishStrings.devV8NoiseGateSubtitle to ArabicStrings.devV8NoiseGateSubtitle,
-            EnglishStrings.devV8NotesDbTitle to ArabicStrings.devV8NotesDbTitle,
-            EnglishStrings.devV8NotesDbSubtitle to ArabicStrings.devV8NotesDbSubtitle,
-        )
-        assertEquals(
-            "Stored locally only — erase permanently overwrites disk",
-            EnglishStrings.userNotesPrivacyBadge,
         )
         for ((en, ar) in pairs) {
             assertTrue("EN string must not be blank", en.isNotBlank())
@@ -872,45 +621,6 @@ class V400V8SuperAppIntegrationUnitTest {
     // 6. Hardening & Regression Suite (Fallback Scrub, Smart Turn Lease & Hold,
     //    Local Auth Isolation, Notes Schema/Fail-Closed, Supertonic-3 Steps, UI)
     // =========================================================================
-
-    @Test
-    fun round2Fix1_localScrubbingNotesStorePersistsReloadsAndLeavesZeroTmpOrSecretBytes() {
-        val dir = tempFolder.newFolder("notes_round2_persist")
-        val backing = File(dir, UserNotesClient.FALLBACK_NOTES_FILENAME)
-        val tmp = File(dir, "${UserNotesClient.FALLBACK_NOTES_FILENAME}.tmp")
-
-        val store1 = LocalScrubbingNotesStore(backing)
-        val n1 = store1.add("Private Key", "SECRET_ALPHA_7731", "sec")
-        assertTrue("Backing notes file MUST exist after first save", backing.isFile)
-        assertFalse("Temp notes file MUST NOT linger after save", tmp.exists())
-
-        // Fresh cold-restart reload must recover exact saved note
-        val reloaded = LocalScrubbingNotesStore(backing).listAll()
-        assertEquals(1, reloaded.size)
-        assertEquals(n1.id, reloaded.single().id)
-        assertEquals("SECRET_ALPHA_7731", reloaded.single().body)
-
-        // Add second note, then edit first note -> old secret bytes must be scrubbed everywhere in dir
-        val n2 = store1.add("Keep", "KeepBody", "ok")
-        assertTrue(store1.edit(n1.id, "Private Key", "SAFE_REPLACED_VALUE", "sec"))
-        assertTrue(backing.isFile)
-        assertFalse(tmp.exists())
-        for (f in dir.listFiles().orEmpty()) {
-            val txt = f.readText(Charsets.UTF_8)
-            assertFalse("No file in notes dir may retain old secret bytes: ${f.name}", txt.contains("SECRET_ALPHA_7731"))
-        }
-
-        // Scrub-erase first note -> reload returns only second note
-        assertTrue(store1.scrubErase(n1.id))
-        assertFalse(tmp.exists())
-        assertEquals(listOf(n2.id), LocalScrubbingNotesStore(backing).listAll().map { it.id })
-
-        // Scrub-erase final note -> BOTH backing and tmp files are deleted cleanly
-        assertTrue(store1.scrubErase(n2.id))
-        assertFalse("Backing file must be removed when empty", backing.exists())
-        assertFalse("Tmp file must be removed when empty", tmp.exists())
-        assertTrue("Notes directory must have 0 leftover files", dir.listFiles().orEmpty().isEmpty())
-    }
 
     @Test
     fun round2Fix2_smartTurnRefCountedBorrowDefersUnloadUntilConcurrentPredictExits() {
@@ -979,7 +689,7 @@ class V400V8SuperAppIntegrationUnitTest {
         assertEquals("Deferred smartTurnUnload MUST run immediately once borrow exits", 1, unloadCount.get())
 
         // Production HarmonyViewModel must NOT wire raw unleased smartTurnHandleProvider
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertFalse(
             "HarmonyViewModel must use refcounted audioHandleLease instead of raw smartTurnHandleProvider",
             vmSrc.contains("smartTurnHandleProvider ="),
@@ -987,105 +697,20 @@ class V400V8SuperAppIntegrationUnitTest {
     }
 
     @Test
-    fun round2Fix3_localServiceAuthNeverLeaksCloudKeyToLoopbackNotesOrTajweed() = runBlocking {
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
-        assertFalse(
-            "HarmonyViewModel must NOT pass raw st.apiKey for local notes when localApiServerEnabled is true",
-            vmSrc.contains("if (st.localApiServerEnabled) st.apiKey else \"\""),
-        )
+    fun round2Fix3_localServiceAuthNeverLeaksCloudKeyToLoopbackTajweed() = runBlocking {
+        val chatCtrlSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyChatGenerationController.kt").readText()
         assertFalse(
             "QuranMushafPipeline must NOT receive endpoint.apiKey (cloud secret leak to loopback)",
-            vmSrc.contains("engineApiKey = endpoint.apiKey"),
+            chatCtrlSrc.contains("engineApiKey = endpoint.apiKey"),
         )
         assertTrue(
             "QuranMushafPipeline must use effectiveLocalServiceApiKey(state)",
-            vmSrc.contains("engineApiKey = effectiveLocalServiceApiKey(state)"),
-        )
-        assertTrue(
-            "UserNotes methods must use effectiveLocalServiceApiKey(st)",
-            Regex("effectiveLocalServiceApiKey\\(st\\)").findAll(vmSrc).count() >= 4,
+            chatCtrlSrc.contains("engineApiKey = effectiveLocalServiceApiKey(state)"),
         )
 
         val unavail = QuranTajweedEndpointClient.Unavailable.annotateUthmani("ٱللَّهُ", 8080, "", 4096)
         assertFalse(unavail.ok)
         assertFalse(unavail.endpointAvailable)
-    }
-
-    @Test
-    fun round2Fix4_userNotesClientParsesLiveEngineStatsAndFailsClosedWithoutSplitBrain() = runBlocking {
-        // 4A. Exact live C engine schema (src/q4_v8_endpoints.c): stats.live_notes, stats.journal_bytes, updated_sec
-        val liveJson = """{"notes":[{"id":7,"subject":"Tea","body":"Mint","tags":"ar","updated_sec":1798206000}],"stats":{"live_notes":3,"journal_bytes":1024}}"""
-        val parsed = UserNotesClient.parseNotesListJson(liveJson)
-        assertNotNull(parsed)
-        val liveParsed = parsed!!
-        assertTrue(liveParsed.fromEngine)
-        assertEquals(3, liveParsed.totalCount)
-        assertEquals(1024L, liveParsed.journalBytes)
-        assertEquals(1, liveParsed.notes.size)
-        assertEquals(1_798_206_000_000L, liveParsed.notes.single().updatedAtMs)
-
-        // 4B. Fail-closed on engine HTTP errors (401/403/413/500/507 and single-item 404): 0 local split-brain writes!
-        val fallbackFile = File(tempFolder.newFolder("notes_split_brain"), "fallback.json")
-        val fallbackStore = LocalScrubbingNotesStore(fallbackFile)
-        for (errCode in listOf(401, 403, 413, 500, 507)) {
-            val client = UserNotesClient(
-                transport = object : UserNotesHttpTransport {
-                    override suspend fun request(method: String, url: String, apiKey: String, jsonBody: String?): Pair<Int, String> =
-                        errCode to """{"error":"engine_error_$errCode"}"""
-                },
-                fallbackStore = fallbackStore,
-            )
-            val addRes = client.addNote(8080, "", "Sub", "Body", "tag")
-            assertFalse("HTTP $errCode addNote must fail closed", addRes.ok)
-            assertTrue("HTTP $errCode addNote must stay attributed to engine", addRes.fromEngine)
-            assertFalse("HTTP $errCode must NOT claim scrubbedOnDisk", addRes.scrubbedOnDisk)
-
-            val editRes = client.editNote(8080, "", 1L, "Sub", "Body", "tag")
-            assertFalse("HTTP $errCode editNote must fail closed", editRes.ok)
-            assertTrue(editRes.fromEngine)
-            assertFalse(editRes.scrubbedOnDisk)
-
-            val delRes = client.eraseNotePermanently(8080, "", 1L)
-            assertFalse("HTTP $errCode delete must fail closed", delRes.ok)
-            assertTrue(delRes.fromEngine)
-            assertFalse(delRes.scrubbedOnDisk)
-
-            val listRes = client.listNotes(8080, "")
-            assertTrue(listRes.fromEngine)
-            assertTrue("HTTP $errCode listNotes must surface error", listRes.error.isNotBlank())
-
-            val searchRes = client.searchNotes(8080, "", "Sub")
-            assertTrue(searchRes.fromEngine)
-            assertTrue("HTTP $errCode searchNotes must surface error", searchRes.error.isNotBlank())
-        }
-        assertTrue("Local fallback store MUST remain untouched on engine HTTP errors", fallbackStore.listAll().isEmpty())
-        assertFalse("Local fallback file MUST NOT be created on engine HTTP errors", fallbackFile.exists())
-
-        // Single-note 404 (note_not_found) MUST fail closed (never delete a colliding local note!)
-        val client404 = UserNotesClient(
-            transport = object : UserNotesHttpTransport {
-                override suspend fun request(method: String, url: String, apiKey: String, jsonBody: String?): Pair<Int, String> =
-                    404 to """{"error":"note_not_found"}"""
-            },
-            fallbackStore = fallbackStore,
-        )
-        val del404 = client404.eraseNotePermanently(8080, "", 99L)
-        assertFalse(del404.ok)
-        assertTrue(del404.fromEngine)
-        assertFalse(del404.scrubbedOnDisk)
-
-        // 503 (notes_db_disabled) gracefully falls back to local store
-        val client503 = UserNotesClient(
-            transport = object : UserNotesHttpTransport {
-                override suspend fun request(method: String, url: String, apiKey: String, jsonBody: String?): Pair<Int, String> =
-                    503 to """{"error":"notes_db_disabled"}"""
-            },
-            fallbackStore = fallbackStore,
-        )
-        val added503 = client503.addNote(8080, "", "Offline", "Fallback ok", "")
-        assertTrue(added503.ok)
-        assertFalse(added503.fromEngine)
-        assertEquals(1, fallbackStore.listAll().size)
     }
 
     @Test
@@ -1138,7 +763,7 @@ class V400V8SuperAppIntegrationUnitTest {
                 true
             },
         )
-        orchestrator.setSupertonic3Steps(HarmonyPreferences.HQ_SUPERTONIC3_STEPS)
+        orchestrator.setSupertonic3Steps(HarmonyAudioNative.SUPERTONIC3_HQ_STEPS)
         val outcome = orchestrator.speakOrFallback(
             text = "بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ",
             neuralVoiceEnabled = true,
@@ -1152,10 +777,6 @@ class V400V8SuperAppIntegrationUnitTest {
         assertEquals(44_100, playedSr.get())
         assertEquals("Supertonic-3 path must NOT silently fall through to hardcoded 5-step synthesizeToWav", 0, wavFallbackCalls.get())
         assertFalse("Alif Wasla U+0671 must be folded safely", capturedText.get().contains('\u0671'))
-
-        // Verify HarmonyViewModel forwards setSupertonic3Steps into offlineAudioOrchestrator
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
-        assertTrue(vmSrc.contains("offlineAudioOrchestrator.setSupertonic3Steps("))
     }
 
     @Test
@@ -1240,26 +861,4 @@ class V400V8SuperAppIntegrationUnitTest {
         }
     }
 
-    @Test
-    fun round2Fix7_userNotesSheetRemovesDuplicateLaunchRefreshAndSurfacesErrors() {
-        val sheetSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/UserNotesSheet.kt").readText()
-        assertFalse(
-            "UserNotesSheet must NOT duplicate openUserNotesSheet() refresh via LaunchedEffect(Unit)",
-            sheetSrc.contains("LaunchedEffect(Unit)"),
-        )
-        assertTrue("UserNotesSheet must render errorMessage banner", sheetSrc.contains("errorMessage.isNotBlank()"))
-        assertTrue("UserNotesSheet must offer Retry button", sheetSrc.contains("strings.userNotesRetryBtn"))
-
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
-        assertTrue("HarmonyViewModel must serialize notes CRUD via userNotesMutex", vmSrc.contains("userNotesMutex.withLock"))
-        assertTrue("HarmonyViewModel must surface userNotesError in UiState", vmSrc.contains("val userNotesError: String"))
-
-        val appSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyApp.kt").readText()
-        assertTrue("HarmonyApp must pass state.userNotesError into UserNotesSheet", appSrc.contains("errorMessage = state.userNotesError"))
-
-        assertTrue(EnglishStrings.userNotesRetryBtn.isNotBlank())
-        assertTrue(ArabicStrings.userNotesRetryBtn.isNotBlank())
-        assertNotEquals(EnglishStrings.userNotesRetryBtn, ArabicStrings.userNotesRetryBtn)
-        assertTrue(OfflineTtsController.containsArabicScript(ArabicStrings.userNotesRetryBtn))
-    }
 }

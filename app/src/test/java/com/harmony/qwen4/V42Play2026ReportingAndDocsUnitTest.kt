@@ -282,7 +282,7 @@ class V42Play2026ReportingAndDocsUnitTest {
             captionLiveRegion.containsMatchIn(voiceSrc),
         )
 
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText(Charsets.UTF_8)
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         for (method in listOf("fun flagAssistantMessage(", "fun flagGeneratedImage(", "fun flagVoiceReply(", "fun flagWaraqaOcrPreview(")) {
             val start = vmSrc.indexOf(method)
             assertTrue("Missing ViewModel method: $method", start >= 0)

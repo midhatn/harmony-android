@@ -41,7 +41,6 @@ import com.harmony.qwen4.ui.isolateLtr
 import com.harmony.qwen4.ui.localizeFlagCategory
 import com.harmony.qwen4.ui.normalizeMcpDisplayCopy
 import com.harmony.qwen4.ui.parseTypedSlashCommand
-import com.harmony.qwen4.ui.resolveEffectiveMcpPort
 import com.harmony.qwen4.ui.sanitizeDevSnippetForDisplay
 import com.harmony.qwen4.ui.sanitizeManifestNotice
 import com.harmony.qwen4.ui.shouldShowLegacyOdeStepChip
@@ -253,11 +252,6 @@ class V301UiRtlA11yUnitTest {
 
     @Test
     fun apiHubSecurityPortCollisionMaskingAndBitLengthLabels() {
-        // #119: Effective MCP port uses configured port & resolves 65535 collision cleanly
-        assertEquals(9090, resolveEffectiveMcpPort(httpPort = 8080, configuredMcpPort = 9090))
-        assertEquals(8081, resolveEffectiveMcpPort(httpPort = 8080, configuredMcpPort = 8080))
-        assertEquals(65534, resolveEffectiveMcpPort(httpPort = 65535, configuredMcpPort = 65535))
-
         // #59: Unescape JSON slashes, mask live Bearer token when !revealToken, single-quote curl Authorization header
         val token = "hrm_0123456789abcdef0123456789abcdef0123456789abcdef" // 48 hex = 192-bit
         val rawJson = """{"baseURL":"http:\/\/198.51.100.5:8080\/v1","apiKey":"$token"}"""

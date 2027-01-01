@@ -218,51 +218,31 @@ class OrdinaryArabicScriptConverterUnitTest {
     }
 
     @Test
-    fun quranMushafPipelineEnforcesSha256ReusesWarmHandleLocksUthmaniAndPropagatesCancel() = runBlocking {
+    fun quranMushafPipelineReusesWarmTurathHandleLocksUthmaniAndPropagatesCancel() = runBlocking {
         val dir = tempFolder.newFolder("mushaf_204_3")
-        val nuqtaModel = File(dir, "nuqta_test.q4vlocr").apply {
-            writeBytes("Q4VO\u0001\u0000\u0000\u0000valid_pack_bytes".toByteArray(Charsets.US_ASCII))
+        val turathModel = File(dir, "waraqa_turath_h96_q8.q4ocr").apply {
+            writeBytes("Q4OCR001valid_turath_pack_bytes".toByteArray(Charsets.US_ASCII))
         }
         val uthmaniText = "ٱللَّهُ لَآ إِلَـٰهَ إِلَّا هُوَ ٱلْحَىُّ ٱلْقَيُّومُ ۚ يَـُٔودُهُۥ"
         val openCalls = AtomicInteger(0)
         val fakeBackend = object : WaraqaOcrBackend {
             override val isAvailable: Boolean = true
             override val unavailableReason: String = ""
-            override fun init(q4ocrPath: String, numThreads: Int): Long = 0L
-            override fun recognizePageRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, autoOrient: Boolean): String = "{}"
-            override fun recognizeLineRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int): String = "{}"
-            override fun destroy(handle: Long) {}
-            override fun vlocrOpen(q4vlocrPath: String, numThreads: Int, verifyCrc32: Boolean): Long {
+            override fun init(q4ocrPath: String, numThreads: Int): Long {
                 openCalls.incrementAndGet()
                 return 888L
             }
-            override fun vlocrRecognizeTiledRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, maxTokens: Int, maxStrips: Int): String =
-                JSONObject().put("text", uthmaniText).put("elapsed_ms", 120.0).put("tile_count", 2).toString()
-            override fun vlocrClose(handle: Long) {}
+            override fun recognizePageRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, autoOrient: Boolean): String =
+                JSONObject().put("text", uthmaniText).put("elapsed_ms", 120.0).put("backend", "arm64_i8mm").toString()
+            override fun recognizeLineRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int): String = "{}"
+            override fun destroy(handle: Long) {}
         }
 
-        val sharedSession = WaraqaOcrSessionManager(backend = fakeBackend, vlocrIdleTtlMs = 0L)
+        val sharedSession = WaraqaOcrSessionManager(backend = fakeBackend)
         // Even if global Uthmani normalization toggle is flipped ON, Sacred Quran Mushaf MUST keep verbatim Uthmani!
         sharedSession.setUthmaniNormalize(true)
 
-        val wrongSha = "0".repeat(64)
-        val rejectedRes = QuranMushafPipeline.runThreeStagePipeline(
-            vlocrModelPath = nuqtaModel.absolutePath,
-            rgbaBytes = ByteArray(10 * 16 * 4),
-            width = 10,
-            height = 16,
-            userPrompt = "اقرأ هذه الآية",
-            enginePort = 8080,
-            backend = fakeBackend,
-            verifyClient = null,
-            tajweedClient = QuranTajweedEndpointClient.Unavailable,
-            sessionManager = sharedSession,
-            expectedSha256 = wrongSha,
-        )
-        assertFalse("Tampered/mismatched SHA-256 pack MUST fail closed", rejectedRes.triggered)
-        assertEquals("Native vlocrOpen must NEVER be called when SHA-256 verification fails", 0, openCalls.get())
-
-        // Valid SHA-256 across 2 scans must reuse ONE warm native handle (no duplicate ~1.01 GiB mapping!)
+        // Repeated Mushaf scans must reuse ONE warm Waraqa Turath handle
         val okVerify = object : QuranVerifyEndpointClient {
             override suspend fun verifyText(text: String, port: Int, apiKey: String, expectedRef: String?): QuranVerifyResult =
                 QuranVerifyResult(status = QuranVerifyStatus.EXACT_MATCH, canonicalUthmani = text, surah = 2, ayahStart = 255, ayahEnd = 255)
@@ -275,7 +255,7 @@ class OrdinaryArabicScriptConverterUnitTest {
         }
 
         val scan1 = QuranMushafPipeline.runThreeStagePipeline(
-            vlocrModelPath = nuqtaModel.absolutePath,
+            ocrModelPath = turathModel.absolutePath,
             rgbaBytes = ByteArray(10 * 16 * 4),
             width = 10,
             height = 16,
@@ -287,7 +267,7 @@ class OrdinaryArabicScriptConverterUnitTest {
             sessionManager = sharedSession,
         )
         val scan2 = QuranMushafPipeline.runThreeStagePipeline(
-            vlocrModelPath = nuqtaModel.absolutePath,
+            ocrModelPath = turathModel.absolutePath,
             rgbaBytes = ByteArray(10 * 16 * 4),
             width = 10,
             height = 16,
@@ -301,13 +281,13 @@ class OrdinaryArabicScriptConverterUnitTest {
         assertTrue(scan1.triggered)
         assertTrue(scan2.triggered)
         assertEquals("Exact Uthmani must stay 100% verbatim even with global toggle ON", uthmaniText, scan1.rawOcrText)
-        assertEquals("Warm Q4VLOCR handle must be opened ONCE across repeated Mushaf scans", 1, openCalls.get())
+        assertEquals("Warm Waraqa Turath handle must be opened ONCE across repeated Mushaf scans", 1, openCalls.get())
 
         // CancellationException inside Stage 1.5 verifyClient MUST propagate (never swallowed!)
         var caughtCancel = false
         try {
             QuranMushafPipeline.runThreeStagePipeline(
-                vlocrModelPath = nuqtaModel.absolutePath,
+                ocrModelPath = turathModel.absolutePath,
                 rgbaBytes = ByteArray(10 * 16 * 4),
                 width = 10,
                 height = 16,

@@ -139,7 +139,7 @@ class V42Issue223HardeningUnitTest {
         )
 
         // Verify all 4 pack loops in HarmonyViewModel route through enqueueDownloadBatch
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(
             "HarmonyViewModel pack downloads must route through repo.enqueueDownloadBatch",
             Regex("""repo\.enqueueDownloadBatch\(""").findAll(vmSrc).count() >= 4,
@@ -551,7 +551,7 @@ class V42Issue223HardeningUnitTest {
             onDestroyBlock.contains("broadcastState(running = false"),
         )
 
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("HtpLifecycleGuardService.notifyRuntimeState("))
         val unbindCbBlock = vmSrc.substringAfter("HtpLifecycleGuardService.registerEngineUnbindCallback {")
             .substringBefore("registerBatteryShutdownReceiver()")
@@ -611,24 +611,20 @@ class V42Issue223HardeningUnitTest {
         val backend = object : WaraqaOcrBackend {
             override val isAvailable: Boolean = true
             override val unavailableReason: String = ""
-            override fun init(q4ocrPath: String, numThreads: Int): Long = 0L
-            override fun recognizePageRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, autoOrient: Boolean): String = "{}"
+            override fun init(q4ocrPath: String, numThreads: Int): Long = 777L
+            override fun recognizePageRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, autoOrient: Boolean): String =
+                JSONObject().put("text", strayUthmaniBookPage).put("elapsed_ms", 42.0).toString()
             override fun recognizeLineRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int): String = "{}"
             override fun destroy(handle: Long) {}
-            override fun vlocrOpen(q4vlocrPath: String, numThreads: Int, verifyCrc32: Boolean): Long = 777L
-            override fun vlocrRecognizeRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, maxTokens: Int): String =
-                JSONObject().put("text", strayUthmaniBookPage).put("elapsed_ms", 42.0).toString()
-            override fun vlocrClose(handle: Long) {}
         }
-        val session = WaraqaOcrSessionManager(backend = backend, vlocrIdleTtlMs = 0L)
+        val session = WaraqaOcrSessionManager(backend = backend)
         val rgba = ByteArray(16 * 16 * 4)
 
-        val ordinaryRes = session.recognizeAutoFormatRgba(
+        val ordinaryRes = session.recognizePageRgba(
             modelPath = vlocrFile.absolutePath,
             rgbaBytes = rgba,
             width = 16,
             height = 16,
-            expectedSha256 = expectedSha,
             scriptPolicy = OcrScriptPolicy.ORDINARY_BOOK_IMLAI,
             isVerifiedSacredQuran = false,
         )
@@ -639,12 +635,11 @@ class V42Issue223HardeningUnitTest {
             stripHarakat(ordinaryRes.text),
         )
 
-        val verifiedQuranRes = session.recognizeAutoFormatRgba(
+        val verifiedQuranRes = session.recognizePageRgba(
             modelPath = vlocrFile.absolutePath,
             rgbaBytes = rgba,
             width = 16,
             height = 16,
-            expectedSha256 = expectedSha,
             scriptPolicy = OcrScriptPolicy.ORDINARY_BOOK_IMLAI,
             isVerifiedSacredQuran = true,
         )
@@ -654,12 +649,11 @@ class V42Issue223HardeningUnitTest {
             verifiedQuranRes.text,
         )
 
-        val sacredPolicyRes = session.recognizeAutoFormatRgba(
+        val sacredPolicyRes = session.recognizePageRgba(
             modelPath = vlocrFile.absolutePath,
             rgbaBytes = rgba,
             width = 16,
             height = 16,
-            expectedSha256 = expectedSha,
             scriptPolicy = OcrScriptPolicy.SACRED_QURAN_UTHMANI_VERBATIM,
             isVerifiedSacredQuran = false,
         )
@@ -727,25 +721,6 @@ class V42Issue223HardeningUnitTest {
         assertEquals("byom_beta", DownloadProgressBus.transfers.value[fname]?.profileId)
         DownloadProgressBus.removeForProfile(fname, "byom_beta")
         assertNull("Matching BYOM profile entry MUST be removed", DownloadProgressBus.transfers.value[fname])
-    }
-
-    // =========================================================================
-    // Item 8 [P1]: Source check (live concurrency test runs in testSideload)
-    // =========================================================================
-
-    @Test
-    fun item8_p1_sideloadCuaControllerRechecksGenerationAndPhaseBeforeDispatchAction() {
-        val src = resolveAppFile("src/sideload/java/com/harmony/app/cua/SideloadCuaController.kt").readText()
-        val afterReady = src.substringAfter("val ready = runCatching { driver.isBackendReady() }.getOrDefault(false)")
-        val beforeDispatch = afterReady.substringBefore("driver.dispatchAction(safeSummary, cx, cy)")
-        assertTrue(
-            "Must re-check stepGeneration before driver.dispatchAction()",
-            beforeDispatch.contains("stepGeneration != myStepGen"),
-        )
-        assertTrue(
-            "Must re-check PearlCursorPhase.ACTING before driver.dispatchAction()",
-            beforeDispatch.contains("PearlCursorPhase.ACTING"),
-        )
     }
 
     // =========================================================================

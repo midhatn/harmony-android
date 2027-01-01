@@ -1,19 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4
 
-import com.harmony.qwen4.agent.InMemoryAgentStateStore
-import com.harmony.qwen4.agent.ParallelAgentOrchestrator
 import com.harmony.qwen4.data.IncomingIntentParser
 import com.harmony.qwen4.data.ParsedIncomingEntry
 import com.harmony.qwen4.data.SafPathSecurity
-import com.harmony.qwen4.engine.HardwareLeaseState
 import com.harmony.qwen4.engine.HarmonyQuickTileService
-import com.harmony.qwen4.reflex.ReflexBackend
-import com.harmony.qwen4.reflex.ReflexBusPacingPolicy
-import com.harmony.qwen4.reflex.ReflexBusPacingStage
-import com.harmony.qwen4.reflex.ReflexNativeBridge
-import com.harmony.qwen4.reflex.ReflexNativeEngine
-import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -23,7 +14,6 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
-import java.lang.reflect.Modifier
 import javax.xml.parsers.DocumentBuilderFactory
 
 class ZeroDevEntrypointsAndReflexUnitTest {
@@ -165,134 +155,6 @@ class ZeroDevEntrypointsAndReflexUnitTest {
     }
 
     @Test
-    fun reflexNativeEngineDegradesGracefullyWhenLibraryOrModelUnavailable() {
-        val unavailableBackend = FakeReflexBackend(isAvailable = false)
-        val engineNoLib = ReflexNativeEngine(unavailableBackend)
-        val modelFile = tempFolder.newFile("reflex_test.q4rf").apply { writeBytes(ByteArray(128) { 1 }) }
-
-        assertFalse(engineNoLib.isLibraryAvailable)
-        assertFalse(engineNoLib.openIfAvailable(modelFile))
-        assertFalse(engineNoLib.isReady)
-        assertEquals(ReflexNativeEngine.ERR_UNAVAILABLE, engineNoLib.createSlot())
-        assertFalse(engineNoLib.selectSlot(0))
-        assertFalse(engineNoLib.resetSlot(0))
-        assertFalse(engineNoLib.destroySlot(0))
-        assertNull(engineNoLib.routeIntentJson(intArrayOf(1, 2, 3), intArrayOf(10, 11), intArrayOf(20)))
-        engineNoLib.cancel()
-        engineNoLib.clearCancel()
-        val statsNoLib = JSONObject(engineNoLib.statsJson())
-        assertFalse(statsNoLib.getBoolean("available"))
-        assertFalse(statsNoLib.getBoolean("ready"))
-
-        // Available library, missing or non-.q4rf model -> fail closed cleanly without crashing
-        val availableBackend = FakeReflexBackend(isAvailable = true)
-        val engineNoModel = ReflexNativeEngine(availableBackend)
-        assertFalse(engineNoModel.openIfAvailable(null))
-        assertFalse(engineNoModel.openIfAvailable(File(tempFolder.root, "does_not_exist.q4rf")))
-        val wrongExt = tempFolder.newFile("weights.bin").apply { writeBytes(ByteArray(64) { 2 }) }
-        assertFalse(engineNoModel.openIfAvailable(wrongExt))
-        assertFalse(engineNoModel.isReady)
-        engineNoModel.close()
-    }
-
-    @Test
-    fun reflexNativeEnginePacingPolicyMultiSlotRoutingAndCancelIntegration() {
-        val backend = FakeReflexBackend(isAvailable = true)
-        val engine = ReflexNativeEngine(backend)
-        val modelFile = tempFolder.newFile("qwen4_reflex.q4rf").apply { writeBytes(ByteArray(256) { 7 }) }
-
-        assertTrue(engine.openIfAvailable(modelFile, numThreads = 2, maxCtx = 2048))
-        assertTrue(engine.isReady)
-
-        // Dynamic LPDDR5X bus pacing stages: DiT -> 20 tok/s, VAE -> 12 tok/s, Idle -> 0 tok/s
-        assertEquals(20.0f, ReflexBusPacingPolicy.tpsCapFor(ReflexBusPacingStage.HMX_DIT), 0.001f)
-        assertEquals(12.0f, ReflexBusPacingPolicy.tpsCapFor(ReflexBusPacingStage.VAE), 0.001f)
-        assertEquals(0.0f, ReflexBusPacingPolicy.tpsCapFor(ReflexBusPacingStage.IDLE), 0.001f)
-
-        assertEquals(20.0f, engine.applyBusPacing(ReflexBusPacingStage.HMX_DIT), 0.001f)
-        assertEquals(20.0f, backend.lastTpsCap, 0.001f)
-        assertEquals(12.0f, engine.applyBusPacing(ReflexBusPacingStage.VAE), 0.001f)
-        assertEquals(12.0f, backend.lastTpsCap, 0.001f)
-        assertEquals(0.0f, engine.applyBusPacing(ReflexBusPacingStage.IDLE), 0.001f)
-        assertEquals(0.0f, backend.lastTpsCap, 0.001f)
-
-        // HardwareLeaseState integration via ParallelAgentOrchestrator
-        val orch = ParallelAgentOrchestrator(
-            store = InMemoryAgentStateStore(),
-            reflexEngine = engine,
-        )
-        assertTrue(orch.isReflexEngineReady)
-        assertEquals(20.0f, orch.applyReflexLeasePacing(HardwareLeaseState.RUNNING_EPHEMERAL, isVaePhase = false), 0.001f)
-        assertEquals(20.0f, engine.currentTpsCap, 0.001f)
-        assertEquals(12.0f, orch.applyReflexLeasePacing(HardwareLeaseState.RUNNING_EPHEMERAL, isVaePhase = true), 0.001f)
-        assertEquals(12.0f, engine.currentTpsCap, 0.001f)
-        assertEquals(0.0f, orch.applyReflexLeasePacing(HardwareLeaseState.IDLE, isVaePhase = false), 0.001f)
-        assertEquals(0.0f, engine.currentTpsCap, 0.001f)
-
-        // NaN / negative TPS caps clamp safely to 0.0f
-        assertTrue(engine.applyTpsCap(Float.NaN))
-        assertEquals(0.0f, engine.currentTpsCap, 0.001f)
-        assertTrue(engine.applyTpsCap(-5.0f))
-        assertEquals(0.0f, engine.currentTpsCap, 0.001f)
-
-        // Multi-slot + intent routing + orchestrator kill-switch cancel propagation
-        val s0 = engine.createSlot()
-        val s1 = engine.createSlot()
-        assertEquals(0, s0)
-        assertEquals(1, s1)
-        assertTrue(engine.selectSlot(s1))
-        assertTrue(engine.resetSlot(s1))
-
-        val routeJson = engine.routeIntentJson(
-            promptIds = intArrayOf(11, 22, 33),
-            routeTokenIds = intArrayOf(100, 101, 102, 103),
-            handleTokenIds = intArrayOf(200, 201),
-            enforceNoneForLocal = true,
-        )
-        assertNotNull(routeJson)
-        assertEquals("LOCAL", JSONObject(routeJson!!).getString("route"))
-
-        orch.cancelAllBackground()
-        assertEquals(1, backend.cancelCount)
-        engine.clearCancel()
-        assertEquals(1, backend.clearCancelCount)
-
-        assertTrue(engine.destroySlot(s1))
-        orch.shutdown()
-        engine.close()
-        assertFalse(engine.isReady)
-        assertTrue(backend.closed)
-    }
-
-    @Test
-    fun reflexNativeBridgeDeclaresAll17JniNativeMethods() {
-        val expected = setOf(
-            "nativeOpen",
-            "nativeReset",
-            "nativeSetBusPace",
-            "nativeSetCoreAffinity",
-            "nativeCancel",
-            "nativePrefill",
-            "nativeStep",
-            "nativeGenerate",
-            "nativeGetStatsJson",
-            "nativeClose",
-            "nativeSlotCreate",
-            "nativeSlotReset",
-            "nativeSlotSelect",
-            "nativeSlotDestroy",
-            "nativeSetTpsCap",
-            "nativeClearCancel",
-            "nativeRouteIntentJson",
-        )
-        val declaredNative = ReflexNativeBridge::class.java.declaredMethods
-            .filter { Modifier.isNative(it.modifiers) && Modifier.isStatic(it.modifiers) }
-            .map { it.name }
-            .toSet()
-        assertEquals(expected, declaredNative)
-    }
-
-    @Test
     fun quickTileSubtitleFormatsActiveAndIdleCounts() {
         assertEquals("3 active", HarmonyQuickTileService.formatSubtitle(3, "3 active", "Ready"))
         assertEquals("Ready", HarmonyQuickTileService.formatSubtitle(0, "0 active", "Ready"))
@@ -345,9 +207,6 @@ class ZeroDevEntrypointsAndReflexUnitTest {
         assertTrue(mainText.contains("android:name=\".engine.HarmonyQuickTileService\""))
         assertTrue(mainText.contains("android.service.quicksettings.action.QS_TILE"))
 
-        val proguardText = proguardFile.readText()
-        assertTrue(proguardText.contains("com.harmony.qwen4.reflex.ReflexNativeBridge"))
-
         val requiredStringKeys = listOf(
             "process_text_label",
             "tile_harmony_label",
@@ -391,84 +250,4 @@ class ZeroDevEntrypointsAndReflexUnitTest {
         return out
     }
 
-    private class FakeReflexBackend(
-        override val isAvailable: Boolean,
-    ) : ReflexBackend {
-        override val unavailableReason: String = if (isAvailable) "" else "unavailable in test"
-        var lastTpsCap: Float = 0.0f
-        var cancelCount: Int = 0
-        var clearCancelCount: Int = 0
-        var closed: Boolean = false
-        private var nextSlot = 0
-        private val activeSlots = linkedSetOf<Int>()
-
-        override fun open(
-            q4rfPath: String,
-            numThreads: Int,
-            maxCtx: Int,
-            coreMask: Long,
-            busPaceMaxTokS: Float,
-            verifySha256: Boolean,
-        ): Long {
-            lastTpsCap = busPaceMaxTokS
-            return if (isAvailable && q4rfPath.endsWith(".q4rf")) 0x1234L else 0L
-        }
-
-        override fun reset(handle: Long) = Unit
-        override fun setBusPace(handle: Long, maxTokS: Float): Int {
-            lastTpsCap = maxTokS
-            return 0
-        }
-
-        override fun setCoreAffinity(handle: Long, coreMask: Long): Long = coreMask
-        override fun cancel(handle: Long) {
-            cancelCount++
-        }
-
-        override fun clearCancel(handle: Long) {
-            clearCancelCount++
-        }
-
-        override fun prefill(handle: Long, tokenIds: IntArray): Int = tokenIds.size
-        override fun step(handle: Long, tokenId: Int, temperature: Float, topK: Int, topP: Float, seed: Long): Int = 42
-        override fun generate(
-            handle: Long,
-            promptIds: IntArray,
-            maxNewTokens: Int,
-            temperature: Float,
-            topK: Int,
-            topP: Float,
-            seed: Long,
-        ): IntArray = IntArray(maxNewTokens.coerceAtLeast(1)) { 7 }
-
-        override fun getStatsJson(handle: Long): String =
-            """{"available":true,"ready":true,"tps_cap":$lastTpsCap,"slots":${activeSlots.size}}"""
-
-        override fun close(handle: Long) {
-            closed = true
-            activeSlots.clear()
-        }
-
-        override fun slotCreate(handle: Long): Int {
-            val id = nextSlot++
-            activeSlots += id
-            return id
-        }
-
-        override fun slotReset(handle: Long, slotId: Int): Int = if (slotId in activeSlots) 0 else -1
-        override fun slotSelect(handle: Long, slotId: Int): Int = if (slotId in activeSlots) 0 else -1
-        override fun slotDestroy(handle: Long, slotId: Int): Int = if (activeSlots.remove(slotId)) 0 else -1
-        override fun setTpsCap(handle: Long, maxTps: Float): Int {
-            lastTpsCap = maxTps
-            return 0
-        }
-
-        override fun routeIntentJson(
-            handle: Long,
-            promptIds: IntArray,
-            routeTokenIds: IntArray,
-            handleTokenIds: IntArray,
-            enforceNoneForLocal: Boolean,
-        ): String = """{"route":"LOCAL","handle":"NONE","confidence":0.99}"""
-    }
 }

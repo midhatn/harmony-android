@@ -474,8 +474,8 @@ class V421AndroidJniCacheAndPerfUnitTest {
         assertTrue(engSvcSrc.contains("PrivateShaderCacheProvisioner.provisionVulkanPipelineCacheFilePath("))
         assertTrue(engSvcSrc.contains("const val ENV_VK_PIPELINE_CACHE = \"Q4_VK_PIPELINE_CACHE\""))
 
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
-        assertTrue(vmSrc.contains("private val imagePreviewDecoder = RgbPreviewPixelDecoder()"))
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
+        assertTrue(vmSrc.contains("internal val imagePreviewDecoder = RgbPreviewPixelDecoder()"))
         assertTrue(vmSrc.contains("imagePreviewDecoder.decodeRgbToBitmap(rgb, pw, ph)"))
         assertTrue(vmSrc.contains("imagePreviewDecoder.clear()"))
         assertFalse("Main-thread decodeRgbPreviewBitmap helper must be removed", vmSrc.contains("private fun decodeRgbPreviewBitmap("))

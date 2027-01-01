@@ -463,7 +463,7 @@ class V41ArabicItnAndQaPolishUnitTest {
         }
 
         // 4f. Composer mic wiring in HarmonyViewModel
-        val vmSrc = resolveRepoFile("app/src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText(Charsets.UTF_8)
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(
             "transcribeComposerPcm16 must route Arabic ASR transcripts through OfflineAudioOrchestrator.normalizeArabicAsrTranscript",
             vmSrc.contains("OfflineAudioOrchestrator.normalizeArabicAsrTranscript("),
@@ -486,29 +486,23 @@ class V41ArabicItnAndQaPolishUnitTest {
         assertEquals("ال", DevOpsSearchRegistry.normalizeSearchText("ال"))
         assertEquals("الو", DevOpsSearchRegistry.normalizeSearchText("الو"))
 
-        // Natural Arabic definite queries from @emu-fleet-qa (#3044)
-        assertTrue(DevOpsSectionId.DISPLAY_VISION_CONTEXT in DevOpsSearchRegistry.matchingSections("التشكيل"))
-        assertTrue(DevOpsSectionId.DISPLAY_VISION_CONTEXT in DevOpsSearchRegistry.matchingSections("الرؤية"))
-        assertTrue(DevOpsSectionId.DISPLAY_VISION_CONTEXT in DevOpsSearchRegistry.matchingSections("السياق"))
-        assertTrue(DevOpsSectionId.WEB_RESEARCH in DevOpsSearchRegistry.matchingSections("البحث"))
-        assertTrue(DevOpsSectionId.MEMORY in DevOpsSearchRegistry.matchingSections("الذاكرة"))
-        assertTrue(DevOpsSectionId.MEMORY in DevOpsSearchRegistry.matchingSections("ذاكرة"))
+        // Consolidated v5.0 5-section DevOpsSearchRegistry matches natural Arabic & v5 keywords
+        assertEquals(5, DevOpsSectionId.entries.size)
+        assertTrue(DevOpsSectionId.ENGINE_AND_DISPLAY in DevOpsSearchRegistry.matchingSections("التشكيل"))
+        assertTrue(DevOpsSectionId.ENGINE_AND_DISPLAY in DevOpsSearchRegistry.matchingSections("الرؤية"))
+        assertTrue(DevOpsSectionId.ENGINE_AND_DISPLAY in DevOpsSearchRegistry.matchingSections("السياق"))
+        assertTrue(DevOpsSectionId.TOOLS_AND_INTEGRATIONS in DevOpsSearchRegistry.matchingSections("البحث"))
+        assertTrue(DevOpsSectionId.PERSONALIZATION_AND_MEMORY in DevOpsSearchRegistry.matchingSections("الذاكرة"))
+        assertTrue(DevOpsSectionId.PERSONALIZATION_AND_MEMORY in DevOpsSearchRegistry.matchingSections("ذاكرة"))
 
-        // v4.1 keywords across matching Developer Options sections
-        assertTrue(DevOpsSectionId.V41_CONTROLS in DevOpsSearchRegistry.matchingSections("CECAR"))
-        assertTrue(DevOpsSectionId.ENGINE_ACCELERATORS in DevOpsSearchRegistry.matchingSections("CECAR"))
-        assertTrue(DevOpsSectionId.V41_CONTROLS in DevOpsSearchRegistry.matchingSections("ACE"))
-        assertTrue(DevOpsSectionId.ENGINE_ACCELERATORS in DevOpsSearchRegistry.matchingSections("ACE"))
-        assertTrue(DevOpsSectionId.V41_CONTROLS in DevOpsSearchRegistry.matchingSections("PD-LRU"))
-        assertTrue(DevOpsSectionId.ENGINE_ACCELERATORS in DevOpsSearchRegistry.matchingSections("PD-LRU"))
-        assertTrue(DevOpsSectionId.V41_CONTROLS in DevOpsSearchRegistry.matchingSections("HorizonKV"))
-        assertTrue(DevOpsSectionId.DISPLAY_VISION_CONTEXT in DevOpsSearchRegistry.matchingSections("HorizonKV"))
-        assertTrue(DevOpsSectionId.V41_CONTROLS in DevOpsSearchRegistry.matchingSections("AV Video"))
-        assertTrue(DevOpsSectionId.DISPLAY_VISION_CONTEXT in DevOpsSearchRegistry.matchingSections("AV Video"))
-        assertTrue(DevOpsSectionId.V41_CONTROLS in DevOpsSearchRegistry.matchingSections("diarization"))
-        assertTrue(DevOpsSectionId.PERSONALIZATION in DevOpsSearchRegistry.matchingSections("diarization"))
-        assertTrue(DevOpsSectionId.PERSONALIZATION in DevOpsSearchRegistry.matchingSections("التفريغ الصوتي"))
-        assertTrue(DevOpsSectionId.V41_CONTROLS in DevOpsSearchRegistry.matchingSections("التفريغ الصوتي"))
+        // Engine & multimodal keywords across consolidated 5 Developer Options sections
+        assertTrue(DevOpsSectionId.ENGINE_AND_DISPLAY in DevOpsSearchRegistry.matchingSections("CECAR"))
+        assertTrue(DevOpsSectionId.ENGINE_AND_DISPLAY in DevOpsSearchRegistry.matchingSections("ACE"))
+        assertTrue(DevOpsSectionId.ENGINE_AND_DISPLAY in DevOpsSearchRegistry.matchingSections("PD-LRU"))
+        assertTrue(DevOpsSectionId.ENGINE_AND_DISPLAY in DevOpsSearchRegistry.matchingSections("HorizonKV"))
+        assertTrue(DevOpsSectionId.ENGINE_AND_DISPLAY in DevOpsSearchRegistry.matchingSections("AV Video"))
+        assertTrue(DevOpsSectionId.PERSONALIZATION_AND_MEMORY in DevOpsSearchRegistry.matchingSections("diarization"))
+        assertTrue(DevOpsSectionId.PERSONALIZATION_AND_MEMORY in DevOpsSearchRegistry.matchingSections("التفريغ الصوتي"))
 
         // Non-matching garbage still returns empty
         assertTrue(DevOpsSearchRegistry.matchingSections("zz_no_such_v41_knob").isEmpty())

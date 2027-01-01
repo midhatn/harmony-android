@@ -585,28 +585,7 @@ class V422StudioAudioHardeningUnitTest {
     // =========================================================================
 
     @Test
-    fun waraqaOcrServiceRethrowsCancellationExceptionInLeaseHookAndBothRecognizePdfOverloads() = runBlocking {
-        try {
-            WaraqaOcrService.setOcrLeaseHooks(
-                prepare = { _ -> throw CancellationException("simulated-lease-cancel") },
-                complete = null,
-            )
-            var caughtCancel = false
-            try {
-                WaraqaOcrService.recognizeVlocrRgba(
-                    vlocrModelPath = "/nonexistent/vlocr.q4vlocr",
-                    rgbaBytes = ByteArray(16),
-                    width = 2,
-                    height = 2,
-                )
-            } catch (ce: CancellationException) {
-                caughtCancel = ce.message == "simulated-lease-cancel"
-            }
-            assertTrue("recognizeVlocrRgba MUST propagate CancellationException from ocrLeasePrepareHook", caughtCancel)
-        } finally {
-            WaraqaOcrService.setOcrLeaseHooks(prepare = null, complete = null)
-        }
-
+    fun waraqaOcrServiceRethrowsCancellationExceptionInBothRecognizePdfOverloads() {
         val ocrSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ocr/WaraqaOcrService.kt").readText()
         val pfdPdfSection = ocrSrc.substringAfter("pfd: ParcelFileDescriptor,").substringBefore("pdfFile: File,")
         val filePdfSection = ocrSrc.substringAfter("pdfFile: File,").substringBefore("fun exportSearchablePdf(")

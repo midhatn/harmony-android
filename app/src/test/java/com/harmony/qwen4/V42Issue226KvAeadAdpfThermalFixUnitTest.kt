@@ -323,8 +323,8 @@ class V42Issue226KvAeadAdpfThermalFixUnitTest {
         assertTrue(failedSync.formatUiSummary(HorizonKvRefreshMode.CONSERVATIVE_R8, isArabic = false).contains("sync failed"))
 
         // 5. HarmonyViewModel invariants: no LOCAL_NPU skip, CancellationException rethrow, deleteConversation & onCleared hooked
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText(Charsets.UTF_8)
-        val notifyIdx = vmSrc.indexOf("private suspend fun notifyRunningLocalEngineCryptoShred")
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
+        val notifyIdx = vmSrc.indexOf("internal suspend fun notifyRunningLocalEngineCryptoShred")
         assertTrue(notifyIdx > 0)
         val notifyBlock = vmSrc.substring(notifyIdx, (notifyIdx + 1200).coerceAtMost(vmSrc.length))
         assertFalse(

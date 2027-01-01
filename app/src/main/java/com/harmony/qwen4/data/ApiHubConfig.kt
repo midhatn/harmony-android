@@ -56,7 +56,7 @@ data class ApiHubEndpoint(
 object ApiHubConfig {
 
     const val DEFAULT_PORT: Int = HarmonyPreferences.DEFAULT_PORT
-    const val DEFAULT_MCP_PORT: Int = HarmonyPreferences.DEFAULT_MCP_SERVER_PORT
+    const val DEFAULT_MCP_PORT: Int = DEFAULT_PORT + 1
     const val LOCAL_MCP_HANDLE: String = "@me"
     const val DEFAULT_MODEL_ID: String = "qwen4-35b-a3b"
     const val BEARER_TOKEN_PREFIX: String = "hrm_"

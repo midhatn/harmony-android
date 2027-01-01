@@ -640,7 +640,7 @@ class V421AndroidUiIpcPerfUnitTest {
     @Test
     fun sourceWiringInvariantsHoldForProfilesCacheWindowAdpfOkHttpAndStreamingIsolation() {
         // [D2-5] Zero updateAssistantMessage calls inside TelemetryUpdate + direct fromJsonObject
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         val firstTelemetryBranch = vmSrc.substringAfter("is ChatStreamEvent.TelemetryUpdate -> {")
             .substringBefore("is ChatStreamEvent.UsageUpdate -> {")
         assertFalse(

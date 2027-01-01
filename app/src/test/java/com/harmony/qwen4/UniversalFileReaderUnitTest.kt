@@ -516,7 +516,7 @@ class UniversalFileReaderUnitTest {
         assertTrue(storeSrc.contains("db.delete(\"doc_chunks\""))
 
         // HarmonyViewModel uses InMemoryDocumentChunkIndex for Incognito & sanitizes WebResearch queries
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("incognitoDocIndex"))
         assertTrue(vmSrc.contains("DocumentPromptComposer.stripMemoryContextForIncognito("))
         assertTrue(vmSrc.contains("DocumentPromptComposer.stripDocumentTagsForWebQuery("))

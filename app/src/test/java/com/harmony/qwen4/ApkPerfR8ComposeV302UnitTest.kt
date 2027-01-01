@@ -374,7 +374,7 @@ class ApkPerfR8ComposeV302UnitTest {
     @Test
     fun composeHotUiStateModelsCarryImmutableAnnotationAndMainActivityScopesRootState() {
         // @Immutable has BINARY retention (consumed by Compose Compiler at compile time, not JVM runtime reflection)
-        val vmSrc = resolveRepoFile("app/src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(Regex("@Immutable\\s+data class HarmonyUiState\\b").containsMatchIn(vmSrc))
         assertTrue(Regex("@Immutable\\s+data class ChatMessage\\b").containsMatchIn(vmSrc))
         assertTrue(Regex("@Immutable\\s+data class DownloadUiState\\b").containsMatchIn(vmSrc))

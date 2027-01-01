@@ -899,7 +899,7 @@ class MoonshotInstantUxUnitTest {
         assertTrue(orchSrc.contains("LowLatencyAudioTrackPolicy.resolveLowLatencyWriteChunkBytes("))
         assertTrue(orchSrc.contains("LowLatencyAudioTrackPolicy.stopForBargeInImmediate("))
 
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("SpeculativeAttachmentPrewarmer("))
         assertTrue(vmSrc.contains("TypingStartPrefixPrewarmer("))
         assertTrue(vmSrc.contains("speculativelyPrewarmImageOcr("))
@@ -924,9 +924,12 @@ class MoonshotInstantUxUnitTest {
         )
         assertTrue(
             "Typing prewarm PowerManager/battery/thermal Binder checks must run on Dispatchers.IO, never per keystroke on Main",
-            vmSrc.contains("private suspend fun isDeviceReadyForTypingPrewarmIo(): Boolean = withContext(Dispatchers.IO)"),
+            vmSrc.contains("internal suspend fun isDeviceReadyForTypingPrewarmIo(): Boolean") &&
+                vmSrc.substringAfter("internal suspend fun isDeviceReadyForTypingPrewarmIo(): Boolean")
+                    .substringBefore("internal fun ")
+                    .contains("withContext(Dispatchers.IO)"),
         )
-        val schedStart = vmSrc.indexOf("private fun scheduleTypingPrewarm(draftText: String)")
+        val schedStart = vmSrc.indexOf("internal fun scheduleTypingPrewarm(draftText: String)")
         val schedEnd = vmSrc.indexOf("fun cancelTypingPrewarm(", startIndex = schedStart)
         assertTrue("scheduleTypingPrewarm must exist", schedStart > 0 && schedEnd > schedStart)
         val schedBody = vmSrc.substring(schedStart, schedEnd)

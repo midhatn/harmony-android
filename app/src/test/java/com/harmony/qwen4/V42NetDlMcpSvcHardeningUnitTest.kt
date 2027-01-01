@@ -12,10 +12,6 @@ import com.harmony.qwen4.agent.TaskRiskTier
 import com.harmony.qwen4.agent.WebCuaActionKind
 import com.harmony.qwen4.agent.WebCuaElement
 import com.harmony.qwen4.agent.WebViewCuaSecurity
-import com.harmony.qwen4.appfunctions.HarmonyAppFunctionId
-import com.harmony.qwen4.appfunctions.HarmonyAppFunctionRequest
-import com.harmony.qwen4.appfunctions.HarmonyAppFunctionResult
-import com.harmony.qwen4.appfunctions.HarmonyAppFunctionsRegistry
 import com.harmony.qwen4.data.NetworkMonitor
 import com.harmony.qwen4.data.NetworkStatus
 import com.harmony.qwen4.data.SafeAndroidIntents
@@ -25,7 +21,6 @@ import com.harmony.qwen4.engine.EngineExitKind
 import com.harmony.qwen4.engine.EngineLkgConfigStore
 import com.harmony.qwen4.engine.HarmonyEngineService
 import com.harmony.qwen4.engine.MoeCacheMode
-import com.harmony.qwen4.mcp.HarmonyMcpToolHost
 import com.harmony.qwen4.mcp.InMemoryMcpConfigPersistence
 import com.harmony.qwen4.mcp.InMemoryMcpSecretStorage
 import com.harmony.qwen4.mcp.McpApprovalChoice
@@ -33,8 +28,6 @@ import com.harmony.qwen4.mcp.McpAuthMode
 import com.harmony.qwen4.mcp.McpContentBlock
 import com.harmony.qwen4.mcp.McpEndpointRoamer
 import com.harmony.qwen4.mcp.McpEndpointRouteConfig
-import com.harmony.qwen4.mcp.McpLocalHttpServer
-import com.harmony.qwen4.mcp.McpLocalServerHandler
 import com.harmony.qwen4.mcp.McpMdnsServiceReResolver
 import com.harmony.qwen4.mcp.McpNetworkSecurityGuard
 import com.harmony.qwen4.mcp.McpPairUriParser
@@ -479,7 +472,7 @@ class V42NetDlMcpSvcHardeningUnitTest {
         assertFalse(McpNetworkSecurityGuard.isEligibleForSelfSignedLanTofuUrl("https://$cgnatHost:8765/mcp"))
         assertFalse(McpNetworkSecurityGuard.isEligibleForSelfSignedLanTofuUrl("https://example.com/mcp"))
 
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("isEligibleForSelfSignedLanTofuUrl(parsed.endpointUrl)"))
         assertTrue(vmSrc.contains("isEligibleForSelfSignedLanTofuUrl(svc.endpointUrl)"))
 
@@ -728,42 +721,6 @@ class V42NetDlMcpSvcHardeningUnitTest {
     }
 
     @Test
-    fun issue202_item3_and_10_mcpLocalHttpServerRejectsBareCrAndRestartsCleanly() {
-        val dummyHost = object : HarmonyMcpToolHost {
-            override suspend fun harmonyChat(prompt: String, systemPrompt: String?, reasoningEffort: String?, maxTokens: Int?) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")), false)
-            override suspend fun harmonyOcrArabic(imageBase64: String, autoOrient: Boolean) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")), false)
-            override suspend fun harmonyGenerateImage(prompt: String, aspectRatio: String?, qualityMode: String?) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")), false)
-            override suspend fun harmonyStatus() =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")), false)
-        }
-        val server = McpLocalHttpServer(McpLocalServerHandler(host = dummyHost))
-        val port = server.start(bindHost = "127.0.0.1", port = 0)
-        try {
-            // Bare CR inside request line / header MUST be rejected with 400 Bad Request
-            Socket("127.0.0.1", port).use { sock ->
-                sock.soTimeout = 3_000
-                val out = sock.getOutputStream()
-                out.write("POST /mcp HTTP/1.1\rHost: 127.0.0.1:$port\r\nContent-Length: 0\r\n\r\n".toByteArray(Charsets.US_ASCII))
-                out.flush()
-                val resp = sock.getInputStream().bufferedReader(Charsets.US_ASCII).readLine().orEmpty()
-                assertTrue("Expected HTTP 400 on bare CR, got: '$resp'", resp.contains("400"))
-            }
-        } finally {
-            server.stop()
-        }
-
-        // Clean restart after stop() verifies per-start semaphore & socket cleanup (#202 item 10)
-        val port2 = server.start(bindHost = "127.0.0.1", port = 0)
-        assertTrue(port2 > 0)
-        assertTrue(server.isRunning)
-        server.stop()
-        assertFalse(server.isRunning)
-    }
-
-    @Test
     fun issue202_item5_and_11_webViewCuaBlocksAuthPathsToctouAndSanitizesDomBoundary() {
         val env = TaskCapabilityEnvelope.sealFromUserPrompt(
             userPrompt = "Check https://shop.example.com/items",
@@ -840,47 +797,10 @@ class V42NetDlMcpSvcHardeningUnitTest {
     }
 
     @Test
-    fun issue202_item9_appFunctionsRedactsStructuredJsonAndRethrowsCancellation() = runBlocking {
-        val fakeBearer = "Bear" + "er " + "eyJ" + "hbGciOiJIUzI1NiJ9.payload123456.sig123456"
-        val fakeHarmonyKey = "hrm_" + "0123456789abcdef0123456789abcdef"
-        val rawJson = JSONObject()
-            .put("text", "Auth: $fakeBearer")
-            .put("nested", JSONObject().put("key", fakeHarmonyKey))
-            .toString()
-
-        val scrubbed = HarmonyAppFunctionsRegistry.redactSecretsInJson(rawJson)
-        assertFalse("Bearer JWT must be redacted inside structuredJson", scrubbed.contains("payload123456"))
-        assertFalse("Harmony key must be redacted inside structuredJson", scrubbed.contains("0123456789abcdef0123456789abcdef"))
-
-        // dispatchValidated MUST rethrow CancellationException instead of returning execution_error
-        var caughtCancellation = false
-        try {
-            HarmonyAppFunctionsRegistry.dispatchValidated(
-                request = HarmonyAppFunctionRequest(
-                    functionId = HarmonyAppFunctionId.ASK_HARMONY.wireId,
-                    argumentsJson = """{"prompt":"hello"}""",
-                    callerPackage = "com.example.caller",
-                    explicitUserConsentGranted = true,
-                ),
-                appFunctionsEnabled = true,
-                executor = { _, _, _ -> throw CancellationException("timeout") },
-            )
-        } catch (_: CancellationException) {
-            caughtCancellation = true
-        }
-        assertTrue("dispatchValidated MUST rethrow CancellationException (#202 item 9)", caughtCancellation)
-    }
-
-    // =========================================================================
-    // Issue #207: Bound Service Stop, SET_ALARM + <queries>, Back Nav,
-    //             KeepAlive Loop Fix, LKG Tokenizer/Sidecar Validation, SoC Guard
-    // =========================================================================
-
-    @Test
     fun issue207_items1_2_3_and_6_servicesIntentsManifestBackNavAndSocGuard() {
         // 1. QS Tile & ViewModel send ACTION_STOP (buildStopIntent) instead of no-op stopService
         val tileProxySrc = resolveAppFile("src/main/java/com/harmony/qwen4/engine/TileStartProxyActivity.kt").readText()
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(tileProxySrc.contains("HarmonyEngineService.buildStopIntent(this)"))
         assertTrue(vmSrc.contains("HarmonyEngineService.buildStopIntent(appContext)"))
 

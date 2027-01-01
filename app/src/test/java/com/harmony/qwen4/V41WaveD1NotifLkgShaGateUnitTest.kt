@@ -173,7 +173,6 @@ class V41WaveD1NotifLkgShaGateUnitTest {
             "src/main/java/com/harmony/qwen4/engine/Android16NotificationProgressCompat.kt",
             "src/main/java/com/harmony/qwen4/service/HarmonyStreamKeepAliveService.kt",
             "src/main/java/com/harmony/qwen4/models/ModelDownloadWorker.kt",
-            "src/sideload/java/com/harmony/app/cua/SideloadScreenCoPilotService.kt",
         )
         for (rel in notifSources) {
             val src = resolveAppFile(rel).readText()
@@ -376,7 +375,7 @@ class V41WaveD1NotifLkgShaGateUnitTest {
 
         val notifCenterSrc = resolveAppFile("src/main/java/com/harmony/qwen4/service/HarmonyNotificationCenter.kt").readText()
         assertTrue(notifCenterSrc.contains(".setAuthenticationRequired(true)"))
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("HarmonyApprovalNotificationBus.registerTicket("))
         assertTrue(vmSrc.contains("HarmonyNotificationCenter.postToolApprovalRequired("))
         assertTrue(vmSrc.contains("HarmonyNotificationCenter.postBackgroundReplyReady("))
@@ -534,7 +533,7 @@ class V41WaveD1NotifLkgShaGateUnitTest {
         assertTrue(keepAliveSrc.contains("releaseTeardownGraceWakeLock()"))
         assertTrue(keepAliveSrc.contains("suspend fun <T> withTeardownWakeLockGrace("))
 
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("HarmonyStreamKeepAliveService.withTeardownWakeLockGrace(appContext)"))
     }
 

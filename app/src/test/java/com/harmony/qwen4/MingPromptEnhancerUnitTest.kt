@@ -521,7 +521,7 @@ class MingPromptEnhancerUnitTest {
         assertTrue(bb.scenePrompt.contains("Layer 2: Background."))
 
         // 2) Source-level verification of all three FIX-05 UI wirings (zero orphaned features)
-        val vmSrc = locateAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         val chatSrc = locateAppFile("src/main/java/com/harmony/qwen4/ui/ChatScreen.kt").readText()
         val apiSrc = locateAppFile("src/main/java/com/harmony/qwen4/ui/ApiIntegrationsScreen.kt").readText()
         val imgCompSrc = locateAppFile("src/main/java/com/harmony/qwen4/ui/ImageGenComponents.kt").readText()

@@ -105,8 +105,6 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
-import com.harmony.app.cua.SideloadCuaBackend
-import com.harmony.app.cua.SideloadCuaController
 import com.harmony.qwen4.BuildConfig
 import com.harmony.qwen4.R
 import com.harmony.qwen4.arabic.AutoTashkeelMode
@@ -767,7 +765,7 @@ fun DeveloperOptionsScreen(
             }
 
             // 1. Dedicated API Hub & Custom Models (BYOM) & Storage Maintenance
-            if (showDevSection(DevOpsSectionId.API_HUB_CTA)) item {
+            if (showDevSection(DevOpsSectionId.STORAGE_AND_MODELS)) item {
                 OutlinedButton(
                     onClick = onOpenApiHub,
                     shape = RoundedCornerShape(16.dp),
@@ -781,7 +779,7 @@ fun DeveloperOptionsScreen(
                 }
             }
 
-            if (showDevSection(DevOpsSectionId.BYOM_STORAGE)) item {
+            if (showDevSection(DevOpsSectionId.STORAGE_AND_MODELS)) item {
                 DeveloperByomStorageCard(
                     state = state,
                     vm = vm,
@@ -800,7 +798,7 @@ fun DeveloperOptionsScreen(
             }
 
             // 2. Chat Engine Runtime, Swift Mode & Export Controls
-            if (showDevSection(DevOpsSectionId.ANSWER_STYLE_ENGINE)) item {
+            if (showDevSection(DevOpsSectionId.ENGINE_AND_DISPLAY)) item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(20.dp),
@@ -1010,7 +1008,7 @@ fun DeveloperOptionsScreen(
             }
 
             // 1B. Personalize Harmony (Claude Styles + ChatGPT Custom Instructions + Live Voice Speed)
-            if (showDevSection(DevOpsSectionId.PERSONALIZATION)) item {
+            if (showDevSection(DevOpsSectionId.PERSONALIZATION_AND_MEMORY)) item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(20.dp),
@@ -1245,45 +1243,6 @@ fun DeveloperOptionsScreen(
                             }
                         }
 
-                        // V8 Supertonic-3 Flow-Matching Steps (5 Fast default vs 8 HQ studio)
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = strings.devSupertonic3StepsTitle,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            Text(
-                                text = strings.devSupertonic3StepsSubtitle,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            FlowRow(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                listOf(
-                                    HarmonyPreferences.DEFAULT_SUPERTONIC3_STEPS to strings.devSupertonic3Fast5Label,
-                                    HarmonyPreferences.HQ_SUPERTONIC3_STEPS to strings.devSupertonic3Hq8Label,
-                                ).forEach { (stepsVal, label) ->
-                                    FilterChip(
-                                        selected = state.supertonic3Steps == stepsVal,
-                                        onClick = {
-                                            vm.setSupertonic3Steps(stepsVal)
-                                            onToast(label)
-                                        },
-                                        label = {
-                                            Text(
-                                                text = label,
-                                                maxLines = 1,
-                                                softWrap = false,
-                                            )
-                                        },
-                                    )
-                                }
-                            }
-                        }
-
                         // 6 Built-In Synthetic Voices (Audar-TTS-V1-Flash: demo_male_1..3, demo_female_1..3)
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
@@ -1413,7 +1372,7 @@ fun DeveloperOptionsScreen(
             }
 
             // 1B-1.5. On-Device Self-Improving Memory & Rules (consumer-plain, 100% local, zero jargon)
-            if (showDevSection(DevOpsSectionId.MEMORY)) item {
+            if (showDevSection(DevOpsSectionId.PERSONALIZATION_AND_MEMORY)) item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(20.dp),
@@ -1681,14 +1640,6 @@ fun DeveloperOptionsScreen(
                                 Text(strings.memoryAddBtn)
                             }
                             OutlinedButton(
-                                onClick = { vm.openUserNotesSheet() },
-                                modifier = Modifier.heightIn(min = 48.dp),
-                            ) {
-                                Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(strings.userNotesOpenBtn)
-                            }
-                            OutlinedButton(
                                 onClick = {
                                     scope.launch {
                                         val json = withContext(Dispatchers.IO) { vm.exportMemoriesJson() }
@@ -1716,7 +1667,7 @@ fun DeveloperOptionsScreen(
             }
 
             // 1B-2. Consumer-Simple Free-First Web Research (3 plain toggles; Advanced providers tucked away!)
-            if (showDevSection(DevOpsSectionId.WEB_RESEARCH)) item {
+            if (showDevSection(DevOpsSectionId.TOOLS_AND_INTEGRATIONS)) item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(20.dp),
@@ -2088,7 +2039,7 @@ fun DeveloperOptionsScreen(
             }
 
             // 1C. Privacy, Permissions & Legal (Play Store Transparency & User Data Controls)
-            if (showDevSection(DevOpsSectionId.PRIVACY_LEGAL)) item {
+            if (showDevSection(DevOpsSectionId.PRIVACY_AND_DIAGNOSTICS)) item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(20.dp),
@@ -2231,7 +2182,7 @@ fun DeveloperOptionsScreen(
 
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-                        // Open-Source & Open-Weight Model Attributions (BigScience Open RAIL-M 1.0 Attachment A, Apache-2.0, BSD-2-Clause, CC BY 3.0, MIT, & legacy AudarAI Open v1.0)
+                        // Open-Source & Open-Weight Model Attributions (strict Apache-2.0 / MIT / BSD / CC BY 3.0 / SIL OFL 1.1)
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
                                 text = strings.audioWorkflow.aboutModelLicensesTitle,
@@ -2247,19 +2198,6 @@ fun DeveloperOptionsScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                OutlinedButton(
-                                    onClick = {
-                                        runCatching {
-                                            context.startActivity(
-                                                Intent(Intent.ACTION_VIEW, Uri.parse(AudioModelCatalog.BIGSCIENCE_OPEN_RAIL_M_URL)),
-                                            )
-                                        }.onFailure {
-                                            onToast(AudioModelCatalog.BIGSCIENCE_OPEN_RAIL_M_URL)
-                                        }
-                                    },
-                                ) {
-                                    Text(if (strings.isArabic) "رخصة BigScience Open RAIL-M" else "BigScience Open RAIL-M 1.0")
-                                }
                                 OutlinedButton(
                                     onClick = {
                                         runCatching {
@@ -2287,8 +2225,8 @@ fun DeveloperOptionsScreen(
                 }
             }
 
-            // Bidirectional MCP Servers, Sideload CUA & Optional Workspace Folder
-            if (showDevSection(DevOpsSectionId.MCP_SERVERS)) item {
+            // MCP Client Servers & Optional Workspace Folder (Play-banned SideloadCua dropped in v5.0)
+            if (showDevSection(DevOpsSectionId.TOOLS_AND_INTEGRATIONS)) item {
                 McpServersSettingsSection(
                     state = state,
                     vm = vm,
@@ -2296,154 +2234,8 @@ fun DeveloperOptionsScreen(
                 )
             }
 
-            // AND-03 Sideload-Only Dev-Options OS-Wide CUA (strictly compiled out of Google Play AAB!)
-            if (SideloadCuaController.isSupported && state.sideloadCuaState.developerOptionsEnabled && showDevSection(DevOpsSectionId.SAF_AND_AGENTS)) {
-                item {
-                    val cua = state.sideloadCuaState
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        shape = RoundedCornerShape(20.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Text(
-                                text = if (strings.isArabic) {
-                                    "التحكم الشامل بالنظام (إصدار Sideload · خيارات المطور)"
-                                } else {
-                                    "OS-Wide CUA (Sideload · Developer Options)"
-                                },
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.semantics { heading() },
-                            )
-                            Text(
-                                text = if (strings.isArabic) {
-                                    "متاح فقط في إصدار التحميل الجانبي عند تفعيل خيارات المطور. أي لمسة مادية من المستخدم تُلغي الخطوة النشطة فوراً."
-                                } else {
-                                    "Available only in Sideload builds with Developer Options enabled. Any physical user touch immediately aborts active CUA actions."
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .toggleable(
-                                        value = cua.enabledByUser,
-                                        role = Role.Switch,
-                                        onValueChange = { enable ->
-                                            val ok = vm.setSideloadCuaConsentAndEnabled(
-                                                enabled = enable,
-                                                consentGranted = enable,
-                                            )
-                                            onToast(
-                                                if (ok) strings.devSideloadCuaOnToast else strings.devSideloadCuaOffToast,
-                                            )
-                                        },
-                                    ),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = if (strings.isArabic) "تفعيل التحكم بالموافقة الصريحة" else "Enable with explicit consent",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    Text(
-                                        text = if (strings.isArabic) {
-                                            "مؤشر Pearl Cursor · حالة: ${cua.pearlCursor.phase.wire}"
-                                        } else {
-                                            "Pearl Cursor · status: ${cua.pearlCursor.phase.wire}"
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                Switch(
-                                    checked = cua.enabledByUser,
-                                    onCheckedChange = null,
-                                )
-                            }
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                SideloadCuaBackend.entries.forEach { backend ->
-                                    FilterChip(
-                                        selected = cua.selectedBackend == backend,
-                                        onClick = {
-                                            vm.selectSideloadCuaBackend(backend)
-                                            onToast(if (strings.isArabic) backend.labelAr else backend.labelEn)
-                                        },
-                                        label = {
-                                            Text(
-                                                text = if (strings.isArabic) backend.labelAr else backend.labelEn,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        },
-                                    )
-                                }
-                            }
-                            FlowRow(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                FilterChip(
-                                    selected = cua.pipOverlayActive,
-                                    enabled = cua.enabledByUser,
-                                    onClick = { vm.setSideloadCuaPipOverlay(!cua.pipOverlayActive) },
-                                    label = {
-                                        Text(
-                                            if (strings.isArabic) "مؤشر PiP العائم" else "PiP Pearl Cursor",
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    },
-                                )
-                                OutlinedButton(
-                                    enabled = cua.enabledByUser,
-                                    colors = ButtonDefaults.outlinedButtonColors(
-                                        disabledContentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.62f),
-                                    ),
-                                    onClick = {
-                                        val ok = vm.runSideloadCuaStep("dump_ui", 500, 500)
-                                        onToast(if (ok) strings.devCuaStepStartedToast else strings.devCuaStepBlockedToast)
-                                    },
-                                ) {
-                                    Text(
-                                        if (strings.isArabic) "فحص الواجهة" else "Probe UI",
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        vm.abortSideloadCuaSession("manual_stop")
-                                        onToast(strings.devCuaStoppedToast)
-                                    },
-                                ) {
-                                    Text(
-                                        if (strings.isArabic) "إيقاف فوري" else "Abort CUA",
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
             // Optional Local Workspace Folder (Storage Access Framework — zero storage permissions!)
-            if (showDevSection(DevOpsSectionId.SAF_AND_AGENTS)) item {
+            if (showDevSection(DevOpsSectionId.TOOLS_AND_INTEGRATIONS)) item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(20.dp),
@@ -2562,7 +2354,7 @@ fun DeveloperOptionsScreen(
             }
 
             // 2a. Display, Telemetry HUD, Photo Detail Level, OCR, Image Studio & Context Memory Length
-            if (showDevSection(DevOpsSectionId.DISPLAY_VISION_CONTEXT)) item {
+            if (showDevSection(DevOpsSectionId.ENGINE_AND_DISPLAY)) item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                     shape = RoundedCornerShape(18.dp),
@@ -2696,9 +2488,9 @@ fun DeveloperOptionsScreen(
                                 )
                                     Text(
                                         text = if (strings.isArabic) {
-                                            "اختر بين حزمة ورقة v1 المدمجة أو حزمة Turath H=96 (مشمولة تلقائياً ضمن حزمة الذكاء الأساسي)."
+                                            "حزمة ورقة تراث H=96 (33.4 م.ب · C11 خالص مع تصحيح الميلان وتنظيف الصفحة) مشمولة ضمن حزمة الذكاء الأساسي، مقترنة برؤية Qwen4 27L."
                                         } else {
-                                            "Switch between bundled Waraqa v1 and Turath H=96 Pro (automatically included in the Core AI pack)."
+                                            "Waraqa Turath H=96 (33.4 MiB pure-C11 with deskew & page_clean) is included in the Core AI pack and paired with Qwen4 27L Vision."
                                         },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2708,28 +2500,26 @@ fun DeveloperOptionsScreen(
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         verticalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
-                                        WaraqaOcrPackChoice.entries.forEach { pack ->
-                                            val isInstalled = pack == WaraqaOcrPackChoice.DAY_ONE_V1 || state.turathOcrPackInstalled
-                                            FilterChip(
-                                                selected = state.selectedWaraqaOcrPack == pack,
-                                                onClick = {
-                                                    vm.setSelectedWaraqaOcrPack(pack)
-                                                    val lbl = if (strings.isArabic) pack.labelAr else pack.labelEn
-                                                    if (!isInstalled) {
-                                                        onToast("$lbl (uses bundled v1 until Core AI pack is installed)")
-                                                    } else {
-                                                        onToast(lbl)
-                                                    }
-                                                },
-                                                label = {
-                                                    Text(
-                                                        text = if (strings.isArabic) pack.labelAr else pack.labelEn,
-                                                        maxLines = 1,
-                                                        softWrap = false,
-                                                    )
-                                                },
-                                            )
-                                        }
+                                        val pack = WaraqaOcrPackChoice.TURATH_H96_PRO
+                                        FilterChip(
+                                            selected = true,
+                                            onClick = {
+                                                vm.setSelectedWaraqaOcrPack(pack)
+                                                val lbl = if (strings.isArabic) pack.labelAr else pack.labelEn
+                                                if (!state.turathOcrPackInstalled) {
+                                                    onToast("$lbl (download Core AI pack to enable)")
+                                                } else {
+                                                    onToast(lbl)
+                                                }
+                                            },
+                                            label = {
+                                                Text(
+                                                    text = if (strings.isArabic) pack.labelAr else pack.labelEn,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                )
+                                            },
+                                        )
                                     }
                                 // GAP-A09 (nuqta-ocr#6): Uthmani -> Modern Arabic Imla'i normalization toggle
                                 Row(
@@ -2781,30 +2571,6 @@ fun DeveloperOptionsScreen(
                                         onCheckedChange = null,
                                     )
                                 }
-                            }
-
-                            // Tier-0 Reflex 0.8B CPU Companion Status (included automatically in Core AI pack — zero extra download button!)
-                            Column(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
-                            ) {
-                                Text(
-                                    text = if (strings.isArabic) "مساعد Reflex الفوري (0.8B CPU)" else "Tier-0 Reflex 0.8B (Instant CPU Triage)",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                Text(
-                                    text = when {
-                                        state.reflexEngineReady ->
-                                            if (strings.isArabic) "نشط على المعالج (EG-A6) أثناء تبديل NPU" else "Active on CPU (EG-A6) during NPU lease handoffs"
-                                        state.reflexModelInstalled ->
-                                            if (strings.isArabic) "مثبّت ضمن الذكاء الأساسي (${state.reflexModelFilename})" else "Installed with Core AI (${state.reflexModelFilename})"
-                                        else ->
-                                            if (strings.isArabic) "مشمول تلقائياً عند تنزيل حزمة الذكاء الأساسي" else "Included automatically when you download the Core AI pack"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
                             }
 
                             // Image Generation Preferences (relocated from Downloads so ModelsScreen stays strictly 3 clean packs!)
@@ -3263,7 +3029,7 @@ fun DeveloperOptionsScreen(
                 }
 
                 // 2b. Engine Accelerators (Waves 12–15: Adaptive K, Spine Tree, Typing Pre-Warm, .q4state, Two-Pass, RSI, Top-K, GPU Share)
-                if (showDevSection(DevOpsSectionId.ENGINE_ACCELERATORS) || showDevSection(DevOpsSectionId.V41_CONTROLS)) item {
+                if (showDevSection(DevOpsSectionId.ENGINE_AND_DISPLAY)) item {
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                         shape = RoundedCornerShape(18.dp),
@@ -3372,37 +3138,6 @@ fun DeveloperOptionsScreen(
                                     .fillMaxWidth()
                                     .heightIn(min = 48.dp)
                                     .toggleable(
-                                        value = state.v8ReflexFastpathEnabled,
-                                        role = Role.Switch,
-                                        onValueChange = { enabled ->
-                                            vm.setV8ReflexFastpathEnabled(enabled)
-                                            onToast(strings.devToggleStateToast(strings.devV8ReflexFastpathTitle, enabled))
-                                        },
-                                    ),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = strings.devV8ReflexFastpathTitle,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    Text(
-                                        text = strings.devV8ReflexFastpathSubtitle,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                Switch(
-                                    checked = state.v8ReflexFastpathEnabled,
-                                    onCheckedChange = null,
-                                )
-                            }
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .toggleable(
                                         value = state.v8AutoEffortEnabled,
                                         role = Role.Switch,
                                         onValueChange = { enabled ->
@@ -3457,37 +3192,6 @@ fun DeveloperOptionsScreen(
                                 }
                                 Switch(
                                     checked = state.v8NoiseGateEnabled,
-                                    onCheckedChange = null,
-                                )
-                            }
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .toggleable(
-                                        value = state.v8NotesDbEnabled,
-                                        role = Role.Switch,
-                                        onValueChange = { enabled ->
-                                            vm.setV8NotesDbEnabled(enabled)
-                                            onToast(strings.devToggleStateToast(strings.devV8NotesDbTitle, enabled))
-                                        },
-                                    ),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = strings.devV8NotesDbTitle,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    Text(
-                                        text = strings.devV8NotesDbSubtitle,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                Switch(
-                                    checked = state.v8NotesDbEnabled,
                                     onCheckedChange = null,
                                 )
                             }
@@ -4136,7 +3840,7 @@ fun DeveloperOptionsScreen(
                 }
 
                 // 2c. Local OpenAI API (:engine) & Backend Mode
-                if (showDevSection(DevOpsSectionId.LOCAL_API_HERMES_NETWORK)) item {
+                if (showDevSection(DevOpsSectionId.TOOLS_AND_INTEGRATIONS)) item {
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                         shape = RoundedCornerShape(18.dp),
@@ -4292,7 +3996,7 @@ fun DeveloperOptionsScreen(
                 }
 
                 // 2d. Hermes APK & Termux Python Snippets (live Bearer key masked by default; opt-in reveal toggle)
-                if (showDevSection(DevOpsSectionId.LOCAL_API_HERMES_NETWORK)) item {
+                if (showDevSection(DevOpsSectionId.TOOLS_AND_INTEGRATIONS)) item {
                     val rawHermesSnippet = remember(state.port, state.apiKey, state.telemetry.modelProfile) {
                         vm.buildHermesConfigSnippet()
                     }
@@ -4383,7 +4087,7 @@ fun DeveloperOptionsScreen(
                 }
 
                 // 2e. API Security, Port & LAN Binding
-                if (showDevSection(DevOpsSectionId.LOCAL_API_HERMES_NETWORK)) item {
+                if (showDevSection(DevOpsSectionId.TOOLS_AND_INTEGRATIONS)) item {
                     val portNum = portInput.toIntOrNull()
                     val portInvalid = portInput.isNotBlank() && (portNum == null || portNum !in 1024..65535)
                     val localApiCfg = remember(
@@ -4590,7 +4294,7 @@ fun DeveloperOptionsScreen(
                 }
 
                 // 2f. Hardware Diagnostics, Background Survival & Provenance
-                if (showDevSection(DevOpsSectionId.DIAGNOSTICS)) item {
+                if (showDevSection(DevOpsSectionId.PRIVACY_AND_DIAGNOSTICS)) item {
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                         shape = RoundedCornerShape(18.dp),

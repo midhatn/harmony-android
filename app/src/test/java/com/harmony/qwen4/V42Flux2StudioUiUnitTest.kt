@@ -545,7 +545,7 @@ class V42Flux2StudioUiUnitTest {
         assertEquals(720f / 1280f, tallCrop.width.toFloat() / tallCrop.height.toFloat(), 0.002f)
 
         // Verify EXIF orientation + RGBA-preserving center-crop + BoxWithConstraints preview wiring in source
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("MediaEncoder.readExifOrientationFromUri("))
         assertTrue(vmSrc.contains("MediaEncoder.applyExifOrientation("))
 
@@ -807,7 +807,7 @@ class V42Flux2StudioUiUnitTest {
         assertTrue(sheetSrc.contains("CoroutineScope(Dispatchers.IO).launch"))
 
         // Verify ViewModel uses streaming raw file save + cleans up staged temp files on early exits
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("MediaCache.saveRawUserImageFileToDisk("))
         assertTrue(vmSrc.contains("fun cleanupStagedFlux2TempFiles("))
     }

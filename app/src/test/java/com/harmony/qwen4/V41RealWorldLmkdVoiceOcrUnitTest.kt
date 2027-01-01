@@ -29,7 +29,6 @@ import com.harmony.qwen4.models.AudioModelCatalog
 import com.harmony.qwen4.models.AudioModelKind
 import com.harmony.qwen4.models.InstalledAudioPacksStatus
 import com.harmony.qwen4.models.ModelCatalog
-import com.harmony.qwen4.ocr.VlocrPackVerifyCache
 import com.harmony.qwen4.ocr.WaraqaOcrBackend
 import com.harmony.qwen4.ocr.WaraqaOcrSessionManager
 import com.harmony.qwen4.service.HarmonyAudioBackend
@@ -376,187 +375,59 @@ class V41RealWorldLmkdVoiceOcrUnitTest {
     }
 
     // =========================================================================
-    // [P0-4] Nuqta-0.8B Stamp Cache, Warm Handle + 30s Idle TTL, Lease & RGBA
+    // [P0-4] Waraqa Turath H=96 Warm Handle Reuse, Memory Trim & Lease Integration
     // =========================================================================
-
-    @Test
-    fun p04_vlocrStampCacheSkipsSubsequentSha256AndFailsClosedOnAnyTamper() {
-        val dir = tempFolder.newFolder("vlocr_stamp_cache")
-        val modelFile = File(dir, "nuqta_test.q4vo").apply {
-            writeBytes(("Q4VO\u0001\u0000\u0000\u0000" + "A".repeat(4096)).toByteArray(Charsets.US_ASCII))
-        }
-        val expectedDigest = VlocrPackVerifyCache.computeFileSha256(modelFile)
-
-        // 1. First-ever scan: full SHA-256 computed once and stamp file persisted
-        val cache1 = VlocrPackVerifyCache()
-        val r1 = cache1.verifyPackFailClosed(modelFile, expectedSha256Override = expectedDigest)
-        assertTrue(r1.ok)
-        assertFalse("First-ever scan must compute full SHA-256", r1.fromStampCache)
-        assertEquals(expectedDigest, r1.sha256)
-        assertEquals(1, cache1.totalSha256Computations())
-        assertTrue("Persistent .q4vo_verify_cache stamp must be written", cache1.stampFileFor(modelFile).isFile)
-
-        // 2. Second scan (in-memory stamp hit -> 0 re-hashes!)
-        val r2 = cache1.verifyPackFailClosed(modelFile, expectedSha256Override = expectedDigest)
-        assertTrue(r2.ok)
-        assertTrue("Second scan must hit stamp cache", r2.fromStampCache)
-        assertEquals(1, cache1.totalSha256Computations())
-
-        // 3. Cold restart (fresh VlocrPackVerifyCache instance reading persistent stamp -> 0 re-hashes!)
-        val cache2 = VlocrPackVerifyCache()
-        val r3 = cache2.verifyPackFailClosed(modelFile, expectedSha256Override = expectedDigest)
-        assertTrue(r3.ok)
-        assertTrue("Cold restart must hit persisted .q4vo_verify_cache stamp", r3.fromStampCache)
-        assertEquals(0, cache2.totalSha256Computations())
-
-        // 4. Fail-closed on 1-byte tamper + updated mtime: MUST detect mismatch against pinned SHA-256!
-        val tampered = modelFile.readBytes()
-        tampered[tampered.lastIndex] = 'B'.code.toByte()
-        val prevMtime = modelFile.lastModified()
-        modelFile.writeBytes(tampered)
-        modelFile.setLastModified(prevMtime + 2_000L)
-        val rTamper = cache2.verifyPackFailClosed(modelFile, expectedSha256Override = expectedDigest)
-        assertFalse("1-byte tamper MUST fail closed against expected SHA-256", rTamper.ok)
-        assertEquals(1, cache2.totalSha256Computations())
-        assertFalse("Stale stamp must be deleted on mismatch", cache2.stampFileFor(modelFile).exists())
-
-        // 5. Fail-closed on file size change (even without pinned digest -> forces re-hash!)
-        val cache3 = VlocrPackVerifyCache()
-        assertTrue(cache3.verifyPackFailClosed(modelFile).ok)
-        assertEquals(1, cache3.totalSha256Computations())
-        modelFile.appendBytes("EXTRA_BYTES".toByteArray(Charsets.US_ASCII))
-        val rResized = cache3.verifyPackFailClosed(modelFile)
-        assertTrue(rResized.ok)
-        assertFalse("Size change must invalidate stamp and recompute SHA-256", rResized.fromStampCache)
-        assertEquals(2, cache3.totalSha256Computations())
-
-        // 6. Corrupt stamp file fails closed and recomputes SHA-256 cleanly
-        val cache4 = VlocrPackVerifyCache()
-        cache4.stampFileFor(modelFile).writeText("v=1\npath=wrong\nsize=1\nmtime=1\nsha256=nothex\n")
-        val rCorruptStamp = cache4.verifyPackFailClosed(modelFile)
-        assertTrue(rCorruptStamp.ok)
-        assertFalse("Corrupt stamp must trigger full SHA-256 recomputation", rCorruptStamp.fromStampCache)
-        assertEquals(1, cache4.totalSha256Computations())
-
-        // 7. Official Nuqta filename automatically enforces pinned ModelCatalog.V8_NUQTA_OCR_SHA256!
-        val fakeOfficial = File(dir, ModelCatalog.V8_NUQTA_OCR_FILENAME).apply {
-            writeBytes("Q4VO\u0001\u0000\u0000\u0000not_real_nuqta".toByteArray(Charsets.US_ASCII))
-        }
-        val rOfficialFail = cache4.verifyPackFailClosed(fakeOfficial)
-        assertFalse("Official Nuqta filename with mismatched content MUST fail closed", rOfficialFail.ok)
-        assertTrue(rOfficialFail.error.contains("SHA-256 mismatch"))
-    }
 
     @Suppress("DEPRECATION")
     @Test
-    fun p04_warmVlocrHandleReusesAcrossScansExpiresAt30sIdleTtlAndReleasesOnTrimAndHandoff() {
-        val dir = tempFolder.newFolder("vlocr_warm_ttl")
-        val modelFile = File(dir, "nuqta_warm.q4vo").apply {
-            writeBytes(("Q4VO\u0001\u0000\u0000\u0000" + "X".repeat(2048)).toByteArray(Charsets.US_ASCII))
-        }
-        val legacyFile = File(dir, "waraqa_v1.q4ocr").apply {
-            writeBytes("Q4OCR001legacy".toByteArray(Charsets.US_ASCII))
+    fun p04_warmTurathHandleReusesAcrossScansAndReleasesOnTrimAndClose() {
+        val dir = tempFolder.newFolder("turath_warm_handle")
+        val turathFile = File(dir, ModelCatalog.OCR_WARAQA_TURATH_H96_FILENAME).apply {
+            writeBytes(("Q4OCR001" + "X".repeat(2048)).toByteArray(Charsets.US_ASCII))
         }
 
-        val clock = ControllableClock(10_000L)
-        val openCount = AtomicInteger(0)
-        val closeCount = AtomicInteger(0)
-        val legacyDestroyCount = AtomicInteger(0)
-        val scheduledActions = mutableListOf<Pair<Long, () -> Unit>>()
+        val initCount = AtomicInteger(0)
+        val destroyCount = AtomicInteger(0)
         val nextHandle = AtomicLong(500L)
 
         val fakeBackend = object : WaraqaOcrBackend {
             override val isAvailable: Boolean = true
             override val unavailableReason: String = ""
-            override fun init(q4ocrPath: String, numThreads: Int): Long = 100L
-            override fun recognizePageRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, autoOrient: Boolean): String =
-                """{"text":"نص حديث","lines":[{"text":"نص حديث","conf":0.98}],"elapsed_ms":35.0,"backend":"arm64_i8mm"}"""
-            override fun recognizeLineRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int): String = "{}"
-            override fun destroy(handle: Long) {
-                legacyDestroyCount.incrementAndGet()
-            }
-            override fun vlocrOpen(q4vlocrPath: String, numThreads: Int, verifyCrc32: Boolean): Long {
-                openCount.incrementAndGet()
+            override fun init(q4ocrPath: String, numThreads: Int): Long {
+                initCount.incrementAndGet()
                 return nextHandle.incrementAndGet()
             }
-            override fun vlocrRecognizeRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, maxTokens: Int): String =
-                """{"text":"بِسْمِ اللَّهِ","lines":[{"text":"بِسْمِ اللَّهِ","conf":0.99}],"elapsed_ms":42.0,"backend":"q4vlocr","family":"nuqta"}"""
-            override fun vlocrClose(handle: Long) {
-                closeCount.incrementAndGet()
+            override fun recognizePageRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, autoOrient: Boolean): String =
+                """{"text":"بِسْمِ اللَّهِ","lines":[{"text":"بِسْمِ اللَّهِ","conf":0.99}],"elapsed_ms":42.0,"backend":"arm64_i8mm"}"""
+            override fun recognizeLineRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int): String = "{}"
+            override fun destroy(handle: Long) {
+                destroyCount.incrementAndGet()
             }
         }
 
-        val verifyCache = VlocrPackVerifyCache()
-        val mgr = WaraqaOcrSessionManager(
-            backend = fakeBackend,
-            vlocrIdleTtlMs = WaraqaOcrSessionManager.DEFAULT_VLOCR_IDLE_TTL_MS,
-            clockMs = clock.clockMs,
-            vlocrVerifyCache = verifyCache,
-            idleTimerScheduler = { delayMs, action ->
-                val entry = delayMs to action
-                scheduledActions += entry
-                { /* cancelled via generation check */ }
-            },
-        )
-        assertEquals(30_000L, WaraqaOcrSessionManager.DEFAULT_VLOCR_IDLE_TTL_MS)
-
+        val mgr = WaraqaOcrSessionManager(backend = fakeBackend)
         val rgba = ByteArray(16 * 16 * 4)
 
-        // 5 consecutive scans -> ONE vlocrOpen, ZERO vlocrClose, ONE SHA-256!
         repeat(5) { idx ->
-            clock.advanceMs(2_000L)
-            val res = mgr.recognizeAutoFormatRgba(modelFile.absolutePath, rgba, 16, 16)
+            val res = mgr.recognizePageRgba(turathFile.absolutePath, rgba, 16, 16)
             assertTrue("Scan #$idx must succeed", res.isSuccess)
         }
-        assertEquals("Warm Nuqta-0.8B handle must open ONCE across 5 scans", 1, openCount.get())
-        assertEquals("Warm handle must stay open across rapid scans", 0, closeCount.get())
-        assertEquals("Stamp cache must compute SHA-256 ONCE across 5 scans", 1, verifyCache.totalSha256Computations())
-        assertTrue(mgr.isVlocrInitialized)
-        assertTrue(mgr.isVlocrWarmFor(modelFile.absolutePath))
-
-        // Prior timer callbacks (superseded generation) must NOT close the active handle!
-        clock.advanceMs(29_999L)
-        scheduledActions.first().second.invoke()
-        assertTrue("Superseded timer must NOT close warm handle", mgr.isVlocrInitialized)
-        assertEquals(0, closeCount.get())
-
-        // Latest timer before 30 s TTL (at 29,999 ms) must keep handle warm
-        scheduledActions.last().second.invoke()
-        assertTrue("Handle must remain warm before 30 s idle TTL", mgr.isVlocrInitialized)
-        assertEquals(0, closeCount.get())
-
-        // At exact 30,000 ms idle TTL -> releases warm handle cleanly!
-        clock.advanceMs(1L)
-        scheduledActions.last().second.invoke()
-        assertFalse("Warm Nuqta handle must release at 30 s idle TTL", mgr.isVlocrInitialized)
-        assertEquals(1, closeCount.get())
-
-        // Reopen on next scan (stamp hit -> still 1 total SHA-256!), then release immediately on onTrimMemory!
-        assertTrue(mgr.recognizeAutoFormatRgba(modelFile.absolutePath, rgba, 16, 16).isSuccess)
-        assertEquals(2, openCount.get())
-        assertEquals("Reopen after TTL must hit stamp cache (0 extra SHA-256)", 1, verifyCache.totalSha256Computations())
-        mgr.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE)
-        assertFalse("onTrimMemory must immediately release heavy Nuqta handle", mgr.isVlocrInitialized)
-        assertEquals(2, closeCount.get())
-
-        // Reopen BOTH CPU-only legacy .q4ocr + heavy Nuqta, then image handoff releases Nuqta while keeping <40 MB CPU legacy!
-        assertTrue(mgr.recognizePageRgba(legacyFile.absolutePath, rgba, 16, 16).isSuccess)
-        assertTrue(mgr.recognizeAutoFormatRgba(modelFile.absolutePath, rgba, 16, 16).isSuccess)
+        assertEquals("Warm Waraqa Turath handle must open ONCE across 5 scans", 1, initCount.get())
+        assertEquals(0, destroyCount.get())
         assertTrue(mgr.isInitialized)
-        assertTrue(mgr.isVlocrInitialized)
-        assertTrue(mgr.releaseForImageHandoff())
-        assertFalse("Image handoff must immediately release 1.01 GiB Nuqta handle", mgr.isVlocrInitialized)
-        assertTrue("Lightweight <40 MB CPU-only legacy handle stays preserved on releaseHmxIfActive", mgr.isInitialized)
-        assertEquals(3, closeCount.get())
-        assertEquals(0, legacyDestroyCount.get())
 
-        // release() releases everything immediately
-        assertTrue(mgr.recognizeAutoFormatRgba(modelFile.absolutePath, rgba, 16, 16).isSuccess)
-        mgr.release()
-        assertFalse(mgr.isVlocrInitialized)
+        // releaseForImageHandoff returns false for CPU-only Turath handle (no HMX lease) while preserving warm handle,
+        // and onTrimMemory(TRIM_MEMORY_UI_HIDDEN) tears down cleanly
+        assertFalse(mgr.releaseForImageHandoff())
+        assertTrue(mgr.isInitialized)
+        mgr.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
         assertFalse(mgr.isInitialized)
-        assertEquals(4, closeCount.get())
-        assertEquals(1, legacyDestroyCount.get())
+        assertEquals(1, destroyCount.get())
+
+        assertTrue(mgr.recognizePageRgba(turathFile.absolutePath, rgba, 16, 16).isSuccess)
+        mgr.release()
+        assertFalse(mgr.isInitialized)
+        assertEquals(2, destroyCount.get())
     }
 
     @Test

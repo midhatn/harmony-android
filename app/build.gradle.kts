@@ -202,8 +202,8 @@ android {
     }
 
     androidResources {
-        // Keep Hexagon DSP skeletons and Day-One bundled Waraqa .q4ocr weights uncompressed for fast extraction
-        noCompress += listOf("so", "q4ocr")
+        // Keep Hexagon DSP skeletons uncompressed for fast extraction (waraqa_v1_q8.q4ocr unbundled in v5.0)
+        noCompress += listOf("so")
     }
 
     testOptions {

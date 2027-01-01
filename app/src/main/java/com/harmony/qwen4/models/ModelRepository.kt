@@ -18,7 +18,6 @@ import com.harmony.qwen4.data.HarmonyApiClient
 import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.engine.AceGspVerifier
 import com.harmony.qwen4.engine.HarmonyEngineService
-import com.harmony.qwen4.ocr.WaraqaAssetExtractor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -983,11 +982,6 @@ class ModelRepository(private val context: Context) {
             reasoningEffort = prefs.reasoningEffort,
             prefAutoEffortEnabled = prefs.v8AutoEffortEnabled,
         )
-        val effNotesDbPath = if (prefs.v8NotesDbEnabled) {
-            File(context.filesDir, com.harmony.qwen4.data.UserNotesClient.NOTES_DB_FILENAME).absolutePath
-        } else {
-            ""
-        }
         val verifiedAceGspPath = if (prefs.aceColdMissSkipEnabled) {
             verifyAceGspArtifact(prefs.customExternalModelDir).takeIf { it.verified }?.filePath.orEmpty()
         } else {
@@ -1032,10 +1026,8 @@ class ModelRepository(private val context: Context) {
                 stateCacheMaxMb = effStateMaxMb,
                 twoPassPrefillEnabled = prefs.twoPassPrefillEnabled,
                 twoPassKSuper = HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER,
-                v8ReflexFastpathEnabled = prefs.v8ReflexFastpathEnabled,
                 v8AutoEffortEnabled = effV8AutoEffort,
                 v8NoiseGateEnabled = prefs.v8NoiseGateEnabled,
-                notesDbPath = effNotesDbPath,
                 moeCacheMode = prefs.moeCacheMode,
                 aceColdMissSkipEnabled = prefs.aceColdMissSkipEnabled,
                 aceGspPath = verifiedAceGspPath,
@@ -1088,10 +1080,8 @@ class ModelRepository(private val context: Context) {
             stateCacheMaxMb = effStateMaxMb,
             twoPassPrefillEnabled = prefs.twoPassPrefillEnabled,
             twoPassKSuper = HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER,
-            v8ReflexFastpathEnabled = prefs.v8ReflexFastpathEnabled,
             v8AutoEffortEnabled = effV8AutoEffort,
             v8NoiseGateEnabled = prefs.v8NoiseGateEnabled,
-            notesDbPath = effNotesDbPath,
             quranDbPath = activeQuranDbPath,
             engramWarmseedPath = activeWarmseedPath,
             frspecVocabPath = activeFrspecVocabPath,

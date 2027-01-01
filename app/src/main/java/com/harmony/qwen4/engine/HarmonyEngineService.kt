@@ -1446,6 +1446,7 @@ class HarmonyEngineService : Service() {
                     if (!boundOk) {
                         boundConnection = null
                         resultError = "Could not start ephemeral worker service ($targetServiceClass)"
+                        lease.transitionTo(HardwareLeaseState.FAILED)
                     } else {
                         workerBound = true
                         boundDeathRecipient = deathRecipient
@@ -1534,6 +1535,9 @@ class HarmonyEngineService : Service() {
             } catch (t: Throwable) {
                 resultSuccess = false
                 resultError = t.message ?: "Ephemeral hardware-lease stage failed"
+                if (!lease.isFaultLatched) {
+                    lease.transitionTo(HardwareLeaseState.FAILED)
+                }
             } finally {
                 // NonCancellable guarantees `:image` PID exit, `:engine` VTCM resume + delay retries,
                 // state-file cleanup, `imageHandoffInProgress = false`, and result broadcast ALWAYS
@@ -1980,10 +1984,8 @@ class HarmonyEngineService : Service() {
         val twoPassPrefillEnabled: Boolean = HarmonyPreferences.DEFAULT_TWO_PASS_PREFILL,
         val twoPassKSuper: Int = HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER,
         val localApiServerEnabled: Boolean = HarmonyPreferences.DEFAULT_LOCAL_API_SERVER_ENABLED,
-        val v8ReflexFastpathEnabled: Boolean = HarmonyPreferences.DEFAULT_V8_REFLEX_FASTPATH,
         val v8AutoEffortEnabled: Boolean = HarmonyPreferences.DEFAULT_V8_AUTO_EFFORT,
         val v8NoiseGateEnabled: Boolean = HarmonyPreferences.DEFAULT_V8_NOISE_GATE,
-        val notesDbPath: String = "",
         val quranDbPath: String = "",
         val engramWarmseedPath: String = "",
         val frspecVocabPath: String = "",
@@ -2019,10 +2021,6 @@ class HarmonyEngineService : Service() {
                         }
                         ?: ""
                 }
-                val defaultNotesDbPath = File(
-                    context.filesDir,
-                    com.harmony.qwen4.data.UserNotesClient.NOTES_DB_FILENAME,
-                ).absolutePath
                 val defaultQuranDbPath = File(baseDir, ModelCatalog.V8_QURAN_DB_FILENAME)
                     .takeIf { it.isFile && it.length() > 0L }
                     ?.absolutePath
@@ -2105,10 +2103,6 @@ class HarmonyEngineService : Service() {
                         EXTRA_LOCAL_API_ENABLED,
                         HarmonyPreferences.DEFAULT_LOCAL_API_SERVER_ENABLED,
                     ) ?: HarmonyPreferences.DEFAULT_LOCAL_API_SERVER_ENABLED,
-                    v8ReflexFastpathEnabled = intent?.getBooleanExtra(
-                        EXTRA_V8_REFLEX_FASTPATH,
-                        HarmonyPreferences.DEFAULT_V8_REFLEX_FASTPATH,
-                    ) ?: HarmonyPreferences.DEFAULT_V8_REFLEX_FASTPATH,
                     v8AutoEffortEnabled = intent?.getBooleanExtra(
                         EXTRA_V8_AUTO_EFFORT,
                         HarmonyPreferences.DEFAULT_V8_AUTO_EFFORT,
@@ -2117,11 +2111,6 @@ class HarmonyEngineService : Service() {
                         EXTRA_V8_NOISE_GATE,
                         HarmonyPreferences.DEFAULT_V8_NOISE_GATE,
                     ) ?: HarmonyPreferences.DEFAULT_V8_NOISE_GATE,
-                    notesDbPath = if (intent != null && intent.hasExtra(EXTRA_V8_NOTES_DB_PATH)) {
-                        intent.getStringExtra(EXTRA_V8_NOTES_DB_PATH).orEmpty().trim()
-                    } else {
-                        defaultNotesDbPath
-                    },
                     quranDbPath = if (intent != null && intent.hasExtra(EXTRA_V8_QURAN_DB_PATH)) {
                         intent.getStringExtra(EXTRA_V8_QURAN_DB_PATH).orEmpty().trim()
                     } else {
@@ -2434,7 +2423,6 @@ class HarmonyEngineService : Service() {
                 null
             }
 
-            val cleanNotesDbPath = cfg.notesDbPath.trim().takeIf { it.isNotEmpty() }
             val validQuranDbPath = cfg.quranDbPath.trim().takeIf {
                 it.isNotEmpty() && File(it).let { f -> f.isFile && f.length() > 0L }
             }
@@ -2506,10 +2494,8 @@ class HarmonyEngineService : Service() {
                 ENV_STATE_CACHE_MAX_MB to stateMaxMbVal,
                 ENV_PREFILL_MODE to prefillModeVal,
                 ENV_K_SUPER to kSuperVal,
-                ENV_V8_REFLEX_FASTPATH to if (cfg.v8ReflexFastpathEnabled) "1" else "0",
                 ENV_V8_AUTO_EFFORT to if (cfg.v8AutoEffortEnabled) "1" else "0",
                 ENV_V8_NOISE_GATE to if (cfg.v8NoiseGateEnabled) "1" else "0",
-                ENV_NOTES_DB to cleanNotesDbPath,
                 ENV_QURAN_DB to validQuranDbPath,
                 ENV_ENGRAM_WARMSEED to validWarmseedPath,
                 ENV_FRSPEC_VOCAB to validFrspecVocabPath,
@@ -2615,24 +2601,16 @@ class HarmonyEngineService : Service() {
         }
 
         /**
-         * Equivalent Harmony v4.0.0 (V8) native CLI flags (`src/cli_main.c`):
-         * `--v8-reflex-fastpath`, `--auto-effort`, `--v8-noise-gate`, `--notes-db <path>`.
+         * Equivalent Harmony v5.0 native CLI flags (`src/cli_main.c`):
+         * `--auto-effort`, `--v8-noise-gate`.
          */
         fun buildV8CliFlagsPreview(cfg: StartConfig): List<String> {
             val flags = mutableListOf<String>()
-            if (cfg.v8ReflexFastpathEnabled) {
-                flags += "--v8-reflex-fastpath"
-            }
             if (cfg.v8AutoEffortEnabled) {
                 flags += "--auto-effort"
             }
             if (cfg.v8NoiseGateEnabled) {
                 flags += "--v8-noise-gate"
-            }
-            val cleanNotesDb = cfg.notesDbPath.trim()
-            if (cleanNotesDb.isNotEmpty()) {
-                flags += "--notes-db"
-                flags += cleanNotesDb
             }
             return flags
         }
@@ -2649,16 +2627,6 @@ class HarmonyEngineService : Service() {
             vulkanPipelineCachePath: String? = null,
             flashKvCacheDirPath: String? = null,
         ) {
-            val cleanNotesPath = cfg.notesDbPath.trim()
-            if (cleanNotesPath.isNotEmpty()) {
-                runCatching {
-                    val notesFile = File(cleanNotesPath)
-                    notesFile.parentFile?.mkdirs()
-                    if (notesFile.isFile) {
-                        Os.chmod(notesFile.absolutePath, 384) // 0600 owner rw only
-                    }
-                }
-            }
             val plan = buildV11EnvPlan(
                 cfg,
                 memTotalMb,
@@ -2679,16 +2647,14 @@ class HarmonyEngineService : Service() {
                 val gpuPassB = plan[ENV_GPU_PASS_B]
                 android.util.Log.i(
                     "HarmonyEngineService",
-                    "v4.1 env plan: W2_LMHEAD=${if (lmW2 != null) File(lmW2).name else "absent"}, " +
+                    "v5.0 env plan: W2_LMHEAD=${if (lmW2 != null) File(lmW2).name else "absent"}, " +
                         "Q4_GPU_PASS_B=$gpuPassB, prefill=${plan[ENV_PREFILL_MODE] ?: "single"}, " +
                         "k_super=${plan[ENV_K_SUPER] ?: "off"}, " +
-                        "v8_reflex=${plan[ENV_V8_REFLEX_FASTPATH]}, " +
                         "v8_auto_effort=${plan[ENV_V8_AUTO_EFFORT]}, " +
                         "v8_noise_gate=${plan[ENV_V8_NOISE_GATE]}, " +
                         "cecar=${plan[ENV_CECAR_MODE] ?: "off"}, " +
                         "ace_gsp=${if (plan[ENV_ACE_GSP_PATH] != null) File(plan[ENV_ACE_GSP_PATH]!!).name else "off"}, " +
-                        "voice_npu=${plan[ENV_VOICE_NPU_OFFLOAD] ?: "auto"}, " +
-                        "notes_db=${if (plan[ENV_NOTES_DB] != null) "0600" else "off"}",
+                        "voice_npu=${plan[ENV_VOICE_NPU_OFFLOAD] ?: "off"}",
                 )
             }
         }
@@ -2721,10 +2687,8 @@ class HarmonyEngineService : Service() {
                 putExtra(EXTRA_TWO_PASS_PREFILL_ENABLED, cfg.twoPassPrefillEnabled)
                 putExtra(EXTRA_TWO_PASS_K_SUPER, cfg.twoPassKSuper)
                 putExtra(EXTRA_LOCAL_API_ENABLED, cfg.localApiServerEnabled)
-                putExtra(EXTRA_V8_REFLEX_FASTPATH, cfg.v8ReflexFastpathEnabled)
                 putExtra(EXTRA_V8_AUTO_EFFORT, cfg.v8AutoEffortEnabled)
                 putExtra(EXTRA_V8_NOISE_GATE, cfg.v8NoiseGateEnabled)
-                putExtra(EXTRA_V8_NOTES_DB_PATH, cfg.notesDbPath)
                 putExtra(EXTRA_V8_QURAN_DB_PATH, cfg.quranDbPath)
                 putExtra(EXTRA_V8_ENGRAM_WARMSEED_PATH, cfg.engramWarmseedPath)
                 putExtra(EXTRA_V8_FRSPEC_VOCAB_PATH, cfg.frspecVocabPath)

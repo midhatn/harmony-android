@@ -145,7 +145,7 @@ class ChatComposerImeTest {
         assertTrue(chatSrc.contains(".imePadding()"))
         assertTrue(chatSrc.contains(".onPreviewKeyEvent"))
 
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("val composerExternalVersion: Long = 0L"))
         assertTrue(vmSrc.contains("fun updateComposerTextFromIme(text: String)"))
         assertTrue(vmSrc.contains("it.withImeComposerText(text)"))

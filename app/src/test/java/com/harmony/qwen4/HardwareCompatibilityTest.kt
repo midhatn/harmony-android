@@ -270,7 +270,7 @@ class HardwareCompatibilityTest {
         assertTrue(appSrc.contains("hwLoadSmallerCustomModelLink"))
         assertTrue(appSrc.contains("onOpenCustomModels"))
 
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("HardwareCompatibility.classify("))
         assertTrue(vmSrc.contains("HardwareCompatibility.readTotalPhysicalRamBytes("))
 

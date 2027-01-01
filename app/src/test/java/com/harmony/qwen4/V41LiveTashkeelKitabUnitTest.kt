@@ -687,10 +687,6 @@ class V41LiveTashkeelKitabUnitTest {
         assertTrue(mdSrc.contains("LocalTashkeelRenderState"))
         assertTrue(mdSrc.contains("TashkeelKitabEngine.resolveTextStyle("))
 
-        val notesSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/UserNotesSheet.kt").readText()
-        assertTrue(notesSrc.contains("LocalTashkeelRenderState"))
-        assertTrue(notesSrc.contains("TashkeelKitabEngine.resolveTextStyle("))
-
         val chatSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/ChatScreen.kt").readText()
         assertTrue(chatSrc.contains("cycleAutoTashkeelMode()"))
         assertTrue(chatSrc.contains("isSacredQuranOrTajweedText("))
@@ -705,7 +701,7 @@ class V41LiveTashkeelKitabUnitTest {
         val canvasSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/LiveCanvasSheet.kt").readText()
         assertTrue(canvasSrc.contains("TashkeelKitabEngine.interceptSandboxedFontRequest("))
 
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("TashkeelKitabEngine.materializePaletteTtf("))
         assertTrue(vmSrc.contains("TashkeelKitabEngine.clearDerivedPaletteCache("))
         assertTrue(vmSrc.contains("listOf(TashkeelKitabEngine.fontsDir(appContext), repo.modelsDir)"))

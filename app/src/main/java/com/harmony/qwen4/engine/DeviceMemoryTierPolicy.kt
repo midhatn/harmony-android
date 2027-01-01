@@ -293,13 +293,27 @@ object DeviceMemoryTierPolicy {
     /** Default flagship base resolution for `>= 10 GB` devices (`12 GB / 16 GB+`). */
     const val IMAGE_GEN_DEFAULT_BASE_RESOLUTION: Int = 1024
 
-    /** Verified component peak memory footprints (`MOBIINFER_8GB_12GB_V7_ARCHITECTURE.md` §4). */
+    /**
+     * Verified Harmony v5.0 component peak memory footprints:
+     * - Vision `27L ViT`: `~520 MiB`
+     * - Pure-C11 `waraqa_turath_h96_q8.q4ocr` (`33.4 MiB` weights): `~64 MiB` RSS (replaces dropped `1,060 MiB` Nuqta-0.8B)
+     * - Default Voice ASR `Cohere 2.0 Nano` (`280.6 MiB` weights): `~350 MiB` RSS (BYOM `Cohere 2B` `1.19 GiB` = `~1,480 MiB` RSS)
+     * - Android native offline `TextToSpeech` (replaces removed OpenRAIL-M `Supertonic-3` / legacy Audar): `~48 MiB`
+     */
     const val VISION_VIT_ESTIMATED_RAM_MB: Long = 520L
-    const val OCR_VLOCR_ESTIMATED_RAM_MB: Long = 1_060L
-    const val VOICE_ASR_ESTIMATED_RAM_MB: Long = 320L
-    const val VOICE_TTS_ESTIMATED_RAM_MB: Long = 800L
-    const val VOICE_COMBINED_ESTIMATED_RAM_MB: Long = 1_120L
+    const val WARAQA_TURATH_OCR_ESTIMATED_RAM_MB: Long = 64L
+    const val OCR_VLOCR_ESTIMATED_RAM_MB: Long = WARAQA_TURATH_OCR_ESTIMATED_RAM_MB
+    const val COHERE_NANO_ASR_ESTIMATED_RAM_MB: Long = 350L
+    const val COHERE_2B_ASR_ESTIMATED_RAM_MB: Long = 1_480L
+    const val ANDROID_NATIVE_TTS_ESTIMATED_RAM_MB: Long = 48L
+    const val VOICE_ASR_ESTIMATED_RAM_MB: Long = COHERE_NANO_ASR_ESTIMATED_RAM_MB
+    const val VOICE_TTS_ESTIMATED_RAM_MB: Long = ANDROID_NATIVE_TTS_ESTIMATED_RAM_MB
+    const val VOICE_COMBINED_ESTIMATED_RAM_MB: Long = VOICE_ASR_ESTIMATED_RAM_MB + VOICE_TTS_ESTIMATED_RAM_MB
     const val IMAGE_GEN_ESTIMATED_RAM_MB: Long = 5_200L
+
+    /** Returns accurate ASR peak RSS estimate for default `Cohere 2.0 Nano` vs BYOM `Cohere 2B`. */
+    fun estimatedVoiceAsrRamMb(isPro2BByom: Boolean): Long =
+        if (isPro2BByom) COHERE_2B_ASR_ESTIMATED_RAM_MB else COHERE_NANO_ASR_ESTIMATED_RAM_MB
 
     /** Live pressure thresholds for escalating 16 GB+ co-resident policies automatically. */
     const val VISION_16GB_PRESSURE_FLOOR_MB: Long = 1_800L

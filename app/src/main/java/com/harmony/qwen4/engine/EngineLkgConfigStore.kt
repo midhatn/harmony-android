@@ -53,10 +53,8 @@ data class EngineLkgConfigSnapshot(
     val stateCacheMaxMb: Int = HarmonyPreferences.DEFAULT_STATE_CACHE_MAX_MB,
     val twoPassPrefillEnabled: Boolean = HarmonyPreferences.DEFAULT_TWO_PASS_PREFILL,
     val twoPassKSuper: Int = HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER,
-    val v8ReflexFastpathEnabled: Boolean = HarmonyPreferences.DEFAULT_V8_REFLEX_FASTPATH,
     val v8AutoEffortEnabled: Boolean = HarmonyPreferences.DEFAULT_V8_AUTO_EFFORT,
     val v8NoiseGateEnabled: Boolean = HarmonyPreferences.DEFAULT_V8_NOISE_GATE,
-    val notesDbPath: String = "",
     val quranDbPath: String = "",
     val engramWarmseedPath: String = "",
     val frspecVocabPath: String = "",
@@ -77,7 +75,6 @@ data class EngineLkgConfigSnapshot(
             visionPath = keepIfPresent(visionPath),
             denseOverlayPath = keepIfPresent(denseOverlayPath),
             lmHeadW2Path = keepIfPresent(lmHeadW2Path),
-            notesDbPath = keepIfPresent(notesDbPath),
             quranDbPath = keepIfPresent(quranDbPath),
             engramWarmseedPath = keepIfPresent(engramWarmseedPath),
             frspecVocabPath = keepIfPresent(frspecVocabPath),
@@ -109,10 +106,8 @@ data class EngineLkgConfigSnapshot(
             stateCacheMaxMb = stateCacheMaxMb,
             twoPassPrefillEnabled = twoPassPrefillEnabled,
             twoPassKSuper = twoPassKSuper,
-            v8ReflexFastpathEnabled = v8ReflexFastpathEnabled,
             v8AutoEffortEnabled = v8AutoEffortEnabled,
             v8NoiseGateEnabled = v8NoiseGateEnabled,
-            notesDbPath = notesDbPath,
             quranDbPath = quranDbPath,
             engramWarmseedPath = engramWarmseedPath,
             frspecVocabPath = frspecVocabPath,
@@ -146,10 +141,8 @@ data class EngineLkgConfigSnapshot(
         put("stateCacheMaxMb", stateCacheMaxMb)
         put("twoPassPrefillEnabled", twoPassPrefillEnabled)
         put("twoPassKSuper", twoPassKSuper)
-        put("v8ReflexFastpathEnabled", v8ReflexFastpathEnabled)
         put("v8AutoEffortEnabled", v8AutoEffortEnabled)
         put("v8NoiseGateEnabled", v8NoiseGateEnabled)
-        put("notesDbPath", notesDbPath)
         put("quranDbPath", quranDbPath)
         put("engramWarmseedPath", engramWarmseedPath)
         put("frspecVocabPath", frspecVocabPath)
@@ -185,10 +178,8 @@ data class EngineLkgConfigSnapshot(
                 stateCacheMaxMb = cfg.stateCacheMaxMb,
                 twoPassPrefillEnabled = cfg.twoPassPrefillEnabled,
                 twoPassKSuper = cfg.twoPassKSuper,
-                v8ReflexFastpathEnabled = cfg.v8ReflexFastpathEnabled,
                 v8AutoEffortEnabled = cfg.v8AutoEffortEnabled,
                 v8NoiseGateEnabled = cfg.v8NoiseGateEnabled,
-                notesDbPath = cfg.notesDbPath,
                 quranDbPath = cfg.quranDbPath,
                 engramWarmseedPath = cfg.engramWarmseedPath,
                 frspecVocabPath = cfg.frspecVocabPath,
@@ -226,10 +217,8 @@ data class EngineLkgConfigSnapshot(
                 stateCacheMaxMb = obj.optInt("stateCacheMaxMb", HarmonyPreferences.DEFAULT_STATE_CACHE_MAX_MB),
                 twoPassPrefillEnabled = obj.optBoolean("twoPassPrefillEnabled", HarmonyPreferences.DEFAULT_TWO_PASS_PREFILL),
                 twoPassKSuper = obj.optInt("twoPassKSuper", HarmonyPreferences.DEFAULT_TWO_PASS_K_SUPER),
-                v8ReflexFastpathEnabled = obj.optBoolean("v8ReflexFastpathEnabled", HarmonyPreferences.DEFAULT_V8_REFLEX_FASTPATH),
                 v8AutoEffortEnabled = obj.optBoolean("v8AutoEffortEnabled", HarmonyPreferences.DEFAULT_V8_AUTO_EFFORT),
                 v8NoiseGateEnabled = obj.optBoolean("v8NoiseGateEnabled", HarmonyPreferences.DEFAULT_V8_NOISE_GATE),
-                notesDbPath = obj.optString("notesDbPath", ""),
                 quranDbPath = obj.optString("quranDbPath", ""),
                 engramWarmseedPath = obj.optString("engramWarmseedPath", ""),
                 frspecVocabPath = obj.optString("frspecVocabPath", ""),
@@ -660,7 +649,6 @@ class EngineLkgConfigStore(
             moeTopK = HarmonyPreferences.DEFAULT_MOE_TOP_K,
             twoPassPrefillEnabled = false,
             stateCacheEnabled = false,
-            v8ReflexFastpathEnabled = false,
             voiceHexagonNpuOffloadEnabled = false,
         )
     }

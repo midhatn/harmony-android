@@ -998,24 +998,16 @@ object TopBannerPriorityResolver {
 }
 
 // =============================================================================
-// UX #8B — Bilingual EN/AR Search Registry Strictly for DeveloperOptionsScreen
+// UX #8B — Consolidated 5-Section Bilingual EN/AR Search Registry for DeveloperOptionsScreen
+// (Pruned from 14 -> 5 clean sections in Harmony v5.0)
 // =============================================================================
 
 enum class DevOpsSectionId {
-    API_HUB_CTA,
-    BYOM_STORAGE,
-    ANSWER_STYLE_ENGINE,
-    PERSONALIZATION,
-    MEMORY,
-    WEB_RESEARCH,
-    PRIVACY_LEGAL,
-    MCP_SERVERS,
-    SAF_AND_AGENTS,
-    DISPLAY_VISION_CONTEXT,
-    ENGINE_ACCELERATORS,
-    V41_CONTROLS,
-    LOCAL_API_HERMES_NETWORK,
-    DIAGNOSTICS,
+    STORAGE_AND_MODELS,
+    ENGINE_AND_DISPLAY,
+    PERSONALIZATION_AND_MEMORY,
+    TOOLS_AND_INTEGRATIONS,
+    PRIVACY_AND_DIAGNOSTICS,
 }
 
 @Immutable
@@ -1030,106 +1022,80 @@ object DevOpsSearchRegistry {
 
     val sections: List<DevOpsSectionDescriptor> = listOf(
         DevOpsSectionDescriptor(
-            id = DevOpsSectionId.API_HUB_CTA,
-            keywordsEn = listOf("api hub", "openai", "sdk", "endpoints", "lan", "token", "server", "local api"),
-            keywordsAr = listOf("محطة", "خادم", "واجهة", "برمجة", "شبكة", "مفتاح"),
+            id = DevOpsSectionId.STORAGE_AND_MODELS,
+            keywordsEn = listOf(
+                "api hub", "openai", "sdk", "endpoints", "lan", "token", "server", "local api",
+                "byom", "custom model", "gguf", "q4rm", "q4img", "import", "saf", "storage",
+                "temp", "cache", "folder", "external",
+            ),
+            keywordsAr = listOf(
+                "محطة", "خادم", "واجهة", "برمجة", "شبكة", "مفتاح",
+                "نماذج", "مخصص", "استيراد", "تخزين", "ملفات", "مؤقتة", "مجلد", "خارجي",
+            ),
         ),
         DevOpsSectionDescriptor(
-            id = DevOpsSectionId.BYOM_STORAGE,
-            keywordsEn = listOf("byom", "custom model", "gguf", "q4rm", "q4img", "import", "saf", "storage", "temp", "cache", "sideload", "folder", "external"),
-            keywordsAr = listOf("نماذج", "مخصص", "استيراد", "تخزين", "ملفات", "مؤقتة", "مجلد", "خارجي"),
+            id = DevOpsSectionId.ENGINE_AND_DISPLAY,
+            keywordsEn = listOf(
+                "answer style", "instant", "balanced", "deep think", "swift", "overlay", "keep ready",
+                "background", "export", "markdown", "session cache",
+                "context", "32k", "64k", "128k", "vision", "ocr", "waraqa", "turath", "tashkeel",
+                "diacritics", "arabic", "font", "kitab", "hud", "stats", "performance",
+                "horizonkv", "horizon kv", "kv cache", "av video", "audio-visual", "video", "diarization",
+                "uthmani", "imla", "deskew", "page clean",
+                "npu", "hexagon", "accelerator", "moe", "top-k", "dflash2", "speculative", "draft",
+                "tree", "gpu", "prefill", "two-pass", "state cache", "prefix cache", "prewarm",
+                "rsi", "cecar", "ace", "cold-miss", "gsp", "pd-lru", "primal-dual", "lru", "moe cache",
+                "auto effort", "noise gate", "image", "studio", "flux", "rgba", "transparent",
+                "typography", "harmonizer", "cam++", "ced-tiny", "lr-asd", "arabic itn", "itn",
+            ),
+            keywordsAr = listOf(
+                "أسلوب", "الإجابة", "سريع", "متوازن", "عميق", "الخلفية", "تصدير", "جلسات", "ذاكرة الجلسات",
+                "سياق", "رؤية", "ورقة", "تراث", "تشكيل", "حركات", "عربي", "خطوط", "أداء", "إحصائيات",
+                "فيديو", "فيديو سمعي", "تمييز المتحدثين", "عثماني", "إملائي",
+                "مسرعات", "المحرك", "معالج", "مسودة", "تخزين", "مؤقت", "تسخين", "تخزين خبراء",
+                "صور", "استوديو", "شفاف", "خط عربي", "تناغم", "ضوضاء", "تلقائي", "التفريغ الصوتي",
+            ),
         ),
         DevOpsSectionDescriptor(
-            id = DevOpsSectionId.ANSWER_STYLE_ENGINE,
-            keywordsEn = listOf("answer style", "instant", "balanced", "deep think", "swift", "overlay", "keep ready", "background", "export", "markdown", "session cache"),
-            keywordsAr = listOf("أسلوب", "الإجابة", "سريع", "متوازن", "عميق", "الخلفية", "تصدير", "جلسات", "ذاكرة الجلسات"),
-        ),
-        DevOpsSectionDescriptor(
-            id = DevOpsSectionId.PERSONALIZATION,
+            id = DevOpsSectionId.PERSONALIZATION_AND_MEMORY,
             keywordsEn = listOf(
                 "personalize", "instructions", "tone", "voice", "tts", "neural", "speech", "rate",
-                "mic", "microphone", "audio", "verbatim", "ode", "transcription", "asr", "cohere",
-                "supertonic", "diarization", "itn", "arabic itn", "voice note",
+                "mic", "microphone", "audio", "verbatim", "transcription", "asr", "cohere",
+                "diarization", "itn", "arabic itn", "voice note",
+                "memory", "memories", "auto learn", "rules", "forget", "clear", "profile",
             ),
             keywordsAr = listOf(
                 "التخصيص", "تعليمات", "نبرة", "صوت", "صوتي", "سرعة", "ميكروفون", "نطق",
                 "تفريغ", "التفريغ الصوتي", "تمييز المتحدثين", "ملاحظات صوتية", "تطبيع الأرقام",
+                "الذاكرة", "ذكريات", "تعلم", "قواعد", "مسح",
             ),
         ),
         DevOpsSectionDescriptor(
-            id = DevOpsSectionId.MEMORY,
-            keywordsEn = listOf("memory", "memories", "auto learn", "rules", "notes", "forget", "clear", "profile"),
-            keywordsAr = listOf("الذاكرة", "ذكريات", "تعلم", "قواعد", "ملاحظات", "مسح"),
-        ),
-        DevOpsSectionDescriptor(
-            id = DevOpsSectionId.WEB_RESEARCH,
-            keywordsEn = listOf("web", "search", "research", "searxng", "tavily", "duckduckgo", "js reader", "serial team", "provider"),
-            keywordsAr = listOf("ويب", "بحث", "سيركس", "تافيلي", "فريق", "مصادر"),
-        ),
-        DevOpsSectionDescriptor(
-            id = DevOpsSectionId.PRIVACY_LEGAL,
-            keywordsEn = listOf("privacy", "legal", "consent", "policy", "disclaimer", "flag", "report", "delete all"),
-            keywordsAr = listOf("خصوصية", "قانوني", "موافقة", "بلاغات", "حذف"),
-        ),
-        DevOpsSectionDescriptor(
-            id = DevOpsSectionId.MCP_SERVERS,
-            keywordsEn = listOf("mcp", "server", "servers", "tools", "pc control", "pairing", "qr", "lan", "approval", "claude", "cursor"),
-            keywordsAr = listOf("خوادم", "أدوات", "تحكم", "الحاسوب", "اقتران", "موافقة"),
-        ),
-        DevOpsSectionDescriptor(
-            id = DevOpsSectionId.SAF_AND_AGENTS,
-            keywordsEn = listOf("saf", "workspace", "folder", "agent", "agents", "multi-agent", "cua", "sideload", "recovery", "restart", "battery", "appfunctions"),
-            keywordsAr = listOf("مساحة", "العمل", "وكيل", "وكلاء", "استعادة", "بطارية"),
-        ),
-        DevOpsSectionDescriptor(
-            id = DevOpsSectionId.DISPLAY_VISION_CONTEXT,
+            id = DevOpsSectionId.TOOLS_AND_INTEGRATIONS,
             keywordsEn = listOf(
-                "context", "32k", "64k", "128k", "vision", "ocr", "waraqa", "turath", "tashkeel",
-                "diacritics", "arabic", "font", "kitab", "hud", "stats", "performance",
-                "horizonkv", "horizon kv", "av video", "audio-visual", "video", "diarization",
-                "uthmani", "imla",
+                "mcp", "server", "servers", "tools", "pc control", "pairing", "qr", "lan", "approval", "claude", "cursor",
+                "web", "search", "research", "searxng", "tavily", "duckduckgo", "js reader", "serial team", "provider",
+                "saf", "workspace", "folder", "agent", "agents", "multi-agent", "cua", "webview", "recovery", "restart", "battery",
+                "port", "127.0.0.1", "localhost", "network", "api key", "rotate", "curl", "python", "hermes", "sdk", "custom url", "https", "endpoint",
             ),
             keywordsAr = listOf(
-                "سياق", "رؤية", "ورقة", "تراث", "تشكيل", "حركات", "عربي", "خطوط", "أداء", "إحصائيات",
-                "فيديو", "فيديو سمعي", "تمييز المتحدثين", "عثماني", "إملائي",
+                "خوادم", "أدوات", "تحكم", "الحاسوب", "اقتران", "موافقة",
+                "ويب", "بحث", "سيركس", "تافيلي", "فريق", "مصادر",
+                "مساحة", "العمل", "وكيل", "وكلاء", "استعادة", "بطارية",
+                "منفذ", "محلي", "شبكة", "مفتاح", "رابط", "اتصال",
             ),
         ),
         DevOpsSectionDescriptor(
-            id = DevOpsSectionId.ENGINE_ACCELERATORS,
+            id = DevOpsSectionId.PRIVACY_AND_DIAGNOSTICS,
             keywordsEn = listOf(
-                "npu", "hexagon", "accelerator", "moe", "top-k", "dflash2", "speculative", "draft",
-                "tree", "gpu", "prefill", "two-pass", "state cache", "prefix cache", "prewarm",
-                "rsi", "reflex", "cecar", "ace", "pd-lru", "primal-dual", "horizonkv", "horizon kv",
-                "voice npu", "cdsp",
-            ),
-            keywordsAr = listOf("مسرعات", "المحرك", "معالج", "مسودة", "تخزين", "مؤقت", "تسخين", "تخزين خبراء"),
-        ),
-        DevOpsSectionDescriptor(
-            id = DevOpsSectionId.V41_CONTROLS,
-            keywordsEn = listOf(
-                "v4.1", "v8", "reflex", "fastpath", "auto effort", "noise gate", "notes db",
-                "image", "studio", "flux", "ming", "rgba", "transparent", "typography", "harmonizer",
-                "cecar", "ace", "cold-miss", "gsp", "pd-lru", "primal-dual", "lru", "moe cache",
-                "horizonkv", "horizon kv", "kv cache", "av video", "audio-visual", "diarization",
-                "cam++", "ced-tiny", "lr-asd", "voice npu", "cdsp", "arabic itn", "itn",
-            ),
-            keywordsAr = listOf(
-                "صور", "استوديو", "شفاف", "خط عربي", "تناغم", "ضوضاء", "تلقائي",
-                "تخزين خبراء", "فيديو سمعي", "تمييز المتحدثين", "التفريغ الصوتي", "معالج الصوت",
-            ),
-        ),
-        DevOpsSectionDescriptor(
-            id = DevOpsSectionId.LOCAL_API_HERMES_NETWORK,
-            keywordsEn = listOf("port", "127.0.0.1", "localhost", "lan", "network", "api key", "rotate", "curl", "python", "hermes", "sdk", "custom url", "https", "endpoint"),
-            keywordsAr = listOf("منفذ", "محلي", "شبكة", "مفتاح", "رابط", "اتصال"),
-        ),
-        DevOpsSectionDescriptor(
-            id = DevOpsSectionId.DIAGNOSTICS,
-            keywordsEn = listOf(
+                "privacy", "legal", "consent", "policy", "disclaimer", "flag", "report", "delete all",
                 "diagnostics", "soc", "fastrpc", "self-test", "selftest", "ram", "thermal",
                 "telemetry", "kernel", "i8mm", "version", "copy", "pii", "silicon", "ace", "gsp",
             ),
-            keywordsAr = listOf("تشخيص", "اختبار", "حرارة", "معالج", "إصدار", "تقرير", "نسخ"),
+            keywordsAr = listOf(
+                "خصوصية", "قانوني", "موافقة", "بلاغات", "حذف",
+                "تشخيص", "اختبار", "حرارة", "معالج", "إصدار", "تقرير", "نسخ",
+            ),
         ),
     )
 

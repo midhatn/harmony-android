@@ -241,13 +241,12 @@ class HardwareLeaseMachine {
     }
 
     @Synchronized
-    fun resetToIdle() {
-        // Fail-closed invariant: NEVER silently clear FAULT_RECONCILE back to IDLE!
-        if (state == HardwareLeaseState.FAULT_RECONCILE) return
-        if (state != HardwareLeaseState.IDLE) {
-            state = HardwareLeaseState.IDLE
-            _history += HardwareLeaseState.IDLE
-        }
+    fun resetToIdle(): Boolean {
+        // Fail-closed invariant (#327): strictly honor HardwareLeaseMachinePolicy.
+        // NEVER silently clear FAULT_RECONCILE or bypass valid transition edges from active
+        // non-terminal states (SUSPENDING / VERIFYING_MEM_AVAIL / RUNNING_EPHEMERAL).
+        if (state == HardwareLeaseState.IDLE) return true
+        return transitionTo(HardwareLeaseState.IDLE)
     }
 }
 
@@ -535,8 +534,10 @@ class StageEtaEstimator(
     fun estimateTotalDurationMs(key: StageEtaKey, nowMs: Long = clockMs()): Long? {
         val b = buckets[key] ?: return null
         pruneExpired(b, nowMs)
-        if (b.samples.size < minSamples) return null
+        val requiredSamples = minSamples.coerceAtLeast(1)
+        if (b.samples.isEmpty() || b.samples.size < requiredSamples) return null
         val sorted = b.samples.map { it.durationMs }.sorted()
+        if (sorted.isEmpty()) return null
         val p90Idx = (ceil(0.90 * sorted.size).toInt() - 1).coerceIn(0, sorted.lastIndex)
         val p90Ms = sorted[p90Idx]
         return max(b.peakEwmaMs.toLong(), p90Ms)

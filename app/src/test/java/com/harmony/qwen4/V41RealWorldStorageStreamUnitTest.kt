@@ -98,16 +98,16 @@ class V41RealWorldStorageStreamUnitTest {
         assertTrue(storeSrc.contains("SELECT generated_media_json FROM messages WHERE generated_media_json != ''"))
         assertTrue(storeSrc.contains("refs += decodeGeneratedMediaJson(raw).generatedImageRefs"))
 
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
-        val toStoredSection = vmSrc.substringAfter("private fun ChatMessage.toStoredMessage(")
-            .substringBefore("private fun StoredMessage.toChatMessage(")
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
+        val toStoredSection = vmSrc.substringAfter("internal fun ChatMessage.toStoredMessage(")
+            .substringBefore("internal fun StoredMessage.toChatMessage(")
         assertTrue(toStoredSection.contains("generatedImageRefs = generatedImageRefs"))
         assertTrue(toStoredSection.contains("generatedImageAspect = generatedImageAspect"))
         assertTrue(toStoredSection.contains("harmonizedArabicText = harmonizedArabicText"))
         assertTrue(toStoredSection.contains("harmonizedArabicPresetWire = harmonizedArabicPresetWire"))
         assertTrue(toStoredSection.contains("officeArtifactPaths = officeArtifactPaths"))
 
-        val toChatSection = vmSrc.substringAfter("private fun StoredMessage.toChatMessage(")
+        val toChatSection = vmSrc.substringAfter("internal fun StoredMessage.toChatMessage(")
             .substringBefore("fun abortGeneration()")
         assertTrue(toChatSection.contains("generatedImageRefs = generatedImageRefs"))
         assertTrue(toChatSection.contains("generatedImageAspect = generatedImageAspect"))
@@ -362,7 +362,7 @@ class V41RealWorldStorageStreamUnitTest {
         assertEquals(2, tableData.colCount)
         assertEquals(listOf("v1", "v2"), tableData.rows.first().cells)
 
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("val activeStreamingMessage: StateFlow<ActiveStreamingMessageState>"))
         assertTrue(vmSrc.contains("val activeStreamingContent: StateFlow<String>"))
         assertTrue(vmSrc.contains("val activeStreamingReasoning: StateFlow<String>"))
@@ -446,9 +446,9 @@ class V41RealWorldStorageStreamUnitTest {
 
     @Test
     fun sendTurnAndImageTriggerDispatchDbAndFsIoOffMainThread() {
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
 
-        val completeSendSection = vmSrc.substringAfter("private fun completeSendMessageInternal(")
+        val completeSendSection = vmSrc.substringAfter("internal fun completeSendMessageInternal(")
             .substringBefore("fun regenerateFrom(")
         assertFalse(
             "completeSendMessageInternal on Main must NOT call memoryRepo.retrieveRelevant() synchronously",
@@ -459,14 +459,14 @@ class V41RealWorldStorageStreamUnitTest {
             completeSendSection.contains("backend = historyStore"),
         )
 
-        val sendInternalSection = vmSrc.substringAfter("private fun sendMessageInternal(")
-            .substringBefore("private fun completeSendMessageInternal(")
+        val sendInternalSection = vmSrc.substringAfter("internal fun sendMessageInternal(")
+            .substringBefore("internal fun completeSendMessageInternal(")
         assertTrue(sendInternalSection.contains("withContext(Dispatchers.IO)"))
         assertTrue(sendInternalSection.contains("memoryRepo.retrieveRelevant("))
         assertTrue(sendInternalSection.contains("DocumentPromptComposer.retrieveFollowUpChunksBlock("))
 
-        val imgStartSection = vmSrc.substringAfter("private fun startConversationalImageGeneration(")
-            .substringBefore("private fun handleImageProgressBroadcast(")
+        val imgStartSection = vmSrc.substringAfter("internal fun startConversationalImageGeneration(")
+            .substringBefore("internal fun handleImageProgressBroadcast(")
         val ioIdx = imgStartSection.indexOf("withContext(Dispatchers.IO)")
         val packIdx = imgStartSection.indexOf("ImageModelCatalog.findAllInstalledOfficialPacks(")
         val memIdx = imgStartSection.indexOf("MemoryGuard.readPhysicalMemInfo(")
@@ -479,7 +479,7 @@ class V41RealWorldStorageStreamUnitTest {
 
     @Test
     fun viewModelShrinkHonestyTrimDeduplicationVoiceReleaseAndStripedRgbaMatchSpec() {
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
 
         // [P0-5] shrinkEngineForLease returns honest shrinkRes.ok (not masked by trimRes.ok)
         val shrinkSection = vmSrc.substringAfter("override suspend fun shrinkEngineForLease(")
@@ -488,8 +488,8 @@ class V41RealWorldStorageStreamUnitTest {
         assertFalse("shrinkEngineForLease must not mask 409 behind trimRes.ok", shrinkSection.contains("shrinkRes.ok || trimRes.ok"))
 
         // [P0-5] :app executeElasticTrim trims local resources only (no duplicate loopback HTTP shrink/trim)
-        val trimSection = vmSrc.substringAfter("private fun executeElasticTrim(")
-            .substringBefore("fun setAppFunctionsEnabled(")
+        val trimSection = vmSrc.substringAfter("internal fun executeElasticTrim(")
+            .substringBefore("internal fun bindToEngineServiceIfNeeded(")
         assertTrue(trimSection.contains("MediaCache.clearMemoryCache()"))
         assertTrue(trimSection.contains("WaraqaOcrService.onTrimMemory("))
         assertTrue(trimSection.contains("offlineAudioOrchestrator.releaseNativeSession()"))
@@ -497,11 +497,11 @@ class V41RealWorldStorageStreamUnitTest {
         assertFalse(":app executeElasticTrim must not duplicate :engine HTTP trim", trimSection.contains("api.trimEngineMemory("))
 
         // [P1-6] Voice native session released before :image generation
-        val imgStartSection = vmSrc.substringAfter("private fun startConversationalImageGeneration(")
-            .substringBefore("private fun handleImageProgressBroadcast(")
+        val imgStartSection = vmSrc.substringAfter("internal fun startConversationalImageGeneration(")
+            .substringBefore("internal fun handleImageProgressBroadcast(")
         assertTrue(imgStartSection.contains("offlineAudioOrchestrator.releaseNativeSession()"))
         val ephemeralSection = vmSrc.substringAfter("override suspend fun runEphemeralImageBatch(")
-            .substringBefore("private fun handleImageProgressBroadcast(")
+            .substringBefore("internal fun handleImageProgressBroadcast(")
         assertTrue(ephemeralSection.contains("offlineAudioOrchestrator.releaseNativeSession()"))
 
         // [P2-4] Striped ARGB -> RGBA conversion matches WaraqaOcrSessionManager.argbPixelsToRgbaBytes bit-for-bit
@@ -552,7 +552,7 @@ class V41RealWorldStorageStreamUnitTest {
         // 1) Round-2 [P1]: ChatStreamEvent.Done/Error must NOT prematurely flip isGenerating = false
         //    before finally { coalescer.finish(emitIfClean = true) }, and abortGeneration() must commit
         //    _activeStreamingMessage into _ui.messages BEFORE clearActiveStreamingState().
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         val firstStreamErrorToDone = vmSrc.substringAfter("is ChatStreamEvent.Error -> {")
             .substringBefore("// Unified Built-in Office + Bidirectional MCP Tool-Call Execution Loop")
         assertFalse(

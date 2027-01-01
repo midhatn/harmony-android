@@ -215,7 +215,7 @@ class Fix08AndAnd02PlaySafeUnitTest {
         // Confirm WaraqaOcrService extracts libq4_img_skel.so and HarmonyViewModel wires NPU-idle provider
         val svcSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ocr/WaraqaOcrService.kt").readText()
         assertTrue(svcSrc.contains("DspSkelExtractor.extractImageSkelIfNeeded("))
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("WaraqaOcrService.setNpuIdleProvider"))
     }
 

@@ -258,7 +258,7 @@ class V41DeveloperOptionsControlsUnitTest {
         assertFalse(prefs.aceColdMissSkipEnabled)
         assertFalse(prefs.voiceHexagonNpuOffloadEnabled)
 
-        // Round-trip Balanced (CECAR) + ACE ON + explicit Voice NPU opt-in ON
+        // Round-trip Balanced (CECAR) + ACE ON; Voice Hexagon HMX removed in v5.0 -> stays permanently OFF
         prefs.moeCacheMode = MoeCacheMode.BALANCED_CECAR
         prefs.aceColdMissSkipEnabled = true
         prefs.voiceHexagonNpuOffloadEnabled = true
@@ -266,7 +266,7 @@ class V41DeveloperOptionsControlsUnitTest {
         val prefsReloaded = HarmonyPreferences(createMockContextWithPrefs(sp))
         assertEquals(MoeCacheMode.BALANCED_CECAR, prefsReloaded.moeCacheMode)
         assertTrue(prefsReloaded.aceColdMissSkipEnabled)
-        assertTrue(prefsReloaded.voiceHexagonNpuOffloadEnabled)
+        assertFalse("Voice Hexagon HMX removed in v5.0 -> stays OFF", prefsReloaded.voiceHexagonNpuOffloadEnabled)
 
         // Round-trip Voice NPU back OFF
         prefsReloaded.voiceHexagonNpuOffloadEnabled = false
@@ -276,7 +276,10 @@ class V41DeveloperOptionsControlsUnitTest {
         prefsReloaded.moeCacheMode = MoeCacheMode.MAX_SPEED_PD_LRU
         assertEquals(MoeCacheMode.MAX_SPEED_PD_LRU, prefs.moeCacheMode)
 
-        // Fail-closed on corrupt/unknown wire string stored on disk
+        // Fail-closed on corrupt/unknown wire string stored on disk (both v5 JSON flags & legacy key)
+        rawStore["v5_feature_flags_json"] = """{"v41_moe_cache_mode":"corrupt_unknown_policy"}"""
+        assertEquals(MoeCacheMode.LOSSLESS, prefs.moeCacheMode)
+        rawStore.remove("v5_feature_flags_json")
         rawStore["v41_moe_cache_mode"] = "corrupt_unknown_policy"
         assertEquals(MoeCacheMode.LOSSLESS, prefs.moeCacheMode)
         assertEquals(MoeCacheMode.LOSSLESS, MoeCacheMode.fromWire(null))

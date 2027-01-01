@@ -795,7 +795,7 @@ class V42IridisMirrorUndoRagUnitTest {
         assertTrue(dlSrc.contains("preResolvedEndpoint = if (idx == 0) preResolvedByUrl[candidateUrl] else null"))
 
         // Verify SAF workspace undo store checks are offloaded off Main thread and opaque SAF docIds fail safely
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         val setSafIdx = vmSrc.indexOf("fun setSafWorkspaceUri(")
         val setSafBody = vmSrc.substring(setSafIdx, (setSafIdx + 900).coerceAtMost(vmSrc.length))
         assertTrue("setSafWorkspaceUri must offload undo store reads onto Dispatchers.IO", setSafBody.contains("viewModelScope.launch(Dispatchers.IO)"))

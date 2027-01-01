@@ -263,14 +263,14 @@ class OfflineSpeechPolicyUnitTest {
         assertTrue(FeatureConsentType.VOICE.disclosure.contains("speech recognition", ignoreCase = true))
 
         val prefsSrc = resolveAppFile("src/main/java/com/harmony/qwen4/data/HarmonyPreferences.kt").readText()
-        assertTrue(prefsSrc.contains("KEY_VOICE_ONLINE_FALLBACK_CONSENT"))
+        assertTrue(prefsSrc.contains("\"voice_online_fallback_consented\""))
         val resetBlock = prefsSrc.substringAfter("fun resetFeatureConsents()").substringBefore("fun ensureApiKeyForLan()")
         assertTrue(
-            "HarmonyPreferences.resetFeatureConsents() must reset KEY_VOICE_ONLINE_FALLBACK_CONSENT",
-            resetBlock.contains("KEY_VOICE_ONLINE_FALLBACK_CONSENT"),
+            "HarmonyPreferences.resetFeatureConsents() must reset voice_online_fallback_consented",
+            resetBlock.contains("\"voice_online_fallback_consented\""),
         )
 
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         val vmResetBlock = vmSrc.substringAfter("fun resetFeatureConsents()").substringBefore("fun setThemeMode(")
         assertTrue(
             "HarmonyViewModel.resetFeatureConsents() must reset voiceOnlineFallbackConsented",

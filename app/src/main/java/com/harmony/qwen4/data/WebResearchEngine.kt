@@ -242,14 +242,14 @@ object WebResearchEngine {
 
     private val jinaRateMutex = Mutex()
     @Volatile
-    private var lastJinaRequestMs: Long = 0L
+    private var lastJinaRequestMs: Long = Long.MIN_VALUE
 
     fun resetTavilyCooldown() {
         tavilyCooldownUntilMs = 0L
     }
 
     fun resetJinaRateLimit() {
-        lastJinaRequestMs = 0L
+        lastJinaRequestMs = Long.MIN_VALUE
     }
 
     private val safePublicDns = object : Dns {
@@ -1761,22 +1761,33 @@ object WebResearchEngine {
         return ExtractedPage(title = title, excerpt = excerpt, cleanText = bounded)
     }
 
+    private fun monotonicNowMs(): Long = System.nanoTime() / 1_000_000L
+
     /**
      * Free zero-key JavaScript-capable Markdown page reader via `GET https://r.jina.ai/<url>`.
-     * Enforces strict public-HTTPS SSRF validation, `>= 3.2 s` client-side spacing (< 20 RPM),
+     * Enforces strict public-HTTPS SSRF validation, `>= 3.2 s` monotonic client-side spacing (< 20 RPM),
      * `<= 128 KiB` response cap, `safePublicDns`, and `followRedirects(false)`.
      */
     suspend fun fetchViaJinaReader(
         targetUrl: String,
         maxChars: Int = 2200,
-        nowMs: () -> Long = { System.currentTimeMillis() },
+        nowMs: () -> Long = { monotonicNowMs() },
     ): ExtractedPage? = withContext(Dispatchers.IO) {
         val readerUrl = buildJinaReaderUrl(targetUrl) ?: return@withContext null
         jinaRateMutex.withLock {
             val now = nowMs()
-            val elapsed = now - lastJinaRequestMs
-            if (lastJinaRequestMs > 0L && elapsed in 0 until JINA_MIN_INTERVAL_MS) {
-                delay(JINA_MIN_INTERVAL_MS - elapsed)
+            if (lastJinaRequestMs != Long.MIN_VALUE) {
+                val elapsed = now - lastJinaRequestMs
+                // Guard against backwards clock step if a caller injects wall-clock time (#353):
+                // never skip rate-limit spacing when elapsed < 0.
+                val waitMs = when {
+                    elapsed < 0L -> JINA_MIN_INTERVAL_MS
+                    elapsed < JINA_MIN_INTERVAL_MS -> JINA_MIN_INTERVAL_MS - elapsed
+                    else -> 0L
+                }
+                if (waitMs > 0L) {
+                    delay(waitMs)
+                }
             }
             lastJinaRequestMs = nowMs()
         }

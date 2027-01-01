@@ -1515,7 +1515,7 @@ val EnglishStrings = AppStrings(
         voicePresetLabel = "Voice Persona (6 Built-In Synthetic Voices)",
         voicePresetSyntheticCaption = "Built-in interpolated synthetic non-real voices only (zero real-person cloning or impersonation).",
         aboutModelLicensesTitle = "Open-Source & Open-Weight Model Attributions",
-        aboutVoiceLicensesBody = "• Qwen4-35B-A3B & Qwen3-4B (Qwen Team): Apache-2.0.\n• FLUX.2-klein-4B (Black Forest Labs): Apache-2.0.\n• Cohere Transcribe 2.0 (CohereLabs): Apache-2.0.\n• Supertonic-3 (Supertone Inc.): BigScience Open RAIL-M 1.0 (Attachment A use-based restrictions apply; bundled in assets/licenses/BIGSCIENCE_OPEN_RAIL_M.txt).\n• Smart Turn v3.2 (Daily / pipecat-ai): BSD-2-Clause.\n• Arabic ASR Inverse Text Normalization (sohaibt/arabic-itn, Copyright (c) 2026 Sohaib Thiab): MIT.\n• Nuqta-Arabic-OCR-0.8B & Waraqa OCR: Apache-2.0.\n• Tanzil Uthmani Quran Text (tanzil.net): CC BY 3.0 (100% verbatim).\n• Classical Arabic Prosody (ieasybooks/poetry-kitab): MIT.\n• Live Arabic Auto-Tashkeel (iEasyBooks / Tashkeel Kitab, derived from Kitab / Scheherazade New): MIT + SIL OFL 1.1 (bundled in assets/licenses/SIL_OFL_1_1.txt).\n• Legacy BYOM Voice Compat — Audar-TTS-V1-Flash: AudarAI Open License v1.0 (bundled in assets/licenses/AUDARAI_OPEN_LICENSE_1_0.txt).\n• Founding Community Auditor — Hashem Alamoudi (@abualhesh): 61 security, concurrency, DSP, JNI & quantization audit issues across harmony-hexagon-v81 (32) & harmony-android (29) (see CONTRIBUTORS.md).",
+        aboutVoiceLicensesBody = "• Qwen4-35B-A3B & Qwen3-4B (Qwen Team): Apache-2.0.\n• FLUX.2-klein-4B (Black Forest Labs): Apache-2.0.\n• Cohere Transcribe 2.0 (CohereLabs): Apache-2.0.\n• Smart Turn v3.2 (Daily / pipecat-ai): BSD-2-Clause.\n• Arabic ASR Inverse Text Normalization (sohaibt/arabic-itn, Copyright (c) 2026 Sohaib Thiab): MIT.\n• Waraqa Turath H=96 OCR: Apache-2.0.\n• Tanzil Uthmani Quran Text (tanzil.net): CC BY 3.0 (100% verbatim).\n• Classical Arabic Prosody (ieasybooks/poetry-kitab): MIT.\n• Live Arabic Auto-Tashkeel (iEasyBooks / Tashkeel Kitab, derived from Kitab / Scheherazade New): MIT + SIL OFL 1.1 (bundled in assets/licenses/SIL_OFL_1_1.txt).\n• Legacy BYOM Voice Compat — Audar-TTS-V1-Flash: AudarAI Open License v1.0 (bundled in assets/licenses/AUDARAI_OPEN_LICENSE_1_0.txt).\n• Founding Community Auditor — Hashem Alamoudi (@abualhesh): 61 security, concurrency, DSP, JNI & quantization audit issues across harmony-hexagon-v81 (32) & harmony-android (29) (see CONTRIBUTORS.md).",
         openAudarLicenseBtn = "AudarAI Open License v1.0",
     ),
     webResearchSectionTitle = "Web Research",
@@ -2066,7 +2066,7 @@ val ArabicStrings = AppStrings(
         voicePresetLabel = "شخصية الصوت (6 أصوات اصطناعية مدمجة)",
         voicePresetSyntheticCaption = "أصوات اصطناعية غير حقيقية مدمجة فقط (بدون تقليد أو استنساخ لأي شخص حقيقي).",
         aboutModelLicensesTitle = "تراخيص وإسنادات النماذج مفتوحة الأوزان",
-        aboutVoiceLicensesBody = "• \u2066Qwen4-35B-A3B\u2069 و \u2066Qwen3-4B (Qwen Team)\u2069: رخصة \u2066Apache-2.0\u2069.\n• \u2066FLUX.2-klein-4B (Black Forest Labs)\u2069: رخصة \u2066Apache-2.0\u2069.\n• \u2066Cohere Transcribe 2.0 (CohereLabs)\u2069: رخصة \u2066Apache-2.0\u2069.\n• \u2066Supertonic-3 (Supertone Inc.)\u2069: رخصة \u2066BigScience Open RAIL-M 1.0\u2069 (مع قيود الملحق \u2066A\u2069 المرفقة في \u2066assets/licenses/BIGSCIENCE_OPEN_RAIL_M.txt\u2069).\n• \u2066Smart Turn v3.2 (Daily / pipecat-ai)\u2069: رخصة \u2066BSD-2-Clause\u2069.\n• تطبيع النصوص الصوتية العربية (\u2066sohaibt/arabic-itn\u2069): رخصة \u2066MIT\u2069.\n• \u2066Nuqta-Arabic-OCR-0.8B\u2069 و \u2066Waraqa OCR\u2069: رخصة \u2066Apache-2.0\u2069.\n• نص القرآن العثماني (\u2066Tanzil — tanzil.net\u2069): رخصة \u2066CC BY 3.0\u2069 (حرفي \u2066100%\u2069).\n• محرك العروض العربي (\u2066ieasybooks/poetry-kitab\u2069): رخصة \u2066MIT\u2069.\n• التشكيل التلقائي الحي (\u2066iEasyBooks / Tashkeel Kitab\u2069 المشتق من \u2066Kitab / Scheherazade New\u2069): رخصة \u2066MIT + SIL OFL 1.1\u2069 (مرفقة في \u2066assets/licenses/SIL_OFL_1_1.txt\u2069).\n• التوافق المحلي السابق \u2066Audar-TTS-V1-Flash\u2069: رخصة \u2066AudarAI Open License v1.0\u2069.\n• المساهم المجتمعي المؤسِّس — هاشم العمودي (\u2066@abualhesh\u2069): \u206661\u2069 تقرير تدقيق في الأمان والتزامن و \u2066DSP\u2069 و \u2066JNI\u2069 عبر \u2066harmony-hexagon-v81\u2069 (\u206632\u2069) و \u2066harmony-android\u2069 (\u206629\u2069) (انظر \u2066CONTRIBUTORS.md\u2069).",
+        aboutVoiceLicensesBody = "• \u2066Qwen4-35B-A3B\u2069 و \u2066Qwen3-4B (Qwen Team)\u2069: رخصة \u2066Apache-2.0\u2069.\n• \u2066FLUX.2-klein-4B (Black Forest Labs)\u2069: رخصة \u2066Apache-2.0\u2069.\n• \u2066Cohere Transcribe 2.0 (CohereLabs)\u2069: رخصة \u2066Apache-2.0\u2069.\n• \u2066Smart Turn v3.2 (Daily / pipecat-ai)\u2069: رخصة \u2066BSD-2-Clause\u2069.\n• تطبيع النصوص الصوتية العربية (\u2066sohaibt/arabic-itn\u2069): رخصة \u2066MIT\u2069.\n• \u2066Waraqa Turath H=96 OCR\u2069: رخصة \u2066Apache-2.0\u2069.\n• نص القرآن العثماني (\u2066Tanzil — tanzil.net\u2069): رخصة \u2066CC BY 3.0\u2069 (حرفي \u2066100%\u2069).\n• محرك العروض العربي (\u2066ieasybooks/poetry-kitab\u2069): رخصة \u2066MIT\u2069.\n• التشكيل التلقائي الحي (\u2066iEasyBooks / Tashkeel Kitab\u2069 المشتق من \u2066Kitab / Scheherazade New\u2069): رخصة \u2066MIT + SIL OFL 1.1\u2069 (مرفقة في \u2066assets/licenses/SIL_OFL_1_1.txt\u2069).\n• التوافق المحلي السابق \u2066Audar-TTS-V1-Flash\u2069: رخصة \u2066AudarAI Open License v1.0\u2069.\n• المساهم المجتمعي المؤسِّس — هاشم العمودي (\u2066@abualhesh\u2069): \u206661\u2069 تقرير تدقيق في الأمان والتزامن و \u2066DSP\u2069 و \u2066JNI\u2069 عبر \u2066harmony-hexagon-v81\u2069 (\u206632\u2069) و \u2066harmony-android\u2069 (\u206629\u2069) (انظر \u2066CONTRIBUTORS.md\u2069).",
         openAudarLicenseBtn = "رخصة AudarAI Open v1.0",
     ),
     webResearchSectionTitle = "بحث الويب",
@@ -2478,116 +2478,37 @@ fun AppStrings.poetryCoupletContentDescription(
 }
 
 // =========================================================================
-// Harmony v4.0.0 (V8) Bilingual EN + AR Localization
-// (QuranMushafPipeline, UserNotesSheet, V8 Developer Options Controls)
+// Harmony v5.0 Bilingual EN + AR Localization
+// (QuranMushafPipeline & Engine Intelligence Controls)
 // =========================================================================
 
-// 2-Stage Quran Mushaf Photo Pipeline (Nuqta-0.8B Q4VLOCR -> /v1/harmony/quran/tajweed)
+// 3-Stage Quran Mushaf Photo Pipeline (Waraqa Turath H=96 -> /v1/harmony/quran/verify -> /v1/harmony/quran/tajweed)
 fun AppStrings.quranMushafStatusPill(elapsedMs: Double, tajweedVerified: Boolean): String {
     val sec = com.harmony.qwen4.ocr.WaraqaOcrSessionManager.formatElapsedSeconds(elapsedMs)
     return if (isArabic) {
         val secAr = sec.replace(" s", " ث")
-        if (tajweedVerified) "مصحف · نقطة OCR + تجويد ($secAr)" else "مصحف · نقطة OCR ($secAr)"
+        if (tajweedVerified) "مصحف · ورقة التراثية + تجويد ($secAr)" else "مصحف · ورقة التراثية ($secAr)"
     } else {
-        if (tajweedVerified) "Mushaf · Nuqta OCR + Tajweed ($sec)" else "Mushaf · Nuqta OCR ($sec)"
+        if (tajweedVerified) "Mushaf · Waraqa Turath + Tajweed ($sec)" else "Mushaf · Waraqa Turath ($sec)"
     }
 }
 
 val AppStrings.quranMushafPipelineLabel: String get() = if (isArabic) {
-    "مسار المصحف العثماني (نقطة 0.8B + تجويد)"
+    "مسار المصحف العثماني (ورقة التراثية H=96 + تجويد)"
 } else {
-    "Uthmani Mushaf Pipeline (Nuqta-0.8B + Tajweed)"
+    "Uthmani Mushaf Pipeline (Waraqa Turath H=96 + Tajweed)"
 }
 
-// User-Editable Bilingual Personal Memory UI (UserNotesSheet)
-val AppStrings.userNotesTitle: String get() = if (isArabic) "ملاحظاتي الشخصية" else "Personal Notes"
-val AppStrings.userNotesDrawerSubtitle: String get() = if (isArabic) {
-    "ذاكرة محلية قابلة للتعديل والمسح النهائي"
-} else {
-    "Editable local memory · permanent scrub-erase"
-}
-val AppStrings.userNotesPrivacyBadge: String get() = if (isArabic) {
-    "محفوظ محلياً فقط — الحذف يمسح البيانات من القرص نهائياً"
-} else {
-    "Stored locally only — erase permanently overwrites disk"
-}
-val AppStrings.userNotesEngineConnectedStatus: String get() = if (isArabic) {
-    "متصل بقاعدة الملاحظات المحلية للمحرك (0600)"
-} else {
-    "Connected to local engine notes database (0600)"
-}
-val AppStrings.userNotesLocalFallbackStatus: String get() = if (isArabic) {
-    "وضع التخزين المحلي الخاص (المحرك متوقف)"
-} else {
-    "Private local storage mode (engine stopped)"
-}
-val AppStrings.userNotesSearchPlaceholder: String get() = if (isArabic) {
-    "ابحث في ملاحظاتك بالعربية أو الإنجليزية…"
-} else {
-    "Search personal notes (English or Arabic)…"
-}
-val AppStrings.userNotesAddBtn: String get() = if (isArabic) "إضافة" else "Add"
-val AppStrings.userNotesAddDialogTitle: String get() = if (isArabic) "إضافة ملاحظة شخصية" else "Add Personal Note"
-val AppStrings.userNotesEditDialogTitle: String get() = if (isArabic) "تعديل الملاحظة" else "Edit Personal Note"
-val AppStrings.userNotesSubjectLabel: String get() = if (isArabic) "العنوان" else "Subject"
-val AppStrings.userNotesBodyLabel: String get() = if (isArabic) "المحتوى" else "Note"
-val AppStrings.userNotesTagsLabel: String get() = if (isArabic) "الوسوم (اختياري، مفصولة بفاصلة)" else "Tags (optional, comma-separated)"
-val AppStrings.userNotesEmptyTitle: String get() = if (isArabic) "لا توجد ملاحظات شخصية بعد" else "No personal notes yet"
-val AppStrings.userNotesEmptySubtitle: String get() = if (isArabic) {
-    "أضف تفضيلاتك أو حقائقك المهمة ليستخدمها المساعد محلياً دون أي سحابة."
-} else {
-    "Add preferences or facts you want Harmony to remember privately on this device."
-}
-val AppStrings.userNotesNoSearchHits: String get() = if (isArabic) "لا توجد ملاحظات مطابقة للبحث" else "No matching notes found"
-val AppStrings.userNotesEditDesc: String get() = if (isArabic) "تعديل الملاحظة" else "Edit note"
-val AppStrings.userNotesScrubEraseDesc: String get() = if (isArabic) "مسح نهائي من القرص" else "Permanently scrub-erase note"
-val AppStrings.userNotesScrubConfirmTitle: String get() = if (isArabic) "مسح الملاحظة نهائياً؟" else "Permanently Erase Note?"
-val AppStrings.userNotesScrubConfirmBody: String get() = if (isArabic) {
-    "سيتم الكتابة فوق بيانات هذه الملاحظة بالأصفار على القرص وإزالتها نهائياً دون إمكانية الاسترجاع."
-} else {
-    "This permanently overwrites the note bytes with zeros on disk and compacts storage. It cannot be undone."
-}
-val AppStrings.userNotesScrubEraseBtn: String get() = if (isArabic) "مسح نهائي" else "Erase Permanently"
-val AppStrings.userNotesScrubbedToast: String get() = if (isArabic) {
-    "تم مسح الملاحظة نهائياً من القرص"
-} else {
-    "Note permanently scrubbed from disk"
-}
-val AppStrings.userNotesRetryBtn: String get() = if (isArabic) "إعادة المحاولة" else "Retry"
-val AppStrings.userNotesOpenBtn: String get() = if (isArabic) "إدارة الملاحظات الشخصية" else "Manage Personal Notes"
-
-// V8 Developer Options Controls (Supertonic-3 Steps, Reflex Fastpath, Auto-Effort, Noise Gate, Notes DB)
+// Engine Intelligence Controls (Auto-Effort, Noise Gate)
 val AppStrings.devV8SectionTitle: String get() = if (isArabic) {
-    "ذكاء المحرك V8 والمسار السريع"
+    "ذكاء المحرك والمسار السريع"
 } else {
-    "V8 Engine Intelligence & Fastpath"
+    "Engine Intelligence & Runtime Controls"
 }
 val AppStrings.devV8SectionSubtitle: String get() = if (isArabic) {
-    "خيارات متقدمة لمحرك Harmony v4.0.0 — أعد تشغيل المحرك لتطبيق تغييرات البدء."
+    "خيارات متقدمة لمحرك Harmony v5.0 — أعد تشغيل المحرك لتطبيق تغييرات البدء."
 } else {
-    "Advanced Harmony v4.0.0 runtime flags — restart :engine to apply launch changes."
-}
-val AppStrings.devSupertonic3StepsTitle: String get() = if (isArabic) {
-    "خطوات صوت Supertonic-3 (44.1 kHz)"
-} else {
-    "Supertonic-3 TTS Steps (44.1 kHz)"
-}
-val AppStrings.devSupertonic3StepsSubtitle: String get() = if (isArabic) {
-    "5 خطوات للسرعة الافتراضية أو 8 خطوات لدقة استوديو أعلى (مع معالجة آمنة لألف الوصل)."
-} else {
-    "5 steps for fast mobile synthesis (default) or 8 steps for higher fidelity (Alif Wasla safe)."
-}
-val AppStrings.devSupertonic3Fast5Label: String get() = if (isArabic) "5 خطوات · سريع" else "5 steps · Fast"
-val AppStrings.devSupertonic3Hq8Label: String get() = if (isArabic) "8 خطوات · جودة عالية" else "8 steps · HQ"
-val AppStrings.devV8ReflexFastpathTitle: String get() = if (isArabic) {
-    "مسار Reflex الفوري (Tier-0 Fastpath)"
-} else {
-    "Tier-0 Reflex Fastpath"
-}
-val AppStrings.devV8ReflexFastpathSubtitle: String get() = if (isArabic) {
-    "يُجيب عن التحيات والأسئلة السريعة فورياً قبل إيقاظ NPU (--v8-reflex-fastpath)."
-} else {
-    "Routes greetings and trivial turns through the instant Tier-0 fastpath (--v8-reflex-fastpath)."
+    "Advanced Harmony v5.0 runtime flags — restart :engine to apply launch changes."
 }
 val AppStrings.devV8AutoEffortTitle: String get() = if (isArabic) {
     "جهد التفكير التلقائي (Auto Effort)"
@@ -2608,16 +2529,6 @@ val AppStrings.devV8NoiseGateSubtitle: String get() = if (isArabic) {
     "تضغط السجلات والبيانات العشوائية تلقائياً قبل NPU دون مساس بالنص العربي أو الكود (--v8-noise-gate)."
 } else {
     "Compacts Base64/log floods before NPU prefill with 0% false shedding on EN/AR/Quran/code (--v8-noise-gate)."
-}
-val AppStrings.devV8NotesDbTitle: String get() = if (isArabic) {
-    "قاعدة الملاحظات الشخصية المحلية (0600)"
-} else {
-    "Local Personal Notes DB (0600)"
-}
-val AppStrings.devV8NotesDbSubtitle: String get() = if (isArabic) {
-    "تُشغّل ذاكرة الملاحظات القابلة للتعديل والمسح النهائي في مجلد التطبيق الخاص (--notes-db)."
-} else {
-    "Enables editable zero-scrubbing personal notes inside app-private storage (--notes-db)."
 }
 
 // Localized Session Cache & Download ETA helpers (#160, #163)
@@ -3162,11 +3073,6 @@ val AppStrings.devTavilySavedToast: String get() = if (isArabic) "تم حفظ م
 val AppStrings.devTavilySaveFailedToast: String get() = if (isArabic) "تعذّر حفظ المفتاح بأمان" else "Could not store key securely"
 val AppStrings.devTavilyClearedToast: String get() = if (isArabic) "تم مسح مفتاح \u2066Tavily\u2069" else "Tavily key cleared"
 val AppStrings.devPrivacyPolicyOpenFailedToast: String get() = if (isArabic) "تعذّر فتح سياسة الخصوصية" else "Unable to open Privacy Policy"
-val AppStrings.devSideloadCuaOnToast: String get() = if (isArabic) "التحكم الشامل بالنظام: مفعّل" else "Sideload OS-Wide CUA: ON"
-val AppStrings.devSideloadCuaOffToast: String get() = if (isArabic) "التحكم الشامل بالنظام: متوقف" else "Sideload OS-Wide CUA: OFF"
-val AppStrings.devCuaStepStartedToast: String get() = if (isArabic) "بدأت خطوة التحكم بالنظام" else "CUA step started"
-val AppStrings.devCuaStepBlockedToast: String get() = if (isArabic) "تم حظر خطوة التحكم بالنظام" else "CUA step blocked"
-val AppStrings.devCuaStoppedToast: String get() = if (isArabic) "تم إيقاف التحكم بالنظام" else "Sideload CUA stopped"
 
 val AppStrings.devDisplayVisionContextTitle: String get() = if (isArabic) "العرض والرؤية والسياق" else "Display, Vision & Context"
 val AppStrings.devShowLivePerfTitle: String get() = if (isArabic) "إظهار إحصاءات الأداء الحية" else "Show live performance stats"

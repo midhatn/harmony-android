@@ -69,7 +69,7 @@ class SimplifiedThreePackUxUnitTest {
         assertEquals(13, core.size)
         assertTrue("HarmonyPackCatalog.CORE_PACK MUST be 100% live downloadable", HarmonyPackCatalog.CORE_PACK.isLiveDownloadable)
         assertEquals(
-            22_100_463_420L,
+            ModelCatalog.V8_CORE_TOTAL_BYTES,
             core.sumOf { it.sizeBytes + (it.companionArtifact?.sizeBytes ?: 0L) },
         )
         assertEquals(ModelCatalog.V8_CORE_TOTAL_BYTES, HarmonyPackCatalog.CORE_PACK.totalBytes)
@@ -82,7 +82,7 @@ class SimplifiedThreePackUxUnitTest {
         assertTrue(core.any { it.role == ModelRole.TOKENIZER && it.filename == ModelCatalog.TOKENIZER_FILENAME })
         assertTrue(core.any { it.role == ModelRole.ENGRAM && it.filename == ModelCatalog.ENGRAM_Q4_FILENAME })
         assertTrue(core.any { it.role == ModelRole.VISION && it.filename == ModelCatalog.VISION_FILENAME })
-        assertTrue(core.any { it.role == ModelRole.OCR_PACK && it.filename == ModelCatalog.V8_NUQTA_OCR_FILENAME })
+        assertTrue(core.any { it.role == ModelRole.OCR_PACK && it.filename == ModelCatalog.OCR_WARAQA_TURATH_H96_FILENAME })
         assertTrue(core.any { it.role == ModelRole.WARMSEED && it.filename == ModelCatalog.V8_PLE_WARMSEED_FILENAME })
         assertTrue(core.any { it.role == ModelRole.QURAN_DB && it.filename == ModelCatalog.V8_QURAN_DB_FILENAME })
         assertTrue(core.any { it.role == ModelRole.PROFILE && it.filename == ModelCatalog.V8_FRSPEC_VOCAB_FILENAME })
@@ -442,7 +442,7 @@ class SimplifiedThreePackUxUnitTest {
         assertEquals(ModelGeneration.SHARED, ModelCatalog.detectGeneration("rev7_experiment.q4rm"))
 
         // 5. ViewModel wires CORE_AI download via HarmonyPackCatalog + storage guard + companion pause + <10GB RAM guard
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.CORE_AI, effectiveCatalog)"))
         assertTrue(vmSrc.contains("HarmonyPackCatalog.packTransferFilenames(packId, cur.catalog)"))
         assertTrue(vmSrc.contains("HarmonyPackCatalog.isImageGenerationSupportedForRam(cur.hardwareCompatibility.totalRamBytes)"))

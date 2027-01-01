@@ -2086,10 +2086,9 @@ object ResumableHttpDownloader {
     ): Result {
         val validatorFile = File("${partFile.absolutePath}.validator")
         return try {
-            val actualSha = computeSha256(partFile)
             val normExpected = expectedSha256.trim().lowercase(Locale.ROOT)
-            // Fail closed on missing SHA-256 when pinned hash is required (official downloads),
-            // or any malformed/truncated non-blank expected SHA-256 (e.g. 63 chars or non-hex).
+            // Fail closed BEFORE streaming multi-GB SHA-256 (#319): reject missing pinned hash
+            // when required (official downloads) or malformed/truncated non-blank expected SHA-256.
             if (requireExpectedSha256 && !SHA256_HEX_64_RE.matches(normExpected)) {
                 partFile.delete()
                 if (metaFile.exists()) metaFile.delete()
@@ -2097,7 +2096,7 @@ object ResumableHttpDownloader {
                 return Result(
                     success = false,
                     destFile = destFile,
-                    sha256 = actualSha,
+                    sha256 = "",
                     error = "Missing or malformed pinned SHA-256 for ${destFile.name} (required for official downloads).",
                     usedUrl = usedUrl,
                     parallelUsed = parallelUsed,
@@ -2110,12 +2109,13 @@ object ResumableHttpDownloader {
                 return Result(
                     success = false,
                     destFile = destFile,
-                    sha256 = actualSha,
+                    sha256 = "",
                     error = "Malformed expected SHA-256 for ${destFile.name} (must be 64 hex chars).",
                     usedUrl = usedUrl,
                     parallelUsed = parallelUsed,
                 )
             }
+            val actualSha = computeSha256(partFile)
             if (normExpected.length == 64 && actualSha != normExpected) {
                 partFile.delete()
                 if (metaFile.exists()) metaFile.delete()

@@ -168,14 +168,14 @@ class V41DocsOfficeVideoHardeningUnitTest {
         )
 
         // 4. HarmonyViewModel runs ALL Turn-0 large-doc scoring & follow-up retrieval strictly on Dispatchers.IO
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
-        val completeSend = vmSrc.substringAfter("private fun completeSendMessageInternal(")
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
+        val completeSend = vmSrc.substringAfter("internal fun completeSendMessageInternal(")
             .substringBefore("fun regenerateFrom(")
         assertFalse("completeSendMessageInternal must not run DocumentChunker on Main", completeSend.contains("DocumentChunker.chunkDocument("))
         assertFalse("completeSendMessageInternal must not score large docs on Main", completeSend.contains("selectAndBuildLargeDocumentBlock("))
         assertFalse("completeSendMessageInternal must not retrieve follow-up chunks on Main", completeSend.contains("retrieveFollowUpChunksBlock("))
-        val sendInternal = vmSrc.substringAfter("private fun sendMessageInternal(")
-            .substringBefore("private fun completeSendMessageInternal(")
+        val sendInternal = vmSrc.substringAfter("internal fun sendMessageInternal(")
+            .substringBefore("internal fun completeSendMessageInternal(")
         assertTrue(sendInternal.contains("needsLargeDocTurn0Io"))
         assertTrue(sendInternal.contains("selectAndBuildLargeDocumentBlock("))
         assertTrue(sendInternal.contains("retrieveFollowUpChunksBlock("))

@@ -7,7 +7,6 @@ import com.harmony.qwen4.data.FullDuplexVoiceSession
 import com.harmony.qwen4.data.OfflineAudioOrchestrator
 import com.harmony.qwen4.data.ParsedWavPcm16
 import com.harmony.qwen4.data.VoiceNoteSegmentSearch
-import com.harmony.qwen4.mcp.HarmonyMcpToolHost
 import com.harmony.qwen4.mcp.InMemoryMcpConfigPersistence
 import com.harmony.qwen4.mcp.InMemoryMcpSecretStorage
 import com.harmony.qwen4.mcp.McpApprovalChoice
@@ -19,7 +18,6 @@ import com.harmony.qwen4.mcp.McpElicitationAction
 import com.harmony.qwen4.mcp.McpElicitationResponse
 import com.harmony.qwen4.mcp.McpFirewallAction
 import com.harmony.qwen4.mcp.McpLanMdnsDiscovery
-import com.harmony.qwen4.mcp.McpLocalServerHandler
 import com.harmony.qwen4.mcp.McpOAuthPkceClient
 import com.harmony.qwen4.mcp.McpPairUriParser
 import com.harmony.qwen4.mcp.McpPolicyFirewall
@@ -394,189 +392,6 @@ class WaveV31Mcp04Aud02Img01UnitTest {
     }
 
     // ---- 4. MCP-04: P3 Primitives (Resources/Prompts/Elicitation/Tasks) + OkHttp WebSocket Transport ----
-
-    @Test
-    fun mcp04P3ResourcesPromptsElicitationTasksOverHttpAndWebSocket() = runBlocking {
-        // 4A. HTTP Streamable P3 primitives against McpLocalServerHandler + elicitation/create stub
-        val fakeHost = object : HarmonyMcpToolHost {
-            override suspend fun harmonyChat(prompt: String, systemPrompt: String?, reasoningEffort: String?, maxTokens: Int?) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyOcrArabic(imageBase64: String, autoOrient: Boolean) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyGenerateImage(prompt: String, aspectRatio: String?, qualityMode: String?) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyStatus() =
-                McpToolCallResult(listOf(McpContentBlock.Text("""{"status":"ready","backend":"hexagon_v81"}""")))
-        }
-        val localHandler = McpLocalServerHandler(host = fakeHost, requireAuthProvider = { false })
-        localHandler.registerTaskStatus(
-            McpTaskStatus(taskId = "task-42", status = "working", statusMessage = "Indexing docs", progress = 40.0, total = 100.0),
-        )
-
-        SimpleHttpStub { ex ->
-            val req = runCatching { JSONObject(ex.body) }.getOrNull()
-            if (req?.optString("method") == "elicitation/create") {
-                return@SimpleHttpStub StubResp(
-                    200,
-                    JSONObject()
-                        .put("jsonrpc", "2.0")
-                        .put("id", req.get("id"))
-                        .put("result", McpElicitationResponse(McpElicitationAction.ACCEPT, JSONObject().put("folder", "/docs")).toJson())
-                        .toString(),
-                )
-            }
-            val res = runBlocking { localHandler.handleHttpRequest(ex.method, ex.path, ex.headers, ex.body) }
-            StubResp(res.statusCode, String(res.bodyBytes, Charsets.UTF_8), res.contentType, res.extraHeaders)
-        }.use { srv ->
-            val client = McpStreamableHttpClient()
-            val url = "${srv.baseUrl}/mcp"
-            val init = client.initialize(url)
-            assertEquals("Harmony", init.serverName)
-
-            val resources = client.listResources(url)
-            assertEquals(1, resources.size)
-            assertEquals(McpLocalServerHandler.RESOURCE_HARMONY_STATUS, resources[0].uri)
-            val readRes = client.readResource(url, McpLocalServerHandler.RESOURCE_HARMONY_STATUS)
-            assertTrue(readRes.contents.single().text.orEmpty().contains("hexagon_v81"))
-
-            val prompts = client.listPrompts(url)
-            assertEquals(1, prompts.size)
-            assertEquals(McpLocalServerHandler.PROMPT_HARMONY_ARABIC_OCR_SUMMARY, prompts[0].name)
-            val promptRes = client.getPrompt(url, prompts[0].name, mapOf("text" to "فاتورة 2026"))
-            assertEquals(1, promptRes.messages.size)
-            assertTrue((promptRes.messages[0].content as McpContentBlock.Text).text.contains("فاتورة 2026"))
-
-            val elicitResp = client.createElicitation(url, "Choose target folder")
-            assertEquals(McpElicitationAction.ACCEPT, elicitResp.action)
-            assertEquals("/docs", elicitResp.content?.optString("folder"))
-
-            val taskRunning = client.getTask(url, "task-42")
-            assertEquals("working", taskRunning.status)
-            assertFalse(taskRunning.isTerminal)
-            val taskCancelled = client.cancelTask(url, "task-42")
-            assertEquals("cancelled", taskCancelled.status)
-            assertTrue(taskCancelled.isTerminal)
-        }
-
-        // 4B. WebSocket URL transport security + live RFC 6455 OkHttp WebSocket client + bidirectional elicitation
-        assertEquals("http://127.0.0.1:8765/mcp", McpWebSocketRpcClient.validateAndNormalizeWsUrl("ws://127.0.0.1:8765/mcp"))
-        assertEquals("https://mcp.example.com/mcp", McpWebSocketRpcClient.validateAndNormalizeWsUrl("wss://mcp.example.com/mcp"))
-        try {
-            McpWebSocketRpcClient.validateAndNormalizeWsUrl("ws://public.example.com/mcp")
-            fail("Cleartext ws:// to public host MUST be blocked")
-        } catch (_: IllegalArgumentException) {
-            // expected
-        }
-
-        val serverSawElicitationReply = AtomicReference<JSONObject?>(null)
-        SimpleWebSocketStub(
-            onTextFrame = { frame, sendFrame ->
-                val obj = JSONObject(frame)
-                val method = obj.optString("method")
-                if (method.isEmpty() && obj.has("result")) {
-                    // Response to our server-initiated elicitation/create request
-                    serverSawElicitationReply.set(obj)
-                    return@SimpleWebSocketStub
-                }
-                if (!obj.has("id")) return@SimpleWebSocketStub
-                val id = obj.get("id")
-                when (method) {
-                    "initialize" -> sendFrame(
-                        JSONObject()
-                            .put("jsonrpc", "2.0")
-                            .put("id", id)
-                            .put(
-                                "result",
-                                JSONObject()
-                                    .put("protocolVersion", McpProtocolConstants.PROTOCOL_VERSION_2026)
-                                    .put("capabilities", JSONObject().put("tools", JSONObject()))
-                                    .put("serverInfo", JSONObject().put("name", "ws-mcp").put("version", "2.0")),
-                            )
-                            .toString(),
-                    )
-                    "tools/list" -> sendFrame(
-                        JSONObject()
-                            .put("jsonrpc", "2.0")
-                            .put("id", id)
-                            .put(
-                                "result",
-                                JSONObject().put(
-                                    "tools",
-                                    JSONArray().put(
-                                        JSONObject().put("name", "ws_ping").put("description", "Ping\u200B over WS"),
-                                    ),
-                                ),
-                            )
-                            .toString(),
-                    )
-                    "tools/call" -> {
-                        // Server triggers bidirectional elicitation/create before answering tools/call
-                        sendFrame(
-                            JSONObject()
-                                .put("jsonrpc", "2.0")
-                                .put("id", "elicit-srv-1")
-                                .put("method", "elicitation/create")
-                                .put("params", JSONObject().put("message", "Confirm remote sync?"))
-                                .toString(),
-                        )
-                        sendFrame(
-                            JSONObject()
-                                .put("jsonrpc", "2.0")
-                                .put("id", id)
-                                .put(
-                                    "result",
-                                    JSONObject()
-                                        .put("content", JSONArray().put(JSONObject().put("type", "text").put("text", "ws-pong")))
-                                        .put("isError", false),
-                                )
-                                .toString(),
-                        )
-                    }
-                    "tasks/get" -> sendFrame(
-                        JSONObject()
-                            .put("jsonrpc", "2.0")
-                            .put("id", id)
-                            .put("result", JSONObject().put("taskId", "ws-t1").put("status", "completed"))
-                            .toString(),
-                    )
-                }
-            },
-        ).use { wsSrv ->
-            val elicitationCount = AtomicInteger(0)
-            McpWebSocketRpcClient(
-                elicitationHandler = { req ->
-                    elicitationCount.incrementAndGet()
-                    assertEquals("Confirm remote sync?", req.message)
-                    McpElicitationResponse(McpElicitationAction.ACCEPT, JSONObject().put("confirm", "yes"))
-                },
-            ).use { wsClient ->
-                wsClient.connect("ws://127.0.0.1:${wsSrv.port}/mcp")
-                assertTrue(wsClient.isConnected)
-                val init = wsClient.initialize()
-                assertEquals("ws-mcp", init.serverName)
-                val tools = wsClient.listTools()
-                assertEquals(1, tools.size)
-                assertEquals("Ping over WS", tools[0].description) // ZWSP sanitized!
-                val callRes = wsClient.callTool("ws_ping")
-                assertEquals("ws-pong", callRes.combinedText)
-                val task = wsClient.getTask("ws-t1")
-                assertEquals("completed", task.status)
-                assertTrue(elicitationCount.get() >= 1)
-                // Brief wait for server stub to observe client's elicitation reply frame
-                var waited = 0
-                while (serverSawElicitationReply.get() == null && waited < 40) {
-                    Thread.sleep(25L)
-                    waited++
-                }
-                val reply = serverSawElicitationReply.get()
-                assertNotNull("Server must receive JSON-RPC elicitation/create reply over WebSocket", reply)
-                assertEquals("accept", reply!!.getJSONObject("result").getString("action"))
-                assertEquals("yes", reply.getJSONObject("result").getJSONObject("content").getString("confirm"))
-            }
-        }
-    }
-
-    // ---- 5. AUD-02: 50 Hz Streaming PCM Callback Barge-In + Timestamped Voice-Note Search + 2B Catalog ----
 
     @Test
     fun aud02StreamingPcm50HzChunkParityAndImmediateBargeInAbort() {

@@ -1390,8 +1390,8 @@ class McpEndpointRoamer(
          * `100.64.0.0/10`, Tailscale IPv6 ULA `fd7a:115c:a1e0::/48`) which survive cellular roaming.
          */
         fun isPrivateLanOnlyHost(endpointUrl: String): Boolean {
-            val host = endpointUrl.trim().toHttpUrlOrNull()?.host?.lowercase(Locale.ROOT)?.removeSurrounding("[", "]")
-                ?: return false
+            val rawHost = endpointUrl.trim().toHttpUrlOrNull()?.host ?: return false
+            val host = McpNetworkSecurityGuard.normalizeHostname(rawHost)
             if (host.isEmpty()) return false
             if (McpNetworkSecurityGuard.isLoopbackHostname(host)) return false
             if (host.endsWith(".ts.net")) return false

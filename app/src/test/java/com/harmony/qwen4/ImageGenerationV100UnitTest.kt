@@ -480,7 +480,7 @@ class ImageGenerationV100UnitTest {
             assertEquals(0, incDir.listFiles()?.size ?: 0)
 
             // Confirm HarmonyViewModel wipes Incognito image cache on cold startup AND Incognito exit
-            val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+            val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
             val initBlock = vmSrc.substringAfter("init {").substringBefore("private fun registerEngineReceiver()")
             assertTrue("Cold startup must wipe Incognito image cache", initBlock.contains("clearIncognitoImageCache"))
             val incToggleBlock = vmSrc.substringAfter("fun toggleIncognitoChat()").substringBefore("fun addManualMemory(")

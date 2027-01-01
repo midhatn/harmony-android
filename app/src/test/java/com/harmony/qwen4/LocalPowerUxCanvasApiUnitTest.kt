@@ -663,10 +663,10 @@ class LocalPowerUxCanvasApiUnitTest {
         assertTrue("Reconfigure must cancelAndJoin prior startJob before rebinding", reconfigBody.contains("prevStartJob?.cancelAndJoin()"))
         assertFalse("Reconfigure MUST NOT call launchEngine() from inside startJob", reconfigBody.contains("launchEngine("))
 
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("reconfigureRunningEngineLocalApi()"))
-        assertTrue(vmSrc.contains("private fun effectiveLocalServiceApiKey("))
-        assertTrue(vmSrc.contains("private fun effectiveLocalBindHost("))
+        assertTrue(vmSrc.contains("internal fun effectiveLocalServiceApiKey("))
+        assertTrue(vmSrc.contains("internal fun effectiveLocalBindHost("))
         assertTrue(vmSrc.contains("siliconSanityJob?.cancel()"))
         assertTrue(vmSrc.contains("SiliconSanityCheck.shouldDeferAutoRun("))
         assertTrue(vmSrc.contains("SiliconSanityCheck.shouldLatchSessionAutoRun("))

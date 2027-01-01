@@ -9,7 +9,6 @@ import com.harmony.qwen4.agent.CrossDeviceWorkflowTemplate
 import com.harmony.qwen4.agent.InMemoryAgentStateStore
 import com.harmony.qwen4.agent.ParallelAgentOrchestrator
 import com.harmony.qwen4.agent.TaskCapabilityEnvelope
-import com.harmony.qwen4.appfunctions.HarmonyAppFunctionsService
 import com.harmony.qwen4.data.ApiHubConfig
 import com.harmony.qwen4.data.AttachmentCacheKey
 import com.harmony.qwen4.data.ConversationCompactor
@@ -29,16 +28,11 @@ import com.harmony.qwen4.engine.ImageRenderJob
 import com.harmony.qwen4.engine.ImageRenderSlotResult
 import com.harmony.qwen4.engine.LiveMemorySnapshot
 import com.harmony.qwen4.engine.PipelineBlackboard
-import com.harmony.qwen4.mcp.HarmonyMcpToolHost
 import com.harmony.qwen4.mcp.McpContentBlock
-import com.harmony.qwen4.mcp.McpLocalHttpServer
-import com.harmony.qwen4.mcp.McpLocalServerHandler
 import com.harmony.qwen4.mcp.McpToolCallResult
 import com.harmony.qwen4.mcp.ParsedMcpToolCall
 import com.harmony.qwen4.ocr.WaraqaOcrBackend
 import com.harmony.qwen4.ocr.WaraqaOcrSessionManager
-import com.harmony.qwen4.reflex.ReflexBackend
-import com.harmony.qwen4.reflex.ReflexNativeEngine
 import com.harmony.qwen4.service.HarmonyImageService
 import com.harmony.qwen4.studio.WebUiProjectBundle
 import com.harmony.qwen4.ui.HarmonyViewModel
@@ -85,128 +79,6 @@ class CommunityVmSecurityAndUiRegressionUnitTest {
 
     // ---------------------------------------------------------------------------------------------
     // #165 [PR162-1] / #163 [C5-AND-2] / #159 [SEC-01..03]: McpLocalHttpServer bind/host/framing
-    // ---------------------------------------------------------------------------------------------
-
-    @Test
-    fun mcpLocalHttpServerRejectsSpoofedHostsIncompleteHeadersAndUnsupportedTransferEncoding() {
-        val okRes = McpToolCallResult(content = listOf(McpContentBlock.Text("ok")))
-        val dummyHost = object : HarmonyMcpToolHost {
-            override suspend fun harmonyChat(prompt: String, systemPrompt: String?, reasoningEffort: String?, maxTokens: Int?) = okRes
-            override suspend fun harmonyOcrArabic(imageBase64: String, autoOrient: Boolean) = okRes
-            override suspend fun harmonyGenerateImage(prompt: String, aspectRatio: String?, qualityMode: String?) = okRes
-            override suspend fun harmonyStatus() = okRes
-        }
-        val handler = McpLocalServerHandler(
-            host = dummyHost,
-            bearerTokenProvider = { "" },
-            requireAuthProvider = { false },
-            lanExposureProvider = { false },
-        )
-        val server = McpLocalHttpServer(handler = handler)
-        val port = server.start(bindHost = "127.0.0.1", port = 0, requireValidLanToken = "")
-        try {
-            assertFalse("Loopback bind must report isLanBound == false", server.isLanBound)
-            assertTrue(McpLocalHttpServer.isLoopbackBindHost("127.0.0.1"))
-            assertTrue(McpLocalHttpServer.isLoopbackBindHost("::1"))
-            assertFalse(McpLocalHttpServer.isLoopbackBindHost("0.0.0.0"))
-
-            // [SEC-03] Spoofed IPv6 suffix host must be rejected with 403
-            val spoofedV6Resp = sendRawHttp(
-                port = port,
-                raw = "POST /mcp HTTP/1.1\r\nHost: [::1]evil.example\r\nContent-Length: 2\r\n\r\n{}",
-            )
-            assertTrue("Expected 403 for [::1]evil.example, got: $spoofedV6Resp", spoofedV6Resp.startsWith("HTTP/1.1 403"))
-
-            // [SEC-03] Spoofed userinfo@host must be rejected with 403
-            val spoofedUserinfoResp = sendRawHttp(
-                port = port,
-                raw = "POST /mcp HTTP/1.1\r\nHost: localhost:80@evil.example\r\nContent-Length: 2\r\n\r\n{}",
-            )
-            assertTrue("Expected 403 for userinfo host, got: $spoofedUserinfoResp", spoofedUserinfoResp.startsWith("HTTP/1.1 403"))
-
-            // [SEC-03] Unsupported Transfer-Encoding (without Content-Length) must fail closed with 501
-            val teResp = sendRawHttp(
-                port = port,
-                raw = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nTransfer-Encoding: gzip\r\n\r\n{}",
-            )
-            assertTrue("Expected 501 for non-chunked Transfer-Encoding, got: $teResp", teResp.startsWith("HTTP/1.1 501"))
-
-            // [SEC-03] Conflicting Transfer-Encoding + Content-Length must fail closed with 400
-            val smuggleResp = sendRawHttp(
-                port = port,
-                raw = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}",
-            )
-            assertTrue("Expected 400 for TE+CL smuggling attempt, got: $smuggleResp", smuggleResp.startsWith("HTTP/1.1 400"))
-
-            // [SEC-03] Premature EOF before \r\n\r\n must fail closed with 400
-            val truncatedResp = sendRawHttp(
-                port = port,
-                raw = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n",
-                shutdownOutput = true,
-            )
-            assertTrue("Expected 400 for incomplete headers, got: $truncatedResp", truncatedResp.startsWith("HTTP/1.1 400"))
-
-            // Server must still be alive after handling malformed requests ([SEC-01])
-            assertTrue(server.isRunning)
-        } finally {
-            server.stop()
-            assertFalse(server.isLanBound)
-        }
-    }
-
-    // ---------------------------------------------------------------------------------------------
-    // #163 [C5-AND-3]: HarmonyAppFunctionsService cross-process IPC authorization & consent guard
-    // ---------------------------------------------------------------------------------------------
-
-    @Test
-    fun appFunctionsCrossProcessIpcBlocksPreApi36SpoofedPackagesAndSelfAssertedConsent() {
-        val preApi36 = HarmonyAppFunctionsService.validateCrossProcessIpcRequest(
-            callingUid = 10200,
-            myUid = 10100,
-            sdkInt = 35,
-            hasBindAppFunctionPermission = true,
-            functionId = "harmony_chat",
-            argsJson = "{}",
-            claimedCallerPackage = "com.evil.squatter",
-            claimedConsentGranted = true,
-            verifiedUidPackages = listOf("com.evil.squatter"),
-        )
-        assertFalse(preApi36.allowed)
-        assertEquals("unsupported_sdk_ipc", preApi36.errorCode)
-
-        val api36 = HarmonyAppFunctionsService.validateCrossProcessIpcRequest(
-            callingUid = 10200,
-            myUid = 10100,
-            sdkInt = 36,
-            hasBindAppFunctionPermission = true,
-            functionId = "harmony_chat",
-            argsJson = "{}",
-            claimedCallerPackage = "com.spoofed.pkg",
-            claimedConsentGranted = true,
-            verifiedUidPackages = listOf("com.real.caller"),
-        )
-        assertTrue(api36.allowed)
-        assertEquals("com.real.caller", api36.effectiveCallerPackage)
-        assertFalse("Cross-UID IPC must NEVER trust caller-supplied consent", api36.effectiveConsentGranted)
-
-        val hugePayload = "a".repeat(HarmonyAppFunctionsService.MAX_IPC_ARGS_BYTES + 16)
-        val tooBig = HarmonyAppFunctionsService.validateCrossProcessIpcRequest(
-            callingUid = 10100,
-            myUid = 10100,
-            sdkInt = 36,
-            hasBindAppFunctionPermission = true,
-            functionId = "harmony_chat",
-            argsJson = hugePayload,
-            claimedCallerPackage = "com.harmony.qwen4",
-            claimedConsentGranted = true,
-            verifiedUidPackages = listOf("com.harmony.qwen4"),
-        )
-        assertFalse(tooBig.allowed)
-        assertEquals("payload_too_large", tooBig.errorCode)
-    }
-
-    // ---------------------------------------------------------------------------------------------
-    // #159 [SEC-04] [SEC-05] [SEC-06] [SEC-07] [SEC-08]: Caller trust, share URI, Local Network, SSRF, HTML escape
     // ---------------------------------------------------------------------------------------------
 
     @Test
@@ -528,63 +400,6 @@ class CommunityVmSecurityAndUiRegressionUnitTest {
         val f2 = DspSkelExtractor.uniqueTmpFile(dir, "libq4_qnn_skel.so")
         assertNotEquals(f1.name, f2.name)
         assertTrue(f1.name.endsWith(".tmp"))
-    }
-
-    @Test
-    fun reflexNativeEngineCancelDoesNotBlockBehindGenerateLock() {
-        val generateEntered = CountDownLatch(1)
-        val allowGenerateExit = CountDownLatch(1)
-        val cancelInvoked = AtomicBoolean(false)
-        val fakeBackend = object : ReflexBackend {
-            override val isAvailable: Boolean = true
-            override val unavailableReason: String = ""
-            override fun open(q4rfPath: String, numThreads: Int, maxCtx: Int, coreMask: Long, busPaceMaxTokS: Float, verifySha256: Boolean): Long = 42L
-            override fun reset(handle: Long) = Unit
-            override fun setBusPace(handle: Long, maxTokS: Float): Int = 0
-            override fun setCoreAffinity(handle: Long, coreMask: Long): Long = 0L
-            override fun cancel(handle: Long) {
-                cancelInvoked.set(true)
-            }
-            override fun clearCancel(handle: Long) = Unit
-            override fun prefill(handle: Long, tokenIds: IntArray): Int = 0
-            override fun step(handle: Long, tokenId: Int, temperature: Float, topK: Int, topP: Float, seed: Long): Int = 0
-            override fun generate(handle: Long, promptIds: IntArray, maxNewTokens: Int, temperature: Float, topK: Int, topP: Float, seed: Long): IntArray {
-                generateEntered.countDown()
-                allowGenerateExit.await(2, TimeUnit.SECONDS)
-                return intArrayOf(7)
-            }
-            override fun getStatsJson(handle: Long): String = "{}"
-            override fun close(handle: Long) = Unit
-            override fun slotCreate(handle: Long): Int = 0
-            override fun slotReset(handle: Long, slotId: Int): Int = 0
-            override fun slotSelect(handle: Long, slotId: Int): Int = 0
-            override fun slotDestroy(handle: Long, slotId: Int): Int = 0
-            override fun setTpsCap(handle: Long, maxTps: Float): Int = 0
-            override fun routeIntentJson(
-                handle: Long,
-                promptIds: IntArray,
-                routeTokenIds: IntArray,
-                handleTokenIds: IntArray,
-                enforceNoneForLocal: Boolean,
-            ): String? = null
-        }
-        val engine = ReflexNativeEngine(backend = fakeBackend)
-        val dummyFile = tempFolder.newFile("reflex.q4rf").apply { writeBytes(ByteArray(16)) }
-        assertTrue(engine.openIfAvailable(dummyFile))
-
-        val worker = Thread { engine.generate(promptIds = intArrayOf(1, 2, 3)) }
-        worker.start()
-        assertTrue(generateEntered.await(1, TimeUnit.SECONDS))
-
-        val startNs = System.nanoTime()
-        engine.cancel()
-        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
-        assertTrue("Lock-free cancel() must not block on generate()", elapsedMs < 250L)
-        assertTrue(cancelInvoked.get())
-
-        allowGenerateExit.countDown()
-        worker.join(2_000L)
-        engine.close()
     }
 
     @Test

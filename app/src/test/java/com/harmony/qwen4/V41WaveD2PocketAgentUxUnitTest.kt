@@ -561,7 +561,7 @@ class V41WaveD2PocketAgentUxUnitTest {
         assertTrue(chatSrc.contains("AgentWebActionApprovalBottomCard("))
         assertTrue(chatSrc.contains("SessionAutoApproveChip("))
 
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("fun revokeSessionAutoApprove()"))
         assertTrue(vmSrc.contains("mcpServerStore.clearAlwaysAllowedTools("))
     }
@@ -669,12 +669,12 @@ class V41WaveD2PocketAgentUxUnitTest {
         assertEquals("Final reply", updatedInPlace.last().content)
 
         // 5. Source-level invariants for [P1-1] & [P1-2] in HarmonyViewModel
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("protectedInFlightMessageId = inFlightMsgIdForConv"))
         assertTrue(vmSrc.contains("DrawerStatusBadgeResolver.reconcileReattachedStreamingMessage("))
         assertTrue(vmSrc.contains("DrawerStatusBadgeResolver.upsertFinalizedAssistantMessage("))
-        assertTrue(vmSrc.contains("if (isViewingThisTurn) {\n                    _streamingContextUsedTokens.value = used"))
-        assertTrue(vmSrc.contains("HarmonyStreamKeepAliveService.withTeardownWakeLockGrace(appContext) {\n                                checkpointCoordinator.runFinalWrite {"))
+        assertTrue(Regex("""if \(isViewingThisTurn\) \{\s+_streamingContextUsedTokens\.value = used""").containsMatchIn(vmSrc))
+        assertTrue(Regex("""HarmonyStreamKeepAliveService\.withTeardownWakeLockGrace\(appContext\) \{\s+checkpointCoordinator\.runFinalWrite \{""").containsMatchIn(vmSrc))
 
         val toggleSection = vmSrc.substringAfter("fun toggleIncognitoChat()").substringBefore("fun addManualMemory(")
         assertTrue(
@@ -815,16 +815,17 @@ class V41WaveD2PocketAgentUxUnitTest {
         assertEquals(TopBannerKind.INCOGNITO_ACTIVE, resInspecting.primary?.kind)
         assertEquals(1, resInspecting.overflowCount)
 
-        // 8B: Bilingual EN + AR DevOps search filter (normalized Arabic Alef/Teh-Marbuta/Harakat)
+        // 8B: Bilingual EN + AR DevOps search filter across consolidated 5 v5.0 sections
+        assertEquals(5, DevOpsSectionId.entries.size)
         assertEquals(DevOpsSectionId.entries.toSet(), DevOpsSearchRegistry.matchingSections(""))
-        assertTrue(DevOpsSectionId.DISPLAY_VISION_CONTEXT in DevOpsSearchRegistry.matchingSections("tashkeel"))
-        assertTrue(DevOpsSectionId.DISPLAY_VISION_CONTEXT in DevOpsSearchRegistry.matchingSections("تَشكِيل"))
-        assertTrue(DevOpsSectionId.MEMORY in DevOpsSearchRegistry.matchingSections("الذاكره"))
-        assertTrue(DevOpsSectionId.MCP_SERVERS in DevOpsSearchRegistry.matchingSections("mcp"))
-        assertTrue(DevOpsSectionId.LOCAL_API_HERMES_NETWORK in DevOpsSearchRegistry.matchingSections("منفذ"))
-        assertTrue(DevOpsSectionId.DIAGNOSTICS in DevOpsSearchRegistry.matchingSections("تشخيص"))
-        assertTrue(DevOpsSectionId.ENGINE_ACCELERATORS in DevOpsSearchRegistry.matchingSections("npu"))
-        assertTrue(DevOpsSectionId.ANSWER_STYLE_ENGINE in DevOpsSearchRegistry.matchingSections("swift"))
+        assertTrue(DevOpsSectionId.ENGINE_AND_DISPLAY in DevOpsSearchRegistry.matchingSections("tashkeel"))
+        assertTrue(DevOpsSectionId.ENGINE_AND_DISPLAY in DevOpsSearchRegistry.matchingSections("تَشكِيل"))
+        assertTrue(DevOpsSectionId.PERSONALIZATION_AND_MEMORY in DevOpsSearchRegistry.matchingSections("الذاكره"))
+        assertTrue(DevOpsSectionId.TOOLS_AND_INTEGRATIONS in DevOpsSearchRegistry.matchingSections("mcp"))
+        assertTrue(DevOpsSectionId.TOOLS_AND_INTEGRATIONS in DevOpsSearchRegistry.matchingSections("منفذ"))
+        assertTrue(DevOpsSectionId.PRIVACY_AND_DIAGNOSTICS in DevOpsSearchRegistry.matchingSections("تشخيص"))
+        assertTrue(DevOpsSectionId.ENGINE_AND_DISPLAY in DevOpsSearchRegistry.matchingSections("npu"))
+        assertTrue(DevOpsSectionId.ENGINE_AND_DISPLAY in DevOpsSearchRegistry.matchingSections("swift"))
         assertTrue(DevOpsSearchRegistry.matchingSections("zz_nonexistent_token_999").isEmpty())
 
         // 8C: Unified-diff classifier + stats + mathematical WCAG 2.2 AA contrast (>= 4.5:1)

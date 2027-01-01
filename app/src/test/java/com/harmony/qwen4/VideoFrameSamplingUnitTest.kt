@@ -147,7 +147,7 @@ class VideoFrameSamplingUnitTest {
         assertTrue(encoderSrc.contains("MediaMetadataRetriever.OPTION_CLOSEST_SYNC"))
         assertTrue(encoderSrc.contains("MediaMetadataRetriever.OPTION_CLOSEST"))
         assertTrue(encoderSrc.contains("computeAdaptiveVideoSamplingPlan"))
-        val vmSrc = File(root, "src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("MediaEncoder.encodeVideoFrames("))
         assertFalse(vmSrc.contains("Extracting 4 video frames"))
     }

@@ -69,10 +69,14 @@ class ShareTrampolineActivity : Activity() {
                 if (payload.extraSubject.isNotEmpty()) {
                     putExtra(Intent.EXTRA_SUBJECT, payload.extraSubject)
                 }
-                if (includeUriGrants && payload.safeContentUris.isNotEmpty()) {
+                if (payload.safeContentUris.isNotEmpty()) {
+                    // Always preserve EXTRA_STREAM even on SecurityException fallback (#342);
+                    // omit only cross-task ClipData + FLAG_GRANT_READ_URI_PERMISSION when includeUriGrants=false.
                     val primaryUri = Uri.parse(payload.safeContentUris.first())
                     putExtra(Intent.EXTRA_STREAM, primaryUri)
-                    clipData = buildUriClipData(payload.safeContentUris.take(1))
+                    if (includeUriGrants) {
+                        clipData = buildUriClipData(payload.safeContentUris.take(1))
+                    }
                 }
             }
             Intent.ACTION_SEND_MULTIPLE -> {
@@ -83,10 +87,12 @@ class ShareTrampolineActivity : Activity() {
                 if (payload.extraSubject.isNotEmpty()) {
                     putExtra(Intent.EXTRA_SUBJECT, payload.extraSubject)
                 }
-                if (includeUriGrants && payload.safeContentUris.isNotEmpty()) {
+                if (payload.safeContentUris.isNotEmpty()) {
                     val parsedUris = ArrayList(payload.safeContentUris.map { Uri.parse(it) })
                     putParcelableArrayListExtra(Intent.EXTRA_STREAM, parsedUris)
-                    clipData = buildUriClipData(payload.safeContentUris)
+                    if (includeUriGrants) {
+                        clipData = buildUriClipData(payload.safeContentUris)
+                    }
                 }
             }
         }

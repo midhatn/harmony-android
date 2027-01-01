@@ -968,7 +968,7 @@ class V422DataVmApiHardeningUnitTest {
         assertTrue("Cooperative suspend verifyF2ArabicWithOcr MUST cancel immediately", ocrCancelled.get())
 
         // Method-scoped HarmonyViewModel verification for #243.7, #243.4, and #329
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         val f2Start = vmSrc.indexOf("verifyF2ArabicWithOcr = {")
         assertTrue(f2Start > 0)
         val f2End = vmSrc.indexOf("withContext(Dispatchers.IO)", f2Start)
@@ -978,12 +978,12 @@ class V422DataVmApiHardeningUnitTest {
             .joinToString("\n")
         assertFalse("verifyF2ArabicWithOcr MUST NOT call runBlocking (#243.7/#248)", f2CodeOnly.contains("runBlocking"))
 
-        val p2cMethod = extractMethodBlock(vmSrc, "private suspend fun executeLivePictureToCodeOnBitmap(")
+        val p2cMethod = extractMethodBlock(vmSrc, "internal suspend fun executeLivePictureToCodeOnBitmap(")
         assertTrue(
             "executeLivePictureToCodeOnBitmap must rethrow CancellationException (#243.4)",
             p2cMethod.contains("catch (ce: CancellationException)"),
         )
-        val progMethod = extractMethodBlock(vmSrc, "private fun handleImageProgressBroadcast(")
+        val progMethod = extractMethodBlock(vmSrc, "internal fun handleImageProgressBroadcast(")
         assertTrue(
             "handleImageProgressBroadcast must forward remoteEpoch (#329)",
             progMethod.contains("remoteEpoch = progressEpoch"),

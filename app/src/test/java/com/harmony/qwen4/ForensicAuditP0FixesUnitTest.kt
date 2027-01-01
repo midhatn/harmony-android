@@ -604,7 +604,7 @@ class ForensicAuditP0FixesUnitTest {
             ModelCatalog.TOKENIZER_FILENAME,
             ModelCatalog.ENGRAM_Q4_FILENAME,
             ModelCatalog.VISION_FILENAME,
-            ModelCatalog.V8_NUQTA_OCR_FILENAME,
+            ModelCatalog.OCR_WARAQA_TURATH_H96_FILENAME,
             ModelCatalog.V8_PLE_WARMSEED_FILENAME,
             ModelCatalog.V8_QURAN_DB_FILENAME,
         )

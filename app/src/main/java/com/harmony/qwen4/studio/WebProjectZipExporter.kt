@@ -75,17 +75,44 @@ object WebProjectZipExporter {
 
         for ((relPath, bytes) in bundle.assets.entries.sortedByDescending { it.key.length }) {
             val cleanRel = relPath.removePrefix("./")
+            val mimeType = mimeTypeForAssetPath(cleanRel)
             val b64 = Base64.getEncoder().encodeToString(bytes)
-            val dataUri = "data:image/png;base64,$b64"
-            // Replace `./assets/...` before `assets/...` so `src="./assets/hero.png"` never becomes
-            // broken `src="./data:image/png;base64,..."`.
-            html = html.replace("./$cleanRel", dataUri)
-            html = html.replace(cleanRel, dataUri)
+            val dataUri = "data:$mimeType;base64,$b64"
+            // Anchored quote / CSS url(...) replacement (#374): never corrupts longer sibling
+            // filenames (e.g. `assets/a.png` inside `assets/a.png.bak` or `other/assets/a.png`)
+            // and preserves exact per-extension MIME types using a lambda replacement overload.
+            val anchoredRe = Regex(
+                """(["'(]\s*)(?:\./)?${Regex.escape(cleanRel)}(?=\s*["')])""",
+            )
+            html = anchoredRe.replace(html) { m -> "${m.groupValues[1]}$dataUri" }
         }
         if (!html.contains(ArtifactExtractor.STRICT_OFFLINE_CSP)) {
             html = ArtifactExtractor.injectStrictOfflineCsp(html)
         }
         return html
+    }
+
+    internal fun mimeTypeForAssetPath(relPath: String): String {
+        val ext = relPath.substringAfterLast('.', "").lowercase(java.util.Locale.ROOT)
+        return when (ext) {
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "svg" -> "image/svg+xml"
+            "ico" -> "image/x-icon"
+            "avif" -> "image/avif"
+            "bmp" -> "image/bmp"
+            "woff2" -> "font/woff2"
+            "woff" -> "font/woff"
+            "ttf" -> "font/ttf"
+            "otf" -> "font/otf"
+            "css" -> "text/css"
+            "js", "mjs" -> "application/javascript"
+            "json" -> "application/json"
+            "txt" -> "text/plain"
+            else -> "application/octet-stream"
+        }
     }
 
     private val STYLES_LINK_RE = Regex("""<link[^>]+href=["'](?:\./)?styles\.css["'][^>]*>""", RegexOption.IGNORE_CASE)

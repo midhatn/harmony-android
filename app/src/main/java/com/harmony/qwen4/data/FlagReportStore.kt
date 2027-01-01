@@ -12,7 +12,7 @@ import java.util.UUID
 /**
  * Privacy-preserving local storage for Google Play's mandatory Generative AI
  * "Report / Flag Output" mechanism across all 4 offline AI pillars:
- * Chat, Image Studio, Live Voice, and Waraqa/Nuqta OCR.
+ * Chat, Image Studio, Live Voice, and Waraqa Turath OCR.
  *
  * Strictly zero silent network uploads: reports are stored locally in app-private storage
  * with a SHA-256 fingerprint of the flagged output (not raw user prompts or media) and can
@@ -185,7 +185,7 @@ object FlagReportStore {
         category = category,
         note = note,
         assistantOutput = "voice:$spokenOrCaptionText",
-        modelProfile = modelProfile.ifBlank { "cohere-supertonic3-voice" },
+        modelProfile = modelProfile.ifBlank { "harmony-offline-voice" },
         redactLocally = redactLocally,
         nowMs = nowMs,
         modality = Modality.VOICE,
@@ -204,7 +204,7 @@ object FlagReportStore {
         category = category,
         note = note,
         assistantOutput = "ocr:$extractedOcrText",
-        modelProfile = modelProfile.ifBlank { "waraqa-nuqta-ocr" },
+        modelProfile = modelProfile.ifBlank { "waraqa-turath-ocr" },
         redactLocally = redactLocally,
         nowMs = nowMs,
         modality = Modality.OCR,
