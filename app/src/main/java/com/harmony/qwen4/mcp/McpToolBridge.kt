@@ -8,6 +8,10 @@ import com.harmony.qwen4.data.DocumentChunkStoreBackend
 import com.harmony.qwen4.data.MediaAttachment
 import com.harmony.qwen4.data.ToolCallRecord
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.SecureRandom
@@ -102,6 +106,10 @@ class McpToolBridge(
 ) {
     private val postTaintApprovedTools = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private val taintGenerations = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private val oauthRefreshMutexes = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
+
+    private fun refreshMutexFor(serverId: String): Mutex =
+        oauthRefreshMutexes.computeIfAbsent(serverId) { Mutex() }
 
     private fun taintGenFor(convId: String): Int = taintGenerations[convId.trim().ifBlank { DEFAULT_SPILL_CONV_ID }] ?: 0
 
@@ -358,19 +366,54 @@ class McpToolBridge(
             -> NoAuthMcpProvider
             McpAuthMode.BEARER -> StaticBearerMcpProvider { store.getBearerToken(server.id) }
             McpAuthMode.OAUTH_PKCE_PIN -> object : McpAuthorizationProvider {
+                @Volatile
+                private var lastServedAccessToken: String? = null
+
                 override suspend fun authorizationHeader(forceRefresh: Boolean): String? {
-                    val existing = store.getOAuthTokens(server.id) ?: return null
-                    val shouldRefresh = forceRefresh || existing.isExpiredOrExpiringSoon(clockMs())
-                    val active = if (shouldRefresh && existing.refreshToken.isNotBlank() && existing.tokenEndpoint.isNotBlank()) {
-                        runCatching {
-                            val refreshed = oauthClient.refreshAccessToken(existing)
-                            store.saveOAuthTokens(server.id, refreshed)
-                            refreshed
-                        }.getOrDefault(existing)
+                    val beforeLock = store.getOAuthTokens(server.id) ?: return null
+                    val needsRefreshBeforeLock = forceRefresh || beforeLock.isExpiredOrExpiringSoon(clockMs())
+                    val active = if (
+                        needsRefreshBeforeLock &&
+                        beforeLock.refreshToken.isNotBlank() &&
+                        beforeLock.tokenEndpoint.isNotBlank()
+                    ) {
+                        // Single-flight per-server OAuth 2.1 refresh (#320): serialize concurrent callers
+                        // and re-check stored tokens inside the lock so rotating refresh tokens are never
+                        // burned twice or overwritten by stale responses; rethrow CancellationException (#243.2).
+                        refreshMutexFor(server.id).withLock {
+                            val latest = store.getOAuthTokens(server.id) ?: return@withLock null
+                            val priorToken = lastServedAccessToken ?: beforeLock.accessToken
+                            val alreadyRotated = latest.accessToken.isNotBlank() &&
+                                priorToken.isNotBlank() &&
+                                latest.accessToken != priorToken &&
+                                !latest.isExpiredOrExpiringSoon(clockMs())
+                            val stillNeedsRefresh = if (forceRefresh) {
+                                !alreadyRotated
+                            } else {
+                                latest.isExpiredOrExpiringSoon(clockMs())
+                            }
+                            if (stillNeedsRefresh && latest.refreshToken.isNotBlank() && latest.tokenEndpoint.isNotBlank()) {
+                                try {
+                                    val refreshed = oauthClient.refreshAccessToken(latest)
+                                    store.saveOAuthTokens(server.id, refreshed)
+                                    refreshed
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (t: Throwable) {
+                                    if (!currentCoroutineContext().isActive) {
+                                        throw CancellationException("OAuth token refresh cancelled", t)
+                                    }
+                                    latest
+                                }
+                            } else {
+                                latest
+                            }
+                        } ?: return null
                     } else {
-                        existing
+                        beforeLock
                     }
                     return if (active.accessToken.isNotBlank()) {
+                        lastServedAccessToken = active.accessToken
                         "${active.tokenType.ifBlank { "Bearer" }} ${active.accessToken}"
                     } else {
                         null

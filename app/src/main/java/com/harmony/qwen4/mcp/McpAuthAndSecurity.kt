@@ -7,8 +7,14 @@ import android.net.Uri
 import android.os.Bundle
 import androidx.compose.runtime.Immutable
 import com.harmony.qwen4.data.SecureKeyVault
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.Dns
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -44,6 +50,8 @@ import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.SSLSession
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 enum class McpAuthMode(val wire: String) {
     NONE("none"),
@@ -693,6 +701,8 @@ object McpNetworkSecurityGuard {
         }
     }
 
+    private val sharedBaseOkHttpClient: OkHttpClient by lazy { OkHttpClient() }
+
     fun buildSecureOkHttpClient(
         tier: McpNetworkTier = McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE,
         connectTimeoutSec: Long = 8L,
@@ -700,9 +710,20 @@ object McpNetworkSecurityGuard {
         writeTimeoutSec: Long = 15L,
         callTimeoutSec: Long = 60L,
         delegateDns: Dns = Dns.SYSTEM,
+        baseClient: OkHttpClient? = null,
     ): OkHttpClient {
-        val tieredDns = McpTieredDns(tier = tier, delegate = delegateDns)
-        return OkHttpClient.Builder()
+        val resolvedDelegateDns = when {
+            delegateDns !== Dns.SYSTEM -> if (delegateDns is McpTieredDns) delegateDns.delegate else delegateDns
+            baseClient != null -> {
+                val existing = baseClient.dns
+                if (existing is McpTieredDns) existing.delegate else existing
+            }
+            else -> Dns.SYSTEM
+        }
+        val tieredDns = McpTieredDns(tier = tier, delegate = resolvedDelegateDns)
+        val builder = (baseClient ?: sharedBaseOkHttpClient).newBuilder()
+        builder.interceptors().removeAll { it is McpTransportSecurityInterceptor }
+        return builder
             .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
             .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
             .writeTimeout(writeTimeoutSec, TimeUnit.SECONDS)
@@ -717,7 +738,7 @@ object McpNetworkSecurityGuard {
 
 class McpTieredDns(
     private val tier: McpNetworkTier,
-    private val delegate: Dns = Dns.SYSTEM,
+    internal val delegate: Dns = Dns.SYSTEM,
 ) : Dns {
     // Call-thread pinned DNS resolution eliminates double-DNS-lookup TOCTOU rebinding windows:
     // McpTransportSecurityInterceptor validates the resolved IPs once and pins them for the exact
@@ -838,8 +859,11 @@ class McpOAuthPkceClient(
     }
 
     private val publicHttpsClient: OkHttpClient by lazy {
-        val publicDns = McpTieredDns(tier = McpNetworkTier.PUBLIC_HTTPS, delegate = baseHttpClient.dns)
-        baseHttpClient.newBuilder()
+        val rawDelegate = baseHttpClient.dns.let { if (it is McpTieredDns) it.delegate else it }
+        val publicDns = McpTieredDns(tier = McpNetworkTier.PUBLIC_HTTPS, delegate = rawDelegate)
+        baseHttpClient.newBuilder().apply {
+            interceptors().removeAll { it is McpTransportSecurityInterceptor }
+        }
             .followRedirects(false)
             .followSslRedirects(false)
             .dns(publicDns)
@@ -847,7 +871,7 @@ class McpOAuthPkceClient(
             .build()
     }
 
-    private fun clientFor(url: String, tier: McpNetworkTier): OkHttpClient {
+    internal fun clientFor(url: String, tier: McpNetworkTier): OkHttpClient {
         if (tier == McpNetworkTier.PUBLIC_HTTPS) return publicHttpsClient
         val pinStore = tofuPinStore ?: return baseHttpClient
         val parsed = url.trim().toHttpUrlOrNull() ?: return baseHttpClient
@@ -859,6 +883,7 @@ class McpOAuthPkceClient(
                 readTimeoutSec = 20L,
                 writeTimeoutSec = 15L,
                 callTimeoutSec = 25L,
+                baseClient = baseHttpClient,
             )
         } else {
             baseHttpClient
@@ -1252,10 +1277,41 @@ class McpOAuthPkceClient(
             .post(form)
             .build()
 
-        clientFor(current.tokenEndpoint, networkTier).newCall(req).execute().use { resp ->
-            val raw = readBoundedBody(resp)
-            if (!resp.isSuccessful) {
-                throw IOException("OAuth token refresh failed (HTTP ${resp.code}): ${raw.take(240)}")
+        val call = clientFor(current.tokenEndpoint, networkTier).newCall(req)
+        val resp = suspendCancellableCoroutine<Response> { cont ->
+            cont.invokeOnCancellation {
+                runCatching { call.cancel() }
+            }
+            call.enqueue(
+                object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (cont.isActive) {
+                            cont.resumeWithException(e)
+                        }
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        if (cont.isActive) {
+                            cont.resume(response) { _, discarded, _ ->
+                                runCatching { discarded.close() }
+                                runCatching { call.cancel() }
+                            }
+                        } else {
+                            runCatching { response.close() }
+                            runCatching { call.cancel() }
+                        }
+                    }
+                },
+            )
+        }
+        resp.use { r ->
+            if (!currentCoroutineContext().isActive) {
+                runCatching { call.cancel() }
+                throw CancellationException("OAuth token refresh cancelled")
+            }
+            val raw = readBoundedBody(r)
+            if (!r.isSuccessful) {
+                throw IOException("OAuth token refresh failed (HTTP ${r.code}): ${raw.take(240)}")
             }
             parseTokenResponse(
                 rawBody = raw,
@@ -1657,6 +1713,7 @@ class McpTofuTlsPinStore(
         readTimeoutSec: Long = 45L,
         writeTimeoutSec: Long = 15L,
         callTimeoutSec: Long = 60L,
+        baseClient: OkHttpClient? = null,
     ): OkHttpClient {
         val base = McpNetworkSecurityGuard.buildSecureOkHttpClient(
             tier = tier,
@@ -1664,6 +1721,7 @@ class McpTofuTlsPinStore(
             readTimeoutSec = readTimeoutSec,
             writeTimeoutSec = writeTimeoutSec,
             callTimeoutSec = callTimeoutSec,
+            baseClient = baseClient,
         )
         val parsed = endpointUrl.trim()
             .replaceFirst(Regex("^wss://", RegexOption.IGNORE_CASE), "https://")
@@ -1956,8 +2014,37 @@ internal class McpTofuHostnameVerifier(
         }
         val delegate = platformDelegate ?: return false
         val x509Chain = certs.filterIsInstance<X509Certificate>().toTypedArray()
+        val authType = resolveServerAuthType(leaf)
         return x509Chain.isNotEmpty() &&
-            runCatching { delegate.checkServerTrusted(x509Chain, "RSA"); true }.getOrDefault(false)
+            runCatching { delegate.checkServerTrusted(x509Chain, authType); true }.getOrDefault(false)
+    }
+
+    companion object {
+        internal fun resolveServerAuthType(leaf: X509Certificate): String {
+            val alg = leaf.publicKey?.algorithm?.trim()?.uppercase(Locale.ROOT).orEmpty()
+            val keyUsage = runCatching { leaf.keyUsage }.getOrNull()
+            return when {
+                alg == "EC" || alg == "ECDSA" -> {
+                    // keyUsage[0] = digitalSignature, keyUsage[4] = keyAgreement
+                    if (keyUsage != null && keyUsage.size > 4 && !keyUsage[0] && keyUsage[4]) {
+                        "ECDH_ECDSA"
+                    } else {
+                        "ECDHE_ECDSA"
+                    }
+                }
+                alg == "DSA" -> "DHE_DSS"
+                alg == "RSA" || alg == "RSASSA-PSS" -> {
+                    // keyUsage[0] = digitalSignature, keyUsage[2] = keyEncipherment
+                    if (keyUsage != null && keyUsage.size > 2 && !keyUsage[0] && keyUsage[2]) {
+                        "RSA"
+                    } else {
+                        "ECDHE_RSA"
+                    }
+                }
+                alg.isNotEmpty() -> alg
+                else -> "UNKNOWN"
+            }
+        }
     }
 }
 

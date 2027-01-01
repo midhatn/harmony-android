@@ -2222,33 +2222,69 @@ class McpLocalServerHandler(
         /**
          * Linear `O(n)` pre-parse JSON nesting-depth scanner defending against recursive
          * `org.json.JSONTokener` `StackOverflowError` DoS payloads (MCP python-sdk#4170).
+         *
+         * Mirrors `org.json.JSONTokener.nextCleanInternal()` by tracking both `"` and `'` strings
+         * and skipping `//`, `/*...*/`, and `#` comments so a lone quote inside a single-quoted
+         * string or comment cannot invert string tracking and bypass the depth limit (#242.3).
          */
         fun exceedsJsonNestingDepth(
             rawJson: String,
             maxDepth: Int = MAX_JSON_NESTING_DEPTH,
         ): Boolean {
             if (maxDepth <= 0) return rawJson.isNotBlank()
+            val len = rawJson.length
             var depth = 0
-            var inString = false
-            var escaped = false
-            for (ch in rawJson) {
-                if (inString) {
-                    if (escaped) {
-                        escaped = false
-                    } else if (ch == '\\') {
-                        escaped = true
-                    } else if (ch == '"') {
-                        inString = false
+            var quoteChar = '\u0000'
+            var i = 0
+            while (i < len) {
+                val ch = rawJson[i]
+                if (quoteChar != '\u0000') {
+                    if (ch == '\\') {
+                        i += 2
+                        continue
                     }
+                    if (ch == quoteChar) {
+                        quoteChar = '\u0000'
+                    }
+                    i++
                     continue
                 }
                 when (ch) {
-                    '"' -> inString = true
+                    '"', '\'' -> {
+                        quoteChar = ch
+                        i++
+                    }
+                    '/' -> {
+                        if (i + 1 < len && rawJson[i + 1] == '/') {
+                            i += 2
+                            while (i < len && rawJson[i] != '\n' && rawJson[i] != '\r') i++
+                        } else if (i + 1 < len && rawJson[i + 1] == '*') {
+                            i += 2
+                            while (i < len) {
+                                if (rawJson[i] == '*' && i + 1 < len && rawJson[i + 1] == '/') {
+                                    i += 2
+                                    break
+                                }
+                                i++
+                            }
+                        } else {
+                            i++
+                        }
+                    }
+                    '#' -> {
+                        i++
+                        while (i < len && rawJson[i] != '\n' && rawJson[i] != '\r') i++
+                    }
                     '{', '[' -> {
                         depth++
                         if (depth > maxDepth) return true
+                        i++
                     }
-                    '}', ']' -> if (depth > 0) depth--
+                    '}', ']' -> {
+                        if (depth > 0) depth--
+                        i++
+                    }
+                    else -> i++
                 }
             }
             return false
@@ -2548,6 +2584,12 @@ class McpLocalHttpServer(
     private var scope: CoroutineScope? = null
     private var acceptJob: Job? = null
 
+    @Volatile
+    internal var headerReadDeadlineMsOverride: Long = HEADER_READ_DEADLINE_MS
+
+    @Volatile
+    internal var bodyReadDeadlineMsOverride: Long = BODY_READ_DEADLINE_MS
+
     val preAuthRejectedCount: Long
         get() = preAuthRejections.get()
 
@@ -2692,7 +2734,8 @@ class McpLocalHttpServer(
             val output = sock.getOutputStream()
             // Total wall-clock header deadline independent of per-read soTimeout so slow-loris /
             // trickled bytes cannot hold connection slots indefinitely (#202 item 3).
-            val headerDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HEADER_READ_DEADLINE_MS)
+            val headerDeadlineMs = headerReadDeadlineMsOverride.coerceAtLeast(1L)
+            val headerDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(headerDeadlineMs)
 
             fun applyRemainingHeaderTimeout() {
                 val remMs = TimeUnit.NANOSECONDS.toMillis(headerDeadlineNanos - System.nanoTime())
@@ -2873,6 +2916,19 @@ class McpLocalHttpServer(
                 return
             }
             try {
+                // Restore full SOCKET_TIMEOUT_MS after header parsing may have shrunk soTimeout
+                // down to 1 ms (#242.9), then enforce a dedicated wall-clock BODY_READ_DEADLINE_MS
+                // across both chunked and fixed-length body reads to block slow-loris body trickling (#362).
+                sock.soTimeout = SOCKET_TIMEOUT_MS
+                val bodyDeadlineMs = bodyReadDeadlineMsOverride.coerceAtLeast(1L)
+                val bodyDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(bodyDeadlineMs)
+
+                fun applyRemainingBodyTimeout() {
+                    val remMs = TimeUnit.NANOSECONDS.toMillis(bodyDeadlineNanos - System.nanoTime())
+                    if (remMs <= 0L) throw SocketTimeoutException("HTTP body deadline exceeded")
+                    sock.soTimeout = remMs.coerceIn(1L, SOCKET_TIMEOUT_MS.toLong()).toInt()
+                }
+
                 val transferEncodingEntry = headers.entries
                     .firstOrNull { it.key.equals("Transfer-Encoding", ignoreCase = true) }
                 val contentLengthEntry = headers.entries
@@ -2893,7 +2949,14 @@ class McpLocalHttpServer(
 
                 val bodyBytes = if (transferEncoding == "chunked") {
                     try {
-                        readChunkedBody(input, MAX_REQUEST_BODY_BYTES)
+                        readChunkedBody(
+                            input = input,
+                            maxBytes = MAX_REQUEST_BODY_BYTES,
+                            deadlineNanos = bodyDeadlineNanos,
+                            onBeforeRead = ::applyRemainingBodyTimeout,
+                        )
+                    } catch (ce: CancellationException) {
+                        throw ce
                     } catch (e: ChunkPayloadTooLargeException) {
                         writeHttpResponse(
                             output,
@@ -2901,6 +2964,16 @@ class McpLocalHttpServer(
                                 413,
                                 "Payload Too Large",
                                 bodyBytes = JSONObject().put("error", e.message ?: "Chunked payload too large").toString().toByteArray(Charsets.UTF_8),
+                            ),
+                        )
+                        return
+                    } catch (_: SocketTimeoutException) {
+                        writeHttpResponse(
+                            output,
+                            McpHttpResponse(
+                                408,
+                                "Request Timeout",
+                                bodyBytes = JSONObject().put("error", "Request body timed out").toString().toByteArray(Charsets.UTF_8),
                             ),
                         )
                         return
@@ -2935,8 +3008,27 @@ class McpLocalHttpServer(
                     }
                     val contentLength = contentLengthLong.toInt()
                     if (contentLength > 0) {
-                        readExactBytes(input, contentLength) ?: run {
-                            writeHttpResponse(output, McpHttpResponse(400, "Bad Request"))
+                        try {
+                            readExactBytes(
+                                input = input,
+                                count = contentLength,
+                                deadlineNanos = bodyDeadlineNanos,
+                                onBeforeRead = ::applyRemainingBodyTimeout,
+                            ) ?: run {
+                                writeHttpResponse(output, McpHttpResponse(400, "Bad Request"))
+                                return
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: SocketTimeoutException) {
+                            writeHttpResponse(
+                                output,
+                                McpHttpResponse(
+                                    408,
+                                    "Request Timeout",
+                                    bodyBytes = JSONObject().put("error", "Request body timed out").toString().toByteArray(Charsets.UTF_8),
+                                ),
+                            )
                             return
                         }
                     } else {
@@ -2945,6 +3037,7 @@ class McpLocalHttpServer(
                 } else {
                     ByteArray(0)
                 }
+                sock.soTimeout = SOCKET_TIMEOUT_MS
 
                 // Client-disconnect EOF cancellation ([B3]): watch for TCP peer FIN/RST while long-running
                 // inference or tool work executes, cancelling the in-flight request coroutine promptly so
@@ -3040,11 +3133,25 @@ class McpLocalHttpServer(
 
     private class ChunkPayloadTooLargeException(message: String) : IOException(message)
 
-    internal fun readChunkedBody(input: InputStream, maxBytes: Int): ByteArray {
+    internal fun readChunkedBody(
+        input: InputStream,
+        maxBytes: Int,
+        deadlineNanos: Long = 0L,
+        onBeforeRead: (() -> Unit)? = null,
+    ): ByteArray {
         val out = ByteArrayOutputStream()
         val scratch = ByteArray(STREAM_BUFFER_BYTES)
+
+        fun checkBodyDeadline() {
+            if (deadlineNanos != 0L && System.nanoTime() > deadlineNanos) {
+                throw SocketTimeoutException("HTTP body deadline exceeded")
+            }
+            onBeforeRead?.invoke()
+        }
+
         while (true) {
-            val sizeLine = readAsciiLine(input) ?: throw IOException("Unexpected EOF in chunked body")
+            checkBodyDeadline()
+            val sizeLine = readAsciiLine(input, deadlineNanos) ?: throw IOException("Unexpected EOF in chunked body")
             val hexPart = sizeLine.substringBefore(';').trim()
             if (hexPart.isEmpty() || !hexPart.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
                 throw IOException("Invalid chunk size '$hexPart'")
@@ -3058,7 +3165,8 @@ class McpLocalHttpServer(
                 // Consume optional trailer headers until terminating blank line
                 var trailers = 0
                 while (trailers < MAX_HEADERS) {
-                    val tLine = readAsciiLine(input) ?: break
+                    checkBodyDeadline()
+                    val tLine = readAsciiLine(input, deadlineNanos) ?: break
                     if (tLine.isEmpty()) break
                     trailers++
                 }
@@ -3071,27 +3179,44 @@ class McpLocalHttpServer(
             }
             var remaining = chunkSizeLong.toInt()
             while (remaining > 0) {
+                checkBodyDeadline()
                 val n = input.read(scratch, 0, minOf(remaining, scratch.size))
                 if (n <= 0) throw IOException("Truncated chunk data")
                 out.write(scratch, 0, n)
                 remaining -= n
+                if (remaining > 0 && deadlineNanos != 0L && System.nanoTime() > deadlineNanos) {
+                    throw SocketTimeoutException("HTTP body deadline exceeded")
+                }
             }
             // Consume CRLF following chunk data
-            val crlf = readAsciiLine(input) ?: throw IOException("Missing CRLF after chunk")
+            checkBodyDeadline()
+            val crlf = readAsciiLine(input, deadlineNanos) ?: throw IOException("Missing CRLF after chunk")
             if (crlf.isNotEmpty()) throw IOException("Unexpected bytes after chunk data")
         }
         return out.toByteArray()
     }
 
-    private fun readExactBytes(input: InputStream, count: Int): ByteArray? {
+    internal fun readExactBytes(
+        input: InputStream,
+        count: Int,
+        deadlineNanos: Long = 0L,
+        onBeforeRead: (() -> Unit)? = null,
+    ): ByteArray? {
         val out = ByteArrayOutputStream(minOf(count, STREAM_BUFFER_BYTES))
         val scratch = ByteArray(minOf(count, STREAM_BUFFER_BYTES))
         var remaining = count
         while (remaining > 0) {
+            if (deadlineNanos != 0L && System.nanoTime() > deadlineNanos) {
+                throw SocketTimeoutException("HTTP body deadline exceeded")
+            }
+            onBeforeRead?.invoke()
             val n = input.read(scratch, 0, minOf(remaining, scratch.size))
             if (n <= 0) return null
             out.write(scratch, 0, n)
             remaining -= n
+            if (remaining > 0 && deadlineNanos != 0L && System.nanoTime() > deadlineNanos) {
+                throw SocketTimeoutException("HTTP body deadline exceeded")
+            }
         }
         return out.toByteArray()
     }
@@ -3114,8 +3239,9 @@ class McpLocalHttpServer(
     }
 
     companion object {
-        private const val SOCKET_TIMEOUT_MS = 30_000
-        private const val HEADER_READ_DEADLINE_MS = 10_000L
+        internal const val SOCKET_TIMEOUT_MS = 30_000
+        internal const val HEADER_READ_DEADLINE_MS = 10_000L
+        internal const val BODY_READ_DEADLINE_MS = 30_000L
         private const val CLIENT_DISCONNECT_ARM_DELAY_MS = 15L
         private const val CLIENT_DISCONNECT_POLL_MS = 100
         private const val MAX_PREAUTH_CONNECTIONS = 32
