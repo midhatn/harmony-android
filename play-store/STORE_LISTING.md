@@ -50,13 +50,13 @@ Generate and edit images 100% locally on >= 8 GB RAM phones via our optional 1-c
 • Other devices or <= 6 GB RAM: runs 0-download Interactive Demo, built-in Waraqa Arabic OCR, BYOM, or Custom HTTPS endpoints.
 ```
 
-### What's New in `v4.2.2` (`492 / 500` chars)
+### What's New in `v4.2.2` (`459 / 500` chars)
 ```
 Harmony v4.2.2 is an APK-only stability, speed & security upgrade — zero model re-downloads required:
 • 2.1× faster Balanced thinking response start with higher accuracy on Snapdragon
-• Fixed >16K huge-context Android crash & restored fast two-pass prefill after memory reclaim
-• Hardened Hexagon NPU, FLUX.2 images, full-duplex voice barge-in, Supertonic-3 TTS, Waraqa/Nuqta OCR & video
-• Fail-closed KV encryption, MCP/OAuth/IPv6 & PPTX hardening, SSE keepalives & resumable download checks
+• Fixed >16K huge-context Android crash & restored fast two-pass prefill after reclaim
+• Hardened Hexagon NPU, FLUX.2, voice barge-in, Supertonic-3, OCR & video
+• Fail-closed KV encryption, MCP/OAuth/IPv6 & PPTX hardening across community audits (@abualhesh) + SSE keepalives
 ```
 
 ---
@@ -102,11 +102,11 @@ Harmony v4.2.2 is an APK-only stability, speed & security upgrade — zero model
 • الأجهزة الأخرى أو الأقل من 8 GB RAM: تعمل عبر المعاينة التفاعلية الفورية، ومحرك ورقة المدمج، والنماذج المخصصة BYOM، أو خادم HTTPS مخصص.
 ```
 
-### الجديد في الإصدار `v4.2.2` (`414 / 500` حرف)
+### الجديد في الإصدار `v4.2.2` (`431 / 500` حرف)
 ```
 هارموني v4.2.2 تحديث استقرار وسرعة وأمان للتطبيق فقط — دون إعادة تحميل أي نماذج:
-• بدء أسرع بمقدار 2.1× لوضع التفكير المتوازن مع دقة أعلى
-• إصلاح توقف السياق الضخم (+16K رمز) واستعادة التسريع ثنائي التمرير بعد تحرير الذاكرة
-• تحسين استقرار معالج Hexagon NPU وصور FLUX.2 والصوت ثنائي الاتجاه ونطق Supertonic-3 وقراءة ورقة ونقطة والفيديو
-• تشفير KV محكم، وتحصين MCP/OAuth/IPv6 وPPTX، واستئناف التنزيلات وبث SSE مستقر
+• بدء أسرع 2.1× لوضع التفكير المتوازن مع دقة أعلى
+• إصلاح توقف السياق الضخم (+16K) واستعادة التسريع ثنائي التمرير بعد تحرير الذاكرة
+• تحسين استقرار Hexagon NPU وFLUX.2 والصوت ثنائي الاتجاه وSupertonic-3 والقراءة الضوئية والفيديو
+• تشفير KV محكم وتحصين MCP/OAuth/IPv6 وPPTX عبر تدقيقات المجتمع (@abualhesh) مع بث SSE مستقر
 ```
