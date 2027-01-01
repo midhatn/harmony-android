@@ -199,20 +199,34 @@ class V421AndroidJniCacheAndPerfUnitTest {
         assertTrue(imgPlanNullDir.containsKey(HarmonyImageService.ENV_OCL_CACHE_DIR))
         assertNull("Null oclCacheDir must emit null to unset stale env var", imgPlanNullDir[HarmonyImageService.ENV_OCL_CACHE_DIR])
 
-        // Engine Service: Q4_VK_PIPELINE_CACHE exported when private file valid, null on shared path
+        // Engine Service: Q4_VK_PIPELINE_CACHE and HARMONY_CACHE_DIR (FlashAdapter-KV >16K spill)
+        // exported when private paths are valid, null on shared / world-writable paths.
+        val flashKvDir = PrivateShaderCacheProvisioner.provisionPrivateDirectory(
+            baseDir = fakeCodeCache,
+            subdirName = PrivateShaderCacheProvisioner.FLASHKV_CACHE_SUBDIR,
+        )
+        assertNotNull("provisionPrivateDirectory must create harmony_flashkv dir", flashKvDir)
         val engPlanOk = HarmonyEngineService.buildV11EnvPlan(
             cfg = baseStartConfig(),
             memTotalMb = 15_872L,
             vulkanPipelineCachePath = vkFile,
+            flashKvCacheDirPath = flashKvDir!!.absolutePath,
         )
         assertEquals(vkFile, engPlanOk[HarmonyEngineService.ENV_VK_PIPELINE_CACHE])
+        assertEquals(flashKvDir.absolutePath, engPlanOk[HarmonyEngineService.ENV_CACHE_DIR])
 
         val engPlanBad = HarmonyEngineService.buildV11EnvPlan(
             cfg = baseStartConfig(),
             memTotalMb = 15_872L,
             vulkanPipelineCachePath = "/data/local/tmp/q4_vk_pipeline_cache.bin",
+            flashKvCacheDirPath = "/data/local/tmp",
         )
         assertNull("Must never export /data/local/tmp as Q4_VK_PIPELINE_CACHE", engPlanBad[HarmonyEngineService.ENV_VK_PIPELINE_CACHE])
+        assertTrue(
+            "Plan must always include ENV_CACHE_DIR key so applyV11Environment unsets stale values",
+            engPlanBad.containsKey(HarmonyEngineService.ENV_CACHE_DIR),
+        )
+        assertNull("Must never export /data/local/tmp as HARMONY_CACHE_DIR", engPlanBad[HarmonyEngineService.ENV_CACHE_DIR])
     }
 
     // =========================================================================

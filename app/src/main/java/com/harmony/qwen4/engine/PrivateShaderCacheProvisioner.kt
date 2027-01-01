@@ -28,6 +28,7 @@ object PrivateShaderCacheProvisioner {
 
     const val OPENCL_CACHE_SUBDIR: String = "harmony_ocl_cache"
     const val VULKAN_CACHE_SUBDIR: String = "harmony_vk_cache"
+    const val FLASHKV_CACHE_SUBDIR: String = "harmony_flashkv"
     const val VULKAN_CACHE_FILENAME: String = "q4_vk_pipeline_cache.bin"
     const val POSIX_MODE_0700: Int = 0x1C0 // octal 0700 (owner rwx only)
     const val POSIX_MODE_0600: Int = 0x180 // octal 0600 (owner rw only)
@@ -160,6 +161,21 @@ object PrivateShaderCacheProvisioner {
     fun provisionOpenClCacheDir(context: Context): String? {
         val base = resolveAppCodeCacheBase(context) ?: return null
         val dir = provisionPrivateDirectory(base, OPENCL_CACHE_SUBDIR) ?: return null
+        return dir.absolutePath.takeIf { isSafePrivateDirectoryPath(it) }
+    }
+
+    /**
+     * Provisions `<cacheDir>/harmony_flashkv` (`0700`) for `HARMONY_CACHE_DIR`
+     * (`src/q4_flashadapter_kv.c:fa_resolve_temp_dir()`), giving FlashAdapter-KV an
+     * app-private writable F2FS spill directory for `>16,384`-token contexts on Android
+     * (files are created with `O_CREAT|O_EXCL|O_NOFOLLOW`, unlinked immediately on open,
+     * and encrypted with ephemeral AES-256-GCM AEAD).
+     */
+    fun provisionFlashKvCacheDir(context: Context): String? {
+        val base = runCatching { context.cacheDir }.getOrNull()
+            ?: resolveAppCodeCacheBase(context)
+            ?: return null
+        val dir = provisionPrivateDirectory(base, FLASHKV_CACHE_SUBDIR) ?: return null
         return dir.absolutePath.takeIf { isSafePrivateDirectoryPath(it) }
     }
 
