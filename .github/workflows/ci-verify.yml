@@ -148,10 +148,31 @@ jobs:
                       print(f"ERROR: aar_native_libs '{k}' missing boolean 'required'", file=sys.stderr)
                       sys.exit(1)
 
+          cmake_libs = ev.get("cmake_native_libs")
+          if cmake_libs is not None:
+              if not isinstance(cmake_libs, dict) or not cmake_libs:
+                  print("ERROR: ENGINE_VERSION.json 'cmake_native_libs' must be a non-empty object", file=sys.stderr)
+                  sys.exit(1)
+              for k, art in cmake_libs.items():
+                  if not isinstance(art, dict):
+                      print(f"ERROR: cmake_native_libs '{k}' must be an object", file=sys.stderr)
+                      sys.exit(1)
+                  if not isinstance(art.get("filename"), str) or not art["filename"].endswith(".so"):
+                      print(f"ERROR: cmake_native_libs '{k}' invalid filename", file=sys.stderr)
+                      sys.exit(1)
+                  if not isinstance(art.get("required"), bool):
+                      print(f"ERROR: cmake_native_libs '{k}' missing boolean 'required'", file=sys.stderr)
+                      sys.exit(1)
+
+          ev_asset_path = root / "app/src/main/assets/ENGINE_VERSION.json"
+          if ev_asset_path.is_file() and ev_asset_path.read_bytes() != ev_path.read_bytes():
+              print("ERROR: app/src/main/assets/ENGINE_VERSION.json is out of sync with ENGINE_VERSION.json", file=sys.stderr)
+              sys.exit(1)
+
           print(
               f"ENGINE_VERSION_OK: tag={ev['engine_release_tag']} "
               f"commit={commit[:12]} artifacts={len(artifacts)} "
-              f"aar_native_libs={len(aar_libs or {})}"
+              f"aar_native_libs={len(aar_libs or {})} cmake_native_libs={len(cmake_libs or {})}"
           )
 
           # 2. Collect git-tracked files (plus untracked non-ignored files)

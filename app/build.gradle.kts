@@ -5,14 +5,542 @@ import groovy.json.JsonSlurper
 import org.gradle.api.GradleException
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.Properties
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+private val HARMONY_HEX64_REGEX = Regex("^[0-9a-f]{64}$")
+private val HARMONY_CORE_NDK_ALLOWED_NEEDED = setOf(
+    "libc.so",
+    "libm.so",
+    "libdl.so",
+    "liblog.so",
+    "libandroid.so",
+)
+private val HARMONY_PER_LIB_EXTRA_NDK_NEEDED = mapOf(
+    "libLiteRt.so" to setOf("libGLESv3.so", "libEGL.so"),
+)
+private val HARMONY_FORBIDDEN_NEEDED_SUBSTRINGS = listOf(
+    "libc++_shared",
+    "libcdsprpc",
+    "libadsprpc",
+    "libqnn",
+    "libopencl",
+    "libonnx" + "runtime",
+    "libsherpa",
+    "libllama",
+    "libggml",
+    "libwhisper",
+    "libsd",
+    "libpaddle",
+)
+private val HARMONY_HEXAGON_ARCH_EFLAGS = mapOf(
+    "v79" to 0x79,
+    "v81" to 0x81,
+    "v85" to 0x85,
+)
+private val HARMONY_BANNED_LICENSE_ASSETS = listOf(
+    "BIGSCIENCE_OPEN_RAIL_M.txt",
+    "AUDARAI_OPEN_LICENSE_1_0.txt",
+)
+
+private data class HarmonyElfInfo(
+    val elfClass: Int,
+    val eType: Int,
+    val eMachine: Int,
+    val eFlags: Int,
+    val ptLoadAligns: List<Long>,
+    val needed: List<String>,
+    val rpath: List<String>,
+    val runpath: List<String>,
+)
+
+private data class HarmonyNativePin(
+    val key: String,
+    val filename: String,
+    val sha256: String,
+    val sizeBytes: Long,
+    val required: Boolean,
+)
+
+private fun harmonySha256Hex(bytes: ByteArray): String =
+    MessageDigest.getInstance("SHA-256").digest(bytes)
+        .joinToString("") { b -> String.format(Locale.ROOT, "%02x", b.toInt() and 0xFF) }
+
+private fun harmonySha256Hex(file: File): String {
+    val md = MessageDigest.getInstance("SHA-256")
+    val buf = ByteArray(65_536)
+    file.inputStream().use { inp ->
+        while (true) {
+            val read = inp.read(buf)
+            if (read <= 0) break
+            md.update(buf, 0, read)
+        }
+    }
+    return md.digest().joinToString("") { b -> String.format(Locale.ROOT, "%02x", b.toInt() and 0xFF) }
+}
+
+private fun parseHarmonyElf(data: ByteArray): HarmonyElfInfo {
+    if (data.size < 52 ||
+        data[0] != 0x7F.toByte() ||
+        data[1] != 'E'.code.toByte() ||
+        data[2] != 'L'.code.toByte() ||
+        data[3] != 'F'.code.toByte()
+    ) {
+        throw IllegalArgumentException("Not a valid ELF binary (bad magic or truncated header)")
+    }
+    val elfClass = data[4].toInt() and 0xFF
+    val elfData = data[5].toInt() and 0xFF
+    if (elfData != 1) {
+        throw IllegalArgumentException("Unsupported ELF endianness EI_DATA=$elfData (expected little-endian 1)")
+    }
+    val bb = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+    fun u16(off: Int): Int = bb.getShort(off).toInt() and 0xFFFF
+    fun u32(off: Int): Long = bb.getInt(off).toLong() and 0xFFFF_FFFFL
+    fun readCString(tableOff: Int, tableEnd: Int, strIdx: Int): String {
+        val start = tableOff + strIdx
+        if (strIdx < 0 || start < tableOff || start >= tableEnd) return ""
+        var end = start
+        while (end < tableEnd && data[end] != 0.toByte()) end++
+        return String(data, start, end - start, Charsets.UTF_8)
+    }
+
+    if (elfClass == 2) {
+        if (data.size < 64) throw IllegalArgumentException("Truncated ELF64 header")
+        val eType = u16(16)
+        val eMachine = u16(18)
+        val ePhoff = bb.getLong(32)
+        val eFlags = bb.getInt(48)
+        val ePhentsize = u16(54)
+        val ePhnum = u16(56)
+        data class Seg64(val offset: Long, val vaddr: Long, val filesz: Long, val align: Long)
+        val loads = mutableListOf<Seg64>()
+        var dynOff = -1L
+        var dynSz = 0L
+        for (i in 0 until ePhnum) {
+            val off = (ePhoff + i.toLong() * ePhentsize).toInt()
+            if (off < 0 || off + 56 > data.size) throw IllegalArgumentException("Truncated ELF64 program header #$i")
+            val pType = u32(off).toInt()
+            val pOffset = bb.getLong(off + 8)
+            val pVaddr = bb.getLong(off + 16)
+            val pFilesz = bb.getLong(off + 32)
+            val pAlign = bb.getLong(off + 48)
+            if (pType == 1) {
+                loads += Seg64(pOffset, pVaddr, pFilesz, pAlign)
+            } else if (pType == 2) {
+                dynOff = pOffset
+                dynSz = pFilesz
+            }
+        }
+        val needed = mutableListOf<String>()
+        val rpath = mutableListOf<String>()
+        val runpath = mutableListOf<String>()
+        if (dynOff >= 0L && dynSz > 0L) {
+            val entries = mutableListOf<Pair<Long, Long>>()
+            var strtabVa: Long? = null
+            var strsz = 0L
+            var pos = dynOff.toInt()
+            val limit = minOf((dynOff + dynSz).toInt(), data.size - 15)
+            while (pos < limit) {
+                val tag = bb.getLong(pos)
+                val value = bb.getLong(pos + 8)
+                pos += 16
+                if (tag == 0L) break
+                entries += tag to value
+                if (tag == 5L) strtabVa = value
+                if (tag == 10L) strsz = value
+            }
+            if (strtabVa != null) {
+                val seg = loads.firstOrNull { strtabVa in it.vaddr until (it.vaddr + it.filesz) }
+                    ?: throw IllegalArgumentException("Unable to map ELF64 DT_STRTAB vaddr to file offset")
+                val soff = (seg.offset + (strtabVa - seg.vaddr)).toInt()
+                val send = if (strsz > 0L) minOf((soff.toLong() + strsz).toInt(), data.size) else data.size
+                for ((tag, value) in entries) {
+                    when (tag) {
+                        1L -> needed += readCString(soff, send, value.toInt())
+                        15L -> rpath += readCString(soff, send, value.toInt())
+                        29L -> runpath += readCString(soff, send, value.toInt())
+                    }
+                }
+            }
+        }
+        return HarmonyElfInfo(
+            elfClass = elfClass,
+            eType = eType,
+            eMachine = eMachine,
+            eFlags = eFlags,
+            ptLoadAligns = loads.map { it.align },
+            needed = needed,
+            rpath = rpath,
+            runpath = runpath,
+        )
+    }
+
+    if (elfClass == 1) {
+        val eType = u16(16)
+        val eMachine = u16(18)
+        val ePhoff = u32(28)
+        val eFlags = bb.getInt(36)
+        val ePhentsize = u16(42)
+        val ePhnum = u16(44)
+        data class Seg32(val offset: Long, val vaddr: Long, val filesz: Long, val align: Long)
+        val loads = mutableListOf<Seg32>()
+        var dynOff = -1L
+        var dynSz = 0L
+        for (i in 0 until ePhnum) {
+            val off = (ePhoff + i.toLong() * ePhentsize).toInt()
+            if (off < 0 || off + 32 > data.size) throw IllegalArgumentException("Truncated ELF32 program header #$i")
+            val pType = u32(off).toInt()
+            val pOffset = u32(off + 4)
+            val pVaddr = u32(off + 8)
+            val pFilesz = u32(off + 16)
+            val pAlign = u32(off + 28)
+            if (pType == 1) {
+                loads += Seg32(pOffset, pVaddr, pFilesz, pAlign)
+            } else if (pType == 2) {
+                dynOff = pOffset
+                dynSz = pFilesz
+            }
+        }
+        val needed = mutableListOf<String>()
+        val rpath = mutableListOf<String>()
+        val runpath = mutableListOf<String>()
+        if (dynOff >= 0L && dynSz > 0L) {
+            val entries = mutableListOf<Pair<Int, Long>>()
+            var strtabVa: Long? = null
+            var strsz = 0L
+            var pos = dynOff.toInt()
+            val limit = minOf((dynOff + dynSz).toInt(), data.size - 7)
+            while (pos < limit) {
+                val tag = bb.getInt(pos)
+                val value = u32(pos + 4)
+                pos += 8
+                if (tag == 0) break
+                entries += tag to value
+                if (tag == 5) strtabVa = value
+                if (tag == 10) strsz = value
+            }
+            if (strtabVa != null) {
+                val seg = loads.firstOrNull { strtabVa in it.vaddr until (it.vaddr + it.filesz) }
+                    ?: throw IllegalArgumentException("Unable to map ELF32 DT_STRTAB vaddr to file offset")
+                val soff = (seg.offset + (strtabVa - seg.vaddr)).toInt()
+                val send = if (strsz > 0L) minOf((soff.toLong() + strsz).toInt(), data.size) else data.size
+                for ((tag, value) in entries) {
+                    when (tag) {
+                        1 -> needed += readCString(soff, send, value.toInt())
+                        15 -> rpath += readCString(soff, send, value.toInt())
+                        29 -> runpath += readCString(soff, send, value.toInt())
+                    }
+                }
+            }
+        }
+        return HarmonyElfInfo(
+            elfClass = elfClass,
+            eType = eType,
+            eMachine = eMachine,
+            eFlags = eFlags,
+            ptLoadAligns = loads.map { it.align },
+            needed = needed,
+            rpath = rpath,
+            runpath = runpath,
+        )
+    }
+
+    throw IllegalArgumentException("Unsupported ELF class EI_CLASS=$elfClass")
+}
+
+private fun auditHarmonyArm64Elf(
+    label: String,
+    filename: String,
+    data: ByteArray,
+    failures: MutableList<String>,
+): HarmonyElfInfo? {
+    val elf = try {
+        parseHarmonyElf(data)
+    } catch (e: Exception) {
+        failures += "$label: ELF parse failed: ${e.message}"
+        return null
+    }
+    if (elf.elfClass != 2 || elf.eMachine != 183 || elf.eType != 3) {
+        failures += "$label: invalid ARM64 shared object (class=${elf.elfClass}, machine=${elf.eMachine}, type=${elf.eType})"
+    }
+    if (elf.ptLoadAligns.isEmpty()) {
+        failures += "$label: zero PT_LOAD segments"
+    } else {
+        val badAligns = elf.ptLoadAligns.filter { it != 0x4000L }.map { "0x${it.toString(16)}" }
+        if (badAligns.isNotEmpty()) {
+            failures += "$label: non-16KB PT_LOAD alignment(s) $badAligns (required exact 0x4000)"
+        }
+    }
+    if (elf.rpath.isNotEmpty() || elf.runpath.isNotEmpty()) {
+        failures += "$label: forbidden DT_RPATH/DT_RUNPATH entries (rpath=${elf.rpath}, runpath=${elf.runpath})"
+    }
+    val allowedNeeded = HARMONY_CORE_NDK_ALLOWED_NEEDED + (HARMONY_PER_LIB_EXTRA_NDK_NEEDED[filename] ?: emptySet())
+    for (dep in elf.needed) {
+        val lower = dep.lowercase(Locale.ROOT)
+        if (HARMONY_FORBIDDEN_NEEDED_SUBSTRINGS.any { lower.contains(it) } || dep !in allowedNeeded) {
+            failures += "$label: forbidden DT_NEEDED '$dep' (allowed for $filename: ${allowedNeeded.sorted()})"
+        }
+    }
+    return elf
+}
+
+private fun auditHarmonyHexagonElf(
+    label: String,
+    archDir: String,
+    data: ByteArray,
+    failures: MutableList<String>,
+): HarmonyElfInfo? {
+    val elf = try {
+        parseHarmonyElf(data)
+    } catch (e: Exception) {
+        failures += "$label: Hexagon ELF32 parse failed: ${e.message}"
+        return null
+    }
+    if (elf.elfClass != 1 || elf.eMachine != 164 || elf.eType != 3) {
+        failures += "$label: invalid Hexagon DSP ELF32 (class=${elf.elfClass}, machine=${elf.eMachine}, type=${elf.eType})"
+    }
+    val expectedFlags = HARMONY_HEXAGON_ARCH_EFLAGS[archDir]
+    if (expectedFlags == null) {
+        failures += "$label: unexpected Hexagon arch directory '$archDir'"
+    } else if ((elf.eFlags and 0xFF) != expectedFlags) {
+        failures += "$label: Hexagon e_flags mismatch: expected 0x${expectedFlags.toString(16)} for $archDir, got 0x${elf.eFlags.toString(16)}"
+    }
+    if (elf.needed.isNotEmpty()) {
+        failures += "$label: Hexagon DSP skeleton has non-empty DT_NEEDED: ${elf.needed}"
+    }
+    return elf
+}
+
+private fun verifyHarmonyPackagedArchive(
+    archiveFile: File,
+    manifestFile: File,
+    requireAllRequiredEngine: Boolean,
+    explicitEnforceV5Purge: Boolean,
+    cmakeStrippedDir: File?,
+): String {
+    if (!archiveFile.isFile) {
+        throw GradleException("Packaged archive not found: ${archiveFile.path}")
+    }
+    if (!manifestFile.isFile) {
+        throw GradleException("Missing ENGINE_VERSION.json at ${manifestFile.path}")
+    }
+    val parsed = JsonSlurper().parse(manifestFile) as? Map<*, *>
+        ?: throw GradleException("Malformed ENGINE_VERSION.json: expected root JSON object")
+    val releaseTag = parsed["engine_release_tag"]?.toString()?.trim().orEmpty()
+    val enforceV5Purge = explicitEnforceV5Purge || !releaseTag.startsWith("v4.")
+    val artifacts = parsed["artifacts"] as? Map<*, *>
+        ?: throw GradleException("Malformed ENGINE_VERSION.json: missing 'artifacts' object")
+
+    val engineJniPins = LinkedHashMap<String, HarmonyNativePin>()
+    val dspSkelPins = LinkedHashMap<String, HarmonyNativePin>()
+    val failures = mutableListOf<String>()
+
+    for ((rawKey, rawVal) in artifacts) {
+        val key = rawKey?.toString()?.trim().orEmpty()
+        val art = rawVal as? Map<*, *> ?: continue
+        val stageRel = art["stage_relpath"]?.toString()?.trim()?.replace('\\', '/').orEmpty()
+        if (!stageRel.endsWith(".so", ignoreCase = true)) continue
+        val sha = art["sha256"]?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (!HARMONY_HEX64_REGEX.matches(sha)) {
+            failures += "Malformed sha256 in ENGINE_VERSION.json for artifact '$key' ($stageRel)"
+            continue
+        }
+        val sizeBytes = (art["size_bytes"] as? Number)?.toLong() ?: -1L
+        val required = art["required"] as? Boolean ?: false
+        val fname = stageRel.substringAfterLast('/')
+        val pin = HarmonyNativePin(key, fname, sha, sizeBytes, required)
+        when {
+            stageRel.startsWith("app/src/main/jniLibs/arm64-v8a/") -> engineJniPins[fname] = pin
+            stageRel.startsWith("app/src/main/assets/hexagon/") -> dspSkelPins[stageRel.removePrefix("app/src/main/")] = pin
+        }
+    }
+
+    val aarPins = LinkedHashMap<String, HarmonyNativePin>()
+    val rawAarLibs = parsed["aar_native_libs"] as? Map<*, *>
+    if (rawAarLibs != null) {
+        for ((rawKey, rawVal) in rawAarLibs) {
+            val key = rawKey?.toString()?.trim().orEmpty()
+            val art = rawVal as? Map<*, *> ?: continue
+            val fname = art["filename"]?.toString()?.trim().orEmpty()
+            val sha = art["sha256"]?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            val sizeBytes = (art["size_bytes"] as? Number)?.toLong() ?: -1L
+            val required = art["required"] as? Boolean ?: false
+            if (!fname.endsWith(".so") || !HARMONY_HEX64_REGEX.matches(sha) || sizeBytes <= 0L) {
+                failures += "Malformed aar_native_libs entry '$key' in ENGINE_VERSION.json"
+                continue
+            }
+            aarPins[fname] = HarmonyNativePin(key, fname, sha, sizeBytes, required)
+        }
+    }
+
+    val cmakePins = LinkedHashMap<String, Pair<String, Boolean>>()
+    cmakePins["libtilawa.so"] = "tilawa_jni" to false
+    val rawCmakeLibs = parsed["cmake_native_libs"] as? Map<*, *>
+    if (rawCmakeLibs != null) {
+        for ((rawKey, rawVal) in rawCmakeLibs) {
+            val key = rawKey?.toString()?.trim().orEmpty()
+            val art = rawVal as? Map<*, *> ?: continue
+            val fname = art["filename"]?.toString()?.trim().orEmpty()
+            if (fname.endsWith(".so")) {
+                cmakePins[fname] = key to (art["required"] as? Boolean ?: false)
+            }
+        }
+    }
+
+    val cmakeBuiltByName = HashMap<String, File>()
+    if (cmakeStrippedDir != null && cmakeStrippedDir.isDirectory) {
+        cmakeStrippedDir.walkTopDown()
+            .filter { it.isFile && it.name.endsWith(".so") && it.parentFile?.name == "arm64-v8a" }
+            .forEach { cmakeBuiltByName[it.name] = it }
+    }
+
+    val isAab = archiveFile.name.endsWith(".aab", ignoreCase = true)
+    val seenEngineJni = HashSet<String>()
+    val seenDspSkels = HashSet<String>()
+    val seenAarLibs = HashSet<String>()
+    val seenCmakeLibs = HashSet<String>()
+    var auditedCount = 0
+
+    ZipFile(archiveFile).use { zf ->
+        val entries = zf.entries().toList().sortedBy { it.name }
+        for (entry in entries) {
+            if (entry.isDirectory) continue
+            val rawName = entry.name.replace('\\', '/')
+            val normRel = if (isAab && rawName.startsWith("base/")) rawName.removePrefix("base/") else rawName
+
+            for (banned in HARMONY_BANNED_LICENSE_ASSETS) {
+                if (normRel.endsWith(banned)) {
+                    failures += "LICENSE FIREWALL VIOLATION: banned asset packaged in ${archiveFile.name}: $rawName"
+                }
+            }
+            if (enforceV5Purge && normRel.endsWith("/libharmony_reflex_engine.so")) {
+                failures += "V5 PURGE VIOLATION: orphaned libharmony_reflex_engine.so packaged in ${archiveFile.name}: $rawName"
+            }
+            if (enforceV5Purge && normRel == "assets/waraqa/waraqa_v1_q8.q4ocr") {
+                failures += "V5 PURGE VIOLATION: unbundled waraqa_v1_q8.q4ocr still packaged in ${archiveFile.name}: $rawName"
+            }
+
+            if (!normRel.endsWith(".so", ignoreCase = true)) continue
+            val data = zf.getInputStream(entry).use { it.readBytes() }
+            val digest = harmonySha256Hex(data)
+            val fname = normRel.substringAfterLast('/')
+            auditedCount += 1
+
+            when {
+                normRel.startsWith("lib/") -> {
+                    val parts = normRel.split('/')
+                    if (parts.size != 3 || parts[1] != "arm64-v8a") {
+                        failures += "$rawName: unexpected native ABI path (expected lib/arm64-v8a/<name>.so)"
+                        continue
+                    }
+                    if (!isAab && entry.method != ZipEntry.STORED) {
+                        failures += "$rawName: packaged compressed (method=${entry.method}); Android 15/16 16 KB alignment requires uncompressed ZIP_STORED"
+                    }
+                    auditHarmonyArm64Elf(rawName, fname, data, failures)
+                    when {
+                        fname in engineJniPins -> {
+                            seenEngineJni += fname
+                            val pin = engineJniPins.getValue(fname)
+                            if (pin.sizeBytes > 0L && data.size.toLong() != pin.sizeBytes) {
+                                failures += "$rawName: size mismatch vs ENGINE_VERSION.json (${pin.key}): expected ${pin.sizeBytes} B, got ${data.size} B"
+                            }
+                            if (digest != pin.sha256) {
+                                failures += "$rawName: SHA-256 mismatch vs ENGINE_VERSION.json (${pin.key}): expected ${pin.sha256}, got $digest"
+                            }
+                        }
+                        fname in aarPins -> {
+                            seenAarLibs += fname
+                            val pin = aarPins.getValue(fname)
+                            if (pin.sizeBytes > 0L && data.size.toLong() != pin.sizeBytes) {
+                                failures += "$rawName: size mismatch vs aar_native_libs (${pin.key}): expected ${pin.sizeBytes} B, got ${data.size} B"
+                            }
+                            if (digest != pin.sha256) {
+                                failures += "$rawName: SHA-256 mismatch vs aar_native_libs (${pin.key}): expected ${pin.sha256}, got $digest"
+                            }
+                        }
+                        fname in cmakePins -> {
+                            seenCmakeLibs += fname
+                            val refFile = cmakeBuiltByName[fname]
+                            if (refFile != null) {
+                                val refSha = harmonySha256Hex(refFile)
+                                if (digest != refSha) {
+                                    failures += "$rawName: CMake output SHA-256 mismatch vs ${refFile.path}: expected $refSha, got $digest"
+                                }
+                            }
+                        }
+                        else -> {
+                            failures += "$rawName: UNPINNED native .so not declared in ENGINE_VERSION.json (artifacts / aar_native_libs / cmake_native_libs) — sha256=$digest, size=${data.size} B"
+                        }
+                    }
+                }
+                normRel.startsWith("assets/hexagon/") -> {
+                    val parts = normRel.split('/')
+                    val archDir = if (parts.size >= 4) parts[2] else ""
+                    if (!isAab && entry.method != ZipEntry.STORED) {
+                        failures += "$rawName: Hexagon DSP skeleton stored compressed (method=${entry.method}); expected ZIP_STORED"
+                    }
+                    auditHarmonyHexagonElf(rawName, archDir, data, failures)
+                    val pin = dspSkelPins[normRel]
+                    if (pin == null) {
+                        failures += "$rawName: UNPINNED Hexagon DSP skeleton not in ENGINE_VERSION.json (sha256=$digest, size=${data.size} B)"
+                    } else {
+                        seenDspSkels += normRel
+                        if (pin.sizeBytes > 0L && data.size.toLong() != pin.sizeBytes) {
+                            failures += "$rawName: size mismatch vs ENGINE_VERSION.json (${pin.key}): expected ${pin.sizeBytes} B, got ${data.size} B"
+                        }
+                        if (digest != pin.sha256) {
+                            failures += "$rawName: SHA-256 mismatch vs ENGINE_VERSION.json (${pin.key}): expected ${pin.sha256}, got $digest"
+                        }
+                    }
+                }
+                else -> {
+                    failures += "$rawName: unexpected .so outside lib/arm64-v8a/ and assets/hexagon/ (sha256=$digest)"
+                }
+            }
+        }
+    }
+
+    if (requireAllRequiredEngine) {
+        for ((fname, pin) in engineJniPins) {
+            if (pin.required && fname !in seenEngineJni) {
+                failures += "Missing required engine JNI binary in ${archiveFile.name}: lib/arm64-v8a/$fname (${pin.key})"
+            }
+        }
+        for ((relAsset, pin) in dspSkelPins) {
+            if (pin.required && relAsset !in seenDspSkels) {
+                failures += "Missing required Hexagon DSP skeleton in ${archiveFile.name}: $relAsset (${pin.key})"
+            }
+        }
+    }
+    for ((fname, pin) in aarPins) {
+        if (pin.required && fname !in seenAarLibs) {
+            failures += "Missing required AAR native library in ${archiveFile.name}: lib/arm64-v8a/$fname (${pin.key})"
+        }
+    }
+    for ((fname, pair) in cmakePins) {
+        if (pair.second && fname !in seenCmakeLibs) {
+            failures += "Missing required CMake native library in ${archiveFile.name}: lib/arm64-v8a/$fname (${pair.first})"
+        }
+    }
+
+    if (failures.isNotEmpty()) {
+        throw GradleException(
+            "Packaged native library 16 KB ELF / DT_NEEDED / SHA-256 / License verification FAILED (${failures.size} error(s)) for ${archiveFile.name}:\n - " +
+                failures.joinToString("\n - "),
+        )
+    }
+    return "$auditedCount native .so verified (engine=${seenEngineJni.size + seenDspSkels.size}, aar=${seenAarLibs.size}, cmake=${seenCmakeLibs.size}, tag=$releaseTag)"
 }
 
 private fun parseVersionParts(version: String): List<Int>? {
@@ -244,19 +772,6 @@ composeCompiler {
 
 val prebuiltNativeDebugSymbolsDir: File = layout.projectDirectory.dir("src/main/nativeDebugSymbols").asFile
 
-val nonDebugPackagingTaskNames = LinkedHashSet<String>()
-androidComponents.onVariants { variant ->
-    if (!variant.buildType.equals("debug", ignoreCase = true)) {
-        val cap = variant.name.replaceFirstChar { it.uppercase(Locale.ROOT) }
-        nonDebugPackagingTaskNames += "merge${cap}JniLibFolders"
-        nonDebugPackagingTaskNames += "merge${cap}Assets"
-        nonDebugPackagingTaskNames += "package${cap}"
-        nonDebugPackagingTaskNames += "package${cap}Bundle"
-        nonDebugPackagingTaskNames += "bundle${cap}"
-        nonDebugPackagingTaskNames += "assemble${cap}"
-    }
-}
-
 val explicitRequireAllStaged: Boolean? = (
     project.findProperty("harmony.requireAllStagedEngineArtifacts")
         ?: project.findProperty("harmony.requireStagedEngine")
@@ -267,6 +782,150 @@ val explicitRequireAllStaged: Boolean? = (
         else -> throw GradleException(
             "Invalid boolean value for harmony.requireAllStagedEngineArtifacts / harmony.requireStagedEngine: '$raw' (expected 'true' or 'false')",
         )
+    }
+}
+
+val nonDebugPackagingTaskNames = LinkedHashSet<String>()
+androidComponents.onVariants { variant ->
+    val cap = variant.name.replaceFirstChar { it.uppercase(Locale.ROOT) }
+    val isReleaseVariant = !variant.buildType.equals("debug", ignoreCase = true)
+    if (isReleaseVariant) {
+        nonDebugPackagingTaskNames += "merge${cap}JniLibFolders"
+        nonDebugPackagingTaskNames += "merge${cap}Assets"
+        nonDebugPackagingTaskNames += "package${cap}"
+        nonDebugPackagingTaskNames += "package${cap}Bundle"
+        nonDebugPackagingTaskNames += "bundle${cap}"
+        nonDebugPackagingTaskNames += "assemble${cap}"
+    }
+
+    val flavorName = variant.flavorName ?: ""
+    val buildTypeName = variant.buildType ?: ""
+    val apkOutputDir = layout.buildDirectory.dir("outputs/apk/$flavorName/$buildTypeName")
+    val bundleOutputDir = layout.buildDirectory.dir("outputs/bundle/${variant.name}")
+    val strippedNativeLibsDir = layout.buildDirectory.dir("intermediates/stripped_native_libs/${variant.name}")
+    val enforceV5PurgeProp = project.findProperty("harmony.enforceV5Purge")?.toString()?.equals("true", ignoreCase = true) == true
+    val rootManifestForVariant = File(rootProject.rootDir, "ENGINE_VERSION.json")
+
+    val verifyApkNativeLibs = tasks.register("verify${cap}PackagedApkNativeLibs") {
+        group = "verification"
+        description = "Verifies 16 KB ELF alignment, DT_NEEDED, ZIP_STORED, License Firewall & SHA-256 of ALL .so files in ${variant.name} APK(s)."
+        inputs.file(rootManifestForVariant).withPathSensitivity(PathSensitivity.RELATIVE)
+        doLast {
+            val outDir = apkOutputDir.get().asFile
+            val apks = outDir.listFiles()
+                ?.filter { it.isFile && it.name.endsWith(".apk", ignoreCase = true) && !it.name.contains("androidTest", ignoreCase = true) }
+                ?.sortedBy { it.name }
+                .orEmpty()
+            if (apks.isEmpty()) {
+                throw GradleException("[verify${cap}PackagedApkNativeLibs] No packaged APK found under ${outDir.path}")
+            }
+            val requireEngine = explicitRequireAllStaged ?: isReleaseVariant
+            for (apk in apks) {
+                val summary = verifyHarmonyPackagedArchive(
+                    archiveFile = apk,
+                    manifestFile = rootManifestForVariant,
+                    requireAllRequiredEngine = requireEngine,
+                    explicitEnforceV5Purge = enforceV5PurgeProp,
+                    cmakeStrippedDir = strippedNativeLibsDir.get().asFile,
+                )
+                logger.lifecycle("[verify${cap}PackagedApkNativeLibs] PASS: ${apk.name} - $summary")
+            }
+        }
+    }
+
+    val verifyBundleNativeLibs = tasks.register("verify${cap}PackagedBundleNativeLibs") {
+        group = "verification"
+        description = "Verifies 16 KB ELF alignment, DT_NEEDED, License Firewall & SHA-256 of ALL .so files in ${variant.name} AAB(s)."
+        inputs.file(rootManifestForVariant).withPathSensitivity(PathSensitivity.RELATIVE)
+        doLast {
+            val outDir = bundleOutputDir.get().asFile
+            val aabs = outDir.listFiles()
+                ?.filter { it.isFile && it.name.endsWith(".aab", ignoreCase = true) }
+                ?.sortedBy { it.name }
+                .orEmpty()
+            if (aabs.isEmpty()) {
+                throw GradleException("[verify${cap}PackagedBundleNativeLibs] No packaged AAB found under ${outDir.path}")
+            }
+            val requireEngine = explicitRequireAllStaged ?: isReleaseVariant
+            for (aab in aabs) {
+                val summary = verifyHarmonyPackagedArchive(
+                    archiveFile = aab,
+                    manifestFile = rootManifestForVariant,
+                    requireAllRequiredEngine = requireEngine,
+                    explicitEnforceV5Purge = enforceV5PurgeProp,
+                    cmakeStrippedDir = strippedNativeLibsDir.get().asFile,
+                )
+                logger.lifecycle("[verify${cap}PackagedBundleNativeLibs] PASS: ${aab.name} - $summary")
+            }
+        }
+    }
+
+    tasks.matching { it.name == "package${cap}" }.configureEach {
+        finalizedBy(verifyApkNativeLibs)
+    }
+    verifyApkNativeLibs.configure {
+        mustRunAfter(tasks.matching { it.name == "package${cap}" })
+    }
+    tasks.matching { it.name == "assemble${cap}" }.configureEach {
+        dependsOn(verifyApkNativeLibs)
+    }
+    tasks.matching { it.name == "bundle${cap}" }.configureEach {
+        finalizedBy(verifyBundleNativeLibs)
+    }
+    verifyBundleNativeLibs.configure {
+        mustRunAfter(
+            tasks.matching {
+                it.name == "bundle${cap}" || it.name == "sign${cap}Bundle" || it.name == "package${cap}Bundle"
+            },
+        )
+    }
+}
+
+val verifyPackagedNativeLibs = tasks.register("verifyPackagedNativeLibs") {
+    group = "verification"
+    description = "Audits 16 KB ELF alignment, DT_NEEDED, ZIP_STORED, License Firewall & SHA-256 across all built APKs and AABs under app/build/outputs/."
+    mustRunAfter(
+        tasks.matching {
+            it.name.startsWith("package") ||
+                it.name.startsWith("bundle") ||
+                it.name.startsWith("assemble")
+        },
+    )
+    val rootManifestFile = File(rootProject.rootDir, "ENGINE_VERSION.json")
+    val outputsRootDir = layout.buildDirectory.dir("outputs")
+    val strippedRootDir = layout.buildDirectory.dir("intermediates/stripped_native_libs")
+    val enforceV5PurgeProp = project.findProperty("harmony.enforceV5Purge")?.toString()?.equals("true", ignoreCase = true) == true
+    inputs.file(rootManifestFile).withPathSensitivity(PathSensitivity.RELATIVE)
+    doLast {
+        val outRoot = outputsRootDir.get().asFile
+        val archives = buildList {
+            for (sub in listOf("apk", "bundle")) {
+                val dir = File(outRoot, sub)
+                if (!dir.isDirectory) continue
+                dir.walkTopDown()
+                    .filter { f ->
+                        f.isFile &&
+                            (f.name.endsWith(".apk", ignoreCase = true) || f.name.endsWith(".aab", ignoreCase = true)) &&
+                            !f.name.contains("androidTest", ignoreCase = true)
+                    }
+                    .forEach { add(it) }
+            }
+        }.sortedBy { it.path }
+        if (archives.isEmpty()) {
+            throw GradleException("[verifyPackagedNativeLibs] No built APK or AAB archives found under ${outRoot.path}")
+        }
+        for (archive in archives) {
+            val isReleaseArchive = archive.path.contains("release", ignoreCase = true)
+            val requireEngine = explicitRequireAllStaged ?: isReleaseArchive
+            val summary = verifyHarmonyPackagedArchive(
+                archiveFile = archive,
+                manifestFile = rootManifestFile,
+                requireAllRequiredEngine = requireEngine,
+                explicitEnforceV5Purge = enforceV5PurgeProp,
+                cmakeStrippedDir = strippedRootDir.get().asFile,
+            )
+            logger.lifecycle("[verifyPackagedNativeLibs] PASS: ${archive.name} - $summary")
+        }
     }
 }
 
@@ -408,6 +1067,36 @@ val verifyStagedEngineSha256 = tasks.register("verifyStagedEngineSha256") {
             )
         }
 
+        // Validate pinned AAR & CMake native lib metadata in ENGINE_VERSION.json (LiteRT 2.5.0, androidx, libtilawa.so)
+        val aarLibs = parsed["aar_native_libs"] as? Map<*, *>
+        if (aarLibs != null) {
+            for ((rawKey, rawVal) in aarLibs) {
+                val key = rawKey?.toString()?.trim().orEmpty()
+                val art = rawVal as? Map<*, *>
+                if (art == null) {
+                    failures += "Malformed aar_native_libs entry '$key' in ENGINE_VERSION.json"
+                    continue
+                }
+                val fname = art["filename"]?.toString()?.trim().orEmpty()
+                val sha = art["sha256"]?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                val sizeBytes = (art["size_bytes"] as? Number)?.toLong() ?: -1L
+                if (!fname.endsWith(".so") || !hex64Regex.matches(sha) || sizeBytes <= 0L) {
+                    failures += "Invalid aar_native_libs pin '$key' ($fname) in ENGINE_VERSION.json"
+                }
+            }
+        }
+        val cmakeLibs = parsed["cmake_native_libs"] as? Map<*, *>
+        if (cmakeLibs != null) {
+            for ((rawKey, rawVal) in cmakeLibs) {
+                val key = rawKey?.toString()?.trim().orEmpty()
+                val art = rawVal as? Map<*, *>
+                val fname = art?.get("filename")?.toString()?.trim().orEmpty()
+                if (!fname.endsWith(".so")) {
+                    failures += "Invalid cmake_native_libs entry '$key' in ENGINE_VERSION.json"
+                }
+            }
+        }
+
         if (assetsManifestFiles.isNotEmpty()) {
             val rootSha = sha256Hex(rootManifestFile)
             for (assetsManifestFile in assetsManifestFiles) {
@@ -434,6 +1123,12 @@ val verifyStagedEngineSha256 = tasks.register("verifyStagedEngineSha256") {
                 failures += "Size mismatch for $relPath (${expected.key}): expected ${expected.sizeBytes} B, actual $actualSize B (sha256=$actualSha)"
             } else if (actualSha != expected.sha256) {
                 failures += "SHA-256 mismatch for $relPath (${expected.key}): expected ${expected.sha256}, actual $actualSha"
+            }
+            if (relPath.contains("/jniLibs/arm64-v8a/") && stagedFile.name.endsWith(".so", ignoreCase = true)) {
+                auditHarmonyArm64Elf(relPath, stagedFile.name, stagedFile.readBytes(), failures)
+            } else if (relPath.contains("/assets/hexagon/") && stagedFile.name.endsWith(".so", ignoreCase = true)) {
+                val archDir = relPath.substringAfter("/assets/hexagon/").substringBefore('/')
+                auditHarmonyHexagonElf(relPath, archDir, stagedFile.readBytes(), failures)
             }
         }
 

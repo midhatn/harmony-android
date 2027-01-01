@@ -27,8 +27,9 @@ Fail-closed invariants enforced across ALL packaged `.so` entries:
      - Stored uncompressed (`ZIP_STORED`) inside APKs
      - Exact size + SHA-256 match against `ENGINE_VERSION.json`
   3. License / Purge Firewall inside packaged archives:
-     - Zero `BIGSCIENCE_OPEN_RAIL_M.txt`
-     - Zero `libharmony_reflex_engine.so` (when `--enforce-v5-purge` is enabled)
+     - Zero `BIGSCIENCE_OPEN_RAIL_M.txt` or `AUDARAI_OPEN_LICENSE_1_0.txt`
+     - Zero `libharmony_reflex_engine.so` or bundled `assets/waraqa/waraqa_v1_q8.q4ocr`
+       (when `--enforce-v5-purge` is enabled)
   4. Optional cross-check with `llvm-readelf -l` / `readelf -l` when available.
 """
 
@@ -105,6 +106,7 @@ FORBIDDEN_NEEDED_SUBSTRINGS: Tuple[str, ...] = (
 
 BANNED_ASSET_SUFFIXES: Tuple[str, ...] = (
     "BIGSCIENCE_OPEN_RAIL_M.txt",
+    "AUDARAI_OPEN_LICENSE_1_0.txt",
 )
 
 DEFAULT_CMAKE_ALLOWED_LIBS: Set[str] = {
@@ -345,7 +347,7 @@ def parse_elf(data: bytes) -> ElfAuditInfo:
 
 def _load_manifest_pins(
     manifest_path: pathlib.Path,
-) -> Tuple[Dict[str, dict], Dict[str, dict], Dict[str, dict], Set[str]]:
+) -> Tuple[Dict[str, dict], Dict[str, dict], Dict[str, dict], Dict[str, dict]]:
     ev = json.loads(manifest_path.read_text(encoding="utf-8"))
     engine_jni_pins: Dict[str, dict] = {}
     dsp_skel_pins: Dict[str, dict] = {}
@@ -368,16 +370,19 @@ def _load_manifest_pins(
         if fname.endswith(".so"):
             aar_pins[fname] = {"key": key, **art}
 
-    cmake_allowed: Set[str] = set(DEFAULT_CMAKE_ALLOWED_LIBS)
+    cmake_pins: Dict[str, dict] = {
+        fname: {"key": fname, "filename": fname, "required": False}
+        for fname in DEFAULT_CMAKE_ALLOWED_LIBS
+    }
     for key, art in (ev.get("cmake_native_libs") or {}).items():
         if isinstance(art, dict):
             fname = str(art.get("filename") or key).strip()
             if fname.endswith(".so"):
-                cmake_allowed.add(fname)
+                cmake_pins[fname] = {"key": key, **art}
         elif isinstance(art, str) and art.endswith(".so"):
-            cmake_allowed.add(art)
+            cmake_pins[art] = {"key": key, "filename": art, "required": False}
 
-    return engine_jni_pins, dsp_skel_pins, aar_pins, cmake_allowed
+    return engine_jni_pins, dsp_skel_pins, aar_pins, cmake_pins
 
 
 def _cross_check_readelf_16k(readelf_bin: str, data: bytes, entry_path: str) -> List[str]:
@@ -436,7 +441,7 @@ def verify_package(
         report.failures.append(f"ENGINE_VERSION.json not found: {manifest_path}")
         return report
 
-    engine_jni_pins, dsp_skel_pins, aar_pins, cmake_allowed = _load_manifest_pins(manifest_path)
+    engine_jni_pins, dsp_skel_pins, aar_pins, cmake_pins = _load_manifest_pins(manifest_path)
 
     # Index any locally built CMake .so outputs for byte-exact cross-check
     cmake_built_by_name: Dict[str, pathlib.Path] = {}
@@ -449,6 +454,7 @@ def verify_package(
     seen_engine_jni: Set[str] = set()
     seen_dsp_skels: Set[str] = set()
     seen_aar_libs: Set[str] = set()
+    seen_cmake_libs: Set[str] = set()
 
     with zipfile.ZipFile(package_path, "r") as zf:
         for info in sorted(zf.infolist(), key=lambda x: x.filename):
@@ -562,8 +568,9 @@ def verify_package(
                         report.failures.append(
                             f"{name}: size mismatch vs ENGINE_VERSION.json aar_native_libs ({pin['key']}): expected {want_sz} B, got {len(data)} B"
                         )
-                elif fname in cmake_allowed:
+                elif fname in cmake_pins:
                     source_cat = "cmake_build"
+                    seen_cmake_libs.add(fname)
                     if fname in cmake_built_by_name:
                         ref_data = cmake_built_by_name[fname].read_bytes()
                         ref_sha = sha256_bytes(ref_data)
@@ -667,11 +674,19 @@ def verify_package(
                 report.failures.append(
                     f"Missing required Hexagon DSP skeleton in {package_path.name}: {rel_asset} ({pin['key']})"
                 )
-        for fname, pin in sorted(aar_pins.items()):
-            if bool(pin.get("required")) and fname not in seen_aar_libs:
-                report.failures.append(
-                    f"Missing required AAR native library in {package_path.name}: lib/arm64-v8a/{fname} ({pin['key']})"
-                )
+
+    # Required Maven AAR & in-tree CMake native libraries are built/merged into EVERY APK/AAB
+    # (including source-only debug builds without staged engine binaries), so always fail closed!
+    for fname, pin in sorted(aar_pins.items()):
+        if bool(pin.get("required")) and fname not in seen_aar_libs:
+            report.failures.append(
+                f"Missing required AAR native library in {package_path.name}: lib/arm64-v8a/{fname} ({pin['key']})"
+            )
+    for fname, pin in sorted(cmake_pins.items()):
+        if bool(pin.get("required")) and fname not in seen_cmake_libs:
+            report.failures.append(
+                f"Missing required CMake native library in {package_path.name}: lib/arm64-v8a/{fname} ({pin['key']})"
+            )
 
     report.passed = len(report.failures) == 0
     return report
@@ -1030,7 +1045,53 @@ def run_self_test() -> None:
         r = verify_package(apk_waraqa, ev_path, enforce_v5_purge=True)
         expect((not r.passed) and any("waraqa_v1_q8.q4ocr" in f for f in r.failures), f"13. Bundled waraqa not caught: {r.failures}")
 
-    print("SELF_TEST_PASS: 13/13 packaged APK/AAB ELF, 16KB, DT_NEEDED, SHA-256 & License Firewall checks PASSED")
+        # 14. Banned AudarAI custom license asset fails closed unconditionally
+        apk_audar = make_pkg(
+            "audar.apk",
+            {
+                "lib/arm64-v8a/libharmony_engine.so": (eng_so, zipfile.ZIP_STORED),
+                "lib/arm64-v8a/libLiteRt.so": (litert_so, zipfile.ZIP_STORED),
+                "assets/hexagon/v81/libq4_dsp_skel.so": (dsp_v81, zipfile.ZIP_STORED),
+                "assets/licenses/AUDARAI_OPEN_LICENSE_1_0.txt": (b"audar", zipfile.ZIP_DEFLATED),
+            },
+        )
+        r = verify_package(apk_audar, ev_path)
+        expect((not r.passed) and any("LICENSE FIREWALL VIOLATION" in f and "AUDARAI_OPEN_LICENSE_1_0.txt" in f for f in r.failures), f"14. AudarAI license not caught: {r.failures}")
+
+        # 15. Missing required CMake libtilawa.so fails closed even under --allow-missing-required
+        manifest_req_cmake = json.loads(ev_path.read_text(encoding="utf-8"))
+        manifest_req_cmake["cmake_native_libs"]["tilawa_jni"]["required"] = True
+        ev_req_cmake = root / "EV_req_cmake.json"
+        ev_req_cmake.write_text(json.dumps(manifest_req_cmake), encoding="utf-8")
+        apk_debug_no_tilawa = make_pkg(
+            "debug_no_tilawa.apk",
+            {
+                "lib/arm64-v8a/libLiteRt.so": (litert_so, zipfile.ZIP_STORED),
+            },
+        )
+        r = verify_package(apk_debug_no_tilawa, ev_req_cmake, require_all_required_engine=False)
+        expect((not r.passed) and any("Missing required CMake native library" in f and "libtilawa.so" in f for f in r.failures), f"15. Missing required CMake lib not caught: {r.failures}")
+
+        # 16. Source-only debug APK (--allow-missing-required) passes with required AAR + CMake libs, fails if required AAR missing
+        apk_debug_ok = make_pkg(
+            "debug_ok.apk",
+            {
+                "lib/arm64-v8a/libLiteRt.so": (litert_so, zipfile.ZIP_STORED),
+                "lib/arm64-v8a/libtilawa.so": (tilawa_so, zipfile.ZIP_STORED),
+            },
+        )
+        r = verify_package(apk_debug_ok, ev_req_cmake, require_all_required_engine=False, enforce_v5_purge=True)
+        expect(r.passed and len(r.so_records) == 2, f"16a. Source-only debug APK failed: {r.failures}")
+        apk_debug_no_aar = make_pkg(
+            "debug_no_aar.apk",
+            {
+                "lib/arm64-v8a/libtilawa.so": (tilawa_so, zipfile.ZIP_STORED),
+            },
+        )
+        r = verify_package(apk_debug_no_aar, ev_req_cmake, require_all_required_engine=False)
+        expect((not r.passed) and any("Missing required AAR native library" in f and "libLiteRt.so" in f for f in r.failures), f"16b. Missing required AAR in debug APK not caught: {r.failures}")
+
+    print("SELF_TEST_PASS: 16/16 packaged APK/AAB ELF, 16KB, DT_NEEDED, SHA-256 & License Firewall checks PASSED")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
