@@ -21,6 +21,7 @@ import com.harmony.qwen4.image.MingPromptEnhancer
 import com.harmony.qwen4.image.OcrVerificationDecision
 import com.harmony.qwen4.models.ImageModelCatalog
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.util.Base64
@@ -626,9 +627,9 @@ object ImageOrchestrator {
         verifyRelitArabicWithOcr: ((PipelineBlackboard, String, ByteArray, ByteArray) -> Boolean)? = null,
         canRunFlux2Blend: () -> Boolean = { false },
         renderArabicReferenceCard: ((PipelineBlackboard, ArabicTypographyPlan, Int, Int) -> String?)? = null,
-        verifyF2ArabicWithOcr: ((PipelineBlackboard, String) -> Boolean?)? = null,
-        verifyF2BilingualWithOcr: ((PipelineBlackboard, String, List<String>) -> OcrVerificationDecision?)? = null,
-        readF2OcrText: ((PipelineBlackboard) -> String?)? = null,
+        verifyF2ArabicWithOcr: (suspend (PipelineBlackboard, String) -> Boolean?)? = null,
+        verifyF2BilingualWithOcr: (suspend (PipelineBlackboard, String, List<String>) -> OcrVerificationDecision?)? = null,
+        readF2OcrText: (suspend (PipelineBlackboard) -> String?)? = null,
     ): List<AgentStage> {
         val stages = mutableListOf<AgentStage>()
 
@@ -1029,7 +1030,7 @@ object ImageOrchestrator {
                             }
                             else -> {
                                 try {
-                                    ArabicTypographyHarmonizer.withScopedExpectedEnglishTexts(expectedEn) {
+                                    withContext(ArabicTypographyHarmonizer.expectedEnglishTextsContextElement(expectedEn)) {
                                         verifyF2ArabicWithOcr?.invoke(bb, expectedAr)
                                     }
                                 } catch (e: CancellationException) {

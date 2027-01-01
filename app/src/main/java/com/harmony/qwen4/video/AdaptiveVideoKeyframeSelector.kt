@@ -26,7 +26,7 @@ object VideoTimelineFormatter {
         includeTenths: Boolean = false,
         forceHours: Boolean = false,
     ): String {
-        val safeMs = ms.coerceAtLeast(0L)
+        val safeMs = ms.coerceIn(0L, Long.MAX_VALUE - 1_000L)
         val totalTenths = (safeMs + 50L) / 100L
         val tenths = (totalTenths % 10L).toInt()
         val totalSec = if (includeTenths) totalTenths / 10L else (safeMs + 500L) / 1_000L
@@ -197,6 +197,24 @@ object AdaptiveVideoKeyframeSelector {
     const val STRONG_SCENE_CUT_THRESHOLD: Float = 0.16f
     const val MIN_SPREAD_FRACTION_OF_IDEAL_GAP: Double = 0.30
     const val STRONG_CUT_SPREAD_FRACTION: Double = 0.10
+    const val MAX_SAFE_DURATION_MS: Long = Long.MAX_VALUE / 1_000L
+
+    internal fun safeDurationMsToUs(durationMs: Long): Long =
+        durationMs.coerceIn(500L, MAX_SAFE_DURATION_MS) * 1_000L
+
+    private fun Float.coerceFiniteIn(minVal: Float, maxVal: Float, fallback: Float = minVal): Float =
+        if (this.isFinite()) this.coerceIn(minVal, maxVal) else fallback
+
+    private fun emptySignature(): FrameVisualSignature {
+        val grid = FloatArray(LUMA_GRID_PIXELS)
+        val hist = FloatArray(HISTOGRAM_BINS)
+        hist[0] = 1.0f
+        var hash = -3750763034362895579L
+        repeat(LUMA_GRID_PIXELS) {
+            hash *= 1099511628211L
+        }
+        return FrameVisualSignature(lumaGrid = grid, lumaHistogram = hist, fingerprint64 = hash)
+    }
 
     /**
      * Plans `2.5×` oversampled candidate timestamps (capped at [maxCandidates] = `48`) strictly
@@ -209,11 +227,11 @@ object AdaptiveVideoKeyframeSelector {
         oversampleFactor: Double = DEFAULT_OVERSAMPLE_FACTOR,
         maxCandidates: Int = MAX_CANDIDATES,
     ): List<Long> {
-        val safeDurMs = durationMs.coerceAtLeast(500L)
-        val durUs = safeDurMs * 1_000L
+        val durUs = safeDurationMsToUs(durationMs)
         val safeTarget = targetFrameCount.coerceIn(2, 16)
         val safeMax = maxCandidates.coerceIn(safeTarget, MAX_CANDIDATES)
-        val rawCount = ceil(safeTarget * oversampleFactor.coerceAtLeast(1.0)).toInt()
+        val safeOversample = if (oversampleFactor.isFinite()) oversampleFactor.coerceAtLeast(1.0) else DEFAULT_OVERSAMPLE_FACTOR
+        val rawCount = ceil(safeTarget * safeOversample).toInt()
         val count = rawCount.coerceIn(safeTarget, safeMax)
         if (count == 1) return listOf(0L)
         // Leave a tiny end safety margin (<= 100 ms or 2% of clip) so Android decoders resolve the final sync frame.
@@ -237,22 +255,21 @@ object AdaptiveVideoKeyframeSelector {
         height: Int,
         pixelAt: (x: Int, y: Int) -> Int,
     ): FrameVisualSignature {
-        val w = width.coerceAtLeast(1)
-        val h = height.coerceAtLeast(1)
+        if (width <= 0 || height <= 0) return emptySignature()
         val grid = FloatArray(LUMA_GRID_PIXELS)
         val hist = FloatArray(HISTOGRAM_BINS)
         var hash = -3750763034362895579L // FNV-1a 64-bit offset basis
         val invPixels = 1.0f / LUMA_GRID_PIXELS.toFloat()
         var idx = 0
         for (gy in 0 until LUMA_GRID_DIM) {
-            val y = (((gy + 0.5) * h) / LUMA_GRID_DIM).toInt().coerceIn(0, h - 1)
+            val y = (((gy + 0.5) * height) / LUMA_GRID_DIM).toInt().coerceIn(0, height - 1)
             for (gx in 0 until LUMA_GRID_DIM) {
-                val x = (((gx + 0.5) * w) / LUMA_GRID_DIM).toInt().coerceIn(0, w - 1)
+                val x = (((gx + 0.5) * width) / LUMA_GRID_DIM).toInt().coerceIn(0, width - 1)
                 val argb = pixelAt(x, y)
                 val r = (argb ushr 16) and 0xFF
                 val g = (argb ushr 8) and 0xFF
                 val b = argb and 0xFF
-                val luma = ((0.299f * r + 0.587f * g + 0.114f * b) / 255f).coerceIn(0f, 1f)
+                val luma = ((0.299f * r + 0.587f * g + 0.114f * b) / 255f).coerceFiniteIn(0f, 1f, 0f)
                 grid[idx++] = luma
                 val bin = (luma * HISTOGRAM_BINS).toInt().coerceIn(0, HISTOGRAM_BINS - 1)
                 hist[bin] += invPixels
@@ -275,7 +292,7 @@ object AdaptiveVideoKeyframeSelector {
         val invPixels = 1.0f / LUMA_GRID_PIXELS.toFloat()
         var hash = -3750763034362895579L
         for (i in 0 until LUMA_GRID_PIXELS) {
-            val luma = lumaGrid[i].coerceIn(0f, 1f)
+            val luma = lumaGrid[i].coerceFiniteIn(0f, 1f, 0f)
             clamped[i] = luma
             val bin = (luma * HISTOGRAM_BINS).toInt().coerceIn(0, HISTOGRAM_BINS - 1)
             hist[bin] += invPixels
@@ -287,8 +304,12 @@ object AdaptiveVideoKeyframeSelector {
     /**
      * Fast `< 0.05 ms` Android [Bitmap] signature extraction (256 pixel lookups, 0 extra allocations).
      */
-    fun computeSignatureFromBitmap(bitmap: Bitmap): FrameVisualSignature =
-        computeSignatureFromArgb(bitmap.width, bitmap.height) { x, y -> bitmap.getPixel(x, y) }
+    fun computeSignatureFromBitmap(bitmap: Bitmap): FrameVisualSignature {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
+            return emptySignature()
+        }
+        return computeSignatureFromArgb(bitmap.width, bitmap.height) { x, y -> bitmap.getPixel(x, y) }
+    }
 
     /**
      * Computes combined L1 scene-change delta in `[0f, 1f]` between two visual signatures:
@@ -297,17 +318,21 @@ object AdaptiveVideoKeyframeSelector {
     fun computeSceneChangeDelta(a: FrameVisualSignature, b: FrameVisualSignature): Float {
         var spatialSum = 0f
         for (i in 0 until LUMA_GRID_PIXELS) {
-            spatialSum += abs(a.lumaGrid[i] - b.lumaGrid[i])
+            val aVal = a.lumaGrid[i].coerceFiniteIn(0f, 1f, 0f)
+            val bVal = b.lumaGrid[i].coerceFiniteIn(0f, 1f, 0f)
+            spatialSum += abs(aVal - bVal)
         }
-        val spatialL1 = spatialSum / LUMA_GRID_PIXELS.toFloat()
+        val spatialL1 = (spatialSum / LUMA_GRID_PIXELS.toFloat()).coerceFiniteIn(0f, 1f, 0f)
 
         var histSum = 0f
         for (bin in 0 until HISTOGRAM_BINS) {
-            histSum += abs(a.lumaHistogram[bin] - b.lumaHistogram[bin])
+            val aBin = a.lumaHistogram[bin].coerceFiniteIn(0f, 1f, 0f)
+            val bBin = b.lumaHistogram[bin].coerceFiniteIn(0f, 1f, 0f)
+            histSum += abs(aBin - bBin)
         }
         // Total Variation distance = 0.5 * L1(p, q) lies strictly in [0, 1]
-        val histTv = (0.5f * histSum).coerceIn(0f, 1f)
-        return (SPATIAL_L1_WEIGHT * spatialL1 + HISTOGRAM_L1_WEIGHT * histTv).coerceIn(0f, 1f)
+        val histTv = (0.5f * histSum).coerceFiniteIn(0f, 1f, 0f)
+        return (SPATIAL_L1_WEIGHT * spatialL1 + HISTOGRAM_L1_WEIGHT * histTv).coerceFiniteIn(0f, 1f, 0f)
     }
 
     /**
@@ -361,11 +386,14 @@ object AdaptiveVideoKeyframeSelector {
             )
         }
 
+        val safeCoverageWeight = if (coverageWeight.isFinite()) coverageWeight.coerceAtLeast(0f) else DEFAULT_COVERAGE_WEIGHT
+        val safeStaticThreshold = if (staticDuplicateThreshold.isFinite()) staticDuplicateThreshold.coerceIn(0f, 1f) else DEFAULT_STATIC_DUPLICATE_THRESHOLD
         val maxEvenTarget = ((min(targetCount, n) / 2) * 2).coerceAtLeast(2)
         val effectiveMinCoverage = ((min(minCoverageAnchors, maxEvenTarget) / 2) * 2).coerceAtLeast(2)
+        val spanUs = (sorted.last().timestampUs.coerceAtLeast(0L) - sorted.first().timestampUs.coerceAtLeast(0L)).coerceAtLeast(1_000L)
         val safeDurUs = max(
-            durationMs.coerceAtLeast(500L) * 1_000L,
-            (sorted.last().timestampUs - sorted.first().timestampUs).coerceAtLeast(1_000L),
+            safeDurationMsToUs(durationMs),
+            spanUs,
         )
         val idealGapUs = (safeDurUs.toDouble() / (maxEvenTarget - 1).coerceAtLeast(1)).coerceAtLeast(1.0)
         val minSpreadUs = (idealGapUs * MIN_SPREAD_FRACTION_OF_IDEAL_GAP).toLong()
@@ -396,8 +424,8 @@ object AdaptiveVideoKeyframeSelector {
                 candidateIndex = sorted[0].index,
                 timestampUs = sorted[0].timestampUs,
                 sceneChangeDelta = 0f,
-                coverageBonus = coverageWeight,
-                totalScore = coverageWeight,
+                coverageBonus = safeCoverageWeight,
+                totalScore = safeCoverageWeight,
                 reason = KeyframeSelectionReason.PINNED_FIRST,
             ),
         )
@@ -408,8 +436,8 @@ object AdaptiveVideoKeyframeSelector {
                 candidateIndex = sorted[lastPos].index,
                 timestampUs = sorted[lastPos].timestampUs,
                 sceneChangeDelta = adjDeltas[lastPos],
-                coverageBonus = coverageWeight,
-                totalScore = adjDeltas[lastPos] + coverageWeight,
+                coverageBonus = safeCoverageWeight,
+                totalScore = adjDeltas[lastPos] + safeCoverageWeight,
                 reason = KeyframeSelectionReason.PINNED_LAST,
             ),
         )
@@ -425,7 +453,7 @@ object AdaptiveVideoKeyframeSelector {
             for (pos in 1 until lastPos) {
                 if (pos in chosenPositions) continue
                 val novelty = minNoveltyCache[pos]
-                if (novelty < staticDuplicateThreshold) continue
+                if (novelty < safeStaticThreshold) continue
 
                 val sceneDelta = 0.55f * adjDeltas[pos] + 0.45f * novelty
                 val gapUs = minGapCacheUs[pos]
@@ -436,7 +464,7 @@ object AdaptiveVideoKeyframeSelector {
                 }
                 if (gapUs < requiredSpread) continue
 
-                val coverageBonus = coverageWeight * (gapUs.toDouble() / idealGapUs).toFloat().coerceIn(0f, 1.5f)
+                val coverageBonus = safeCoverageWeight * (gapUs.toDouble() / idealGapUs).toFloat().coerceFiniteIn(0f, 1.5f, 0f)
                 val score = sceneDelta + coverageBonus
                 if (score > bestScore) {
                     bestScore = score
@@ -470,11 +498,11 @@ object AdaptiveVideoKeyframeSelector {
             for (pos in 1 until lastPos) {
                 if (pos in chosenPositions) continue
                 val novelty = minNoveltyCache[pos]
-                if (novelty < staticDuplicateThreshold) continue
+                if (novelty < safeStaticThreshold) continue
                 val gapUs = minGapCacheUs[pos]
                 if (gapUs <= 0L) continue
                 val sceneDelta = 0.55f * adjDeltas[pos] + 0.45f * novelty
-                val coverageBonus = coverageWeight * (gapUs.toDouble() / idealGapUs).toFloat().coerceIn(0f, 1.5f)
+                val coverageBonus = safeCoverageWeight * (gapUs.toDouble() / idealGapUs).toFloat().coerceFiniteIn(0f, 1.5f, 0f)
                 val score = sceneDelta + coverageBonus
                 if (score > bestScore) {
                     bestScore = score
@@ -549,7 +577,7 @@ object AdaptiveVideoKeyframeSelector {
                 val pos = findCandidateClosestToTimestamp(targetTs)
                 if (pos >= 0) {
                     val gapUs = minGapCacheUs[pos]
-                    val covBonus = coverageWeight * (gapUs.toDouble() / idealGapUs).toFloat().coerceIn(0f, 1.5f)
+                    val covBonus = safeCoverageWeight * (gapUs.toDouble() / idealGapUs).toFloat().coerceFiniteIn(0f, 1.5f, 0f)
                     registerSelected(
                         pos,
                         SelectedVideoKeyframe(
@@ -575,7 +603,7 @@ object AdaptiveVideoKeyframeSelector {
             val pos = findCandidateClosestToTimestamp(midTs)
             if (pos < 0) break
             val gapUs = minGapCacheUs[pos]
-            val covBonus = coverageWeight * (gapUs.toDouble() / idealGapUs).toFloat().coerceIn(0f, 1.5f)
+            val covBonus = safeCoverageWeight * (gapUs.toDouble() / idealGapUs).toFloat().coerceFiniteIn(0f, 1.5f, 0f)
             registerSelected(
                 pos,
                 SelectedVideoKeyframe(
@@ -593,7 +621,7 @@ object AdaptiveVideoKeyframeSelector {
         // to the selected set) for transparent telemetry & regression assertions.
         var droppedStatic = 0
         for (pos in 0 until n) {
-            if (pos !in chosenPositions && minNoveltyCache[pos] < staticDuplicateThreshold) {
+            if (pos !in chosenPositions && minNoveltyCache[pos] < safeStaticThreshold) {
                 droppedStatic++
             }
         }

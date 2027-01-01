@@ -12,9 +12,258 @@ import com.harmony.qwen4.arabic.PoetryCouplet
 import com.harmony.qwen4.arabic.TashkeelKitabPreDiacritizer
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Pure-JVM, lock-serialized turn/engine generation state coordinator for [OfflineTtsController].
+ *
+ * Prevents:
+ * - Cold-init publish races (listener is always attached BEFORE `initialized` becomes `true`).
+ * - Stale `onInit` / `UtteranceProgressListener` callbacks after `shutdown()` or `stop()`.
+ * - Double-fire or missed `onAllSpoken()` races between `markStreamingTurnComplete()` and
+ *   `onUtteranceFinished()` (including API 23+ `onStop(utteranceId, interrupted)`).
+ */
+internal class OfflineTtsTurnCoordinator {
+    internal data class PendingItem(
+        val turnGeneration: Long,
+        val messageId: String,
+        val spoken: String,
+        val flushFirst: Boolean,
+    )
+
+    internal data class ReservedUtterance(
+        val utteranceId: String,
+        val chunk: String,
+        val flushFirst: Boolean,
+    )
+
+    internal sealed class EnqueuePlan {
+        data object IgnoredStaleTurn : EnqueuePlan()
+        data class QueuedPendingInit(val shouldCreateEngine: Boolean, val engineGeneration: Long) : EnqueuePlan()
+        data class SpeakImmediately(
+            val engineGeneration: Long,
+            val turnGeneration: Long,
+            val utterances: List<ReservedUtterance>,
+        ) : EnqueuePlan()
+    }
+
+    internal sealed class InitPublishResult {
+        data object StaleEngine : InitPublishResult()
+        data class Ready(
+            val engineGeneration: Long,
+            val turnGeneration: Long,
+            val utterances: List<ReservedUtterance>,
+            val shouldCompleteTurnNow: Boolean,
+        ) : InitPublishResult()
+    }
+
+    private val lock = Any()
+    private var enginePresent: Boolean = false
+    private var initialized: Boolean = false
+    private var engineGeneration: Long = 0L
+    private var turnGeneration: Long = 0L
+    private var activeMessageId: String? = null
+    private var streamEndedForActiveTurn: Boolean = true
+    private val pendingQueue = ArrayDeque<PendingItem>()
+    private val activeUtterances = LinkedHashMap<String, Long>()
+
+    val isInitialized: Boolean
+        get() = synchronized(lock) { initialized }
+
+    val currentEngineGeneration: Long
+        get() = synchronized(lock) { engineGeneration }
+
+    val currentTurnGeneration: Long
+        get() = synchronized(lock) { turnGeneration }
+
+    val currentActiveMessageId: String?
+        get() = synchronized(lock) { activeMessageId }
+
+    val pendingUtteranceCount: Int
+        get() = synchronized(lock) { activeUtterances.size }
+
+    fun isSameActiveMessage(messageId: String): Boolean =
+        synchronized(lock) { activeMessageId == messageId }
+
+    fun beginTurn(messageId: String, streamEnded: Boolean): Long = synchronized(lock) {
+        turnGeneration++
+        pendingQueue.clear()
+        activeUtterances.clear()
+        streamEndedForActiveTurn = streamEnded
+        activeMessageId = messageId
+        turnGeneration
+    }
+
+    fun ensureActiveTurnForSentence(fallbackMessageId: String): Pair<Long, String> = synchronized(lock) {
+        if (activeMessageId == null) {
+            activeMessageId = fallbackMessageId
+        }
+        turnGeneration to (activeMessageId ?: fallbackMessageId)
+    }
+
+    fun stopTurn(): Long = synchronized(lock) {
+        turnGeneration++
+        pendingQueue.clear()
+        activeUtterances.clear()
+        streamEndedForActiveTurn = true
+        activeMessageId = null
+        turnGeneration
+    }
+
+    fun shutdownEngine(): Long = synchronized(lock) {
+        engineGeneration++
+        turnGeneration++
+        enginePresent = false
+        initialized = false
+        pendingQueue.clear()
+        activeUtterances.clear()
+        streamEndedForActiveTurn = true
+        activeMessageId = null
+        engineGeneration
+    }
+
+    fun enqueueOrReserve(
+        expectedTurnGen: Long,
+        messageId: String,
+        spoken: String,
+        flushFirst: Boolean,
+        splitChunks: (String) -> List<String>,
+    ): EnqueuePlan = synchronized(lock) {
+        if (expectedTurnGen != turnGeneration) {
+            return@synchronized EnqueuePlan.IgnoredStaleTurn
+        }
+        if (enginePresent && initialized) {
+            val chunks = splitChunks(spoken)
+            if (chunks.isEmpty()) return@synchronized EnqueuePlan.IgnoredStaleTurn
+            val reserved = ArrayList<ReservedUtterance>(chunks.size)
+            chunks.forEachIndexed { idx, chunk ->
+                val uttId = "${expectedTurnGen}_${messageId}_${UUID.randomUUID()}"
+                activeUtterances[uttId] = expectedTurnGen
+                reserved += ReservedUtterance(
+                    utteranceId = uttId,
+                    chunk = chunk,
+                    flushFirst = flushFirst && idx == 0,
+                )
+            }
+            EnqueuePlan.SpeakImmediately(
+                engineGeneration = engineGeneration,
+                turnGeneration = expectedTurnGen,
+                utterances = reserved,
+            )
+        } else {
+            pendingQueue.addLast(PendingItem(expectedTurnGen, messageId, spoken, flushFirst))
+            val createNow = !enginePresent
+            if (createNow) {
+                enginePresent = true
+                engineGeneration++
+            }
+            EnqueuePlan.QueuedPendingInit(
+                shouldCreateEngine = createNow,
+                engineGeneration = engineGeneration,
+            )
+        }
+    }
+
+    fun isEngineGenerationCurrent(callbackEngineGen: Long): Boolean =
+        synchronized(lock) { enginePresent && callbackEngineGen == engineGeneration }
+
+    fun isTurnAndEngineCurrent(expectedEngineGen: Long, expectedTurnGen: Long): Boolean =
+        synchronized(lock) {
+            enginePresent && initialized && expectedEngineGen == engineGeneration && expectedTurnGen == turnGeneration
+        }
+
+    /**
+     * Publishes `initialized = true` ONLY AFTER the caller has already attached
+     * `UtteranceProgressListener` on the engine, and atomically drains & reserves all
+     * current-turn queued items under the same lock so `markStreamingTurnComplete()` can never
+     * race with cold-init draining.
+     */
+    fun publishInitializedAfterListenerAttached(
+        callbackEngineGen: Long,
+        splitChunks: (String) -> List<String>,
+    ): InitPublishResult = synchronized(lock) {
+        if (!enginePresent || callbackEngineGen != engineGeneration) {
+            return@synchronized InitPublishResult.StaleEngine
+        }
+        initialized = true
+        val curTurn = turnGeneration
+        val reserved = mutableListOf<ReservedUtterance>()
+        var isFirstQueued = true
+        while (pendingQueue.isNotEmpty()) {
+            val item = pendingQueue.removeFirst()
+            if (item.turnGeneration != curTurn) continue
+            val chunks = splitChunks(item.spoken)
+            chunks.forEachIndexed { idx, chunk ->
+                val uttId = "${curTurn}_${item.messageId}_${UUID.randomUUID()}"
+                activeUtterances[uttId] = curTurn
+                reserved += ReservedUtterance(
+                    utteranceId = uttId,
+                    chunk = chunk,
+                    flushFirst = (isFirstQueued && item.flushFirst && idx == 0),
+                )
+            }
+            if (chunks.isNotEmpty()) {
+                isFirstQueued = false
+            }
+        }
+        val shouldCompleteNow = activeUtterances.isEmpty() &&
+            pendingQueue.isEmpty() &&
+            streamEndedForActiveTurn &&
+            activeMessageId != null
+        if (shouldCompleteNow) {
+            activeMessageId = null
+        }
+        InitPublishResult.Ready(
+            engineGeneration = callbackEngineGen,
+            turnGeneration = curTurn,
+            utterances = reserved,
+            shouldCompleteTurnNow = shouldCompleteNow,
+        )
+    }
+
+    fun onInitFailed(callbackEngineGen: Long): Boolean = synchronized(lock) {
+        if (!enginePresent || callbackEngineGen != engineGeneration) {
+            return@synchronized false
+        }
+        engineGeneration++
+        enginePresent = false
+        initialized = false
+        true
+    }
+
+    fun markStreamingTurnComplete(): Boolean = synchronized(lock) {
+        streamEndedForActiveTurn = true
+        val shouldComplete = activeUtterances.isEmpty() &&
+            pendingQueue.isEmpty() &&
+            activeMessageId != null
+        if (shouldComplete) {
+            activeMessageId = null
+        }
+        shouldComplete
+    }
+
+    fun onUtteranceFinished(utteranceId: String?, callbackEngineGen: Long): Boolean = synchronized(lock) {
+        if (callbackEngineGen != engineGeneration) {
+            return@synchronized false
+        }
+        if (utteranceId != null) {
+            val uttTurn = activeUtterances.remove(utteranceId) ?: return@synchronized false
+            if (uttTurn != turnGeneration) {
+                return@synchronized false
+            }
+        } else if (activeUtterances.isNotEmpty()) {
+            val firstKey = activeUtterances.keys.first()
+            activeUtterances.remove(firstKey)
+        }
+        val shouldComplete = activeUtterances.isEmpty() &&
+            pendingQueue.isEmpty() &&
+            streamEndedForActiveTurn &&
+            activeMessageId != null
+        if (shouldComplete) {
+            activeMessageId = null
+        }
+        shouldComplete
+    }
+}
 
 /**
  * Pure, unit-testable streaming sentence splitter for low-latency offline voice playback.
@@ -196,22 +445,12 @@ class OfflineTtsController(
     @Volatile
     private var hasAudioFocus = false
     private val ttsLock = Any()
+    private val turnCoordinator = OfflineTtsTurnCoordinator()
     @Volatile
     private var tts: TextToSpeech? = null
-    @Volatile
-    private var initialized = false
-    private val pendingQueue = ConcurrentLinkedQueue<Pair<String, String>>()
-    private val activeUtteranceIds = ConcurrentHashMap.newKeySet<String>()
-    private val pendingUtterances = AtomicInteger(0)
-
-    @Volatile
-    private var activeMessageId: String? = null
 
     @Volatile
     private var speechRate: Float = HarmonyPreferences.DEFAULT_TTS_SPEECH_RATE
-
-    @Volatile
-    private var streamEndedForActiveTurn: Boolean = true
 
     fun setSpeechRate(rate: Float) {
         val clamped = HarmonyPreferences.clampSpeechRate(rate)
@@ -225,15 +464,14 @@ class OfflineTtsController(
             stop()
             return
         }
-        if (activeMessageId == messageId) {
+        if (turnCoordinator.isSameActiveMessage(messageId)) {
             stop()
             return
         }
         stopInternal(notify = false)
-        streamEndedForActiveTurn = true
-        activeMessageId = messageId
+        val myTurnGen = turnCoordinator.beginTurn(messageId = messageId, streamEnded = true)
         onStateChanged(messageId)
-        enqueueInternal(messageId, spoken, flushFirst = true)
+        enqueueInternal(myTurnGen, messageId, spoken, flushFirst = true)
     }
 
     /**
@@ -242,8 +480,7 @@ class OfflineTtsController(
      */
     fun beginStreamingTurn(messageId: String = LIVE_VOICE_MESSAGE_ID) {
         stopInternal(notify = false)
-        streamEndedForActiveTurn = false
-        activeMessageId = messageId
+        turnCoordinator.beginTurn(messageId = messageId, streamEnded = false)
     }
 
     /**
@@ -252,11 +489,9 @@ class OfflineTtsController(
     fun enqueueSentence(sentence: String, messageId: String = LIVE_VOICE_MESSAGE_ID) {
         val cleaned = prepareTextForSpeech(sentence, arabicPreDiacritizer)
         if (cleaned.isBlank() || !hasSpokenText(cleaned)) return
-        if (activeMessageId == null) {
-            activeMessageId = messageId
-        }
-        onStateChanged(activeMessageId)
-        enqueueInternal(activeMessageId ?: messageId, cleaned, flushFirst = false)
+        val (myTurnGen, activeId) = turnCoordinator.ensureActiveTurnForSentence(messageId)
+        onStateChanged(activeId)
+        enqueueInternal(myTurnGen, activeId, cleaned, flushFirst = false)
     }
 
     /**
@@ -265,9 +500,8 @@ class OfflineTtsController(
      * the final queued utterance completes.
      */
     fun markStreamingTurnComplete() {
-        streamEndedForActiveTurn = true
-        if (pendingUtterances.get() <= 0 && pendingQueue.isEmpty()) {
-            activeMessageId = null
+        val shouldComplete = turnCoordinator.markStreamingTurnComplete()
+        if (shouldComplete) {
             abandonAudioFocus()
             onStateChanged(null)
             onAllSpoken()
@@ -279,26 +513,25 @@ class OfflineTtsController(
     }
 
     fun shutdown() {
-        stopInternal(notify = false)
         val toClose = synchronized(ttsLock) {
+            turnCoordinator.shutdownEngine()
             val prev = tts
             tts = null
-            initialized = false
             prev
         }
         runCatching {
             toClose?.stop()
             toClose?.shutdown()
         }
+        abandonAudioFocus()
     }
 
     private fun stopInternal(notify: Boolean) {
-        pendingQueue.clear()
-        activeUtteranceIds.clear()
-        pendingUtterances.set(0)
-        streamEndedForActiveTurn = true
-        activeMessageId = null
-        runCatching { tts?.stop() }
+        val engine = synchronized(ttsLock) {
+            turnCoordinator.stopTurn()
+            tts
+        }
+        runCatching { engine?.stop() }
         abandonAudioFocus()
         if (notify) onStateChanged(null)
     }
@@ -323,83 +556,162 @@ class OfflineTtsController(
         hasAudioFocus = false
     }
 
-    private fun enqueueInternal(messageId: String, spoken: String, flushFirst: Boolean) {
-        val ready = synchronized(ttsLock) {
-            val engine = tts
-            if (engine != null && initialized) {
-                engine
-            } else {
-                pendingQueue.add(messageId to spoken)
-                if (engine == null) {
-                    tts = TextToSpeech(appContext) { status ->
-                        if (status == TextToSpeech.SUCCESS) {
-                            val readyEngine = synchronized(ttsLock) {
-                                initialized = true
-                                tts
-                            }
-                            readyEngine?.let { eng ->
-                                runCatching {
-                                    eng.language = Locale.getDefault()
-                                    eng.setSpeechRate(speechRate)
-                                }
-                                eng.setOnUtteranceProgressListener(
-                                    object : UtteranceProgressListener() {
-                                        override fun onStart(utteranceId: String?) {}
-                                        override fun onDone(utteranceId: String?) {
-                                            handleUtteranceFinished(utteranceId)
-                                        }
+    private fun maxSpeechInputLength(): Int =
+        runCatching { TextToSpeech.getMaxSpeechInputLength() }.getOrDefault(3800).coerceIn(500, 3800)
 
-                                        @Deprecated("Deprecated in Android API")
-                                        override fun onError(utteranceId: String?) {
-                                            handleUtteranceFinished(utteranceId)
-                                        }
-
-                                        override fun onError(utteranceId: String?, errorCode: Int) {
-                                            handleUtteranceFinished(utteranceId)
-                                        }
-                                    },
-                                )
-                                var first = flushFirst
-                                while (true) {
-                                    val next = pendingQueue.poll() ?: break
-                                    speakOnEngine(eng, next.first, next.second, first)
-                                    first = false
-                                }
-                            }
-                        } else {
-                            // Clear failed TextToSpeech instance so subsequent calls retry cleanly
-                            // instead of wedging permanently and leaking into pendingQueue.
-                            val failedEngine = synchronized(ttsLock) {
-                                initialized = false
-                                val prev = tts
-                                tts = null
-                                prev
-                            }
-                            runCatching { failedEngine?.shutdown() }
-                            stopInternal(notify = true)
+    private fun enqueueInternal(
+        expectedTurnGen: Long,
+        messageId: String,
+        spoken: String,
+        flushFirst: Boolean,
+    ) {
+        var engineToSpeak: TextToSpeech? = null
+        var immediatePlan: OfflineTtsTurnCoordinator.EnqueuePlan.SpeakImmediately? = null
+        synchronized(ttsLock) {
+            val plan = turnCoordinator.enqueueOrReserve(
+                expectedTurnGen = expectedTurnGen,
+                messageId = messageId,
+                spoken = spoken,
+                flushFirst = flushFirst,
+                splitChunks = { text -> splitIntoTtsChunks(text, maxSpeechInputLength()) },
+            )
+            when (plan) {
+                is OfflineTtsTurnCoordinator.EnqueuePlan.IgnoredStaleTurn -> Unit
+                is OfflineTtsTurnCoordinator.EnqueuePlan.SpeakImmediately -> {
+                    engineToSpeak = tts
+                    immediatePlan = plan
+                }
+                is OfflineTtsTurnCoordinator.EnqueuePlan.QueuedPendingInit -> {
+                    if (plan.shouldCreateEngine) {
+                        val myEngineGen = plan.engineGeneration
+                        tts = TextToSpeech(appContext) { status ->
+                            handleEngineInit(myEngineGen, status)
                         }
                     }
                 }
-                null
             }
         }
-        if (ready != null) {
-            speakOnEngine(ready, messageId, spoken, flushFirst)
+        val eng = engineToSpeak
+        val plan = immediatePlan
+        if (eng != null && plan != null) {
+            speakReservedUtterances(
+                engine = eng,
+                expectedEngineGen = plan.engineGeneration,
+                expectedTurnGen = plan.turnGeneration,
+                utterances = plan.utterances,
+            )
         }
     }
 
-    private fun speakOnEngine(engine: TextToSpeech, messageId: String, spoken: String, flushFirst: Boolean) {
-        val maxLen = TextToSpeech.getMaxSpeechInputLength().coerceIn(500, 3800)
-        val chunks = splitIntoTtsChunks(spoken, maxLen)
-        if (chunks.isEmpty()) return
-        requestAudioFocus()
-        chunks.forEachIndexed { idx, chunk ->
-            val uttId = "${messageId}_${UUID.randomUUID()}"
-            val queueMode = if (flushFirst && idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-            activeUtteranceIds.add(uttId)
-            pendingUtterances.incrementAndGet()
+    private fun handleEngineInit(myEngineGen: Long, status: Int) {
+        if (status == TextToSpeech.SUCCESS) {
+            val eng = synchronized(ttsLock) {
+                if (!turnCoordinator.isEngineGenerationCurrent(myEngineGen)) {
+                    null
+                } else {
+                    tts
+                }
+            } ?: return
+
+            // Attach locale, speech rate, and UtteranceProgressListener STRICTLY BEFORE publishing
+            // `initialized = true` so concurrent callers can never submit utterances before a
+            // listener is registered.
             runCatching {
-                val targetLocale = if (containsArabicScript(chunk)) {
+                eng.language = Locale.getDefault()
+                eng.setSpeechRate(speechRate)
+            }
+            eng.setOnUtteranceProgressListener(
+                object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {}
+                    override fun onDone(utteranceId: String?) {
+                        handleUtteranceFinished(utteranceId, myEngineGen)
+                    }
+
+                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                        handleUtteranceFinished(utteranceId, myEngineGen)
+                    }
+
+                    @Deprecated("Deprecated in Android API")
+                    override fun onError(utteranceId: String?) {
+                        handleUtteranceFinished(utteranceId, myEngineGen)
+                    }
+
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        handleUtteranceFinished(utteranceId, myEngineGen)
+                    }
+                },
+            )
+
+            var staleEngineToClose: TextToSpeech? = null
+            var publishResult: OfflineTtsTurnCoordinator.InitPublishResult =
+                OfflineTtsTurnCoordinator.InitPublishResult.StaleEngine
+            synchronized(ttsLock) {
+                if (tts !== eng || !turnCoordinator.isEngineGenerationCurrent(myEngineGen)) {
+                    staleEngineToClose = eng
+                } else {
+                    publishResult = turnCoordinator.publishInitializedAfterListenerAttached(
+                        callbackEngineGen = myEngineGen,
+                        splitChunks = { text -> splitIntoTtsChunks(text, maxSpeechInputLength()) },
+                    )
+                }
+            }
+
+            staleEngineToClose?.let { stale ->
+                runCatching {
+                    stale.stop()
+                    stale.shutdown()
+                }
+                return
+            }
+
+            if (publishResult is OfflineTtsTurnCoordinator.InitPublishResult.Ready) {
+                if (publishResult.utterances.isNotEmpty()) {
+                    speakReservedUtterances(
+                        engine = eng,
+                        expectedEngineGen = publishResult.engineGeneration,
+                        expectedTurnGen = publishResult.turnGeneration,
+                        utterances = publishResult.utterances,
+                    )
+                }
+                if (publishResult.shouldCompleteTurnNow) {
+                    abandonAudioFocus()
+                    onStateChanged(null)
+                    onAllSpoken()
+                }
+            }
+        } else {
+            // Clear failed TextToSpeech instance only if this failure belongs to the current
+            // engine generation so a stale failure never tears down a newer engine.
+            val failedEngine = synchronized(ttsLock) {
+                if (!turnCoordinator.onInitFailed(myEngineGen)) {
+                    null
+                } else {
+                    val prev = tts
+                    tts = null
+                    prev
+                }
+            } ?: return
+            runCatching { failedEngine.shutdown() }
+            stopInternal(notify = true)
+        }
+    }
+
+    private fun speakReservedUtterances(
+        engine: TextToSpeech,
+        expectedEngineGen: Long,
+        expectedTurnGen: Long,
+        utterances: List<OfflineTtsTurnCoordinator.ReservedUtterance>,
+    ) {
+        if (utterances.isEmpty()) return
+        requestAudioFocus()
+        for (utt in utterances) {
+            if (!turnCoordinator.isTurnAndEngineCurrent(expectedEngineGen, expectedTurnGen)) {
+                handleUtteranceFinished(utt.utteranceId, expectedEngineGen)
+                continue
+            }
+            val queueMode = if (utt.flushFirst) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            runCatching {
+                val targetLocale = if (containsArabicScript(utt.chunk)) {
                     Locale.forLanguageTag("ar")
                 } else {
                     Locale.getDefault()
@@ -409,33 +721,22 @@ class OfflineTtsController(
                     runCatching { engine.language = Locale.getDefault() }
                 }
                 engine.setSpeechRate(speechRate)
-                val rc = engine.speak(chunk, queueMode, null, uttId)
+                val rc = engine.speak(utt.chunk, queueMode, null, utt.utteranceId)
                 if (rc != TextToSpeech.SUCCESS) {
-                    handleUtteranceFinished(uttId)
+                    handleUtteranceFinished(utt.utteranceId, expectedEngineGen)
                 }
             }.onFailure {
-                handleUtteranceFinished(uttId)
+                handleUtteranceFinished(utt.utteranceId, expectedEngineGen)
             }
         }
     }
 
-    private fun handleUtteranceFinished(utteranceId: String?) {
-        // Ignore stale Binder callbacks from cancelled/superseded utterances.
-        if (utteranceId != null && !activeUtteranceIds.remove(utteranceId)) {
-            return
-        }
-        val remaining = pendingUtterances.decrementAndGet().coerceAtLeast(0)
-        if (remaining == 0) {
-            pendingUtterances.set(0)
-            if (streamEndedForActiveTurn && pendingQueue.isEmpty()) {
-                val hadActive = activeMessageId != null
-                activeMessageId = null
-                abandonAudioFocus()
-                onStateChanged(null)
-                if (hadActive) {
-                    onAllSpoken()
-                }
-            }
+    private fun handleUtteranceFinished(utteranceId: String?, callbackEngineGen: Long) {
+        val shouldComplete = turnCoordinator.onUtteranceFinished(utteranceId, callbackEngineGen)
+        if (shouldComplete) {
+            abandonAudioFocus()
+            onStateChanged(null)
+            onAllSpoken()
         }
     }
 

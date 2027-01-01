@@ -24,11 +24,13 @@ import com.harmony.qwen4.data.PngProvenanceWriter
 import com.harmony.qwen4.data.SignQuad
 import com.harmony.qwen4.ocr.WaraqaOcrService
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.asContextElement
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.text.Normalizer
 import java.util.Locale
 import java.util.UUID
+import kotlin.coroutines.CoroutineContext
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -187,6 +189,18 @@ object ArabicTypographyHarmonizer {
 
     private val scopedExpectedEnglishTexts = ThreadLocal<List<String>>()
     private val scopedFallbackSubtitleEn = ThreadLocal<String>()
+
+    /**
+     * Coroutine-safe [CoroutineContext] element propagating bilingual English OCR expectations
+     * across `suspend` dispatchers (`#243.7`) so `verifyF2ArabicWithOcr` can call `suspend`
+     * Waraqa OCR directly without `runBlocking` or leaked `ThreadLocal` state.
+     */
+    internal fun expectedEnglishTextsContextElement(
+        expectedEnglishTexts: List<String>,
+    ): CoroutineContext {
+        val clean = expectedEnglishTexts.map { it.trim() }.filter { it.isNotEmpty() }
+        return scopedExpectedEnglishTexts.asContextElement(value = clean)
+    }
 
     /**
      * Thread-confined bilingual OCR expectation scope used by [com.harmony.qwen4.data.ImageOrchestrator]
@@ -1023,13 +1037,14 @@ object ArabicTypographyHarmonizer {
         val hasAnyTarget = expArNorm.isNotEmpty() || expectedEnClean.isNotEmpty()
         val overallCer = max(arCer, worstEnCer)
         val ok = hasAnyTarget && arOk && enOk && overallCer <= threshold
+        val hasFallbackPngBytes = harfBuzzFallbackPngBytes.isNotEmpty()
         return OcrVerificationDecision(
             accepted = ok,
             cer = overallCer,
             expectedNormalized = expArNorm,
             observedNormalized = obsArNorm,
-            fellBackToHarfBuzz = !ok,
-            finalPngBytes = if (ok) candidatePngBytes else harfBuzzFallbackPngBytes,
+            fellBackToHarfBuzz = !ok && hasFallbackPngBytes,
+            finalPngBytes = if (ok) candidatePngBytes else if (hasFallbackPngBytes) harfBuzzFallbackPngBytes else ByteArray(0),
             arabicAccepted = if (expArNorm.isEmpty()) hasAnyTarget else arOk,
             arabicCer = arCer,
             englishAccepted = enOk,

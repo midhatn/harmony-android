@@ -1,13 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.data
 
+import kotlinx.coroutines.CancellationException
+import org.w3c.dom.Element
+import org.w3c.dom.Node
+import org.xml.sax.InputSource
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.StringReader
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.UUID
 import java.util.zip.CRC32
+import javax.xml.XMLConstants
+import javax.xml.parsers.DocumentBuilderFactory
 
 /**
  * Pure-Kotlin, zero-dependency PNG `iTXt` XMP provenance writer aligned with Google Play's
@@ -21,8 +31,12 @@ object PngProvenanceWriter {
 
     const val IPTC_DIGITAL_SOURCE_TYPE_AI =
         "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia"
+    const val IPTC_EXT_NAMESPACE = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/"
+    const val RDF_NAMESPACE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
     const val XMP_ITXT_KEYWORD = "XML:com.adobe.xmp"
     const val DEFAULT_CREATOR_TOOL = "Harmony On-Device AI"
+    const val MAX_PNG_BYTES: Long = 64L * 1024L * 1024L
+    private const val MAX_XMP_PACKET_CHARS: Int = 1_048_576
 
     private val PNG_SIGNATURE = byteArrayOf(
         0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
@@ -53,7 +67,7 @@ object PngProvenanceWriter {
         modelLabel: String = "",
     ): String {
         val safeTool = escapeXml(creatorTool.ifBlank { DEFAULT_CREATOR_TOOL })
-        val safeModel = escapeXml(modelLabel.trim().take(64))
+        val safeModel = escapeXml(takeUtf16Safe(modelLabel.trim(), 64))
         val descAttr = if (safeModel.isNotEmpty()) {
             " dc:description=\"Generated locally by $safeModel\""
         } else {
@@ -88,6 +102,9 @@ object PngProvenanceWriter {
         creatorTool: String = DEFAULT_CREATOR_TOOL,
         modelLabel: String = "",
     ): ByteArray {
+        require(pngBytes.size.toLong() <= MAX_PNG_BYTES) {
+            "PNG payload exceeds ${MAX_PNG_BYTES / (1024L * 1024L)} MiB safety cap (${pngBytes.size} bytes)"
+        }
         require(isPngBytes(pngBytes)) { "Input bytes do not start with a valid 8-byte PNG signature" }
 
         val out = ByteArrayOutputStream(pngBytes.size + 768)
@@ -101,6 +118,7 @@ object PngProvenanceWriter {
         var pos = PNG_SIGNATURE.size
         var inserted = false
         var sawIhdr = false
+        var sawIdat = false
         var sawIend = false
         var chunkIndex = 0
 
@@ -132,7 +150,12 @@ object PngProvenanceWriter {
                 throw IllegalArgumentException("Invalid CRC32 on PNG chunk $typeStr at offset $pos")
             }
 
-            val isExistingXmp = typeStr == "iTXt" && isXmpItxtPayload(pngBytes, dataStart, length)
+            // Strip any prior iTXt, tEXt, or zTXt XMP chunks so conflicting legacy XMP cannot linger.
+            val isExistingXmp = when (typeStr) {
+                "iTXt" -> isXmpItxtPayload(pngBytes, dataStart, length)
+                "tEXt", "zTXt" -> hasXmpKeywordPrefix(pngBytes, dataStart, length)
+                else -> false
+            }
             if (!isExistingXmp) {
                 out.write(pngBytes, pos, 12 + length)
             }
@@ -143,6 +166,8 @@ object PngProvenanceWriter {
                     out.write(xmpChunk)
                     inserted = true
                 }
+            } else if (typeStr == "IDAT") {
+                sawIdat = true
             } else if (typeStr == "IEND") {
                 sawIend = true
                 pos = crcStart + 4
@@ -153,7 +178,9 @@ object PngProvenanceWriter {
             chunkIndex++
         }
 
-        require(sawIhdr && sawIend && inserted) { "PNG missing mandatory IHDR or IEND chunk" }
+        require(sawIhdr && sawIdat && sawIend && inserted) {
+            "PNG missing mandatory IHDR, IDAT, or IEND chunk"
+        }
         require(pos == pngBytes.size) { "Rejected trailing polyglot data (${pngBytes.size - pos} bytes) after PNG IEND" }
         return out.toByteArray()
     }
@@ -168,20 +195,28 @@ object PngProvenanceWriter {
         modelLabel: String = "",
     ): ByteArray {
         if (!isPngBytes(bytes)) return bytes
-        return runCatching {
+        return try {
             injectTrainedAlgorithmicMedia(bytes, creatorTool = creatorTool, modelLabel = modelLabel)
-        }.getOrDefault(bytes)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Error) {
+            throw err
+        } catch (_: Throwable) {
+            bytes
+        }
     }
 
     /**
-     * Atomically injects IPTC XMP provenance into a PNG file on disk via unique sibling `.tmp` + fsync + rename.
+     * Atomically injects IPTC XMP provenance into a PNG file on disk via unique sibling `.tmp` + fsync + atomic rename,
+     * never destructively truncating [pngFile] if the rename fails.
      */
     fun injectTrainedAlgorithmicMediaInPlace(
         pngFile: File,
         creatorTool: String = DEFAULT_CREATOR_TOOL,
         modelLabel: String = "",
     ): Boolean {
-        if (!pngFile.isFile || pngFile.length() <= 8L) return false
+        val len = pngFile.length()
+        if (!pngFile.isFile || len <= 8L || len > MAX_PNG_BYTES) return false
         val tmp = File(pngFile.parentFile ?: File("."), "${pngFile.name}.${UUID.randomUUID()}.xmp.tmp")
         return try {
             val updated = injectTrainedAlgorithmicMedia(
@@ -193,13 +228,11 @@ object PngProvenanceWriter {
                 fos.write(updated)
                 fos.fd.sync()
             }
-            if (!tmp.renameTo(pngFile)) {
-                FileOutputStream(pngFile, false).use { fos ->
-                    fos.write(updated)
-                    fos.fd.sync()
-                }
-            }
-            true
+            moveAtomicallyWithoutDestructiveOverwrite(tmp, pngFile)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Error) {
+            throw err
         } catch (_: Throwable) {
             false
         } finally {
@@ -207,12 +240,44 @@ object PngProvenanceWriter {
         }
     }
 
+    internal fun moveAtomicallyWithoutDestructiveOverwrite(tmp: File, dest: File): Boolean {
+        val srcPath = tmp.toPath()
+        val dstPath = dest.toPath()
+        return try {
+            Files.move(
+                srcPath,
+                dstPath,
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+            true
+        } catch (_: AtomicMoveNotSupportedException) {
+            try {
+                Files.move(srcPath, dstPath, StandardCopyOption.REPLACE_EXISTING)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     /**
-     * Structurally verifies a PNG buffer, validating every chunk's CRC32, strict `IHDR`/`IEND`
-     * framing, absence of trailing polyglot bytes after `IEND`, and exact uncompressed XMP `iTXt`
-     * `iptcExt:DigitalSourceType` provenance outside XML comments.
+     * Structurally verifies a PNG buffer, validating every chunk's CRC32, strict `IHDR`/`IDAT`/`IEND`
+     * framing, 64 MiB size cap, absence of trailing polyglot bytes after `IEND`, and exact
+     * namespace-validated uncompressed XMP `iTXt` `iptcExt:DigitalSourceType` provenance outside
+     * XML comments and CDATA sections.
      */
     fun verifyPngProvenance(pngBytes: ByteArray): VerificationResult {
+        if (pngBytes.size.toLong() > MAX_PNG_BYTES) {
+            return VerificationResult(
+                validPng = false,
+                allChunkCrcsValid = false,
+                hasTrainedAlgorithmicMediaXmp = false,
+                errorMessage = "PNG payload exceeds ${MAX_PNG_BYTES / (1024L * 1024L)} MiB safety cap (${pngBytes.size} bytes)",
+            )
+        }
         if (!isPngBytes(pngBytes)) {
             return VerificationResult(
                 validPng = false,
@@ -225,6 +290,7 @@ object PngProvenanceWriter {
         var allCrcsOk = true
         var hasXmpAi = false
         var sawIhdr = false
+        var sawIdat = false
         var sawIend = false
         var pos = PNG_SIGNATURE.size
         var chunkIndex = 0
@@ -286,15 +352,11 @@ object PngProvenanceWriter {
                 allCrcsOk = false
             }
             if (typeStr == "IHDR") sawIhdr = true
+            if (typeStr == "IDAT") sawIdat = true
             if (typeStr == "iTXt" && storedCrc == computedCrc) {
                 val xmpText = extractUncompressedXmpItxtText(pngBytes, dataStart, length)
-                if (xmpText != null) {
-                    val uncommented = XML_COMMENT_RE.replace(xmpText, "")
-                    if (XMP_DIGITAL_SOURCE_ATTR_RE.containsMatchIn(uncommented) ||
-                        XMP_DIGITAL_SOURCE_ELEM_RE.containsMatchIn(uncommented)
-                    ) {
-                        hasXmpAi = true
-                    }
+                if (xmpText != null && verifyXmpHasTrainedAlgorithmicMedia(xmpText)) {
+                    hasXmpAi = true
                 }
             }
             if (typeStr == "IEND") {
@@ -307,7 +369,7 @@ object PngProvenanceWriter {
         }
 
         val hasTrailingPolyglot = sawIend && pos != pngBytes.size
-        val valid = sawIhdr && sawIend && allCrcsOk && !hasTrailingPolyglot
+        val valid = sawIhdr && sawIdat && sawIend && allCrcsOk && !hasTrailingPolyglot
         return VerificationResult(
             validPng = valid,
             allChunkCrcsValid = allCrcsOk,
@@ -315,6 +377,7 @@ object PngProvenanceWriter {
             chunkTypes = chunks,
             errorMessage = when {
                 hasTrailingPolyglot -> "Trailing data (${pngBytes.size - pos} bytes) after PNG IEND rejected (polyglot guard)"
+                !sawIdat -> "PNG missing mandatory IDAT chunk"
                 valid -> ""
                 else -> "Invalid PNG structure or CRC mismatch"
             },
@@ -322,13 +385,78 @@ object PngProvenanceWriter {
     }
 
     private const val IHDR_EXPECTED_LENGTH = 13
-    private val XML_COMMENT_RE = Regex("<!--[\\s\\S]*?-->")
-    private val XMP_DIGITAL_SOURCE_ATTR_RE = Regex(
-        """iptcExt:DigitalSourceType\s*=\s*["']http://cv\.iptc\.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia["']""",
-    )
-    private val XMP_DIGITAL_SOURCE_ELEM_RE = Regex(
-        """<iptcExt:DigitalSourceType>\s*http://cv\.iptc\.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia\s*</iptcExt:DigitalSourceType>""",
-    )
+    private val XML_DOCTYPE_OR_ENTITY_RE = Regex("""<!(?:DOCTYPE|ENTITY)\b""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Parses the XMP packet with a hardened, XXE-disabled, namespace-aware XML DOM parser so:
+     * - XML comments (`<!-- ... -->`) and `<![CDATA[...]]>` payloads cannot spoof provenance.
+     * - `iptcExt:DigitalSourceType` MUST be bound to the authoritative IPTC extension namespace
+     *   (`http://iptc.org/std/Iptc4xmpExt/2008-02-29/`) on an `<rdf:Description>` element.
+     */
+    internal fun verifyXmpHasTrainedAlgorithmicMedia(xmpText: String): Boolean {
+        if (xmpText.isBlank() || xmpText.length > MAX_XMP_PACKET_CHARS) return false
+        if (XML_DOCTYPE_OR_ENTITY_RE.containsMatchIn(xmpText)) return false
+        val cleaned = xmpText.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+        if (cleaned.isEmpty()) return false
+        return try {
+            val dbf = DocumentBuilderFactory.newInstance().apply {
+                isNamespaceAware = true
+                isXIncludeAware = false
+                isExpandEntityReferences = false
+                runCatching { setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true) }
+                runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+                runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+                runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+                runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
+            }
+            val builder = dbf.newDocumentBuilder()
+            builder.setErrorHandler(
+                object : org.xml.sax.ErrorHandler {
+                    override fun warning(exception: org.xml.sax.SAXParseException) {}
+                    override fun error(exception: org.xml.sax.SAXParseException) = throw exception
+                    override fun fatalError(exception: org.xml.sax.SAXParseException) = throw exception
+                },
+            )
+            val doc = builder.parse(InputSource(StringReader(cleaned)))
+            val descriptions = doc.getElementsByTagNameNS(RDF_NAMESPACE, "Description")
+            for (i in 0 until descriptions.length) {
+                val desc = descriptions.item(i) as? Element ?: continue
+                if (desc.hasAttributeNS(IPTC_EXT_NAMESPACE, "DigitalSourceType")) {
+                    val attrVal = desc.getAttributeNS(IPTC_EXT_NAMESPACE, "DigitalSourceType").trim()
+                    if (attrVal == IPTC_DIGITAL_SOURCE_TYPE_AI) return true
+                }
+                var child = desc.firstChild
+                while (child != null) {
+                    if (child.nodeType == Node.ELEMENT_NODE &&
+                        child.namespaceURI == IPTC_EXT_NAMESPACE &&
+                        child.localName == "DigitalSourceType"
+                    ) {
+                        val textBuf = StringBuilder()
+                        var hasCdata = false
+                        var textNode = child.firstChild
+                        while (textNode != null) {
+                            when (textNode.nodeType) {
+                                Node.TEXT_NODE -> textBuf.append(textNode.nodeValue.orEmpty())
+                                Node.CDATA_SECTION_NODE -> hasCdata = true
+                            }
+                            textNode = textNode.nextSibling
+                        }
+                        if (!hasCdata && textBuf.toString().trim() == IPTC_DIGITAL_SOURCE_TYPE_AI) {
+                            return true
+                        }
+                    }
+                    child = child.nextSibling
+                }
+            }
+            false
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Error) {
+            throw err
+        } catch (_: Throwable) {
+            false
+        }
+    }
 
     private fun isValidChunkType(buf: ByteArray, offset: Int): Boolean {
         for (i in 0 until 4) {
@@ -383,13 +511,19 @@ object PngProvenanceWriter {
         return arr
     }
 
-    private fun isXmpItxtPayload(buf: ByteArray, offset: Int, length: Int): Boolean {
+    private fun hasXmpKeywordPrefix(buf: ByteArray, offset: Int, length: Int): Boolean {
         val kw = XMP_ITXT_KEYWORD.toByteArray(Charsets.ISO_8859_1)
-        if (length <= kw.size + 4) return false
+        if (length <= kw.size) return false
         for (i in kw.indices) {
             if (buf[offset + i] != kw[i]) return false
         }
         return buf[offset + kw.size] == 0.toByte()
+    }
+
+    private fun isXmpItxtPayload(buf: ByteArray, offset: Int, length: Int): Boolean {
+        val kw = XMP_ITXT_KEYWORD.toByteArray(Charsets.ISO_8859_1)
+        if (length <= kw.size + 4) return false
+        return hasXmpKeywordPrefix(buf, offset, length)
     }
 
     private fun readIntBe(buf: ByteArray, offset: Int): Int =
@@ -404,12 +538,46 @@ object PngProvenanceWriter {
         return crc.value.toInt()
     }
 
+    internal fun takeUtf16Safe(input: String, maxUnits: Int): String {
+        if (input.length <= maxUnits) return input
+        if (maxUnits <= 0) return ""
+        var end = maxUnits
+        if (Character.isHighSurrogate(input[end - 1]) && Character.isLowSurrogate(input[end])) {
+            end--
+        }
+        return input.substring(0, end)
+    }
+
     private fun escapeXml(input: String): String {
         val sb = StringBuilder(input.length)
-        for (ch in input) {
+        var i = 0
+        while (i < input.length) {
+            val ch = input[i]
             val code = ch.code
-            // Strip illegal XML 1.0 control characters
-            if ((code in 0x00..0x08) || code == 0x0B || code == 0x0C || (code in 0x0E..0x1F) || code == 0x7F) {
+            if (Character.isHighSurrogate(ch)) {
+                if (i + 1 < input.length && Character.isLowSurrogate(input[i + 1])) {
+                    sb.append(ch)
+                    sb.append(input[i + 1])
+                    i += 2
+                } else {
+                    i++
+                }
+                continue
+            }
+            if (Character.isLowSurrogate(ch)) {
+                i++
+                continue
+            }
+            // Strip illegal XML 1.0 control characters and non-characters 0xFFFE / 0xFFFF
+            if ((code in 0x00..0x08) ||
+                code == 0x0B ||
+                code == 0x0C ||
+                (code in 0x0E..0x1F) ||
+                code == 0x7F ||
+                code == 0xFFFE ||
+                code == 0xFFFF
+            ) {
+                i++
                 continue
             }
             when (ch) {
@@ -420,6 +588,7 @@ object PngProvenanceWriter {
                 '>' -> sb.append("&gt;")
                 else -> sb.append(ch)
             }
+            i++
         }
         return sb.toString()
             .replace("?>", "?&gt;")
