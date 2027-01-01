@@ -1,21 +1,21 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Harmony: Offline Private AI (`harmony-android`)
 
-**100% offline-by-default, zero-telemetry Android 12–16 Jetpack Compose Material 3 app (`v4.2.1`, `versionCode = 22` — 100% APK-only performance upgrade over `v4.1.0`/`v4.2.0` with `+0 B` model re-downloads, published on Google Play Closed Testing & GitHub Releases)** for running **Harmony V8 (`Qwen4-35B-A3B` universal `2.02 bpw` FITQ 2.0)**, **Full-Duplex Bilingual Voice + Audio-Visual Video Understanding (`Cohere Transcribe 2.0 2B` + `Supertonic-3` + `Smart Turn v3.2` + `14.4 MiB` Pure-C11 AV Video Pack)**, **On-Device Image Studio (`FLUX.2-klein-4B` universal `4.35 GiB` `ET_N/2`)**, **Arabic & Uthmani Mushaf OCR (`Nuqta-0.8B` + bundled `Waraqa v1`)**, **Offline Quran Verification (`Tanzil HQUR`)**, and a **Local OpenAI + Ollama + `@me` MCP API Hub** directly on Snapdragon flagship Hexagon NPUs (`>= 8 GB` RAM, with ARM64 CPU fallback and zero-download Interactive Demo).
+**100% offline-by-default, zero-telemetry Android 12–16 Jetpack Compose Material 3 app (`v4.2.2`, `versionCode = 23` — 100% APK-only stability, speed & security upgrade over `v4.1.0`/`v4.2.0`/`v4.2.1` with `+0 B` model re-downloads, published on Google Play Closed Testing & GitHub Releases)** for running **Harmony V8 (`Qwen4-35B-A3B` universal `2.02 bpw` FITQ 2.0)**, **Full-Duplex Bilingual Voice + Audio-Visual Video Understanding (`Cohere Transcribe 2.0 2B` + `Supertonic-3` + `Smart Turn v3.2` + `14.4 MiB` Pure-C11 AV Video Pack)**, **On-Device Image Studio (`FLUX.2-klein-4B` universal `4.35 GiB` `ET_N/2`)**, **Arabic & Uthmani Mushaf OCR (`Nuqta-0.8B` + bundled `Waraqa v1`)**, **Offline Quran Verification (`Tanzil HQUR`)**, and a **Local OpenAI + Ollama + `@me` MCP API Hub** directly on Snapdragon flagship Hexagon NPUs (`>= 8 GB` RAM, with ARM64 CPU fallback and zero-download Interactive Demo).
 
 ## Connected 4-Repo Harmony Ecosystem
 
 | Repository | Version | License | Role |
 | :--- | :---: | :--- | :--- |
-| **[`midhatn/harmony-hexagon-v81`](https://github.com/midhatn/harmony-hexagon-v81)** | [`v4.2.1`](https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v4.2.1) (`4c37a2a`) | Apache-2.0 | Bare-metal C11 + ARM64 asm + Hexagon `v81`/`v79`/`v85` engine producing all `12` hardened native `.so` binaries (`6` ARM64 JNI incl. `libharmony_av_video_engine.so` + `6` DSP skeletons), Play debug symbols (`6/6`), and bundled `waraqa_v1_q8.q4ocr` |
-| **[`midhatn/harmony-android`](https://github.com/midhatn/harmony-android)** *(this repo)* | [`v4.2.1`](https://github.com/midhatn/harmony-android/releases/tag/v4.2.1) (`versionCode = 22`) | Apache-2.0 | Jetpack Compose Material 3 Android 12–16 Play `.aab` (`com.harmony.qwen4`, live on Google Play Closed Testing) & Sideload `.apk` (`com.harmony.qwen4.direct`, zero GMS/MLKit) + local `@me` 11-tool MCP server |
-| **[`MidhatN/Harmony-v4`](https://huggingface.co/MidhatN/Harmony-v4)** | `v4.1.0` *(unchanged, `+0 B` for `v4.2.1`)* | Apache-2.0 / MIT / BSD-2-Clause / CC BY 3.0 / SIL OFL 1.1 / BigScience Open RAIL-M 1.0 | Official Hugging Face model hub (`manifest.json` + `manifests/SHA256SUMS.json`) hosting the 3-Option packs: `core/`, `voice/` (+ AV video), and `image/` |
+| **[`midhatn/harmony-hexagon-v81`](https://github.com/midhatn/harmony-hexagon-v81)** | [`v4.2.2`](https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v4.2.2) (`80d322e`) | Apache-2.0 | Bare-metal C11 + ARM64 asm + Hexagon `v81`/`v79`/`v85` engine producing all `12` hardened native `.so` binaries (`6` ARM64 JNI incl. `libharmony_av_video_engine.so` + `6` DSP skeletons), Play debug symbols (`6/6`), and bundled `waraqa_v1_q8.q4ocr` |
+| **[`midhatn/harmony-android`](https://github.com/midhatn/harmony-android)** *(this repo)* | [`v4.2.2`](https://github.com/midhatn/harmony-android/releases/tag/v4.2.2) (`versionCode = 23`) | Apache-2.0 | Jetpack Compose Material 3 Android 12–16 Play `.aab` (`com.harmony.qwen4`, live on Google Play Closed Testing) & Sideload `.apk` (`com.harmony.qwen4.direct`, zero GMS/MLKit) + local `@me` 11-tool MCP server |
+| **[`MidhatN/Harmony-v4`](https://huggingface.co/MidhatN/Harmony-v4)** | `v4.1.0` *(unchanged, `+0 B` for `v4.2.2`)* | Apache-2.0 / MIT / BSD-2-Clause / CC BY 3.0 / SIL OFL 1.1 / BigScience Open RAIL-M 1.0 | Official Hugging Face model hub (`manifest.json` + `manifests/SHA256SUMS.json`) hosting the 3-Option packs: `core/`, `voice/` (+ AV video), and `image/` |
 | **[`midhatn/harmony_mcp`](https://github.com/midhatn/harmony_mcp)** | `v1.2.0+` | MIT | Standalone zero-CGo pure-Go PC/Mac/Linux MCP companion (TLS TOFU `cert_sha256`, autostart daemon, SSE replay) pairing with Harmony Android over local LAN/Tailscale |
 
 ```mermaid
 flowchart LR
-    APP["harmony-android v4.2.1<br/>Compose M3 Play .aab + Sideload .apk<br/>@me 11-Tool Local MCP Server"]
-    ENG["harmony-hexagon-v81 v4.2.1 (4c37a2a)<br/>6 ARM64 JNI .so + 6 Hexagon DSP Skels<br/>+ Bundled Waraqa v1 Arabic OCR"]
+    APP["harmony-android v4.2.2<br/>Compose M3 Play .aab + Sideload .apk<br/>@me 11-Tool Local MCP Server"]
+    ENG["harmony-hexagon-v81 v4.2.2 (80d322e)<br/>6 ARM64 JNI .so + 6 Hexagon DSP Skels<br/>+ Bundled Waraqa v1 Arabic OCR"]
     HUB["MidhatN/Harmony-v4<br/>Hugging Face 3-Option Hub (v4.1.0 +0 B)<br/>Core · Voice+AV · Image (SHA-256 Verified)"]
     MCP["harmony_mcp<br/>Zero-CGo Go Desktop Companion<br/>LAN / Tailscale TLS TOFU Pairing"]
 
@@ -41,7 +41,7 @@ See **[`docs/TIER1_ALL_DEVICES.md`](docs/TIER1_ALL_DEVICES.md)** for the full Ti
 
 ## Ultra-Clean 3-Option Model Catalog (`MidhatN/Harmony-v4`)
 
-Harmony `v4.2.1` is a **100% APK-only performance upgrade** (`+0 B` model re-downloads for existing `v4.1.0`/`v4.2.0` users) that exposes **only 3 simple 1-click download options** in Onboarding and **Models & Storage** (all downloaded via Android 14–16 UIDT 8-stream parallel Range HTTPS from **`https://huggingface.co/MidhatN/Harmony-v4`**, SHA-256 verified, and fail-closed magic-byte validated):
+Harmony `v4.2.2` is a **100% APK-only stability, speed & security upgrade** (`+0 B` model re-downloads for existing `v4.1.0`/`v4.2.0`/`v4.2.1` users) that exposes **only 3 simple 1-click download options** in Onboarding and **Models & Storage** (all downloaded via Android 14–16 UIDT 8-stream parallel Range HTTPS from **`https://huggingface.co/MidhatN/Harmony-v4`**, SHA-256 verified, and fail-closed magic-byte validated):
 
 | Option | Pack | Files | Size | Contents & Upstream Licenses |
 | :---: | :--- | :---: | :---: | :--- |
@@ -52,9 +52,9 @@ Harmony `v4.2.1` is a **100% APK-only performance upgrade** (`+0 B` model re-dow
 
 Power-user controls (BYOM custom containers, API Hub / `@me` MCP, thermal/memory diagnostics) stay neatly tucked under **Settings -> Developer Options** (preserving the 5-Item Consumer Settings).
 
-## Key Capabilities (`v4.2.1`)
+## Key Capabilities (`v4.2.2`)
 
-- **Bare-Metal 6-Engine Native Stack (`harmony-hexagon-v81` `v4.2.1` / `4c37a2a`):** Ships `12` verified `.so` libraries (`6` ARM64 JNI including `libharmony_av_video_engine.so` + `6` Hexagon DSP skeletons across `v81`/`v79`/`v85` for LLM & Image), Play native debug symbols (`harmony-native-debug-symbols-arm64-v8a.zip`, `6/6` GNU Build-ID parity), and bundled `waraqa_v1_q8.q4ocr` pinned in [`ENGINE_VERSION.json`](ENGINE_VERSION.json).
+- **Bare-Metal 6-Engine Native Stack (`harmony-hexagon-v81` `v4.2.2` / `80d322e`):** Ships `12` verified `.so` libraries (`6` ARM64 JNI including `libharmony_av_video_engine.so` + `6` Hexagon DSP skeletons across `v81`/`v79`/`v85` for LLM & Image), Play native debug symbols (`harmony-native-debug-symbols-arm64-v8a.zip`, `6/6` GNU Build-ID parity), and bundled `waraqa_v1_q8.q4ocr` pinned in [`ENGINE_VERSION.json`](ENGINE_VERSION.json).
 - **Universal `2.02 bpw` Core, HorizonKV AEAD, ADPF/SERENO & Audio-Visual Video:** Runs the single `9.02 GiB` `2.02 bpw` `s_row-180` core across all `8 / 12 / 16 GB` Snapdragon flagships (`100%` verbatim Sacred Quran fidelity) with HorizonKV `v0.5.1–v0.9.0` zero-copy KV streaming + `0 ms` ephemeral KV-AEAD crypto-shred, Android 15/16 ADPF + SERENO thermal pacing, MCP `2026-07-28` + Ollama local API compatibility, and `libharmony_av_video_engine.so` (multi-speaker diarization, soundscape tagging, face & active speaker attribution).
 - **Full-Duplex On-Device Bilingual Voice (`RECORD_AUDIO` Foreground-Only + Hardware AEC):** Speak naturally and interrupt mid-sentence with `Cohere Transcribe 2.0 (2B)` ASR (`11.3× RT` Arabic + pure-Kotlin `sohaibt/arabic-itn` with Sacred Quran bypass), `Supertonic-3` 44.1 kHz TTS, and `Smart Turn v3.2` semantic turn detection. Releases `AudioRecord` and unmaps audio weights immediately (`0 MB` idle audio RAM) on `ON_STOP`/screen lock/Hang Up, declares **ZERO `FOREGROUND_SERVICE_MICROPHONE`**, and falls back cleanly to zero-permission `RecognizerIntent` if declined.
 - **Arabic & Uthmani Mushaf OCR + Verbatim Offline Quran Guardrail:** Combines zero-download bundled `Waraqa v1` (with searchable Arabic PDF export), Option 1's `Nuqta-Arabic-OCR-0.8B` (`Q4VO`, 15-line vertical strip tiling preserving full Uthmani diacritics & Waqf marks), and `Tanzil` `HQUR` (`HARMONY_QURAN_DB`) for 100%-offline verbatim Hafs 'an 'Asim Quran verification.
@@ -63,7 +63,7 @@ Power-user controls (BYOM custom containers, API Hub / `@me` MCP, thermal/memory
 
 ## Build & Test Instructions (JDK 17 or 21 + Android SDK 36)
 
-Binary `.so` and `.q4*` blobs are **never committed to git** (`TRACKED_BINARIES = 0`). [`ENGINE_VERSION.json`](ENGINE_VERSION.json) (mirrored verbatim in [`app/src/main/assets/ENGINE_VERSION.json`](app/src/main/assets/ENGINE_VERSION.json)) pins exact SHA-256 digests for all artifacts from [`harmony-hexagon-v81` `v4.2.1`](https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v4.2.1).
+Binary `.so` and `.q4*` blobs are **never committed to git** (`TRACKED_BINARIES = 0`). [`ENGINE_VERSION.json`](ENGINE_VERSION.json) (mirrored verbatim in [`app/src/main/assets/ENGINE_VERSION.json`](app/src/main/assets/ENGINE_VERSION.json)) pins exact SHA-256 digests for all artifacts from [`harmony-hexagon-v81` `v4.2.2`](https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v4.2.2).
 
 ### Mode 1: Fetch Prebuilt Engine Release (No Hexagon SDK Needed)
 

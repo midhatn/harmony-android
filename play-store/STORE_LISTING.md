@@ -50,12 +50,13 @@ Generate and edit images 100% locally on >= 8 GB RAM phones via our optional 1-c
 • Other devices or <= 6 GB RAM: runs 0-download Interactive Demo, built-in Waraqa Arabic OCR, BYOM, or Custom HTTPS endpoints.
 ```
 
-### What's New in `v4.2.1` (`490 / 500` chars)
+### What's New in `v4.2.2` (`492 / 500` chars)
 ```
-Harmony v4.2.1 is an APK-only performance upgrade — zero model re-downloads required:
-• Up to +18–47% faster LLM decode & prefill on 8–16 GB Snapdragon, -18% faster FLUX.2 images, 2.4x faster Arabic TTS, -31% faster Nuqta OCR & smoother streaming UI
-• Play 2026 offline AI reporting & instant hide across Chat, Image, Live Voice & OCR (EN/AR RTL + zero-disk Incognito)
-• Security, document, video & Arabic hardening across 61 community audits by @abualhesh + verbatim Sacred Quran guard
+Harmony v4.2.2 is an APK-only stability, speed & security upgrade — zero model re-downloads required:
+• 2.1× faster Balanced thinking response start with higher accuracy on Snapdragon
+• Fixed >16K huge-context Android crash & restored fast two-pass prefill after memory reclaim
+• Hardened Hexagon NPU, FLUX.2 images, full-duplex voice barge-in, Supertonic-3 TTS, Waraqa/Nuqta OCR & video
+• Fail-closed KV encryption, MCP/OAuth/IPv6 & PPTX hardening, SSE keepalives & resumable download checks
 ```
 
 ---
@@ -101,10 +102,11 @@ Harmony v4.2.1 is an APK-only performance upgrade — zero model re-downloads re
 • الأجهزة الأخرى أو الأقل من 8 GB RAM: تعمل عبر المعاينة التفاعلية الفورية، ومحرك ورقة المدمج، والنماذج المخصصة BYOM، أو خادم HTTPS مخصص.
 ```
 
-### الجديد في الإصدار `v4.2.1` (`468 / 500` حرف)
+### الجديد في الإصدار `v4.2.2` (`414 / 500` حرف)
 ```
-هارموني v4.2.1 تحديث للتطبيق فقط — دون إعادة تحميل أي نماذج:
-• تسريع كبير بالأداء: أسرع حتى 18–47% بالمحادثة والمعالجة على 8–16 GB Snapdragon، وتوليد صور FLUX.2 أسرع 18%، ونطق عربي أسرع 2.4×، وقراءة نقطة أسرع 31%
-• إبلاغ محلي دون إنترنت وإخفاء فوري عبر المحادثة والصور والصوت والتعرف الضوئي بحماية تصفح خفي بلا كتابة على القرص
-• تحصين الأمان واللغة العربية استناداً إلى 61 تدقيقاً من هاشم العمودي (@abualhesh) مع حماية تامة 100% لنص المصحف الشريف
+هارموني v4.2.2 تحديث استقرار وسرعة وأمان للتطبيق فقط — دون إعادة تحميل أي نماذج:
+• بدء أسرع بمقدار 2.1× لوضع التفكير المتوازن مع دقة أعلى
+• إصلاح توقف السياق الضخم (+16K رمز) واستعادة التسريع ثنائي التمرير بعد تحرير الذاكرة
+• تحسين استقرار معالج Hexagon NPU وصور FLUX.2 والصوت ثنائي الاتجاه ونطق Supertonic-3 وقراءة ورقة ونقطة والفيديو
+• تشفير KV محكم، وتحصين MCP/OAuth/IPv6 وPPTX، واستئناف التنزيلات وبث SSE مستقر
 ```
