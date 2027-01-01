@@ -694,7 +694,13 @@ class HarmonyEngineService : Service() {
                 broadcastState(running = false, loadStage = "3/4 Loading Qwen4 weights…")
             }
             val vkCachePath = PrivateShaderCacheProvisioner.provisionVulkanPipelineCacheFilePath(this@HarmonyEngineService)
-            applyV11Environment(effectiveCfg, memInfo.memTotalMb, vulkanPipelineCachePath = vkCachePath)
+            val flashKvDir = PrivateShaderCacheProvisioner.provisionFlashKvCacheDir(this@HarmonyEngineService)
+            applyV11Environment(
+                effectiveCfg,
+                memInfo.memTotalMb,
+                vulkanPipelineCachePath = vkCachePath,
+                flashKvCacheDirPath = flashKvDir,
+            )
             enteredNativeStart = true
             rc = HarmonyNative.safeStartServer(
                 modelPath = mountSession.resolvedModelPath,
@@ -2376,6 +2382,7 @@ class HarmonyEngineService : Service() {
         const val ENV_KV_AEAD = "Q4_KV_AEAD"
         const val ENV_STRICT_FASTPATH = "HARMONY_STRICT_FASTPATH"
         const val ENV_VK_PIPELINE_CACHE = "Q4_VK_PIPELINE_CACHE"
+        const val ENV_CACHE_DIR = "HARMONY_CACHE_DIR"
 
         /**
          * Pure deterministic V1.1 / v0.4.0 environment plan matching `src/android_jni.c` (0 JNI ABI breaks):
@@ -2386,6 +2393,7 @@ class HarmonyEngineService : Service() {
             cfg: StartConfig,
             memTotalMb: Long,
             vulkanPipelineCachePath: String? = null,
+            flashKvCacheDirPath: String? = null,
         ): Map<String, String?> {
             val validOverlay = cfg.denseOverlayPath.takeIf {
                 it.isNotBlank() && ModelRepository.isOverlayReady(File(it))
@@ -2482,6 +2490,9 @@ class HarmonyEngineService : Service() {
             val validVkCachePath = vulkanPipelineCachePath
                 ?.trim()
                 ?.takeIf { PrivateShaderCacheProvisioner.isSafePrivateFilePath(it) }
+            val validFlashKvDir = flashKvCacheDirPath
+                ?.trim()
+                ?.takeIf { PrivateShaderCacheProvisioner.isSafePrivateDirectoryPath(it) }
 
             return linkedMapOf(
                 ENV_DENSE_OVERLAY to validOverlay,
@@ -2517,6 +2528,7 @@ class HarmonyEngineService : Service() {
                 ENV_KV_AEAD to if (cfg.kvAeadEncryptionEnabled) "1" else "0",
                 ENV_STRICT_FASTPATH to if (cfg.strictFastPathEnabled) "1" else "0",
                 ENV_VK_PIPELINE_CACHE to validVkCachePath,
+                ENV_CACHE_DIR to validFlashKvDir,
             )
         }
 
@@ -2635,6 +2647,7 @@ class HarmonyEngineService : Service() {
             cfg: StartConfig,
             memTotalMb: Long,
             vulkanPipelineCachePath: String? = null,
+            flashKvCacheDirPath: String? = null,
         ) {
             val cleanNotesPath = cfg.notesDbPath.trim()
             if (cleanNotesPath.isNotEmpty()) {
@@ -2646,7 +2659,12 @@ class HarmonyEngineService : Service() {
                     }
                 }
             }
-            val plan = buildV11EnvPlan(cfg, memTotalMb, vulkanPipelineCachePath = vulkanPipelineCachePath)
+            val plan = buildV11EnvPlan(
+                cfg,
+                memTotalMb,
+                vulkanPipelineCachePath = vulkanPipelineCachePath,
+                flashKvCacheDirPath = flashKvCacheDirPath,
+            )
             for ((key, value) in plan) {
                 runCatching {
                     if (value != null) {
