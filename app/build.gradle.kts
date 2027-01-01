@@ -231,6 +231,47 @@ composeCompiler {
 
 val prebuiltNativeDebugSymbolsDir: File = layout.projectDirectory.dir("src/main/nativeDebugSymbols").asFile
 
+val nonDebugPackagingTaskNames = LinkedHashSet<String>()
+androidComponents.onVariants { variant ->
+    if (!variant.buildType.equals("debug", ignoreCase = true)) {
+        val cap = variant.name.replaceFirstChar { it.uppercase(Locale.ROOT) }
+        nonDebugPackagingTaskNames += "merge${cap}JniLibFolders"
+        nonDebugPackagingTaskNames += "merge${cap}Assets"
+        nonDebugPackagingTaskNames += "package${cap}"
+        nonDebugPackagingTaskNames += "package${cap}Bundle"
+        nonDebugPackagingTaskNames += "bundle${cap}"
+        nonDebugPackagingTaskNames += "assemble${cap}"
+    }
+}
+
+val explicitRequireAllStaged: Boolean? = (
+    project.findProperty("harmony.requireAllStagedEngineArtifacts")
+        ?: project.findProperty("harmony.requireStagedEngine")
+    )?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+    when {
+        raw.equals("true", ignoreCase = true) -> true
+        raw.equals("false", ignoreCase = true) -> false
+        else -> throw GradleException(
+            "Invalid boolean value for harmony.requireAllStagedEngineArtifacts / harmony.requireStagedEngine: '$raw' (expected 'true' or 'false')",
+        )
+    }
+}
+
+val requireAllStagedProp = objects.property(Boolean::class.java).convention(false)
+val releaseGraphTasksProp = objects.listProperty(String::class.java).convention(emptyList())
+
+gradle.taskGraph.whenReady {
+    val matchedReleaseTasks = allTasks
+        .asSequence()
+        .filter { it.project.path == project.path && it.name in nonDebugPackagingTaskNames }
+        .map { it.name }
+        .distinct()
+        .sorted()
+        .toList()
+    releaseGraphTasksProp.set(matchedReleaseTasks)
+    requireAllStagedProp.set(explicitRequireAllStaged ?: matchedReleaseTasks.isNotEmpty())
+}
+
 val verifyStagedEngineSha256 = tasks.register("verifyStagedEngineSha256") {
     group = "verification"
     description = "Verifies every staged native .so and .q4ocr binary against ENGINE_VERSION.json before packaging."
@@ -251,25 +292,8 @@ val verifyStagedEngineSha256 = tasks.register("verifyStagedEngineSha256") {
     )
     val jniLibsDirs = variantSourceDirs.map { File(srcRootDir, "$it/jniLibs") }
     val assetsDirs = variantSourceDirs.map { File(srcRootDir, "$it/assets") }
-    val isReleasePackageInvocation = gradle.startParameter.taskNames.any { rawName ->
-        val taskName = rawName.substringAfterLast(':')
-        taskName.endsWith("Release", ignoreCase = true) && (
-            taskName.startsWith("assemble", ignoreCase = true) ||
-                taskName.startsWith("bundle", ignoreCase = true) ||
-                taskName.startsWith("package", ignoreCase = true) ||
-                taskName.startsWith("publish", ignoreCase = true)
-            )
-    }
-    val explicitProp = (
-        project.findProperty("harmony.requireAllStagedEngineArtifacts")
-            ?: project.findProperty("harmony.requireStagedEngine")
-        )?.toString()?.trim()
-    val requireAllStaged = if (explicitProp != null && explicitProp.isNotEmpty()) {
-        explicitProp.equals("true", ignoreCase = true)
-    } else {
-        isReleasePackageInvocation
-    }
 
+    inputs.property("requireAllStaged", requireAllStagedProp)
     inputs.file(rootManifestFile).withPathSensitivity(PathSensitivity.RELATIVE)
     for (dir in jniLibsDirs) {
         inputs.files(fileTree(dir) { include("**/*.so", "**/*.q4ocr") })
@@ -283,6 +307,14 @@ val verifyStagedEngineSha256 = tasks.register("verifyStagedEngineSha256") {
     }
 
     doLast {
+        val requireAllStaged = requireAllStagedProp.get()
+        val matchedReleaseTasks = releaseGraphTasksProp.get()
+        if (!requireAllStaged && matchedReleaseTasks.isNotEmpty()) {
+            logger.warn(
+                "[verifyStagedEngineSha256] WARNING: Missing-required staged binary check explicitly bypassed while non-debug packaging tasks are in graph: ${matchedReleaseTasks.joinToString(", ")}",
+            )
+        }
+
         fun sha256Hex(file: File): String {
             val md = MessageDigest.getInstance("SHA-256")
             val buf = ByteArray(65_536)
@@ -392,12 +424,17 @@ val verifyStagedEngineSha256 = tasks.register("verifyStagedEngineSha256") {
             }
         }
 
+        val missingRequired = expectedByRelPath.entries
+            .filter { (relPath, expected) -> expected.required && relPath !in presentRelPaths }
+
         if (requireAllStaged) {
-            for ((relPath, expected) in expectedByRelPath) {
-                if (expected.required && relPath !in presentRelPaths) {
-                    failures += "Missing required staged native binary (${expected.key}): $relPath"
-                }
+            for ((relPath, expected) in missingRequired) {
+                failures += "Missing required staged native binary (${expected.key}): $relPath"
             }
+        } else if (missingRequired.isNotEmpty()) {
+            logger.warn(
+                "[verifyStagedEngineSha256] Skipping missing-required check for ${missingRequired.size} required native binary(ies) (requireAllStaged=false, non-release build or explicit opt-out).",
+            )
         }
 
         if (failures.isNotEmpty()) {
@@ -408,7 +445,7 @@ val verifyStagedEngineSha256 = tasks.register("verifyStagedEngineSha256") {
         }
 
         logger.lifecycle(
-            "[verifyStagedEngineSha256] Verified ${stagedFiles.size} staged native binary file(s) against ENGINE_VERSION.json (tag=$releaseTag).",
+            "[verifyStagedEngineSha256] Verified ${stagedFiles.size} staged native binary file(s) against ENGINE_VERSION.json (tag=$releaseTag, requireAllStaged=$requireAllStaged).",
         )
     }
 }

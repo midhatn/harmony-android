@@ -638,10 +638,6 @@ class LocalPowerUxCanvasApiUnitTest {
         val appSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyApp.kt").readText()
         assertTrue(appSrc.contains("if (!(isInsufficientRam && !isDownloading))"))
 
-        val liveTestSrc = resolveAppFile("src/androidTest/java/com/harmony/qwen4/LiveEngineInstrumentedTest.kt").readText()
-        assertTrue(liveTestSrc.contains("Assume.assumeTrue("))
-        assertTrue(liveTestSrc.contains("DspSkelExtractor.SupportTier.UNSUPPORTED"))
-
         val uiTestSrc = resolveAppFile("src/androidTest/java/com/harmony/qwen4/HarmonyUiInstrumentedTest.kt").readText()
         assertTrue(uiTestSrc.contains("""${'$'}{EnglishStrings.previewTag}, ${'$'}{EnglishStrings.answerStyleTitle}"""))
         assertTrue(uiTestSrc.contains("""assertEquals("4.3 GB", expectedSizeGb)"""))

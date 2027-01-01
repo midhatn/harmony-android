@@ -246,12 +246,13 @@ jobs:
       - name: Make Gradle wrapper executable
         run: chmod +x ./gradlew
 
-      - name: Run Play flavor JVM unit tests
+      - name: Run Play flavor JVM unit tests & compile androidTest APK
         env:
           HARMONY_GRADLE_BUILD_CACHE_DIR: ${{ startsWith(runner.name, 'harmony-') && '/cache/gradle-build-cache' || format('{0}/gradle-build-cache', runner.temp) }}
         run: |
           ./gradlew \
             :app:testPlayDebugUnitTest \
+            :app:assemblePlayDebugAndroidTest \
             --no-daemon \
             --max-workers=${{ startsWith(runner.name, 'harmony-') && '12' || '4' }} \
             --build-cache \
@@ -296,6 +297,85 @@ jobs:
               with open(summary_path, "a", encoding="utf-8") as sf:
                   sf.write("\n".join(lines))
           print("PLAY_JUNIT_AUDIT_PASS")
+          PYEOF
+
+      - name: Verify compiled Play androidTest APK and instrumented @Test entrypoints
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PYEOF'
+          import os
+          import pathlib
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import zipfile
+
+          root = pathlib.Path(".").resolve()
+          apk = root / "app/build/outputs/apk/androidTest/play/debug/app-play-debug-androidTest.apk"
+          if not apk.is_file() or apk.stat().st_size <= 0:
+              print(f"ERROR: Missing or empty androidTest APK: {apk}", file=sys.stderr)
+              sys.exit(1)
+
+          with zipfile.ZipFile(apk, "r") as zf:
+              dex_names = sorted(n for n in zf.namelist() if n.endswith(".dex"))
+              if not dex_names:
+                  print(f"ERROR: androidTest APK contains zero DEX files: {apk}", file=sys.stderr)
+                  sys.exit(1)
+              dex_blob = b"".join(zf.read(n) for n in dex_names)
+
+          required_dex_tokens = (
+              b"Lcom/harmony/qwen4/LiveEngineInstrumentedTest;",
+              b"testDeviceProbeAndSkelExtraction",
+              b"testEngineServiceEndToEndChatAndHealth",
+              b"Lcom/harmony/qwen4/HarmonyUiInstrumentedTest;",
+              b"Lorg/junit/Test;",
+              b"Landroidx/test/ext/junit/runners/AndroidJUnit4;",
+          )
+          missing_tokens = [tok.decode("utf-8") for tok in required_dex_tokens if tok not in dex_blob]
+          if missing_tokens:
+              print(f"ERROR: androidTest APK DEX missing required instrumented symbols: {missing_tokens}", file=sys.stderr)
+              sys.exit(1)
+
+          class_candidates = sorted(root.glob("app/build/**/LiveEngineInstrumentedTest.class"))
+          if not class_candidates:
+              print("ERROR: Compiled LiveEngineInstrumentedTest.class not found under app/build", file=sys.stderr)
+              sys.exit(1)
+          live_cls = class_candidates[0]
+
+          javap_bin = shutil.which("javap")
+          if not javap_bin and os.environ.get("JAVA_HOME"):
+              cand = pathlib.Path(os.environ["JAVA_HOME"]) / "bin" / "javap"
+              if cand.is_file():
+                  javap_bin = str(cand)
+          if not javap_bin:
+              print("ERROR: javap tool not found on PATH or JAVA_HOME/bin", file=sys.stderr)
+              sys.exit(1)
+
+          javap_out = subprocess.check_output([javap_bin, "-v", str(live_cls)], encoding="utf-8", errors="replace")
+          if "org.junit.runner.RunWith" not in javap_out or "Landroidx/test/ext/junit/runners/AndroidJUnit4;" not in javap_out:
+              print("ERROR: LiveEngineInstrumentedTest missing @RunWith(AndroidJUnit4::class)", file=sys.stderr)
+              sys.exit(1)
+          for method_name in ("testDeviceProbeAndSkelExtraction", "testEngineServiceEndToEndChatAndHealth"):
+              pattern = rf"public final void {method_name}\(\);.*?RuntimeVisibleAnnotations:.*?org\.junit\.Test"
+              if not re.search(pattern, javap_out, re.DOTALL):
+                  print(f"ERROR: LiveEngineInstrumentedTest.{method_name} missing @org.junit.Test annotation", file=sys.stderr)
+                  sys.exit(1)
+
+          apk_size = apk.stat().st_size
+          print(
+              f"PLAY_ANDROID_TEST_APK_AUDIT_PASS: apk={apk.relative_to(root)} "
+              f"size={apk_size} dexes={len(dex_names)} verified_live_tests=2"
+          )
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              lines = [
+                  f"- `:app:assemblePlayDebugAndroidTest`: **PASS** (`{apk_size:,}` B, `{len(dex_names)}` DEX files, `LiveEngineInstrumentedTest` + `HarmonyUiInstrumentedTest` compiled & `@Test`-verified)",
+                  "",
+              ]
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write("\n".join(lines))
           PYEOF
 
       - name: Bound Gradle build cache size
@@ -587,7 +667,7 @@ jobs:
               echo ""
               echo "| Gate | Result |"
               echo "| :--- | :--- |"
-              echo "| Play Flavor JVM Unit Tests (\`:app:testPlayDebugUnitTest\`) | \`${RES_PLAY}\` |"
+              echo "| Play Flavor JVM Unit Tests & AndroidTest Compile (\`:app:testPlayDebugUnitTest\`, \`:app:assemblePlayDebugAndroidTest\`) | \`${RES_PLAY}\` |"
               echo "| Sideload Flavor JVM Unit Tests (\`:app:testSideloadDebugUnitTest\`) | \`${RES_SIDELOAD}\` |"
               echo "| Play Release LintVital & Merged Manifest Audit (\`:app:lintVitalPlayRelease\`) | \`${RES_LINT}\` |"
               echo ""
