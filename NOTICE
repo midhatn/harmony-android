@@ -185,7 +185,7 @@ GPL, LGPL, AGPL, BUSL, or proprietary tracking/ad/analytics SDKs.
                  `CohereLabs/cohere-transcribe-2.0` 2B (Apache-2.0).
    - TinyASR 12-Dialect Arabic ASR (`TelegramMessenger/TinyASR`)
      * License:  Apache License, Version 2.0
-     * Source:   https://github.com/TelegramMessenger/TinyASR
+     * Source:   https://github.com/dkaraush/tinyasr
                  https://huggingface.co/TelegramMessenger/TinyASR
      * Role:     Official Option 2 Voice Pack ultra-light 12-dialect Arabic ASR
                  (`voice/tinyasr_ar_q8.q4aud`, `40,670,400 B`,
@@ -240,7 +240,8 @@ GPL, LGPL, AGPL, BUSL, or proprietary tracking/ad/analytics SDKs.
        `Q4_IMG_ARCH_VAE_TAEF2 = 24`, pure-C11 latent preview decoder).
    - Image Studio 4x Super-Resolution Upscaler (`qualcomm/ai-hub-models` QuickSRNetLarge — BSD 3-Clause License):
      * Copyright (c) 2024-2026 Qualcomm Technologies, Inc. and/or its subsidiaries.
-     * Source:   https://github.com/quic/ai-hub-models
+     * Source:   https://github.com/qualcomm/ai-hub-models
+                 https://github.com/quic/aimet-model-zoo
      * `image/upscaler_quicksrnet_large_4x_bf16.q4img` (`942,080 B`, SHA-256 `3b97b79b187654ef08ddcf41befa8359ced8d8ca5eb7b89e7b31ad2b4a11162a`,
        `Q4_IMG_ARCH_SR_QUICKSRNET_L = 30`, `Q4_IMG_COMP_UPSCALER = 5`).
      * BSD 3-Clause Notice: Redistribution and use in source and binary forms, with or without
