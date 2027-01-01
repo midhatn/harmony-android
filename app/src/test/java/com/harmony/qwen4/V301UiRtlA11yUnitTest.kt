@@ -304,23 +304,15 @@ class V301UiRtlA11yUnitTest {
         assertTrue(isBboxPresetExactMatch("180", "120", "820", "880", "180", "120", "820", "880"))
         assertFalse(isBboxPresetExactMatch("180", "120", "500", "880", "180", "120", "820", "880"))
 
-        // #80: Legacy SILMA ODE chip hidden when Audar-TTS is present or no SILMA installed
-        val audarFile = LocalModelFile(
-            file = File(AudioModelCatalog.AUDAR_TTS_V1_FLASH_NEUCODEC_PACK.filename),
+        // Harmony v5.0: legacy neural TTS ODE chip is always hidden (Android native offline TTS)
+        val nanoFile = LocalModelFile(
+            file = File(AudioModelCatalog.V5_COHERE_NANO_FILENAME),
             role = ModelRole.AUDIO_PACK,
-            sizeBytes = 788_900_352L,
-            isPartial = false,
-        )
-        val silmaFile = LocalModelFile(
-            file = File(AudioModelCatalog.LEGACY_SILMA_TTS_Q8_FILENAME),
-            role = ModelRole.AUDIO_PACK,
-            sizeBytes = 186_738_368L,
+            sizeBytes = AudioModelCatalog.COHERE_NANO_VERIFIED_SIZE_BYTES,
             isPartial = false,
         )
         assertFalse(shouldShowLegacyOdeStepChip(emptyList()))
-        assertFalse(shouldShowLegacyOdeStepChip(listOf(audarFile)))
-        assertFalse(shouldShowLegacyOdeStepChip(listOf(audarFile, silmaFile)))
-        assertTrue(shouldShowLegacyOdeStepChip(listOf(silmaFile)))
+        assertFalse(shouldShowLegacyOdeStepChip(listOf(nanoFile)))
 
         // #40: ModelsScreen sanitizes raw UnknownHostException notices
         val cleanEn = sanitizeManifestNotice("java.net.UnknownHostException: Unable to resolve host \"huggingface.co\"", isArabic = false)

@@ -1,0 +1,49 @@
+{
+  "schema": "tilawa.v6.verifier/1",
+  "id": "tilawa-v6-verifier-litert-int8",
+  "inventory": "tilawa-hafs-v6-45",
+  "vocabSize": 45,
+  "tokens": "\u0621\u0647\u0639\u062d\u063a\u062e\u0642\u0643\u062c\u0634\u064a\u0636\u0644\u026b\u0631\u0280\u0646\u0645\u062a\u062f\u0637\u0633\u0632\u0635\u062b\u0630\u0638\u0641\u0628\u0648\u014b\u0271aiu\u0101\u012b\u016b\u00a7QTBJD",
+  "frameMs": 20,
+  "inDim": 83,
+  "streamShift10ms": 0,
+  "file": "verifier_multi_int8.tflite",
+  "bytes": 15874984,
+  "sha256": "893fd982fe8cc3c34fb8059c333b11179f95c60c2720597662d7d250cebdcf2e",
+  "signatures": {
+    "verify_100": {
+      "inputShape": [
+        1,
+        100,
+        83
+      ],
+      "maxAudioMs": 1000
+    },
+    "verify_200": {
+      "inputShape": [
+        1,
+        200,
+        83
+      ],
+      "maxAudioMs": 2000
+    },
+    "verify_400": {
+      "inputShape": [
+        1,
+        400,
+        83
+      ],
+      "maxAudioMs": 4000
+    },
+    "verify_600": {
+      "inputShape": [
+        1,
+        600,
+        83
+      ],
+      "maxAudioMs": 6000
+    }
+  },
+  "singleSignatureFile": "verifier_200_int8.tflite",
+  "singleSignatureSha256": "93de43a358d3b58347c1aa3df9f86933930ae270b7ff3f8e23e909197a65481c"
+}

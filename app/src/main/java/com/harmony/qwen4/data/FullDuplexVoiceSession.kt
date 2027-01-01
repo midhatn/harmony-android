@@ -42,17 +42,17 @@ import kotlin.concurrent.thread
 import kotlin.concurrent.withLock
 
 /**
- * Neural TTS ODE sampling quality preset for `SILMA TTS v1 + Vocos`.
+ * Offline speech quality preset retained for clean voice-session preferences compatibility.
  */
 enum class TtsVoiceQualityMode(
     val wire: String,
     val odeSteps: Int,
     val useMidpoint: Boolean,
 ) {
-    /** Fast conversational Sway Sampling (`10`-step Euler, sub-1.5s first-clause TTFA). */
+    /** Low-latency conversational mode. */
     CONVERSATIONAL_10("conversational_10", HarmonyAudioNative.DEFAULT_CONVERSATIONAL_ODE_STEPS, false),
 
-    /** Higher-fidelity Studio mode (`16`-step Euler Sway Sampling). */
+    /** Studio cadence mode. */
     STUDIO_16("studio_16", HarmonyAudioNative.DEFAULT_STUDIO_ODE_STEPS, false);
 
     companion object {
@@ -62,22 +62,92 @@ enum class TtsVoiceQualityMode(
 }
 
 /**
- * V8 `Supertonic-3` (`model_kind = 5`, `44.1 kHz`) flow-matching step preset (configurable in
- * Developer Options; default `5` steps for ultra-fast mobile synthesis, `8` steps for HQ studio).
+ * Pure JVM-testable Smart Turn v3.2 application-level guards (`pipecat-ai/smart-turn`):
+ * - **`#48` (strict 16 kHz):** rejects any non-16 kHz audio stream fail-closed before scoring.
+ * - **`#12` (>3 s trailing silence):** commits immediately when trailing silence reaches `>= 3.0 s`
+ *   and trims excess trailing silence beyond `500 ms` so Smart Turn's 8 s window isn't diluted.
+ * - **`#47` (mid-number / dictation hold):** detects incomplete spoken number/ID sequences (EN & AR)
+ *   so Smart Turn extends patience instead of interrupting mid-number.
+ * - **`#18` (short filler hold):** detects brief hesitation fillers (`"um"`, `"uh"`, `"wait"`,
+ *   `"يعني"`, `"لحظة"`, etc.) so Smart Turn holds the floor instead of responding prematurely.
  */
-enum class Supertonic3StepMode(
-    val wire: String,
-    val steps: Int,
-) {
-    FAST_5("fast_5", HarmonyAudioNative.SUPERTONIC3_DEFAULT_STEPS),
-    HQ_8("hq_8", HarmonyAudioNative.SUPERTONIC3_HQ_STEPS);
+object SmartTurnAppGuards {
+    const val REQUIRED_SAMPLE_RATE_HZ: Int = 16_000
+    const val MAX_TRAILING_SILENCE_MS: Int = 3_000
+    const val MAX_TRAILING_SILENCE_FRAMES_20MS: Int = MAX_TRAILING_SILENCE_MS / 20
+    const val KEEP_TRAILING_SILENCE_MS: Int = 500
+    const val SILENCE_PCM16_RMS_THRESHOLD: Double = 220.0
 
-    companion object {
-        fun fromSteps(steps: Int): Supertonic3StepMode =
-            if (steps >= HarmonyAudioNative.SUPERTONIC3_HQ_STEPS) HQ_8 else FAST_5
+    private val EN_SHORT_FILLERS: Set<String> = setOf(
+        "um", "umm", "uh", "uhh", "er", "erm", "hmm", "hm", "ah", "ahh",
+        "wait", "hold on", "one sec", "one second", "just a second", "let me think",
+    )
 
-        fun fromWire(raw: String?): Supertonic3StepMode =
-            entries.firstOrNull { it.wire.equals(raw?.trim(), ignoreCase = true) } ?: FAST_5
+    private val AR_SHORT_FILLERS: Set<String> = setOf(
+        "ام", "امم", "أمم", "اه", "آه", "يعني", "لحظة", "ثانية", "انتظر", "استنى", "دقيقة", "خليني أفكر",
+    )
+
+    private val TRAILING_NUMBER_WORD_RE = Regex(
+        """(?i)(?:^|\s)(?:\d+|[\u0660-\u0669]+|zero|one|two|three|four|five|six|seven|eight|nine|ten|dash|hyphen|point|dot|number|digit|code|صفر|واحد|اثنين|اتنين|ثلاثة|تلاتة|أربعة|اربعة|خمسة|ستة|سبعة|ثمانية|تمانية|تسعة|عشرة|رقم|فاصلة)$""",
+    )
+
+    fun isValidSampleRate(sampleRate: Int): Boolean = sampleRate == REQUIRED_SAMPLE_RATE_HZ
+
+    fun shouldForceCommitOnLongSilence(consecutiveSilenceFrames20ms: Int): Boolean =
+        consecutiveSilenceFrames20ms >= MAX_TRAILING_SILENCE_FRAMES_20MS
+
+    /**
+     * Trims trailing silence exceeding [KEEP_TRAILING_SILENCE_MS] (`500 ms`) while preserving the
+     * full preceding speech + natural `500 ms` silence tail (`#12` guard).
+     */
+    fun trimExcessTrailingSilence(
+        pcm16: ShortArray,
+        sampleRate: Int = REQUIRED_SAMPLE_RATE_HZ,
+    ): ShortArray {
+        if (pcm16.isEmpty() || sampleRate != REQUIRED_SAMPLE_RATE_HZ) return pcm16
+        val frameSamples = (sampleRate / 50).coerceAtLeast(1) // 320 samples (20 ms)
+        val keepTailSamples = ((sampleRate.toLong() * KEEP_TRAILING_SILENCE_MS) / 1_000L).toInt()
+        if (pcm16.size <= keepTailSamples + frameSamples) return pcm16
+
+        var lastSpeechEnd = 0
+        var idx = pcm16.size
+        while (idx >= frameSamples) {
+            val start = idx - frameSamples
+            var sumSq = 0.0
+            for (i in start until idx) {
+                val v = pcm16[i].toDouble()
+                sumSq += v * v
+            }
+            val rms = kotlin.math.sqrt(sumSq / frameSamples.toDouble())
+            if (rms >= SILENCE_PCM16_RMS_THRESHOLD) {
+                lastSpeechEnd = idx
+                break
+            }
+            idx = start
+        }
+        if (lastSpeechEnd == 0) return pcm16
+        val desiredEnd = (lastSpeechEnd + keepTailSamples).coerceAtMost(pcm16.size)
+        return if (desiredEnd < pcm16.size) pcm16.copyOf(desiredEnd) else pcm16
+    }
+
+    /**
+     * Returns `true` when [partialTranscript] looks like a short hesitation filler (`#18`) or an
+     * in-progress dictated number/code sequence (`#47`), advising Smart Turn to hold the floor.
+     */
+    fun shouldHoldForIncompleteTranscript(partialTranscript: String?): Boolean {
+        val clean = partialTranscript
+            ?.trim()
+            ?.trimEnd('.', ',', '!', '?', '،', '؛', '؟', '…')
+            ?.replace(Regex("\\s+"), " ")
+            .orEmpty()
+        if (clean.isEmpty()) return false
+        val lower = clean.lowercase(java.util.Locale.ROOT)
+        if (lower in EN_SHORT_FILLERS || clean in AR_SHORT_FILLERS) return true
+        // Mid-number dictation (#47): trailing digit/number word on short-to-medium utterance
+        if (clean.length <= 80 && TRAILING_NUMBER_WORD_RE.containsMatchIn(clean)) {
+            return true
+        }
+        return false
     }
 }
 
@@ -101,7 +171,6 @@ data class FullDuplexSnapshot(
     val isHeadsetRoute: Boolean = false,
     val vadProbability: Float = 0f,
     val qualityMode: TtsVoiceQualityMode = TtsVoiceQualityMode.CONVERSATIONAL_10,
-    val supertonic3StepMode: Supertonic3StepMode = Supertonic3StepMode.FAST_5,
     val smartTurnActive: Boolean = false,
     val lastSmartTurnProb: Float = -1f,
     val usingFullDuplex: Boolean = false,
@@ -240,10 +309,10 @@ class FullDuplexVoiceSession(
     private var mediaFriendlyMicMode: Boolean = false
 
     @Volatile
-    private var supertonic3StepMode: Supertonic3StepMode = Supertonic3StepMode.FAST_5
+    private var activeTtsModelKind: AudioModelKind? = null
 
     @Volatile
-    private var activeTtsModelKind: AudioModelKind? = null
+    private var latestPartialTranscript: String = ""
 
     private val _snapshot = MutableStateFlow(FullDuplexSnapshot())
     val snapshot: StateFlow<FullDuplexSnapshot> = _snapshot.asStateFlow()
@@ -255,13 +324,13 @@ class FullDuplexVoiceSession(
         _snapshot.value = _snapshot.value.copy(qualityMode = mode)
     }
 
-    fun setSupertonic3StepMode(mode: Supertonic3StepMode) {
-        supertonic3StepMode = mode
-        _snapshot.value = _snapshot.value.copy(supertonic3StepMode = mode)
-    }
-
     fun setActiveTtsModelKind(kind: AudioModelKind?) {
         activeTtsModelKind = kind
+    }
+
+    /** Records an optional 500 ms streaming ASR partial for Smart Turn `#47` / `#18` hold guards. */
+    fun updatePartialTranscriptForTurnGuard(partial: String) {
+        latestPartialTranscript = partial
     }
 
     /**
@@ -643,6 +712,7 @@ class FullDuplexVoiceSession(
                     }
                     val requiredSilence = minOf(maxUtteranceFrames, baseRequiredSilence + smartTurnHoldExtraFrames)
                     val shouldEndpointNow = consecutiveSilenceFrames >= requiredSilence ||
+                        SmartTurnAppGuards.shouldForceCommitOnLongSilence(consecutiveSilenceFrames) ||
                         capturedFrameCount >= maxUtteranceFrames
                     if (shouldEndpointNow) {
                         val merged = capturedUtterance.copyExactToNewArray()
@@ -939,14 +1009,16 @@ class FullDuplexVoiceSession(
                     while (true) {
                         val req = latestSmartTurnRequest.getAndSet(null) ?: break
                         if (req.epoch != turnEpoch.get()) continue
+                        // Smart Turn v3.2 #48 guard: strict 16 kHz only
+                        if (!SmartTurnAppGuards.isValidSampleRate(req.sampleRate)) continue
                         if (req.turnGen == lastScoredTurnGen && req.utteranceFrameCount <= lastScoredFrameCount) {
                             smartTurnSkippedRedundantCount.incrementAndGet()
                             continue
                         }
-                        val maxTailSamples = (req.sampleRate.coerceAtLeast(8_000).toLong() * SMART_TURN_MAX_WINDOW_SEC.toLong())
+                        val maxTailSamples = (req.sampleRate.toLong() * SMART_TURN_MAX_WINDOW_SEC.toLong())
                             .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                         var snapFrameCount = req.utteranceFrameCount
-                        val pcmSnapshot = synchronized(lock) {
+                        val rawPcmSnapshot = synchronized(lock) {
                             if (req.epoch != turnEpoch.get() ||
                                 req.turnGen != activeSmartTurnTurnGen ||
                                 _snapshot.value.state != FullDuplexState.USER_SPEAKING ||
@@ -958,6 +1030,8 @@ class FullDuplexVoiceSession(
                                 capturedUtterance.copyTailSamples(maxTailSamples)
                             }
                         } ?: continue
+                        // Smart Turn v3.2 #12 guard: trim excess trailing silence beyond 500 ms before scoring
+                        val pcmSnapshot = SmartTurnAppGuards.trimExcessTrailingSilence(rawPcmSnapshot, req.sampleRate)
                         var usedSmartTurn = false
                         val predicted = withSmartTurnHandle { stHandle ->
                             if (stHandle != 0L) {
@@ -992,7 +1066,9 @@ class FullDuplexVoiceSession(
             if (turnEpoch.get() == candidateEpoch && _snapshot.value.state == FullDuplexState.USER_SPEAKING) {
                 val validProb = predicted in 0f..1f
                 val nextProb = if (validProb) predicted else _snapshot.value.lastSmartTurnProb
-                if (validProb && predicted >= smartTurnThreshold && capturedUtterance.isNotEmpty) {
+                // Smart Turn v3.2 #47/#18 guards: hold turn if partial indicates mid-number or short filler
+                val holdForIncomplete = SmartTurnAppGuards.shouldHoldForIncompleteTranscript(latestPartialTranscript)
+                if (validProb && !holdForIncomplete && predicted >= smartTurnThreshold && capturedUtterance.isNotEmpty) {
                     val merged = capturedUtterance.copyExactToNewArray()
                     capturedUtterance.clear()
                     capturedFrameCount = 0
@@ -1000,6 +1076,7 @@ class FullDuplexVoiceSession(
                     consecutiveSpeechFrames = 0
                     consecutiveSilenceFrames = 0
                     smartTurnHoldExtraFrames = 0
+                    latestPartialTranscript = ""
                     resetSmartTurnTrackingLocked()
                     val ep = turnEpoch.incrementAndGet()
                     withVadHandle { h -> backend.vadReset(h) }
@@ -1124,20 +1201,16 @@ class FullDuplexVoiceSession(
 
     private fun synthesizeAndPlayClause(epoch: Long, clause: String) {
         if (epoch != turnEpoch.get() || clause.isBlank()) return
+        // 100% Sacred Quran TTS Bypass: NEVER voice Sacred Quran via synthetic TTS!
+        val quranSafeClause = OfflineTtsController.filterSacredQuranForSpeech(clause)
+        if (quranSafeClause.isBlank() || !OfflineTtsController.hasSpokenText(quranSafeClause)) return
         val mode = _snapshot.value.qualityMode
-        val isSupertonic3 = activeTtsModelKind == AudioModelKind.SUPERTONIC3_TTS
-        val preDiacritizedClause = runCatching { arabicPreDiacritizer(clause) }.getOrDefault(clause)
-        val effectiveClause = if (isSupertonic3) {
-            HarmonyAudioNative.sanitizeTextForSupertonic3(preDiacritizedClause)
-        } else {
-            preDiacritizedClause
-        }
+        val effectiveClause = runCatching { arabicPreDiacritizer(quranSafeClause) }.getOrDefault(quranSafeClause)
         val effectiveSteps = OfflineAudioOrchestrator.resolveEffectiveTtsSteps(
             ttsKind = activeTtsModelKind,
             legacyQualityMode = mode,
-            supertonic3Steps = supertonic3StepMode.steps,
         )
-        val effectiveMidpoint = if (isSupertonic3) false else mode.useMidpoint
+        val effectiveMidpoint = mode.useMidpoint
         val ttsLangHint = OfflineAudioOrchestrator.buildTtsLangHint(
             text = effectiveClause,
             isArabicUi = langHint == "ar" || langHint.startsWith("auto:ar"),
@@ -1192,17 +1265,18 @@ class FullDuplexVoiceSession(
             synchronized(lock) {
                 if (epoch == turnEpoch.get()) {
                     if (spokenClausesCurrentTurn.isNotEmpty()) spokenClausesCurrentTurn.append(' ')
-                    spokenClausesCurrentTurn.append(clause)
+                    spokenClausesCurrentTurn.append(quranSafeClause)
                 }
             }
         } else {
             synchronized(lock) {
                 if (epoch == turnEpoch.get()) {
                     if (spokenClausesCurrentTurn.isNotEmpty()) spokenClausesCurrentTurn.append(' ')
-                    spokenClausesCurrentTurn.append(clause)
+                    spokenClausesCurrentTurn.append(quranSafeClause)
                 }
             }
-            callbacks.onFallbackToSystemTts(epoch, clause)
+            val spokenForTts = runCatching { arabicPreDiacritizer(quranSafeClause) }.getOrDefault(quranSafeClause)
+            callbacks.onFallbackToSystemTts(epoch, spokenForTts)
         }
     }
 
@@ -1210,7 +1284,6 @@ class FullDuplexVoiceSession(
         const val CAPTURE_SAMPLE_RATE: Int = 16_000
         const val AEC_MATCHED_SAMPLE_RATE: Int = 16_000
         const val HEADSET_HIFI_SAMPLE_RATE: Int = 24_000
-        const val SUPERTONIC3_NATIVE_SAMPLE_RATE: Int = HarmonyAudioNative.SUPERTONIC3_SAMPLE_RATE_HZ
         const val FRAME_SAMPLES_20MS: Int = 320 // 20 ms @ 16 kHz
         const val SMART_TURN_MIN_SILENCE_FRAMES: Int = 10 // 200 ms pause before invoking Smart Turn v3
         const val SMART_TURN_EVAL_STRIDE_FRAMES: Int = 5 // Re-evaluate every 100 ms of pause

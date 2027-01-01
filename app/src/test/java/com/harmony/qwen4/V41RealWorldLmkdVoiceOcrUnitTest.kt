@@ -637,9 +637,6 @@ class V41RealWorldLmkdVoiceOcrUnitTest {
         val asrFile = File(audioDir, AudioModelCatalog.BYOM_COHERE_CUSTOM_FILENAME).apply {
             writeBytes(buildSyntheticQ4auBytes(AudioModelKind.COHERE_ASR2.headerCode, 16_000))
         }
-        val ttsFile = File(audioDir, AudioModelCatalog.BYOM_SUPERTONIC3_Q4_FILENAME).apply {
-            writeBytes(buildSyntheticQ4auBytes(AudioModelKind.SUPERTONIC3_TTS.headerCode, 44_100))
-        }
 
         val inspectInvocations = AtomicInteger(0)
         val fakeBackend = object : HarmonyAudioBackend {
@@ -672,16 +669,16 @@ class V41RealWorldLmkdVoiceOcrUnitTest {
             },
         )
 
-        // 50 inspectPacks() calls + 10 per-clause withTtsHandle borrows -> EXACTLY 1 disk inspection!
+        // 50 inspectPacks() calls + 10 per-clause withAsrHandle borrows -> EXACTLY 1 disk inspection!
         var lastStatus: InstalledAudioPacksStatus? = null
         repeat(50) {
             lastStatus = orch.inspectPacks()
         }
         repeat(10) {
-            orch.withTtsHandle { h -> assertEquals(42L, h) }
+            orch.withAsrHandle { h -> assertEquals(42L, h) }
         }
         val status = lastStatus!!
-        assertTrue(status.asrValid && status.ttsValid)
+        assertTrue(status.asrValid)
         assertEquals("Warm voice turns must reuse cached inspectPacks() (1 scan total)", 1, inspectInvocations.get())
 
         // Installing a new pack (.q4st Smart Turn) automatically invalidates cache via file count + size!
@@ -693,7 +690,7 @@ class V41RealWorldLmkdVoiceOcrUnitTest {
         assertEquals(2, inspectInvocations.get())
 
         // Modifying pack file size automatically invalidates cache
-        ttsFile.appendBytes(ByteArray(64))
+        asrFile.appendBytes(ByteArray(64))
         orch.inspectPacks()
         assertEquals(3, inspectInvocations.get())
 

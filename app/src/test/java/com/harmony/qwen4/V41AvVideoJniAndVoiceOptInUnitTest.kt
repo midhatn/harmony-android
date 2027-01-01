@@ -291,12 +291,12 @@ class V41AvVideoJniAndVoiceOptInUnitTest {
         val slowBackend = object : HarmonyAvVideoBackend {
             override val isAvailable: Boolean = true
             override val unavailableReason: String = ""
-            override fun open(cedPath: String?, camppPath: String?, yunetPath: String?, lrasdPath: String?, nThreads: Int): Long = 99L
+            override fun open(cedPath: String?, camppPath: String?, faceDetPath: String?, lrasdPath: String?, nThreads: Int): Long = 99L
             override fun close(handle: Long) {
                 closeCalls.incrementAndGet()
             }
             override fun getCapabilities(handle: Long): String =
-                """{"ready":true,"ced":true,"campp":true,"yunet":true,"lrasd":true,"embed_dim":512,"n_classes":527}"""
+                """{"ready":true,"ced":true,"campp":true,"facedet":true,"lrasd":true,"embed_dim":512,"n_classes":527}"""
             override fun analyzeWavJson(handle: Long, wavPath: String, maxSpeakers: Int): String {
                 entered.countDown()
                 allowFinish.await(5, TimeUnit.SECONDS)
@@ -414,11 +414,11 @@ class V41AvVideoJniAndVoiceOptInUnitTest {
         val fakePack = InstalledAvVideoPackStatus(
             cedFile = File(tempFolder.root, AudioModelCatalog.V41_AV_CED_TINY_FILENAME),
             camppFile = File(tempFolder.root, AudioModelCatalog.V41_AV_CAMPP_FILENAME),
-            yunetFile = File(tempFolder.root, AudioModelCatalog.V41_AV_YUNET_FILENAME),
+            faceDetFile = File(tempFolder.root, AudioModelCatalog.V5_AV_FACEDET_FILENAME),
             lrasdFile = File(tempFolder.root, AudioModelCatalog.V41_AV_LRASD_FILENAME),
             cedValid = true,
             camppValid = true,
-            yunetValid = true,
+            faceDetValid = true,
             lrasdValid = true,
         )
 
@@ -638,19 +638,20 @@ class V41AvVideoJniAndVoiceOptInUnitTest {
 
     @Test
     fun audioModelCatalogBundlesExact14394MiBAvVideoPackUnderOption2Preserving3PacksAnd5Settings() {
-        // Exact 4 Q4AU v1 model kinds (6..9)
+        // Exact 4 clean-license Q4AU v1 model kinds (6, 7, 9, 10 — WIDER-FACE YuNet kind=8 purged!)
         assertEquals(6, AudioModelKind.AV_CED_TINY.headerCode)
         assertEquals(7, AudioModelKind.AV_CAMPP.headerCode)
-        assertEquals(8, AudioModelKind.AV_YUNET.headerCode)
+        assertEquals(10, AudioModelKind.AV_FACEDET.headerCode)
         assertEquals(9, AudioModelKind.AV_LRASD.headerCode)
+        assertNull("Purged WIDER-FACE YuNet (model_kind=8) MUST return null fail-closed", AudioModelKind.fromHeaderCode(8))
         assertTrue(AudioModelKind.AV_CED_TINY.isAvVideo)
         assertTrue(AudioModelKind.AV_CAMPP.isAvVideo)
-        assertTrue(AudioModelKind.AV_YUNET.isAvVideo)
+        assertTrue(AudioModelKind.AV_FACEDET.isAvVideo)
         assertTrue(AudioModelKind.AV_LRASD.isAvVideo)
-        assertFalse(AudioModelKind.AV_YUNET.requiresPositiveSampleRate)
+        assertFalse(AudioModelKind.AV_FACEDET.requiresPositiveSampleRate)
         assertTrue(AudioModelKind.AV_CED_TINY.requiresPositiveSampleRate)
 
-        // Exact filenames, byte sizes & SHA-256 digests from pack_manifest.json & SHA256SUMS.txt
+        // Exact filenames, byte sizes & SHA-256 digests for v5.0 clean-license AV Video pack
         assertEquals(4, AudioModelCatalog.AV_VIDEO_PACK_ARTIFACTS.size)
         assertEquals(6_072_064L, AudioModelCatalog.V41_AV_CED_TINY_ARTIFACT.sizeBytes)
         assertEquals(
@@ -662,10 +663,10 @@ class V41AvVideoJniAndVoiceOptInUnitTest {
             "4e84ab9ac0a4a5acb0c2d406448fc993253325118bdb1f3a7947fea4c028cc5d",
             AudioModelCatalog.V41_AV_CAMPP_ARTIFACT.sha256,
         )
-        assertEquals(85_376L, AudioModelCatalog.V41_AV_YUNET_ARTIFACT.sizeBytes)
+        assertEquals(108_544L, AudioModelCatalog.V5_AV_FACEDET_ARTIFACT.sizeBytes)
         assertEquals(
-            "525bff803fb28a8db79f1cd91ae15538286ed39c66ef34e6447bb2406f5f769e",
-            AudioModelCatalog.V41_AV_YUNET_ARTIFACT.sha256,
+            "4f31e02511978cbe30480c56fe5ca6f7e98ed34f5334010f69d312b9d3c2b182",
+            AudioModelCatalog.V5_AV_FACEDET_ARTIFACT.sha256,
         )
         assertEquals(934_656L, AudioModelCatalog.V41_AV_LRASD_ARTIFACT.sizeBytes)
         assertEquals(
@@ -673,22 +674,22 @@ class V41AvVideoJniAndVoiceOptInUnitTest {
             AudioModelCatalog.V41_AV_LRASD_ARTIFACT.sha256,
         )
 
-        // Exact total = 15,093,440 B = 14.394 MiB
-        assertEquals(15_093_440L, AudioModelCatalog.AV_VIDEO_PACK_TOTAL_BYTES)
-        assertEquals(15_093_440L, AudioModelCatalog.AV_VIDEO_PACK_ARTIFACTS.sumOf { it.sizeBytes })
+        // Exact total = 15,116,608 B = 14.416 MiB
+        assertEquals(15_116_608L, AudioModelCatalog.AV_VIDEO_PACK_TOTAL_BYTES)
+        assertEquals(15_116_608L, AudioModelCatalog.AV_VIDEO_PACK_ARTIFACTS.sumOf { it.sizeBytes })
         val mib = AudioModelCatalog.AV_VIDEO_PACK_TOTAL_BYTES / (1024.0 * 1024.0)
-        assertEquals(14.394, mib, 0.001)
+        assertEquals(14.416, mib, 0.001)
 
-        // Transparently bundled inside Option 2 (Voice & Video Audio Pack): 7 artifacts total
+        // Transparently bundled inside Option 2 (Voice & Video Audio Pack): 9 clean-license artifacts total
         val voiceArtifacts = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.VOICE)
-        assertEquals(7, voiceArtifacts.size)
+        assertEquals(9, voiceArtifacts.size)
         assertTrue(voiceArtifacts.all { it.role == ModelRole.AUDIO_PACK })
         assertTrue(voiceArtifacts.all { ModelCatalog.isAllowedDownloadUrl(it.downloadUrl) })
         assertEquals(AudioModelCatalog.DEFAULT_VOICE_BUNDLE_TOTAL_BYTES, voiceArtifacts.sumOf { it.sizeBytes })
-        assertEquals(1_410_759_168L, AudioModelCatalog.DEFAULT_VOICE_BUNDLE_TOTAL_BYTES)
+        assertEquals(360_994_326L, AudioModelCatalog.DEFAULT_VOICE_BUNDLE_TOTAL_BYTES)
 
-        // OFFICIAL_PACKS stays strictly 2 (ASR + TTS)
-        assertEquals(2, AudioModelCatalog.OFFICIAL_PACKS.size)
+        // OFFICIAL_PACKS stays strictly 1 (Cohere Transcribe 2.0 Nano ASR; Android native offline TTS)
+        assertEquals(1, AudioModelCatalog.OFFICIAL_PACKS.size)
 
         // 3-Option Model Catalog & 5-Item Consumer Settings strictly preserved!
         assertEquals(3, HarmonyPackCatalog.USER_VISIBLE_PACKS.size)
@@ -708,33 +709,33 @@ class V41AvVideoJniAndVoiceOptInUnitTest {
             SettingsSurfaceSpec.NORMAL_USER_SECTIONS,
         )
 
-        // Binary validation accepts all 4 Q4AU v1 kinds (including YuNet with sample_rate = 0!)
+        // Binary validation accepts all 4 Q4AU v1 kinds (including metrika-labs/FaceDetector with sample_rate = 0!)
         // and rejects tampered official filenames via pinned SHA-256!
         val dir = tempFolder.newFolder("av_validate")
-        val yunetHdr = buildSyntheticQ4auHeader(
-            modelKind = AudioModelKind.AV_YUNET.headerCode,
+        val faceDetHdr = buildSyntheticQ4auHeader(
+            modelKind = AudioModelKind.AV_FACEDET.headerCode,
             sampleRate = 0,
-            nTensors = 106,
+            nTensors = 68,
             nMelBins = 0,
             nFft = 0,
             hopLength = 0,
         )
-        val yunetBinVal = HarmonyBinaryValidator.validateBytes(
-            headerBytes = yunetHdr,
-            fileName = AudioModelCatalog.V41_AV_YUNET_FILENAME,
+        val faceDetBinVal = HarmonyBinaryValidator.validateBytes(
+            headerBytes = faceDetHdr,
+            fileName = AudioModelCatalog.V5_AV_FACEDET_FILENAME,
             expectedRole = ModelRole.AUDIO_PACK,
         )
-        assertTrue("HarmonyBinaryValidator must accept YuNet Q4AU v1 (sample_rate=0): ${yunetBinVal.errorMessage}", yunetBinVal.valid)
+        assertTrue("HarmonyBinaryValidator must accept FaceDetector Q4AU v1 (sample_rate=0): ${faceDetBinVal.errorMessage}", faceDetBinVal.valid)
 
-        val tamperedYunet = File(dir, AudioModelCatalog.V41_AV_YUNET_FILENAME).apply { writeBytes(yunetHdr) }
+        val tamperedFaceDet = File(dir, AudioModelCatalog.V5_AV_FACEDET_FILENAME).apply { writeBytes(faceDetHdr) }
         assertFalse(
-            "Tampered official yunet_q8.q4aud must fail pinned SHA-256 check",
-            AudioModelCatalog.validateAvVideoPackFile(tamperedYunet, AudioModelKind.AV_YUNET).valid,
+            "Tampered official facedet_metrika_small_q8.q4aud must fail pinned SHA-256 check",
+            AudioModelCatalog.validateAvVideoPackFile(tamperedFaceDet, AudioModelKind.AV_FACEDET).valid,
         )
-        val yunetSyntheticSha = AudioModelCatalog.computeFileSha256(tamperedYunet)
+        val faceDetSyntheticSha = AudioModelCatalog.computeFileSha256(tamperedFaceDet)
         assertTrue(
-            "Explicit matching SHA-256 override validates YuNet Q4AU v1 cleanly",
-            AudioModelCatalog.validateAvVideoPackFile(tamperedYunet, AudioModelKind.AV_YUNET, expectedSha256Override = yunetSyntheticSha).valid,
+            "Explicit matching SHA-256 override validates FaceDetector Q4AU v1 cleanly",
+            AudioModelCatalog.validateAvVideoPackFile(tamperedFaceDet, AudioModelKind.AV_FACEDET, expectedSha256Override = faceDetSyntheticSha).valid,
         )
 
         // Optional local real-artifact integrity check when HARMONY_REAL_AV_VIDEO_PACK_DIR is set (zero hardcoded local paths!)
@@ -745,7 +746,7 @@ class V41AvVideoJniAndVoiceOptInUnitTest {
                 val realStatus = AudioModelCatalog.inspectInstalledAvVideoPack(realDir)
                 assertTrue("Real ced_tiny_q8.q4aud must verify SHA-256 + Q4AU header", realStatus.cedValid)
                 assertTrue("Real campp_voxceleb_q8.q4aud must verify SHA-256 + Q4AU header", realStatus.camppValid)
-                assertTrue("Real yunet_q8.q4aud must verify SHA-256 + Q4AU header", realStatus.yunetValid)
+                assertTrue("Real facedet_metrika_small_q8.q4aud must verify SHA-256 + Q4AU header", realStatus.faceDetValid)
                 assertTrue("Real lrasd_q8.q4aud must verify SHA-256 + Q4AU header", realStatus.lrasdValid)
                 assertTrue("All 4 real AV Video Pack files must verify complete", realStatus.isCompletePackReady)
             }

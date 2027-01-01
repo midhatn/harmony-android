@@ -7,8 +7,10 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import com.harmony.qwen4.arabic.ArabicProsodyEngine
 import com.harmony.qwen4.arabic.PoetryCouplet
+import com.harmony.qwen4.arabic.TashkeelKitabEngine
 import com.harmony.qwen4.arabic.TashkeelKitabPreDiacritizer
 import java.util.Locale
 import java.util.UUID
@@ -716,9 +718,14 @@ class OfflineTtsController(
                 } else {
                     Locale.getDefault()
                 }
-                val langRc = runCatching { engine.setLanguage(targetLocale) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
-                if (langRc == TextToSpeech.LANG_MISSING_DATA || langRc == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    runCatching { engine.language = Locale.getDefault() }
+                val offlineVoice = selectPreferredOfflineVoice(engine, targetLocale)
+                if (offlineVoice != null) {
+                    runCatching { engine.voice = offlineVoice }
+                } else {
+                    val langRc = runCatching { engine.setLanguage(targetLocale) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+                    if (langRc == TextToSpeech.LANG_MISSING_DATA || langRc == TextToSpeech.LANG_NOT_SUPPORTED) {
+                        runCatching { engine.language = Locale.getDefault() }
+                    }
                 }
                 engine.setSpeechRate(speechRate)
                 val rc = engine.speak(utt.chunk, queueMode, null, utt.utteranceId)
@@ -809,16 +816,104 @@ class OfflineTtsController(
         }
 
         /**
-         * Strips Markdown for spoken playback and optionally applies Harmony's `< 2 ms` zero-NPU
-         * `TashkeelKitab-Harmony` Arabic Unicode pre-diacritizer (fail-closed when disabled, missing
-         * font, Sacred Quran quoted, or already densely vocalized).
+         * Selects an installed **offline-only** Android `TextToSpeech` [Voice] matching [targetLocale]
+         * (`isNetworkConnectionRequired == false` and without `KEY_FEATURE_NOT_INSTALLED`) so speech
+         * playback never depends on or triggers cloud TTS synthesis.
+         */
+        private fun selectPreferredOfflineVoice(engine: TextToSpeech, targetLocale: Locale): Voice? {
+            val voices = runCatching { engine.voices }.getOrNull() ?: return null
+            val targetLang = targetLocale.language.lowercase(Locale.ROOT)
+            val offlineMatches = voices.filter { v ->
+                !v.isNetworkConnectionRequired &&
+                    v.locale?.language?.equals(targetLang, ignoreCase = true) == true &&
+                    TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED !in (v.features ?: emptySet())
+            }
+            if (offlineMatches.isEmpty()) return null
+            return offlineMatches
+                .sortedWith(
+                    compareByDescending<Voice> {
+                        it.locale?.country?.equals(targetLocale.country, ignoreCase = true) == true
+                    }.thenByDescending { it.quality }.thenBy { it.latency },
+                )
+                .firstOrNull()
+        }
+
+        /**
+         * Returns `true` when [text] contains unquoted Sacred Quran Uthmani markers (`U+0671` Alif
+         * Wasla `ٱ`, Quranic annotation/waqf marks `U+06D6..U+06ED`, or `U+06DD` End of Ayah)
+         * which never occur in normal non-Quranic prose.
+         */
+        private fun containsUthmaniQuranMarkers(text: CharSequence): Boolean {
+            for (i in 0 until text.length) {
+                val cp = text[i].code
+                if (cp == 0x0671 || cp == 0x06DD || cp in 0x06D6..0x06ED || cp == 0xFD3E || cp == 0xFD3F) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        /**
+         * **100% Sacred Quran TTS Bypass (Harmony v5.0 Religious Safety Invariant):**
+         * Synthetic Android `TextToSpeech` MUST NEVER recite Sacred Quran verses.
+         * - Removes all `﴿...﴾` ornate Quran quote spans via [QuranQuoteGuard.extractOrnateQuotes].
+         * - Suppresses any remaining text detected as Sacred Quran / Tajweed by
+         *   [TashkeelKitabEngine.isSacredQuranOrTajweedText] or Uthmani script markers (`U+0671`
+         *   Alif Wasla, `U+06D6..U+06ED`, `U+06DD`).
+         * - Preserves surrounding non-Quranic commentary verbatim when mixed with quoted verses.
+         */
+        fun filterSacredQuranForSpeech(rawText: String): String {
+            if (rawText.isBlank()) return ""
+            var working = rawText
+            if (QuranQuoteGuard.containsOrnateQuranQuotes(working)) {
+                val quotes = QuranQuoteGuard.extractOrnateQuotes(working)
+                if (quotes.isNotEmpty()) {
+                    val sb = StringBuilder(working.length)
+                    var cursor = 0
+                    for (q in quotes.sortedBy { it.startIndex }) {
+                        if (q.startIndex > cursor) {
+                            sb.append(working, cursor, q.startIndex)
+                        }
+                        if (sb.isNotEmpty() && !sb.last().isWhitespace()) sb.append(' ')
+                        cursor = q.endIndexExclusive.coerceAtLeast(cursor)
+                    }
+                    if (cursor < working.length) {
+                        sb.append(working, cursor, working.length)
+                    }
+                    working = sb.toString().trim()
+                }
+            }
+            if (working.isBlank()) return ""
+            if (TashkeelKitabEngine.isSacredQuranOrTajweedText(working) || containsUthmaniQuranMarkers(working)) {
+                return ""
+            }
+            val keptLines = working.lines().filter { line ->
+                line.isBlank() ||
+                    (!TashkeelKitabEngine.isSacredQuranOrTajweedText(line) && !containsUthmaniQuranMarkers(line))
+            }
+            val joined = keptLines.joinToString("\n").trim()
+            if (joined.isBlank() ||
+                TashkeelKitabEngine.isSacredQuranOrTajweedText(joined) ||
+                containsUthmaniQuranMarkers(joined)
+            ) {
+                return ""
+            }
+            return joined
+        }
+
+        /**
+         * Enforces 100% Sacred Quran TTS bypass, strips Markdown for spoken playback, and optionally
+         * applies Harmony's `< 2 ms` zero-NPU `TashkeelKitab-Harmony` Arabic Unicode pre-diacritizer.
          */
         fun prepareTextForSpeech(
             markdownText: String,
             arabicPreDiacritizer: (String) -> String = TashkeelKitabPreDiacritizer::preDiacritizeForSpeech,
         ): String {
-            val stripped = stripMarkdownForSpeech(markdownText)
-            if (stripped.isBlank() || !hasSpokenText(stripped)) return stripped
+            val quranSafe = filterSacredQuranForSpeech(markdownText)
+            if (quranSafe.isBlank()) return ""
+            val stripped = stripMarkdownForSpeech(quranSafe)
+            if (stripped.isBlank() || !hasSpokenText(stripped)) return ""
+            if (TashkeelKitabEngine.isSacredQuranOrTajweedText(stripped)) return ""
             return runCatching { arabicPreDiacritizer(stripped) }.getOrDefault(stripped)
         }
 
@@ -826,7 +921,7 @@ class OfflineTtsController(
          * Normalizes Markdown prose for natural spoken TTS playback:
          * - Replaces fenced code blocks with `"code snippet."` (while reciting fenced ` ```poetry ` / ` ```شعر ` blocks!)
          * - Preserves Classical Arabic poetry `صدر   عجز` hemistich mid-pause and bayt `\n` cadence as
-         *   `sadr + "، " + ajuz + ".\n"` so `Audar-TTS-V1-Flash` & `Supertonic-3` recite naturally!
+         *   `sadr + "، " + ajuz + ".\n"` so offline Android `TextToSpeech` recites poetry naturally.
          * - Unwraps links `[label](url)` -> `label`, simplifies bare URLs to domain, strips emojis,
          *   inline code, headings, bold/italic, tables, and preserves `snake_case` identifiers cleanly.
          */

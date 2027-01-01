@@ -311,7 +311,14 @@ internal class HarmonyEngineLifecycleController(private val vm: HarmonyViewModel
                     runCatching { offlineAudioOrchestrator.releaseNativeSession() }
                 }
             }
-            _ui.update { it.copy(verifyBanner = null, importBanner = null) }
+            val shouldTrimTilawa = level == ElasticTrimLevel.CRITICAL_RELEASE || !_ui.value.showLiveVoice
+            _ui.update {
+                it.copy(
+                    verifyBanner = null,
+                    importBanner = null,
+                    tilawaMemoryTrimNonce = if (shouldTrimTilawa) it.tilawaMemoryTrimNonce + 1L else it.tilawaMemoryTrimNonce,
+                )
+            }
         }
     }
 

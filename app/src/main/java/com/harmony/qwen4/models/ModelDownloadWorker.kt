@@ -553,10 +553,29 @@ class ModelDownloadWorker(
                                 errorMessage = "Invalid Q4ST Smart Turn container header in $fileName",
                             )
                         }
+                    } else if (fileName.endsWith(".tflite", ignoreCase = true)) {
+                        val tflMagic = if (prefix.size >= 8) {
+                            ByteBuffer.wrap(prefix, 4, 4).order(ByteOrder.LITTLE_ENDIAN).int
+                        } else {
+                            0
+                        }
+                        if (prefix.size >= 8 && tflMagic == HarmonyBinaryValidator.MAGIC_TFL3) {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = true,
+                                detectedRole = ModelRole.AUDIO_PACK,
+                                magicTag = "TFL3",
+                                badgeLabel = "LiteRT TFLite FlatBuffer (Tilawa Quran Hifz)",
+                            )
+                        } else {
+                            HarmonyBinaryValidator.ValidationResult(
+                                valid = false,
+                                errorMessage = "Invalid TFLite FlatBuffer magic (expected TFL3 at bytes 4..7) in $fileName",
+                            )
+                        }
                     } else if (!fileName.endsWith(".q4aud", ignoreCase = true)) {
                         HarmonyBinaryValidator.ValidationResult(
                             valid = false,
-                            errorMessage = "Audio pack must use .q4aud or .q4st container extension: $fileName",
+                            errorMessage = "Audio pack must use .q4aud, .q4st, or .tflite container extension: $fileName",
                         )
                     } else {
                         val hdr = AudioModelCatalog.parseQ4auHeader(prefix)

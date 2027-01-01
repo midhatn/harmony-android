@@ -16,7 +16,7 @@ data class AvVideoCapabilities(
     val ready: Boolean = false,
     val ced: Boolean = false,
     val campp: Boolean = false,
-    val yunet: Boolean = false,
+    val faceDet: Boolean = false,
     val lrasd: Boolean = false,
     val embedDim: Int = 0,
     val nClasses: Int = 0,
@@ -25,7 +25,7 @@ data class AvVideoCapabilities(
         get() = ready && campp
 
     val canAttributeVisualBursts: Boolean
-        get() = ready && yunet && lrasd
+        get() = ready && faceDet && lrasd
 }
 
 /**
@@ -81,7 +81,7 @@ data class AvVideoDiarizeResult(
 
 /**
  * Structured result parsed from `HarmonyAvVideoNative.nativeAttributeBurstJson`
- * (`YuNet` 5-landmark face detection + L1>28 shot-cut guard + `LR-ASD` active-speaker scoring).
+ * (`metrika-labs/FaceDetector-small` Apache-2.0 face detection + L1>28 shot-cut guard + `LR-ASD` active-speaker scoring).
  *
  * Fail-closed abstention: [isAttributed] is `true` ONLY when native succeeded, `abstained == false`,
  * `activeFaceIdx >= 0`, `activeScore >= 0f`, multi-face `margin >= MIN_MULTI_FACE_MARGIN`, and
@@ -130,7 +130,7 @@ interface HarmonyAvVideoBackend {
     fun open(
         cedPath: String?,
         camppPath: String?,
-        yunetPath: String?,
+        faceDetPath: String?,
         lrasdPath: String?,
         nThreads: Int = HarmonyAvVideoNative.DEFAULT_THREADS,
     ): Long
@@ -223,7 +223,7 @@ object HarmonyAvVideoNative {
     external fun nativeOpen(
         cedPath: String?,
         camppPath: String?,
-        yunetPath: String?,
+        faceDetPath: String?,
         lrasdPath: String?,
         nThreads: Int,
     ): Long
@@ -262,7 +262,7 @@ object HarmonyAvVideoNative {
     fun safeOpen(
         cedPath: String?,
         camppPath: String?,
-        yunetPath: String?,
+        faceDetPath: String?,
         lrasdPath: String?,
         nThreads: Int = DEFAULT_THREADS,
     ): Long {
@@ -273,16 +273,16 @@ object HarmonyAvVideoNative {
         if (!ensureLoaded()) return 0L
         val cleanCed = cedPath?.trim()?.takeIf { it.isNotEmpty() }
         val cleanCampp = camppPath?.trim()?.takeIf { it.isNotEmpty() }
-        val cleanYunet = yunetPath?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanFaceDet = faceDetPath?.trim()?.takeIf { it.isNotEmpty() }
         val cleanLrasd = lrasdPath?.trim()?.takeIf { it.isNotEmpty() }
-        if (cleanCed == null && cleanCampp == null && cleanYunet == null && cleanLrasd == null) {
+        if (cleanCed == null && cleanCampp == null && cleanFaceDet == null && cleanLrasd == null) {
             return 0L
         }
         return try {
             nativeOpen(
                 cedPath = cleanCed,
                 camppPath = cleanCampp,
-                yunetPath = cleanYunet,
+                faceDetPath = cleanFaceDet,
                 lrasdPath = cleanLrasd,
                 nThreads = nThreads.coerceIn(1, MAX_THREADS),
             )
@@ -420,7 +420,7 @@ object HarmonyAvVideoNative {
                 ready = obj.optBoolean("ready", false),
                 ced = obj.optBoolean("ced", false),
                 campp = obj.optBoolean("campp", false),
-                yunet = obj.optBoolean("yunet", false),
+                faceDet = obj.optBoolean("facedet", false),
                 lrasd = obj.optBoolean("lrasd", false),
                 embedDim = obj.optInt("embed_dim", 0).coerceAtLeast(0),
                 nClasses = obj.optInt("n_classes", 0).coerceAtLeast(0),
@@ -570,10 +570,10 @@ object NativeHarmonyAvVideoBackend : HarmonyAvVideoBackend {
     override fun open(
         cedPath: String?,
         camppPath: String?,
-        yunetPath: String?,
+        faceDetPath: String?,
         lrasdPath: String?,
         nThreads: Int,
-    ): Long = HarmonyAvVideoNative.safeOpen(cedPath, camppPath, yunetPath, lrasdPath, nThreads)
+    ): Long = HarmonyAvVideoNative.safeOpen(cedPath, camppPath, faceDetPath, lrasdPath, nThreads)
 
     override fun close(handle: Long) = HarmonyAvVideoNative.safeClose(handle)
 
@@ -749,7 +749,7 @@ class HarmonyAvVideoSession private constructor(
         fun openOrNull(
             cedPath: String? = null,
             camppPath: String? = null,
-            yunetPath: String? = null,
+            faceDetPath: String? = null,
             lrasdPath: String? = null,
             nThreads: Int = HarmonyAvVideoNative.DEFAULT_THREADS,
             backend: HarmonyAvVideoBackend = NativeHarmonyAvVideoBackend,
@@ -758,7 +758,7 @@ class HarmonyAvVideoSession private constructor(
             val handle = backend.open(
                 cedPath = cedPath,
                 camppPath = camppPath,
-                yunetPath = yunetPath,
+                faceDetPath = faceDetPath,
                 lrasdPath = lrasdPath,
                 nThreads = nThreads.coerceIn(1, HarmonyAvVideoNative.MAX_THREADS),
             )

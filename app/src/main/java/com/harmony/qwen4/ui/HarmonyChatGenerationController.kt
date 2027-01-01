@@ -2139,12 +2139,23 @@ internal class HarmonyChatGenerationController(private val vm: HarmonyViewModel)
                                         elapsedMs = mushafRes.ocrElapsedMs,
                                         tajweedVerified = mushafRes.tajweedEndpointUsed,
                                     )
+                                    val parsedMushafPassage = com.harmony.qwen4.quran.QuranWordSpanMapper
+                                        .parseHifzPassageArg(mushafRes.verifiedVerseRef)
                                     val targetUserId = lastUserMsg?.id
                                     if (targetUserId != null) {
+                                        val msgPassageRef = parsedMushafPassage?.displayRef.orEmpty()
                                         _ui.update { cur ->
                                             cur.copy(
+                                                lastMushafPassage = parsedMushafPassage ?: cur.lastMushafPassage,
                                                 messages = cur.messages.map { m ->
-                                                    if (m.id == targetUserId) m.copy(visionGroundingBadge = badge) else m
+                                                    if (m.id == targetUserId) {
+                                                        m.copy(
+                                                            visionGroundingBadge = badge,
+                                                            mushafPassageRef = msgPassageRef,
+                                                        )
+                                                    } else {
+                                                        m
+                                                    }
                                                 },
                                             )
                                         }

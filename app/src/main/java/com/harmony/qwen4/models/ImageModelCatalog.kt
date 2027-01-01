@@ -73,8 +73,8 @@ object ImageModelCatalog {
     const val THERMAL_DOWNGRADE_MIN_STATUS: Int = 2 // PowerManager.THERMAL_STATUS_MODERATE
     const val RAM_HEADROOM_FLOOR_MB: Long = 768L
 
-    // Exact live verified MidhatN/Harmony-v4 (HEAD 7756796c) v4.1.0 Universal 8G/16G ET_N/2 bundle
-    // Self-contained Q4IM v1 containers (zero .q4img.json companion manifests required; 4.35 GiB total)
+    // Exact live verified Harmony v5.0 FLUX.2-klein-4B Universal 8G/16G ET_N/2 + FLUX.2-small-decoder VAE bundle
+    // Self-contained Q4IM v1 containers (zero .q4img.json companion manifests required; 4.31 GiB total, -41.31 MiB vs v4.2.2)
     const val FLUX2_DIT_FILENAME = "flux2_klein_4b_dit_v8_universal_8gb_etn2.q4img"
     const val FLUX2_DIT_RELPATH = "image/flux2_klein_4b_dit_v8_universal_8gb_etn2.q4img"
     const val FLUX2_DIT_SIZE_BYTES = 2_553_364_480L
@@ -85,10 +85,12 @@ object ImageModelCatalog {
     const val FLUX2_TE_SIZE_BYTES = 1_935_294_464L
     const val FLUX2_TE_SHA256 = "8a6022e9f4e4a3551f9c9eaa9c1ee3d4daee34a8b5fd8f5620c083f59c1ca764"
 
-    const val FLUX2_VAE_FILENAME = "vae_flux2_v8_bf16.q4img"
-    const val FLUX2_VAE_RELPATH = "image/vae_flux2_v8_bf16.q4img"
-    const val FLUX2_VAE_SIZE_BYTES = 168_734_720L
-    const val FLUX2_VAE_SHA256 = "4fe8b27cd8fb22c2411c915328603986ccff8ea72697c9de4afc0c75d2e092d5"
+    const val FLUX2_VAE_FILENAME = "vae_flux2_v5_small_dec_bf16.q4img"
+    const val FLUX2_VAE_RELPATH = "image/vae_flux2_v5_small_dec_bf16.q4img"
+    const val FLUX2_VAE_SIZE_BYTES = 125_419_520L
+    const val FLUX2_VAE_SHA256 = "0e928e473b26360feb729dccdfc67cfc5bf3a3542846a6dda28bf9158067cef0"
+
+    const val LEGACY_V41_FLUX2_VAE_FILENAME = "vae_flux2_v8_bf16.q4img"
 
     const val FLUX2_TOK_FILENAME = "flux2_qwen3_tokenizer.json"
     const val FLUX2_TOK_RELPATH = "image/flux2_qwen3_tokenizer.json"
@@ -146,12 +148,12 @@ object ImageModelCatalog {
         ditFilename = FLUX2_DIT_FILENAME,
         teFilename = FLUX2_TE_FILENAME,
         vaeFilename = FLUX2_VAE_FILENAME,
-        description = "Harmony v4.1.0 flagship 4-step unified text-to-image + photo editing pack (Apache-2.0, universal 8 GB/16 GB ET_N/2 FLUX.2-klein-4B DiT + Qwen3-4B 27L Q8-embed TE + BF16 Flux2 VAE, ~4.3 GiB).",
+        description = "Harmony v5.0 flagship 4-step unified text-to-image + photo editing pack (Apache-2.0, universal 8 GB/16 GB ET_N/2 FLUX.2-klein-4B DiT + Qwen3-4B 27L Q8-embed TE + FLUX.2-small-decoder BF16 VAE, ~4.3 GiB).",
         tierBadge = "Flagship · 4-Step (Apache-2.0)",
         tokenizerFilename = FLUX2_TOK_FILENAME,
         legacyDitFilenames = listOf(LEGACY_V40_FLUX2_DIT_FILENAME, "flux2_klein_4b_dit_q8row_fwht64.q4img", "flux2_klein_4b_dit_w8g64.q4img"),
         legacyTeFilenames = listOf(LEGACY_V40_FLUX2_TE_FILENAME, "qwen3_4b_te27_q8row_fwht64.q4img", "qwen3_4b_te_w8g64.q4img"),
-        legacyVaeFilenames = listOf(LEGACY_V40_FLUX2_VAE_FILENAME, "vae_flux2_small_bf16.q4img", "flux2_vae_small_bf16.q4img"),
+        legacyVaeFilenames = listOf(LEGACY_V41_FLUX2_VAE_FILENAME, LEGACY_V40_FLUX2_VAE_FILENAME, "vae_flux2_small_bf16.q4img", "flux2_vae_small_bf16.q4img"),
         recommended = true,
         availableForDownload = true,
         minStreamingStageRamMb = 2_048L,
@@ -380,15 +382,16 @@ object ImageModelCatalog {
                 remoteRelativePath = FLUX2_TE_RELPATH,
             ),
             ModelArtifact(
-                id = "img_vae_flux2_v8_bf16",
-                name = "AutoencoderKLFlux2 VAE v4.1 (Lossless BF16 + FP32 BN · Apache-2.0)",
+                id = "img_vae_flux2_v5_small_dec_bf16",
+                name = "AutoencoderKLFlux2 Small-Decoder VAE v5.0 (Lossless BF16 + Full Encoder · Apache-2.0)",
                 filename = FLUX2_VAE_FILENAME,
                 role = ModelRole.IMAGE_PACK,
                 sizeBytes = FLUX2_VAE_SIZE_BYTES,
                 sha256 = FLUX2_VAE_SHA256,
-                description = "Lossless BF16 AutoencoderKLFlux2 VAE (Adreno OpenCL v6 BN32 certified, Apache-2.0).",
-                generation = ModelGeneration.V8,
+                description = "Lossless BF16 black-forest-labs/FLUX.2-small-decoder VAE (full [128,256,512,512] inpaint encoder + fast [96,192,384,384] decoder, -41.3 MiB vs v4, Apache-2.0).",
+                generation = ModelGeneration.V50,
                 remoteRelativePath = FLUX2_VAE_RELPATH,
+                hfRepoId = ModelCatalog.HF_V5_REPO_ID,
             ),
             ModelArtifact(
                 id = "img_flux2_qwen3_tokenizer",

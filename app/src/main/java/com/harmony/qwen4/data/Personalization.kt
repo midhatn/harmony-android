@@ -49,6 +49,7 @@ enum class SlashCommand(
     val subtitle: String,
 ) {
     LIVE("/live", "Live Voice", "Start hands-free offline voice chat"),
+    HIFZ("/hifz", "Quran Hifz", "Live offline Quran recitation & memorization verifier"),
     SNAP("/snap", "Snap & Ask", "Take a full-res photo and ask Qwen4"),
     SEARCH("/search", "Web Search", "Search the live web with citations"),
     RESEARCH("/research", "Deep Research", "Multi-step research report with sources"),

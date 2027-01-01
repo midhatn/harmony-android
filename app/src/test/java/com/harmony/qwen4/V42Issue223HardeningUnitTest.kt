@@ -332,15 +332,14 @@ class V42Issue223HardeningUnitTest {
 
         val packDir = tempFolder.newFolder("voice_223_item3")
         val asrFile = File(packDir, "cohere_asr.q4aud").apply { writeBytes(ByteArray(16)) }
-        val ttsFile = File(packDir, "supertonic3_q8.q4aud").apply { writeBytes(ByteArray(16)) }
         val stFile = File(packDir, "smart_turn_v32_i8.q4st").apply { writeBytes(ByteArray(16)) }
         val packs = InstalledAudioPacksStatus(
             asrPackFile = asrFile,
-            ttsPackFile = ttsFile,
+            ttsPackFile = null,
             asrValid = true,
-            ttsValid = true,
+            ttsValid = false,
             asrModelKind = AudioModelKind.COHERE_ASR2,
-            ttsModelKind = AudioModelKind.SUPERTONIC3_TTS,
+            ttsModelKind = null,
             smartTurnModelFile = stFile,
             smartTurnValid = true,
         )
@@ -356,7 +355,7 @@ class V42Issue223HardeningUnitTest {
         orch.setVoiceHexagonNpuOffloadEnabled(enabled = true, forceCpuFallback = false)
 
         // Open BOTH warm native audio AND SmartTurn handles under VOICE_NPU
-        orch.withTtsHandle { h -> assertTrue(h > 0L) }
+        orch.withAsrHandle { h -> assertTrue(h > 0L) }
         orch.withSmartTurnHandle { h -> assertTrue(h > 0L) }
         assertTrue(orch.isVoiceNpuLeaseHeld())
         assertEquals(0, audioCloses.get())
@@ -371,7 +370,7 @@ class V42Issue223HardeningUnitTest {
 
         // 2. Re-open on NPU after :engine releases, then user disables offload -> MUST also retire warm handles!
         lease.clearRemoteProcessMirror("engine_idle")
-        orch.withTtsHandle { h -> assertTrue(h > 0L) }
+        orch.withAsrHandle { h -> assertTrue(h > 0L) }
         orch.withSmartTurnHandle { h -> assertTrue(h > 0L) }
         assertTrue(orch.isVoiceNpuLeaseHeld())
 
@@ -407,14 +406,13 @@ class V42Issue223HardeningUnitTest {
 
         val packDir = tempFolder.newFolder("voice_223_borrow")
         val asr = File(packDir, "cohere_asr.q4aud").apply { writeBytes(ByteArray(16)) }
-        val tts = File(packDir, "supertonic3_q8.q4aud").apply { writeBytes(ByteArray(16)) }
         val packs = InstalledAudioPacksStatus(
             asrPackFile = asr,
-            ttsPackFile = tts,
+            ttsPackFile = null,
             asrValid = true,
-            ttsValid = true,
+            ttsValid = false,
             asrModelKind = AudioModelKind.COHERE_ASR2,
-            ttsModelKind = AudioModelKind.SUPERTONIC3_TTS,
+            ttsModelKind = null,
         )
 
         val orch = OfflineAudioOrchestrator(
@@ -427,8 +425,8 @@ class V42Issue223HardeningUnitTest {
         )
         orch.setVoiceHexagonNpuOffloadEnabled(enabled = true, forceCpuFallback = false)
 
-        // Revoke arrives WHILE inside withTtsHandle borrow -> defers close safely until borrow exits, then closes!
-        orch.withTtsHandle { h ->
+        // Revoke arrives WHILE inside withAsrHandle borrow -> defers close safely until borrow exits, then closes!
+        orch.withAsrHandle { h ->
             assertEquals(901L, h)
             lease.syncFromRemoteProcess(remoteOwner = NpuTenant.IMAGE_DIT, remoteEpoch = 3L)
             assertEquals("Must not destroy handle mid-JNI borrow", 0, audioCloses.get())
@@ -456,14 +454,13 @@ class V42Issue223HardeningUnitTest {
 
         val packDir = tempFolder.newFolder("voice_223_fenced")
         val asr = File(packDir, "cohere_asr.q4aud").apply { writeBytes(ByteArray(16)) }
-        val tts = File(packDir, "supertonic3_q8.q4aud").apply { writeBytes(ByteArray(16)) }
         val packs = InstalledAudioPacksStatus(
             asrPackFile = asr,
-            ttsPackFile = tts,
+            ttsPackFile = null,
             asrValid = true,
-            ttsValid = true,
+            ttsValid = false,
             asrModelKind = AudioModelKind.COHERE_ASR2,
-            ttsModelKind = AudioModelKind.SUPERTONIC3_TTS,
+            ttsModelKind = null,
         )
 
         val orch = OfflineAudioOrchestrator(

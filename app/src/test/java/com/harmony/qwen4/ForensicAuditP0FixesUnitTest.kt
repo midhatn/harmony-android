@@ -259,8 +259,8 @@ class ForensicAuditP0FixesUnitTest {
 
         val audioDir = tempFolder.newFolder("audio_models_gap_a02")
         val scratchDir = tempFolder.newFolder("audio_scratch_gap_a02")
-        File(audioDir, AudioModelCatalog.BYOM_AUDAR_CUSTOM_FILENAME).writeBytes(
-            buildSyntheticQ4auBytes(AudioModelKind.AUDAR_TTS_NEUCODEC.headerCode),
+        File(audioDir, AudioModelCatalog.BYOM_COHERE_CUSTOM_FILENAME).writeBytes(
+            buildSyntheticQ4auBytes(AudioModelKind.COHERE_ASR2.headerCode),
         )
 
         val openedThreads = AtomicInteger(0)
@@ -494,23 +494,25 @@ class ForensicAuditP0FixesUnitTest {
 
     @Test
     fun gapB04AudarLicenseAssetNoticeAndExactSilmaPin() {
-        val licenseAsset = resolveRepoFile("app/src/main/assets/licenses/AUDARAI_OPEN_LICENSE_1_0.txt")
-        assertTrue("Full AudarAI Open License v1.0 must be bundled in APK assets", licenseAsset.isFile)
-        assertEquals(20_705L, licenseAsset.length())
-        val licenseText = licenseAsset.readText(Charsets.UTF_8)
-        assertTrue(licenseText.contains("AudarAI Open License"))
-
+        val repoRoot = resolveRepoFile("NOTICE").parentFile
+        val licenseAsset = File(repoRoot, "app/src/main/assets/licenses/AUDARAI_OPEN_LICENSE_1_0.txt")
+        // Harmony v5.0 License Firewall: AudarAI Open License v1.0 & OpenRAIL-M purged from APK & NOTICE
+        assertFalse(
+            "AUDARAI_OPEN_LICENSE_1_0.txt must be purged in Harmony v5.0",
+            licenseAsset.exists(),
+        )
         val noticeFile = resolveRepoFile("NOTICE")
         val noticeText = noticeFile.readText(Charsets.UTF_8)
-        assertTrue("NOTICE must reference bundled AUDARAI_OPEN_LICENSE_1_0.txt", noticeText.contains("AUDARAI_OPEN_LICENSE_1_0.txt"))
-
-        // Legacy SILMA retired from HF downloads; flagship Audar Q8 remains pinned
-        assertEquals(788_900_352L, AudioModelCatalog.AUDAR_TTS_V1_FLASH_NEUCODEC_PACK.sizeBytes)
+        assertFalse("NOTICE must not reference purged AUDARAI_OPEN_LICENSE_1_0.txt", noticeText.contains("AUDARAI_OPEN_LICENSE_1_0.txt"))
+        assertFalse("NOTICE must not reference purged BigScience Open RAIL-M", noticeText.contains("Open RAIL-M"))
+        assertTrue("NOTICE must attribute metrika-labs/FaceDetector-small", noticeText.contains("metrika-labs/FaceDetector-small"))
+        assertTrue("NOTICE must attribute Tilawa v3.2.0", noticeText.contains("yazinsai/tilawa"))
+        assertEquals(294_189_952L, AudioModelCatalog.COHERE_TRANSCRIBE_2_NANO_PACK.sizeBytes)
         assertEquals(
-            "32f378913fdeeee71f7f723327ba318abd6244245449f2bc068001b2105e225b",
-            AudioModelCatalog.AUDAR_TTS_V1_FLASH_NEUCODEC_PACK.expectedSha256,
+            "9ecae1abe10dc36f623bed8d510c00c9d9cdde2d5e862e7585ee050844c1d392",
+            AudioModelCatalog.COHERE_TRANSCRIBE_2_NANO_PACK.expectedSha256,
         )
-        assertFalse(AudioModelCatalog.ALL_KNOWN_PACKS.any { it.kind == AudioModelKind.SILMA_TTS_V1_VOCOS })
+        assertTrue(AudioModelCatalog.ALL_KNOWN_PACKS.all { AudioModelCatalog.isPlayCommercialAllowed(it) })
     }
 
     @Test
@@ -611,19 +613,21 @@ class ForensicAuditP0FixesUnitTest {
         assertTrue("All live v4 core files must be present in defaultBundleArtifacts", names.containsAll(expectedLiveCore))
         assertTrue(bundle.all { it.sha256.length == 64 && it.sizeBytes > 0L && it.downloadUrl.startsWith(ModelCatalog.HF_BASE_URL) })
 
-        // Option 2 (Voice Pack) & Option 3 (Image Generation Pack) are cleanly separate 1-click bundles
+        // Option 2 (Voice, AV-Video & Quran Hifz Pack) & Option 3 (Image Generation Pack) are cleanly separate 1-click bundles
         val voiceNames = com.harmony.qwen4.models.HarmonyPackCatalog
             .resolvePackArtifacts(com.harmony.qwen4.models.HarmonyPackId.VOICE)
             .map { it.filename }.toSet()
         assertEquals(
             setOf(
-                AudioModelCatalog.V4_COHERE_2B_FILENAME,
-                AudioModelCatalog.V4_SUPERTONIC3_Q8_FILENAME,
+                AudioModelCatalog.V5_COHERE_NANO_FILENAME,
                 AudioModelCatalog.SMART_TURN_V3_FILENAME,
                 AudioModelCatalog.V41_AV_CED_TINY_FILENAME,
                 AudioModelCatalog.V41_AV_CAMPP_FILENAME,
-                AudioModelCatalog.V41_AV_YUNET_FILENAME,
+                AudioModelCatalog.V5_AV_FACEDET_FILENAME,
                 AudioModelCatalog.V41_AV_LRASD_FILENAME,
+                AudioModelCatalog.V42_TILAWA_STREAM_FILENAME,
+                AudioModelCatalog.V42_TILAWA_VERIFIER_FILENAME,
+                AudioModelCatalog.V42_TILAWA_REF_FILENAME,
             ),
             voiceNames,
         )
@@ -635,16 +639,16 @@ class ForensicAuditP0FixesUnitTest {
         assertFalse(ModelCatalog.V6B_SWIFT_OVERLAY_FILENAME in names)
         assertFalse(ModelCatalog.ENGRAM_I8_FILENAME in names)
         assertFalse(ImageModelCatalog.FLUX2_DIT_FILENAME in names)
+        assertFalse(AudioModelCatalog.V5_COHERE_NANO_FILENAME in names)
         assertFalse(AudioModelCatalog.V4_COHERE_2B_FILENAME in names)
-        assertFalse(AudioModelCatalog.V4_SUPERTONIC3_Q8_FILENAME in names)
-        assertFalse(AudioModelCatalog.ALL_KNOWN_PACKS.any { it.kind == AudioModelKind.SILMA_TTS_V1_VOCOS })
+        assertTrue(AudioModelCatalog.ALL_KNOWN_PACKS.all { AudioModelCatalog.isPlayCommercialAllowed(it) })
         assertTrue(HarmonyPreferences.DEFAULT_NEURAL_VOICE_TTS_ENABLED)
         assertFalse(com.harmony.qwen4.ui.HarmonyUiState().onboardingIncludeImagePack)
         assertTrue(com.harmony.qwen4.ui.HarmonyUiState().neuralVoiceTtsEnabled)
 
         // Role typing & mergeBuiltInDayOneDefaults resilience against older minimal manifests
-        assertEquals(ModelRole.AUDIO_PACK, ModelRole.fromWire("", AudioModelCatalog.V4_COHERE_2B_FILENAME))
-        assertEquals(ModelRole.AUDIO_PACK, ModelRole.fromWire("", AudioModelCatalog.V4_SUPERTONIC3_Q8_FILENAME))
+        assertEquals(ModelRole.AUDIO_PACK, ModelRole.fromWire("", AudioModelCatalog.V5_COHERE_NANO_FILENAME))
+        assertEquals(ModelRole.AUDIO_PACK, ModelRole.fromWire("", AudioModelCatalog.V5_AV_FACEDET_FILENAME))
         assertEquals(ModelRole.AUDIO_PACK, ModelRole.fromWire("", AudioModelCatalog.SMART_TURN_V3_FILENAME))
         assertEquals(ModelRole.IMAGE_PACK, ModelRole.fromWire("", ImageModelCatalog.FLUX2_TOK_FILENAME))
 

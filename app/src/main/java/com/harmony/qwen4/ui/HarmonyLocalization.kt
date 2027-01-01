@@ -825,6 +825,7 @@ data class AppStrings(
     } else {
         when (cmd) {
             SlashCommand.LIVE -> liveVoiceTitle to "محادثة صوتية مباشرة بدون إنترنت"
+            SlashCommand.HIFZ -> "تسميع القرآن" to "تتبع وتصحيح تلاوة وحفظ القرآن بدون إنترنت"
             SlashCommand.SNAP -> starterSnapTitle to "التقط صورة واسأل هارموني فوراً"
             SlashCommand.SEARCH -> modeWebSearchTitle to modeWebSearchSubtitle
             SlashCommand.RESEARCH -> modeDeepResearchTitle to modeDeepResearchSubtitle
@@ -1475,10 +1476,10 @@ val EnglishStrings = AppStrings(
     audioWorkflow = AudioAndWorkflowStrings(
         importAudioNoteTitle = "Import Audio / Voice Note (Offline EN/AR)",
         importAudioNoteSubtitle = "Transcribe Arabic, English & mixed voice notes offline via Cohere Transcribe 2.0 (zero mic permissions)",
-        neuralVoiceTitle = "Neural Voice (Supertonic-3 · 44.1 kHz)",
-        neuralVoiceSubtitle = "Speak replies offline via Supertonic-3 Q8 44.1 kHz flow-matching TTS (also supports legacy Audar-TTS / SILMA BYOM or Android TTS)",
-        neuralVoicePackReadyBadge = "Neural 44.1 kHz Ready",
-        neuralVoiceFallbackBadge = "System TTS Fallback",
+        neuralVoiceTitle = "Offline Voice Speech (Android Native TTS)",
+        neuralVoiceSubtitle = "Speak replies 100% offline via Android native TextToSpeech (0 B download, automatic 100% Sacred Quran bypass)",
+        neuralVoicePackReadyBadge = "Offline TTS Ready",
+        neuralVoiceFallbackBadge = "System Offline TTS",
         workflowsCardTitle = "Cross-Device Workflows (Phone ↔ PC/Mac)",
         workflowsCardSubtitle = "Multi-step resumable workflows across your phone and paired harmony_mcp desktop — always confirms before writing to your computer",
         wfScanToPcTitle = "Scan & Send to PC",
@@ -1502,21 +1503,21 @@ val EnglishStrings = AppStrings(
         voiceQualityStudio = "Studio (8-step)",
         liveTapToInterruptOrSend = "Speak anytime to interrupt • Tap orb to send/interrupt",
         fullDuplexFallbackNotice = "Tap-to-talk mode (on-device mic declined)",
-        voiceBundleSectionTitle = "Offline Voice Pack ($CATALOG_VOICE_GIB_LABEL)",
-        voiceBundleSectionSubtitle = "100% offline Full-Duplex bilingual Voice Pack (Cohere Transcribe 2.0 2B ASR + Supertonic-3 Q8 44.1 kHz TTS + Smart Turn v3.2; unmaps immediately on close -> 0 MB idle RAM).",
-        voiceEarsLabel = "Voice Ears: Cohere Transcribe 2.0 (2B · 1.19 GiB)",
+        voiceBundleSectionTitle = "Offline Voice & Quran Hifz Pack ($CATALOG_VOICE_GIB_LABEL)",
+        voiceBundleSectionSubtitle = "100% offline Full-Duplex Voice, AV-Video & Quran Hifz Pack (Cohere Transcribe 2.0 Nano ASR + Smart Turn v3.2 + FaceDetector-small + Tilawa v3.2.0 + Android native offline TTS; unmaps immediately on close -> 0 MB idle RAM).",
+        voiceEarsLabel = "Voice Ears: Cohere Transcribe 2.0 Nano (281 MiB)",
         voiceEarsDetail = "Apache-2.0 · 14 languages (AR + EN) · Q4 encoder + Q8 decoder",
-        voiceMouthLabel = "Voice Mouth: Supertonic-3 Q8 (44.1 kHz · 103 MiB)",
-        voiceMouthDetail = "BigScience Open RAIL-M 1.0 (Attachment A) · 44.1 kHz flow-matching TTS · paired with Smart Turn v3.2 (BSD-2-Clause)",
+        voiceMouthLabel = "Voice Mouth: Android Native Offline TTS (0 B)",
+        voiceMouthDetail = "Built-in on-device TextToSpeech · 100% Sacred Quran bypass · paired with Smart Turn v3.2 (BSD-2-Clause) & Tilawa v3.2.0 (MIT)",
         voiceBundleInstalledBadge = "Installed",
         voiceBundleOptionalBadge = "Optional",
         audioNoteVerbatimTitle = "Verbatim Voice-Note Transcription",
         audioNoteVerbatimSubtitle = "Preserve filler words (\"uh\", \"um\") & pauses for interviews; Live Voice stays clean for sharper Qwen4 prompts.",
-        voicePresetLabel = "Voice Persona (6 Built-In Synthetic Voices)",
-        voicePresetSyntheticCaption = "Built-in interpolated synthetic non-real voices only (zero real-person cloning or impersonation).",
+        voicePresetLabel = "Voice Persona",
+        voicePresetSyntheticCaption = "On-device offline system voices only (zero cloud voice upload or impersonation).",
         aboutModelLicensesTitle = "Open-Source & Open-Weight Model Attributions",
-        aboutVoiceLicensesBody = "• Qwen4-35B-A3B & Qwen3-4B (Qwen Team): Apache-2.0.\n• FLUX.2-klein-4B (Black Forest Labs): Apache-2.0.\n• Cohere Transcribe 2.0 (CohereLabs): Apache-2.0.\n• Smart Turn v3.2 (Daily / pipecat-ai): BSD-2-Clause.\n• Arabic ASR Inverse Text Normalization (sohaibt/arabic-itn, Copyright (c) 2026 Sohaib Thiab): MIT.\n• Waraqa Turath H=96 OCR: Apache-2.0.\n• Tanzil Uthmani Quran Text (tanzil.net): CC BY 3.0 (100% verbatim).\n• Classical Arabic Prosody (ieasybooks/poetry-kitab): MIT.\n• Live Arabic Auto-Tashkeel (iEasyBooks / Tashkeel Kitab, derived from Kitab / Scheherazade New): MIT + SIL OFL 1.1 (bundled in assets/licenses/SIL_OFL_1_1.txt).\n• Legacy BYOM Voice Compat — Audar-TTS-V1-Flash: AudarAI Open License v1.0 (bundled in assets/licenses/AUDARAI_OPEN_LICENSE_1_0.txt).\n• Founding Community Auditor — Hashem Alamoudi (@abualhesh): 61 security, concurrency, DSP, JNI & quantization audit issues across harmony-hexagon-v81 (32) & harmony-android (29) (see CONTRIBUTORS.md).",
-        openAudarLicenseBtn = "AudarAI Open License v1.0",
+        aboutVoiceLicensesBody = "• Qwen4-35B-A3B & Qwen3-4B (Qwen Team): Apache-2.0.\n• FLUX.2-klein-4B & FLUX.2-small-decoder (Black Forest Labs): Apache-2.0.\n• Cohere Transcribe 2.0 Nano (CohereLabs): Apache-2.0.\n• Smart Turn v3.2 (Daily / pipecat-ai): BSD-2-Clause.\n• Metrika Labs FaceDetector-small (Google Open Images, zero WIDER FACE): Apache-2.0.\n• CED-Tiny (mispeech) & 3D-Speaker CAM++ (VoxCeleb2): Apache-2.0; LR-ASD: MIT.\n• Tilawa v3.2.0 Quran Hifz (yazinsai/tilawa + QuickJS): MIT; Google AI Edge LiteRT 2.5.0: Apache-2.0.\n• Arabic ASR Inverse Text Normalization (sohaibt/arabic-itn, Copyright (c) 2026 Sohaib Thiab): MIT.\n• Waraqa Turath H=96 OCR: Apache-2.0.\n• Tanzil Uthmani Quran Text (tanzil.net): CC BY 3.0 (100% verbatim).\n• Classical Arabic Prosody (ieasybooks/poetry-kitab): MIT.\n• Live Arabic Auto-Tashkeel (iEasyBooks / Tashkeel Kitab, derived from Kitab / Scheherazade New): MIT + SIL OFL 1.1 (bundled in assets/licenses/SIL_OFL_1_1.txt).\n• Founding Community Auditor — Hashem Alamoudi (@abualhesh): 61 security, concurrency, DSP, JNI & quantization audit issues across harmony-hexagon-v81 (32) & harmony-android (29) (see CONTRIBUTORS.md).",
+        openAudarLicenseBtn = "Open-Source Licenses",
     ),
     webResearchSectionTitle = "Web Research",
     webResearchSectionSubtitle = "100% free, zero-key, instant out of the box — strictly opt-in",
@@ -2026,10 +2027,10 @@ val ArabicStrings = AppStrings(
     audioWorkflow = AudioAndWorkflowStrings(
         importAudioNoteTitle = "استيراد ملف صوتي / مذكرة صوتية (عربي/إنجليزي محلي)",
         importAudioNoteSubtitle = "تفريغ المذكرات الصوتية العربية والإنجليزية بدون إنترنت عبر Cohere Transcribe 2.0 (بدون إذن ميكروفون)",
-        neuralVoiceTitle = "الصوت العصبي (\u2066Supertonic-3\u2069 · 44.1 kHz)",
-        neuralVoiceSubtitle = "نطق الردود محلياً بصوت \u2066Supertonic-3 Q8 44.1 kHz\u2069 (يدعم أيضاً ملفات \u2066Audar-TTS / SILMA\u2069 المحلية أو صوت النظام)",
-        neuralVoicePackReadyBadge = "الصوت العصبي جاهز",
-        neuralVoiceFallbackBadge = "صوت النظام الاحتياطي",
+        neuralVoiceTitle = "النطق الصوتي المحلي (أندرويد بدون إنترنت)",
+        neuralVoiceSubtitle = "نطق الردود محلياً بالكامل عبر محرك أندرويد المدمج (\u20660 B\u2069 تنزيل، مع تجاوز تلقائي \u2066100%\u2069 للقرآن الكريم)",
+        neuralVoicePackReadyBadge = "النطق المحلي جاهز",
+        neuralVoiceFallbackBadge = "صوت النظام المحلي",
         workflowsCardTitle = "مسارات العمل بين الأجهزة (الهاتف ↔ الحاسوب)",
         workflowsCardSubtitle = "مهام متعددة الخطوات قابلة للاستئناف بين هاتفك وحاسوبك المقترن عبر harmony_mcp — تطلب تأكيدك دائماً قبل الكتابة على الحاسوب",
         wfScanToPcTitle = "مسح وإرسال إلى الحاسوب",
@@ -2053,21 +2054,21 @@ val ArabicStrings = AppStrings(
         voiceQualityStudio = "استوديو (8 خطوات)",
         liveTapToInterruptOrSend = "تحدّث في أي وقت للمقاطعة • اضغط الكرة للإرسال/المقاطعة",
         fullDuplexFallbackNotice = "وضع الضغط للتحدث (دون صلاحية الميكروفون)",
-        voiceBundleSectionTitle = "حزمة الصوت المحلية (\u2066$CATALOG_VOICE_GIB_LABEL\u2069)",
-        voiceBundleSectionSubtitle = "حزمة الصوت التفاعلي الكاملة بدون إنترنت (\u2066Cohere Transcribe 2.0 2B\u2069 + \u2066Supertonic-3 Q8 44.1 kHz\u2069 + \u2066Smart Turn v3.2\u2069؛ تُحرَّر فورياً عند الإغلاق).",
-        voiceEarsLabel = "أذن الصوت: Cohere Transcribe 2.0 (2B · 1.19 GiB)",
+        voiceBundleSectionTitle = "حزمة الصوت وتسميع القرآن (\u2066$CATALOG_VOICE_GIB_LABEL\u2069)",
+        voiceBundleSectionSubtitle = "حزمة الصوت التفاعلي والفيديو وتسميع القرآن بالكامل بدون إنترنت (\u2066Cohere Transcribe 2.0 Nano\u2069 + \u2066Smart Turn v3.2\u2069 + \u2066FaceDetector-small\u2069 + \u2066Tilawa v3.2.0\u2069 + نطق أندرويد المحلي؛ تُحرَّر فورياً عند الإغلاق).",
+        voiceEarsLabel = "أذن الصوت: Cohere Transcribe 2.0 Nano (281 MiB)",
         voiceEarsDetail = "\u2066Apache-2.0\u2069 · 14 لغة (عربي + إنجليزي)",
-        voiceMouthLabel = "صوت النطق: Supertonic-3 Q8 (44.1 kHz · 103 MiB)",
-        voiceMouthDetail = "BigScience Open RAIL-M 1.0 (الملحق A) · صوت 44.1 kHz مع Smart Turn v3.2 (BSD-2-Clause)",
+        voiceMouthLabel = "صوت النطق: نطق أندرويد المحلي (0 B)",
+        voiceMouthDetail = "محرك أندرويد المدمج بدون إنترنت · تجاوز 100% للقرآن الكريم · مع Smart Turn v3.2 (BSD-2-Clause) وتلاوة v3.2.0 (MIT)",
         voiceBundleInstalledBadge = "مثبّت",
         voiceBundleOptionalBadge = "اختياري",
         audioNoteVerbatimTitle = "تفريغ حرفي للمذكرات الصوتية",
         audioNoteVerbatimSubtitle = "يحفظ الكلمات الحشوية والتوقفات للمقابلات؛ تبقى المحادثة الصوتية الفورية في الوضع النظيف لردود Qwen4 أدق.",
-        voicePresetLabel = "شخصية الصوت (6 أصوات اصطناعية مدمجة)",
-        voicePresetSyntheticCaption = "أصوات اصطناعية غير حقيقية مدمجة فقط (بدون تقليد أو استنساخ لأي شخص حقيقي).",
+        voicePresetLabel = "شخصية الصوت",
+        voicePresetSyntheticCaption = "أصوات النظام المحلية على الجهاز فقط (بدون رفع صوتي أو تقليد).",
         aboutModelLicensesTitle = "تراخيص وإسنادات النماذج مفتوحة الأوزان",
-        aboutVoiceLicensesBody = "• \u2066Qwen4-35B-A3B\u2069 و \u2066Qwen3-4B (Qwen Team)\u2069: رخصة \u2066Apache-2.0\u2069.\n• \u2066FLUX.2-klein-4B (Black Forest Labs)\u2069: رخصة \u2066Apache-2.0\u2069.\n• \u2066Cohere Transcribe 2.0 (CohereLabs)\u2069: رخصة \u2066Apache-2.0\u2069.\n• \u2066Smart Turn v3.2 (Daily / pipecat-ai)\u2069: رخصة \u2066BSD-2-Clause\u2069.\n• تطبيع النصوص الصوتية العربية (\u2066sohaibt/arabic-itn\u2069): رخصة \u2066MIT\u2069.\n• \u2066Waraqa Turath H=96 OCR\u2069: رخصة \u2066Apache-2.0\u2069.\n• نص القرآن العثماني (\u2066Tanzil — tanzil.net\u2069): رخصة \u2066CC BY 3.0\u2069 (حرفي \u2066100%\u2069).\n• محرك العروض العربي (\u2066ieasybooks/poetry-kitab\u2069): رخصة \u2066MIT\u2069.\n• التشكيل التلقائي الحي (\u2066iEasyBooks / Tashkeel Kitab\u2069 المشتق من \u2066Kitab / Scheherazade New\u2069): رخصة \u2066MIT + SIL OFL 1.1\u2069 (مرفقة في \u2066assets/licenses/SIL_OFL_1_1.txt\u2069).\n• التوافق المحلي السابق \u2066Audar-TTS-V1-Flash\u2069: رخصة \u2066AudarAI Open License v1.0\u2069.\n• المساهم المجتمعي المؤسِّس — هاشم العمودي (\u2066@abualhesh\u2069): \u206661\u2069 تقرير تدقيق في الأمان والتزامن و \u2066DSP\u2069 و \u2066JNI\u2069 عبر \u2066harmony-hexagon-v81\u2069 (\u206632\u2069) و \u2066harmony-android\u2069 (\u206629\u2069) (انظر \u2066CONTRIBUTORS.md\u2069).",
-        openAudarLicenseBtn = "رخصة AudarAI Open v1.0",
+        aboutVoiceLicensesBody = "• \u2066Qwen4-35B-A3B\u2069 و \u2066Qwen3-4B (Qwen Team)\u2069: رخصة \u2066Apache-2.0\u2069.\n• \u2066FLUX.2-klein-4B\u2069 و \u2066FLUX.2-small-decoder (Black Forest Labs)\u2069: رخصة \u2066Apache-2.0\u2069.\n• \u2066Cohere Transcribe 2.0 Nano (CohereLabs)\u2069: رخصة \u2066Apache-2.0\u2069.\n• \u2066Smart Turn v3.2 (Daily / pipecat-ai)\u2069: رخصة \u2066BSD-2-Clause\u2069.\n• \u2066Metrika Labs FaceDetector-small (Google Open Images)\u2069: رخصة \u2066Apache-2.0\u2069.\n• \u2066CED-Tiny\u2069 و \u2066CAM++\u2069: رخصة \u2066Apache-2.0\u2069؛ \u2066LR-ASD\u2069: رخصة \u2066MIT\u2069.\n• تلاوة \u2066Tilawa v3.2.0\u2069 و \u2066QuickJS\u2069: رخصة \u2066MIT\u2069؛ \u2066Google AI Edge LiteRT 2.5.0\u2069: رخصة \u2066Apache-2.0\u2069.\n• تطبيع النصوص الصوتية العربية (\u2066sohaibt/arabic-itn\u2069): رخصة \u2066MIT\u2069.\n• \u2066Waraqa Turath H=96 OCR\u2069: رخصة \u2066Apache-2.0\u2069.\n• نص القرآن العثماني (\u2066Tanzil — tanzil.net\u2069): رخصة \u2066CC BY 3.0\u2069 (حرفي \u2066100%\u2069).\n• محرك العروض العربي (\u2066ieasybooks/poetry-kitab\u2069): رخصة \u2066MIT\u2069.\n• التشكيل التلقائي الحي (\u2066iEasyBooks / Tashkeel Kitab\u2069 المشتق من \u2066Kitab / Scheherazade New\u2069): رخصة \u2066MIT + SIL OFL 1.1\u2069 (مرفقة في \u2066assets/licenses/SIL_OFL_1_1.txt\u2069).\n• المساهم المجتمعي المؤسِّس — هاشم العمودي (\u2066@abualhesh\u2069): \u206661\u2069 تقرير تدقيق في الأمان والتزامن و \u2066DSP\u2069 و \u2066JNI\u2069 عبر \u2066harmony-hexagon-v81\u2069 (\u206632\u2069) و \u2066harmony-android\u2069 (\u206629\u2069) (انظر \u2066CONTRIBUTORS.md\u2069).",
+        openAudarLicenseBtn = "التراخيص مفتوحة المصدر",
     ),
     webResearchSectionTitle = "بحث الويب",
     webResearchSectionSubtitle = "مجاني بالكامل بدون مفتاح أو حساب — اختياري بالكامل",
@@ -2227,9 +2228,9 @@ val AppStrings.packImageSubtitle: String get() = if (isArabic) {
 }
 val AppStrings.packVoiceTitle: String get() = if (isArabic) "حزمة الصوت" else "Voice Pack"
 val AppStrings.packVoiceSubtitle: String get() = if (isArabic) {
-    "محادثة صوتية فورية بدون إنترنت (\u2066Cohere Transcribe 2.0\u2069 و \u2066Supertonic-3\u2069 و \u2066Smart Turn v3.2\u2069)."
+    "محادثة صوتية فورية وتسميع القرآن الحي بدون إنترنت (\u2066Cohere Transcribe 2.0 Nano\u2069 و \u2066Smart Turn v3.2\u2069 و \u2066Tilawa v3.2.0\u2069 ونطق أندرويد المحلي)."
 } else {
-    "Offline full-duplex voice (Cohere Transcribe 2.0 ASR, Supertonic-3 44.1 kHz TTS & Smart Turn v3.2)."
+    "Offline full-duplex voice & live Quran Hifz (Cohere Transcribe 2.0 Nano ASR, Smart Turn v3.2, Tilawa v3.2.0 & Android native offline TTS)."
 }
 val AppStrings.packBadgeRequired: String get() = if (isArabic) "مطلوب" else "Required"
 val AppStrings.packBadgeOptional: String get() = if (isArabic) "اختياري" else "Optional"
@@ -2777,9 +2778,9 @@ val AppStrings.devV41VoiceNpuTitle: String get() = if (isArabic) {
 }
 
 val AppStrings.devV41VoiceNpuSubtitle: String get() = if (isArabic) {
-    "الافتراضي: تلقائي / احتياطي المعالج — يسرّع \u2066Cohere ASR\u2069 و \u2066Supertonic-3\u2069 على \u2066Hexagon HMX\u2069 عند توفره مع رجوع تلقائي بدون فقدان إلى \u2066ARM64 CPU\u2069."
+    "الافتراضي: تلقائي / احتياطي المعالج — يسرّع \u2066Cohere ASR\u2069 و \u2066Smart Turn\u2069 على \u2066Hexagon HMX\u2069 عند توفره مع رجوع تلقائي بدون فقدان إلى \u2066ARM64 CPU\u2069."
 } else {
-    "Default: Auto / CPU Fallback — offloads Cohere ASR & Supertonic-3 onto the single-PD CDSP Hypervisor when available with lossless ARM64 CPU fallback."
+    "Default: Auto / CPU Fallback — offloads Cohere ASR & Smart Turn onto the single-PD CDSP Hypervisor when available with lossless ARM64 CPU fallback."
 }
 
 fun AppStrings.voiceNpuStatusLabel(status: com.harmony.qwen4.engine.VoiceNpuStatus): String = when (status) {

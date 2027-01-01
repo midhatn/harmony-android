@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.ui
 
+import android.content.ComponentCallbacks2
 import android.net.Uri
 import androidx.lifecycle.viewModelScope
 import com.harmony.qwen4.data.AppLanguage
@@ -9,12 +10,17 @@ import com.harmony.qwen4.data.FullDuplexState
 import com.harmony.qwen4.data.FullDuplexVoiceSession
 import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.data.LscSourceKind
+import com.harmony.qwen4.data.MediaCache
 import com.harmony.qwen4.data.MediaEncoder
 import com.harmony.qwen4.data.NeuralVoicePreset
 import com.harmony.qwen4.data.OfflineAudioOrchestrator
 import com.harmony.qwen4.data.OfflineTtsController
 import com.harmony.qwen4.data.TtsVoiceQualityMode
 import com.harmony.qwen4.engine.VoiceTurnPhase
+import com.harmony.qwen4.ocr.WaraqaOcrService
+import com.harmony.qwen4.quran.QuranTajweedByteSpan
+import com.harmony.qwen4.quran.TilawaPassage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -45,14 +51,87 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
 
     internal fun openLiveVoice() {
         with(vm) {
-            _ui.update { it.copy(showLiveVoice = true) }
+            _ui.update {
+                it.copy(
+                    showLiveVoice = true,
+                    liveVoiceInitialHifzMode = false,
+                    hifzInitialPassage = null,
+                )
+            }
+        }
+    }
+
+    internal fun openQuranHifz(passage: TilawaPassage? = null) {
+        with(vm) {
+            stopFullDuplexLiveVoice()
+            releaseAudioNativeSession()
+            stopSpeaking()
+            // Coordinate memory budget cleanly with idle :app OCR/bitmap/audio caches before LiteRT boot (#224 P2-1).
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { WaraqaOcrService.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) }
+                runCatching { MediaCache.clearMemoryCache() }
+            }
+            _ui.update {
+                it.copy(
+                    showLiveVoice = true,
+                    liveVoiceInitialHifzMode = true,
+                    hifzInitialPassage = passage?.takeIf { p -> p.isValid() },
+                )
+            }
+        }
+    }
+
+    internal suspend fun lookupQuranHifzAyahs(surah: Int, fromAyah: Int, toAyah: Int): Map<Int, String> {
+        return with(vm) {
+            val st = _ui.value
+            if (!st.telemetry.running) return emptyMap()
+            val lookup = try {
+                quranVerifyClient.lookupAyah(
+                    surah = surah,
+                    ayah = fromAyah,
+                    ayahEnd = toAyah,
+                    port = st.port,
+                    apiKey = effectiveLocalServiceApiKey(st),
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                return emptyMap()
+            }
+            if (!lookup.ok || lookup.verses.isEmpty()) return emptyMap()
+            lookup.verses.associate { it.ayah to it.textUthmani }
+        }
+    }
+
+    internal suspend fun annotateQuranHifzTajweed(uthmaniText: String): List<QuranTajweedByteSpan> {
+        return with(vm) {
+            val st = _ui.value
+            if (!st.telemetry.running || uthmaniText.isBlank()) return emptyList()
+            val ann = try {
+                quranTajweedClient.annotateUthmani(
+                    uthmaniText = uthmaniText,
+                    port = st.port,
+                    apiKey = effectiveLocalServiceApiKey(st),
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                return emptyList()
+            }
+            if (ann.ok) ann.spans else emptyList()
         }
     }
 
     internal fun closeLiveVoice() {
         with(vm) {
             stopFullDuplexLiveVoice()
-            _ui.update { it.copy(showLiveVoice = false) }
+            _ui.update {
+                it.copy(
+                    showLiveVoice = false,
+                    liveVoiceInitialHifzMode = false,
+                    hifzInitialPassage = null,
+                )
+            }
         }
     }
 
@@ -376,6 +455,7 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
                             audioAsrPackInstalled = status.asrValid,
                             audioTtsPackInstalled = status.ttsValid,
                             audioSmartTurnInstalled = status.smartTurnValid,
+                            audioTilawaPackInstalled = status.tilawaPack.isCompletePackReady,
                             audioNativeEngineLoaded = nativeReady,
                             audioNpuHmxSupported = audioCaps?.npuAudioHmxSupported == true,
                             audioBackendName = audioCaps?.backend.orEmpty(),
@@ -709,7 +789,7 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
                         category = category,
                         note = note,
                         spokenOrCaptionText = text,
-                        modelProfile = _ui.value.telemetry.modelProfile.ifBlank { "cohere-supertonic3-voice" },
+                        modelProfile = _ui.value.telemetry.modelProfile.ifBlank { "cohere-nano-voice" },
                         redactLocally = redactLocally,
                     )
                     FlagReportStore.listReports(flagStoreFile).size
