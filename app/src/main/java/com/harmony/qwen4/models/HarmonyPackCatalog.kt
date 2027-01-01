@@ -500,7 +500,7 @@ object HarmonyPackCatalog {
         id = HarmonyPackId.IMAGE_GENERATION,
         required = false,
         defaultSizeBytes = ImageModelCatalog.FLUX2_KLEIN_4B_PACK.totalDiskBytes,
-        artifactCount = 4,
+        artifactCount = ImageModelCatalog.builtInVerifiedArtifactsForPack(ImageModelCatalog.FLUX2_KLEIN_4B_PACK).size,
     )
 
     /**
@@ -742,11 +742,20 @@ object HarmonyPackCatalog {
 
         HarmonyPackId.IMAGE_GENERATION -> {
             val pack = ImageModelCatalog.defaultOfficialPack()
-            val fromCatalog = ImageModelCatalog.catalogArtifactsForPack(pack, catalog)
-            if (fromCatalog.size >= 4) {
-                fromCatalog
-            } else {
-                ImageModelCatalog.builtInVerifiedArtifactsForPack(pack)
+            val builtIns = ImageModelCatalog.builtInVerifiedArtifactsForPack(pack)
+            val fromCatalogByName = ImageModelCatalog.catalogArtifactsForPack(pack, catalog)
+                .associateBy { it.filename.lowercase(Locale.ROOT) }
+            builtIns.map { builtIn ->
+                val remote = fromCatalogByName[builtIn.filename.lowercase(Locale.ROOT)]
+                if (remote != null &&
+                    remote.sha256.length == 64 &&
+                    ModelCatalog.isAllowedDownloadUrl(remote.downloadUrl) &&
+                    remote.hfRepoId.equals(builtIn.hfRepoId, ignoreCase = true)
+                ) {
+                    remote
+                } else {
+                    builtIn
+                }
             }
         }
 

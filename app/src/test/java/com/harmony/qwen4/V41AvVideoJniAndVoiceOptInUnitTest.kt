@@ -680,13 +680,13 @@ class V41AvVideoJniAndVoiceOptInUnitTest {
         val mib = AudioModelCatalog.AV_VIDEO_PACK_TOTAL_BYTES / (1024.0 * 1024.0)
         assertEquals(14.416, mib, 0.001)
 
-        // Transparently bundled inside Option 2 (Voice & Video Audio Pack): 9 clean-license artifacts total
+        // Transparently bundled inside Option 2 (Voice & Video Audio Pack): 10 clean-license artifacts total
         val voiceArtifacts = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.VOICE)
-        assertEquals(9, voiceArtifacts.size)
+        assertEquals(10, voiceArtifacts.size)
         assertTrue(voiceArtifacts.all { it.role == ModelRole.AUDIO_PACK })
         assertTrue(voiceArtifacts.all { ModelCatalog.isAllowedDownloadUrl(it.downloadUrl) })
         assertEquals(AudioModelCatalog.DEFAULT_VOICE_BUNDLE_TOTAL_BYTES, voiceArtifacts.sumOf { it.sizeBytes })
-        assertEquals(360_994_326L, AudioModelCatalog.DEFAULT_VOICE_BUNDLE_TOTAL_BYTES)
+        assertEquals(401_664_726L, AudioModelCatalog.DEFAULT_VOICE_BUNDLE_TOTAL_BYTES)
 
         // OFFICIAL_PACKS stays strictly 1 (Cohere Transcribe 2.0 Nano ASR; Android native offline TTS)
         assertEquals(1, AudioModelCatalog.OFFICIAL_PACKS.size)

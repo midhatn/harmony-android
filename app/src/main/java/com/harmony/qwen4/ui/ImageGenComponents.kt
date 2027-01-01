@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -102,6 +103,7 @@ data class ImageGenerationUiState(
     val aspectRatio: String = "1:1",
     val previewBitmap: Bitmap? = null,
     val statusDetail: String = "",
+    val usingTaef2Preview: Boolean = false,
 )
 
 internal const val PREVIEW_ASPECT_MIN: Float = 0.50f
@@ -257,6 +259,22 @@ fun ImageGeneratingShimmerCard(
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
                     )
+                    if (genState.usingTaef2Preview) {
+                        Surface(
+                            color = Color(0xB80E1015),
+                            shape = RoundedCornerShape(50),
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(8.dp),
+                        ) {
+                            Text(
+                                text = strings.imageLivePreviewTaef2Badge,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFFF1F5F9),
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
                 } else {
                     Icon(
                         imageVector = Icons.Default.AutoAwesome,
@@ -321,6 +339,8 @@ fun GeneratedImageResultCard(
     onShareImage: () -> Unit,
     onEditFix: () -> Unit,
     onBrushInpaint: (() -> Unit)? = null,
+    isUpscaling: Boolean = false,
+    onUpscale4x: (() -> Unit)? = null,
     onAdjustArabicTypography: ((text: String, preset: ArabicTypographyPreset, dxNorm: Float, dyNorm: Float) -> Unit)? = null,
     onReportImage: () -> Unit,
     modifier: Modifier = Modifier,
@@ -457,6 +477,22 @@ fun GeneratedImageResultCard(
                         Icon(Icons.Default.Brush, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(4.dp))
                         Text(ig.flux2InpaintActionLabel, style = MaterialTheme.typography.labelSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                if (onUpscale4x != null) {
+                    TextButton(
+                        onClick = onUpscale4x,
+                        enabled = !isUpscaling,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        Icon(Icons.Default.OpenInFull, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = if (isUpscaling) strings.imageUpscalingInProgressLabel else strings.imageActionUpscale4xLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
                 TextButton(

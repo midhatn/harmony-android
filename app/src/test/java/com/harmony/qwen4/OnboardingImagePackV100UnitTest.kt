@@ -54,7 +54,7 @@ class OnboardingImagePackV100UnitTest {
         )
 
         val fullWithImageBundle = ModelCatalog.defaultBundleArtifacts(EngramChoice.Q4_FAST, includeImagePack = true)
-        assertEquals(expectedCoreCount + 4, fullWithImageBundle.size)
+        assertEquals(expectedCoreCount + 6, fullWithImageBundle.size)
         assertTrue(
             "Opt-in Image Studio bundle MUST include FLUX.2-klein-4B Image Generation artifacts",
             fullWithImageBundle.any { it.role == ModelRole.IMAGE_PACK && it.filename == ImageModelCatalog.FLUX2_DIT_FILENAME },

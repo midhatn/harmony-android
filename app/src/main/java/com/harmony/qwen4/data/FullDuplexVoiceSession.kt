@@ -208,6 +208,12 @@ interface FullDuplexTurnCallbacks {
      * draining hardware playback and the floor returns to [FullDuplexState.LISTENING].
      */
     fun onAssistantPlaybackDrained(epoch: Long) {}
+
+    /**
+     * Optional additive Harmony v5.0 callback delivering `500 ms` provisional streaming ASR
+     * partial transcripts (`Cohere 2.0 Nano` / `TinyASR`) while the user utterance is transcribing.
+     */
+    fun onPartialUserTranscript(epoch: Long, partialText: String) {}
 }
 
 /**
@@ -363,7 +369,14 @@ class FullDuplexVoiceSession(
      * `",verbatim"`) so prompts delivered to `Qwen4` strip filler disfluencies cleanly.
      */
     fun setLanguageHint(hint: String) {
-        val cleaned = hint.trim().removeSuffix(",verbatim").ifBlank { "auto:en" }
+        val trimmed = hint.trim()
+        val semiIdx = trimmed.indexOf(';')
+        val cleaned = if (semiIdx >= 0) {
+            val base = trimmed.substring(0, semiIdx).trim().removeSuffix(",verbatim").ifBlank { "auto:en" }
+            "$base${trimmed.substring(semiIdx)}"
+        } else {
+            trimmed.removeSuffix(",verbatim").ifBlank { "auto:en" }
+        }
         langHint = cleaned
     }
 
@@ -795,8 +808,25 @@ class FullDuplexVoiceSession(
     ) {
         val runTranscribe: () -> Unit = {
             if (turnEpoch.get() == ep) {
+                val partialCb = com.harmony.qwen4.service.AsrPartialCallback { partialText, isFinal ->
+                    if (turnEpoch.get() != ep) {
+                        false
+                    } else {
+                        if (!isFinal && partialText.isNotBlank()) {
+                            runCatching { callbacks.onPartialUserTranscript(ep, partialText.trim()) }
+                        }
+                        true
+                    }
+                }
                 val rawJson = withAsrHandle { handle ->
-                    backend.transcribePcm16(handle, mergedPcm, sampleRate, langHint)
+                    backend.transcribePcm16Streaming(
+                        handle = handle,
+                        pcm16 = mergedPcm,
+                        sampleRate = sampleRate,
+                        langHint = langHint,
+                        partialIntervalMs = AsrHotwordPolicy.DEFAULT_PARTIAL_INTERVAL_MS,
+                        callback = partialCb,
+                    )
                 }
                 val parsed = HarmonyAudioNative.parseTranscriptionJson(rawJson)
                 if (turnEpoch.get() == ep) {

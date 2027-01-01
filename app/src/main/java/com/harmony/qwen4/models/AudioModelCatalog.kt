@@ -21,10 +21,11 @@ enum class AudioModelKind(val headerCode: Int, val wire: String) {
     AV_CED_TINY(6, "av_ced_tiny"),
     AV_CAMPP(7, "av_campp"),
     AV_LRASD(9, "av_lrasd"),
-    AV_FACEDET(10, "av_facedet");
+    AV_FACEDET(10, "av_facedet"),
+    TINYASR_AR(11, "tinyasr_ar");
 
     val isAsr: Boolean
-        get() = this == COHERE_ASR2
+        get() = this == COHERE_ASR2 || this == TINYASR_AR
 
     val isTts: Boolean
         get() = false
@@ -38,7 +39,7 @@ enum class AudioModelKind(val headerCode: Int, val wire: String) {
 
     val nativeSampleRateHz: Int
         get() = when (this) {
-            COHERE_ASR2, AV_CED_TINY, AV_CAMPP, AV_LRASD -> 16_000
+            COHERE_ASR2, TINYASR_AR, AV_CED_TINY, AV_CAMPP, AV_LRASD -> 16_000
             AV_FACEDET -> 0
         }
 
@@ -155,6 +156,10 @@ data class InstalledAudioPacksStatus(
     val smartTurnValid: Boolean = false,
     val avVideoPack: InstalledAvVideoPackStatus = InstalledAvVideoPackStatus(),
     val tilawaPack: InstalledTilawaPackStatus = InstalledTilawaPackStatus(),
+    val cohereAsrPackFile: File? = null,
+    val cohereAsrValid: Boolean = false,
+    val tinyAsrPackFile: File? = null,
+    val tinyAsrValid: Boolean = false,
 )
 
 /**
@@ -267,9 +272,19 @@ object AudioModelCatalog {
 
     const val BYOM_COHERE_2B_FILENAME: String = "cohere_transcribe_2_2b_q4q8.q4aud"
     const val BYOM_COHERE_CUSTOM_FILENAME: String = "cohere_transcribe_2_byom.q4aud"
+    const val BYOM_TINYASR_CUSTOM_FILENAME: String = "tinyasr_ar_byom.q4aud"
+
+    // Harmony v5.0 ultra-light 12-dialect Arabic ASR (TelegramMessenger/TinyASR, Apache-2.0, model_kind=11)
+    // Verified #4286/#4289/#4291 (MidhatN/Harmony-v5 commit 380ec564)
+    const val V5_TINYASR_AR_FILENAME: String = "tinyasr_ar_q8.q4aud"
+    const val V5_TINYASR_AR_RELPATH: String = "voice/tinyasr_ar_q8.q4aud"
+    const val TINYASR_AR_VERIFIED_SIZE_BYTES: Long = 40_670_400L
+    const val TINYASR_AR_VERIFIED_SHA256: String =
+        "82709271297838fc9b1399d75550b746c3b8d92e23a7f9e59178a3caf5559347"
 
     val ACCEPTED_ASR_KINDS: Set<AudioModelKind> = setOf(
         AudioModelKind.COHERE_ASR2,
+        AudioModelKind.TINYASR_AR,
     )
 
     val ACCEPTED_TTS_KINDS: Set<AudioModelKind> = emptySet()
@@ -472,17 +487,56 @@ object AudioModelCatalog {
     )
 
     /**
+     * Harmony v5.0 Ultra-Light 12-Dialect Arabic ASR: `TelegramMessenger/TinyASR` (`Apache-2.0`,
+     * `model_kind = 11`, `voice/tinyasr_ar_q8.q4aud`, `40,670,400 B` / `38.79 MiB`).
+     */
+    val TINYASR_AR_PACK = AudioModelPack(
+        id = "tinyasr_ar_q8_q4aud",
+        kind = AudioModelKind.TINYASR_AR,
+        displayName = "Voice Ears: TinyASR 12-Dialect Arabic (38.8 MiB · Apache-2.0)",
+        licenseSpdx = "Apache-2.0",
+        commercialAllowed = true,
+        filename = V5_TINYASR_AR_FILENAME,
+        sizeBytes = TINYASR_AR_VERIFIED_SIZE_BYTES,
+        expectedSha256 = TINYASR_AR_VERIFIED_SHA256,
+        sampleRateHz = 16_000,
+        supportsArabic = true,
+        supportsEnglish = false,
+        supportsTashkeel = false,
+        description = "100% offline ultra-light 12-dialect Arabic ASR (TelegramMessenger/TinyASR Zipformer2-TDT, Apache-2.0, 38.79 MiB verified, ~125 MiB peak RSS).",
+        remoteRelativePath = V5_TINYASR_AR_RELPATH,
+        hfRepoId = ModelCatalog.HF_V5_REPO_ID,
+        recommended = true,
+    )
+
+    val TINYASR_AR_ARTIFACT = ModelArtifact(
+        id = TINYASR_AR_PACK.id,
+        name = TINYASR_AR_PACK.displayName,
+        filename = TINYASR_AR_PACK.filename,
+        role = ModelRole.AUDIO_PACK,
+        sizeBytes = TINYASR_AR_PACK.sizeBytes,
+        sha256 = TINYASR_AR_PACK.expectedSha256,
+        description = TINYASR_AR_PACK.description,
+        required = false,
+        recommended = false,
+        generation = ModelGeneration.V50,
+        remoteRelativePath = TINYASR_AR_PACK.remoteRelativePath,
+        hfRepoId = TINYASR_AR_PACK.hfRepoId,
+    )
+
+    /**
      * Combined size of Option 2 (Voice, AV-Video & Quran Hifz Pack):
-     * `294,189,952 + 8,289,344 + 15,116,608 + 43,398,422 = 360,994,326 B` (`~344.27 MiB`, `-1.00 GiB` vs v4.2.2!).
+     * `294,189,952 + 40,670,400 + 8,289,344 + 15,116,608 + 43,398,422 = 401,664,726 B` (`~383.06 MiB`, `-960+ MiB` vs v4.2.2!).
      */
     val DEFAULT_VOICE_BUNDLE_TOTAL_BYTES: Long =
         COHERE_TRANSCRIBE_2_NANO_PACK.sizeBytes +
+            TINYASR_AR_PACK.sizeBytes +
             SMART_TURN_V32_ARTIFACT.sizeBytes +
             AV_VIDEO_PACK_TOTAL_BYTES +
             TILAWA_PACK_TOTAL_BYTES
 
     /**
-     * Official v5.0 `.q4aud` Voice Pack (`Cohere Transcribe 2.0 Nano` ASR, Apache-2.0).
+     * Official v5.0 flagship `.q4aud` Voice Pack (`Cohere Transcribe 2.0 Nano` ASR, Apache-2.0).
      * Voice Mouth uses Android native offline `TextToSpeech` (`0 B`, `100%` Sacred Quran bypass).
      */
     val OFFICIAL_PACKS: List<AudioModelPack> = listOf(
@@ -490,9 +544,9 @@ object AudioModelCatalog {
     )
 
     /**
-     * Complete 9-file Option 2 (Voice, AV-Video & Quran Hifz Pack, `344.27 MiB`, 100% Apache-2.0/MIT/BSD/CC-BY-3.0)
+     * Complete 10-file Option 2 (Voice, AV-Video & Quran Hifz Pack, `383.06 MiB`, 100% Apache-2.0/MIT/BSD/CC-BY-3.0)
      * downloaded atomically under one button (keeping `HarmonyPackCatalog.USER_VISIBLE_PACKS.size == 3`):
-     * - `Cohere Transcribe 2.0 Nano` (ASR) + `Smart Turn v3.2 #50` (EoT)
+     * - `Cohere Transcribe 2.0 Nano` (bilingual EN/AR ASR) + `TinyASR` (38.8 MiB 12-dialect AR ASR) + `Smart Turn v3.2 #50` (EoT)
      * - `CED-Tiny` + `CAM++` + `FaceDetector-small` + `LR-ASD` (`14.42 MiB` Audio-Visual Video Pack)
      * - `Tilawa v3.2.0` stream + verifier + `ref-v6-45` (`41.39 MiB` Live Offline Quran Hifz)
      */
@@ -511,15 +565,17 @@ object AudioModelCatalog {
             remoteRelativePath = COHERE_TRANSCRIBE_2_NANO_PACK.remoteRelativePath,
             hfRepoId = COHERE_TRANSCRIBE_2_NANO_PACK.hfRepoId,
         ),
+        TINYASR_AR_ARTIFACT,
         SMART_TURN_V32_ARTIFACT,
     ) + AV_VIDEO_PACK_ARTIFACTS + TILAWA_PACK_ARTIFACTS
 
-    /** No separate sub-pack picker in v5.0 — Cohere 2.0 Nano is the single unified default Voice ASR! */
+    /** No separate sub-pack picker in v5.0 — Cohere 2.0 Nano + TinyASR ship together inside Option 2! */
     val PRO_OPTIONAL_PACKS: List<AudioModelPack> = emptyList()
 
-    /** All known clean-license audio packs (v5 official Nano first, followed by optional local BYOM 2B). */
+    /** All known clean-license audio packs (v5 official Nano + TinyASR AR, followed by optional local BYOM 2B). */
     val ALL_KNOWN_PACKS: List<AudioModelPack> = listOf(
         COHERE_TRANSCRIBE_2_NANO_PACK,
+        TINYASR_AR_PACK,
         COHERE_TRANSCRIBE_2_2B_V4_PACK,
     )
 
@@ -711,12 +767,14 @@ object AudioModelCatalog {
     fun inspectInstalledPacks(
         audioDir: File,
         preferPro2BAsr: Boolean = false,
+        preferredAsrEngine: com.harmony.qwen4.data.OfflineAsrEnginePreference =
+            com.harmony.qwen4.data.OfflineAsrEnginePreference.AUTO,
     ): InstalledAudioPacksStatus {
         val extraQ4audFiles = audioDir.listFiles { f ->
             f.isFile && f.name.endsWith(".q4aud", ignoreCase = true)
         }?.sortedBy { it.name.lowercase(Locale.ROOT) }.orEmpty()
 
-        val asrCandidates = if (preferPro2BAsr) {
+        val cohereCandidates = if (preferPro2BAsr) {
             linkedSetOf(
                 File(audioDir, V4_COHERE_2B_FILENAME),
                 File(audioDir, BYOM_COHERE_2B_FILENAME),
@@ -732,15 +790,43 @@ object AudioModelCatalog {
             )
         }.apply { addAll(extraQ4audFiles) }
 
-        var chosenAsr: File? = null
-        var chosenAsrKind: AudioModelKind? = null
-        for (candidate in asrCandidates) {
+        val tinyAsrCandidates = linkedSetOf(
+            File(audioDir, V5_TINYASR_AR_FILENAME),
+            File(audioDir, BYOM_TINYASR_CUSTOM_FILENAME),
+        ).apply { addAll(extraQ4audFiles) }
+
+        var cohereFile: File? = null
+        for (candidate in cohereCandidates) {
             if (!candidate.isFile) continue
-            val res = validateAsrPackFile(candidate)
-            if (res.valid) {
-                chosenAsr = candidate
-                chosenAsrKind = res.header?.modelKind
+            val res = validatePackFile(candidate, AudioModelKind.COHERE_ASR2)
+            if (res.valid && res.header?.modelKind == AudioModelKind.COHERE_ASR2) {
+                cohereFile = candidate
                 break
+            }
+        }
+
+        var tinyAsrFile: File? = null
+        for (candidate in tinyAsrCandidates) {
+            if (!candidate.isFile) continue
+            val res = validatePackFile(candidate, AudioModelKind.TINYASR_AR)
+            if (res.valid && res.header?.modelKind == AudioModelKind.TINYASR_AR) {
+                tinyAsrFile = candidate
+                break
+            }
+        }
+
+        val (chosenAsr, chosenAsrKind) = when (preferredAsrEngine) {
+            com.harmony.qwen4.data.OfflineAsrEnginePreference.TINYASR_AR -> when {
+                tinyAsrFile != null -> tinyAsrFile to AudioModelKind.TINYASR_AR
+                cohereFile != null -> cohereFile to AudioModelKind.COHERE_ASR2
+                else -> null to null
+            }
+            com.harmony.qwen4.data.OfflineAsrEnginePreference.COHERE_NANO,
+            com.harmony.qwen4.data.OfflineAsrEnginePreference.AUTO,
+            -> when {
+                cohereFile != null -> cohereFile to AudioModelKind.COHERE_ASR2
+                tinyAsrFile != null -> tinyAsrFile to AudioModelKind.TINYASR_AR
+                else -> null to null
             }
         }
 
@@ -760,6 +846,10 @@ object AudioModelCatalog {
             smartTurnValid = smartTurnFile != null,
             avVideoPack = avVideoPack,
             tilawaPack = tilawaPack,
+            cohereAsrPackFile = cohereFile,
+            cohereAsrValid = cohereFile != null,
+            tinyAsrPackFile = tinyAsrFile,
+            tinyAsrValid = tinyAsrFile != null,
         )
     }
 

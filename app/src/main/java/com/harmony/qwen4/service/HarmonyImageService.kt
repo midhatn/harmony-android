@@ -70,6 +70,11 @@ class HarmonyImageService : Service() {
                     val replyTo = msg.replyTo
                     startGeneration(data, replyTo)
                 }
+                MSG_UPSCALE -> {
+                    val data = msg.data ?: Bundle.EMPTY
+                    val replyTo = msg.replyTo
+                    startStandaloneUpscale(data, replyTo)
+                }
                 MSG_CANCEL -> {
                     cancelled.set(true)
                     HarmonyImageNative.safeImageCancel()
@@ -161,6 +166,34 @@ class HarmonyImageService : Service() {
                 val layerCount = args.getInt(KEY_LAYER_COUNT, 1).coerceIn(1, 8)
                 val requestedDitCacheMb = args.getInt(KEY_DIT_CACHE_MB, 0)
                 val requestedEnableGpuVae = args.getBoolean(KEY_ENABLE_GPU_VAE, true)
+                val rawTaef2Path = args.getString(KEY_TAEF2_PREVIEW_PATH).orEmpty().trim()
+                val rawUpscalerPath = args.getString(KEY_UPSCALER_PATH).orEmpty().trim()
+                val rawUpscaleFactor = args.getInt(
+                    KEY_UPSCALE_FACTOR,
+                    com.harmony.qwen4.image.ImagePreviewAndUpscalePolicy.UPSCALE_FACTOR_NONE,
+                )
+                val allowedCanvasDirs = listOf(cacheDir, noBackupFilesDir, File(filesDir, "media"))
+                val safeTaef2Path = rawTaef2Path.takeIf {
+                    it.isNotBlank() &&
+                        Flux2SnapbackCompositor.isSafeConfinedImageFile(it, allowedCanvasDirs) &&
+                        HarmonyBinaryValidator.validateQ4ImgFile(File(it), requireCommercialLicense = true).let { v ->
+                            v.valid && v.imgArchId == HarmonyBinaryValidator.Q4IMG_ARCH_VAE_TAEF2
+                        }
+                }.orEmpty()
+                val safeUpscalerPath = rawUpscalerPath.takeIf {
+                    it.isNotBlank() &&
+                        Flux2SnapbackCompositor.isSafeConfinedImageFile(it, allowedCanvasDirs) &&
+                        HarmonyBinaryValidator.validateQ4ImgFile(File(it), requireCommercialLicense = true).let { v ->
+                            v.valid && v.imgArchId == HarmonyBinaryValidator.Q4IMG_ARCH_SR_QUICKSRNET_L
+                        }
+                }.orEmpty()
+                val safeUpscaleFactor = if (safeUpscalerPath.isNotBlank() &&
+                    rawUpscaleFactor == com.harmony.qwen4.image.ImagePreviewAndUpscalePolicy.UPSCALE_FACTOR_4X
+                ) {
+                    com.harmony.qwen4.image.ImagePreviewAndUpscalePolicy.UPSCALE_FACTOR_4X
+                } else {
+                    com.harmony.qwen4.image.ImagePreviewAndUpscalePolicy.UPSCALE_FACTOR_NONE
+                }
                 val rawFlux2Config = Flux2StudioConfig(
                     snapbackBackgroundLock = args.getBoolean(KEY_SNAPBACK_LOCK, Flux2StudioConfig.DEFAULT_SNAPBACK_LOCK),
                     canvasImagePath = args.getString(KEY_CANVAS_IMAGE_PATH).orEmpty(),
@@ -173,6 +206,9 @@ class HarmonyImageService : Service() {
                     stream2SlotEnabled = args.getBoolean(KEY_STREAM_2SLOT, false),
                     vaeTiledBpbEnabled = args.getBoolean(KEY_VAE_TILED_BPB, false),
                     vaeTilePx = args.getInt(KEY_VAE_TILE_PX, Flux2StudioConfig.DEFAULT_VAE_TILE_PX),
+                    taef2PreviewPath = safeTaef2Path,
+                    upscalerModelPath = safeUpscalerPath,
+                    upscaleFactor = safeUpscaleFactor,
                 )
                 val flux2ValidationErr = rawFlux2Config.validate()
                 if (flux2ValidationErr != null) {
@@ -185,7 +221,6 @@ class HarmonyImageService : Service() {
                     )
                     return@launch
                 }
-                val allowedCanvasDirs = listOf(cacheDir, noBackupFilesDir, File(filesDir, "media"))
                 val confinedCanvas = rawFlux2Config.canvasImagePath.takeIf {
                     it.isNotBlank() && Flux2SnapbackCompositor.isSafeConfinedImageFile(it, allowedCanvasDirs)
                 }.orEmpty()
@@ -581,6 +616,115 @@ class HarmonyImageService : Service() {
         }
     }
 
+    private fun startStandaloneUpscale(args: Bundle, replyTo: Messenger?) {
+        if (activeJob?.isActive == true) {
+            sendResult(
+                replyTo = replyTo,
+                success = false,
+                outPngPath = "",
+                errorMsg = "Image worker is busy; await active job first.",
+                elapsedMs = 0L,
+            )
+            return
+        }
+        cancelled.set(false)
+        val myGenId = generationCounter.incrementAndGet()
+        activeGenerationId.set(myGenId)
+        val cleanupLatch = CountDownLatch(1)
+        activeCleanupLatch.set(cleanupLatch)
+        activeJob = scope.launch {
+            val t0 = SystemClock.elapsedRealtime()
+            val outFileRef = AtomicReference<File?>(null)
+            try {
+                val modelPath = args.getString(KEY_UPSCALER_PATH).orEmpty().trim()
+                val inPngPath = args.getString(KEY_UPSCALE_IN_PNG_PATH).orEmpty().trim()
+                val outPngPath = args.getString(KEY_OUT_PNG_PATH).orEmpty().trim()
+                val scaleFactor = args.getInt(
+                    KEY_UPSCALE_FACTOR,
+                    com.harmony.qwen4.image.ImagePreviewAndUpscalePolicy.UPSCALE_FACTOR_4X,
+                )
+                val modelLabel = args.getString(KEY_MODEL_LABEL).orEmpty().ifBlank { "Harmony Image Studio 4x" }
+                val allowedDirs = listOf(cacheDir, noBackupFilesDir, File(filesDir, "media"))
+
+                if (modelPath.isBlank() || inPngPath.isBlank() || outPngPath.isBlank()) {
+                    sendResult(replyTo, false, "", "Missing upscaler model or PNG path", SystemClock.elapsedRealtime() - t0)
+                    return@launch
+                }
+                if (!Flux2SnapbackCompositor.isSafeConfinedImageFile(modelPath, allowedDirs) ||
+                    !Flux2SnapbackCompositor.isSafeConfinedImageFile(inPngPath, allowedDirs)
+                ) {
+                    sendResult(replyTo, false, "", "Rejected upscaler path outside confined app directories", SystemClock.elapsedRealtime() - t0)
+                    return@launch
+                }
+                val modelCheck = HarmonyBinaryValidator.validateQ4ImgFile(File(modelPath), requireCommercialLicense = true)
+                val archOk = modelCheck.valid && modelCheck.imgArchId == HarmonyBinaryValidator.Q4IMG_ARCH_SR_QUICKSRNET_L
+                if (!archOk) {
+                    sendResult(
+                        replyTo,
+                        false,
+                        "",
+                        modelCheck.errorMessage.ifBlank { "Invalid commercial 4x upscaler Q4IM pack" },
+                        SystemClock.elapsedRealtime() - t0,
+                    )
+                    return@launch
+                }
+
+                val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                android.graphics.BitmapFactory.decodeFile(inPngPath, bounds)
+                val dimErr = com.harmony.qwen4.image.ImagePreviewAndUpscalePolicy.validateUpscaleRequest(
+                    inputWidth = bounds.outWidth,
+                    inputHeight = bounds.outHeight,
+                    scaleFactor = scaleFactor,
+                )
+                if (dimErr != null) {
+                    sendResult(replyTo, false, "", dimErr, SystemClock.elapsedRealtime() - t0)
+                    return@launch
+                }
+
+                val outFile = File(outPngPath)
+                outFile.parentFile?.mkdirs()
+                outFileRef.set(outFile)
+                val rc = HarmonyImageNative.safeImageUpscale(
+                    modelPath = modelPath,
+                    inPngPath = inPngPath,
+                    outPngPath = outFile.absolutePath,
+                    scaleFactor = scaleFactor,
+                )
+                if (cancelled.get()) {
+                    runCatching { outFile.delete() }
+                    sendResult(replyTo, false, "", "Cancelled", SystemClock.elapsedRealtime() - t0, cancelled = true)
+                    return@launch
+                }
+                val ok = rc == 0 && outFile.isFile && outFile.length() > 8L &&
+                    PngProvenanceWriter.injectTrainedAlgorithmicMediaInPlace(
+                        pngFile = outFile,
+                        modelLabel = modelLabel,
+                    )
+                if (!ok) {
+                    runCatching { outFile.delete() }
+                    val err = HarmonyImageNative.nativeLoadError?.takeIf { it.isNotBlank() }
+                        ?: "4x upscaler failed (rc=$rc)"
+                    sendResult(replyTo, false, "", err, SystemClock.elapsedRealtime() - t0)
+                } else {
+                    sendResult(replyTo, true, outFile.absolutePath, "", SystemClock.elapsedRealtime() - t0)
+                }
+            } catch (ce: CancellationException) {
+                outFileRef.get()?.let { runCatching { it.delete() } }
+                sendResult(replyTo, false, "", "Cancelled", SystemClock.elapsedRealtime() - t0, cancelled = true)
+                throw ce
+            } catch (t: Throwable) {
+                outFileRef.get()?.let { runCatching { it.delete() } }
+                sendResult(replyTo, false, "", t.message ?: "Unexpected 4x upscaler error", SystemClock.elapsedRealtime() - t0)
+            } finally {
+                cleanupLatch.countDown()
+                activeCleanupLatch.compareAndSet(cleanupLatch, null)
+                if (activeGenerationId.compareAndSet(myGenId, 0L)) {
+                    scheduleSelfKill(delayMs = POST_CLEANUP_SELF_KILL_DELAY_MS, awaitActiveCleanup = false)
+                }
+            }
+        }
+    }
+
     private fun sendProgress(
         replyTo: Messenger?,
         step: Int,
@@ -663,6 +807,7 @@ class HarmonyImageService : Service() {
     companion object {
         const val MSG_GENERATE = 101
         const val MSG_CANCEL = 102
+        const val MSG_UPSCALE = 103
         const val MSG_PROGRESS = 201
         const val MSG_RESULT = 202
 
@@ -700,6 +845,10 @@ class HarmonyImageService : Service() {
         const val KEY_STREAM_2SLOT = "flux2_stream_2slot"
         const val KEY_VAE_TILED_BPB = "flux2_vae_tiled_bpb"
         const val KEY_VAE_TILE_PX = "flux2_vae_tile_px"
+        const val KEY_TAEF2_PREVIEW_PATH = "flux2_taef2_preview_path"
+        const val KEY_UPSCALER_PATH = "flux2_upscaler_path"
+        const val KEY_UPSCALE_FACTOR = "flux2_upscale_factor"
+        const val KEY_UPSCALE_IN_PNG_PATH = "flux2_upscale_in_png_path"
         const val KEY_STEP = "step"
 
         /**

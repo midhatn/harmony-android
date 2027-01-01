@@ -12,6 +12,7 @@ import com.harmony.qwen4.arabic.TashkeelPaletteChoice
 import com.harmony.qwen4.data.AgentMode
 import com.harmony.qwen4.data.AgentStep
 import com.harmony.qwen4.data.AppLanguage
+import com.harmony.qwen4.data.AsrHotwordPreset
 import com.harmony.qwen4.data.AttachedDocument
 import com.harmony.qwen4.data.ConversationSummary
 import com.harmony.qwen4.data.EndpointMode
@@ -24,6 +25,7 @@ import com.harmony.qwen4.data.MemoryMutationKind
 import com.harmony.qwen4.data.MemoryRepository
 import com.harmony.qwen4.data.NeuralVoicePreset
 import com.harmony.qwen4.data.ImportedAudioNoteResult
+import com.harmony.qwen4.data.OfflineAsrEnginePreference
 import com.harmony.qwen4.data.RepetitionLoopBreaker
 import com.harmony.qwen4.data.ResponseStyle
 import com.harmony.qwen4.data.RsiPreset
@@ -50,6 +52,7 @@ import com.harmony.qwen4.engine.MoeCacheMode
 import com.harmony.qwen4.engine.OemBackgroundGuidance
 import com.harmony.qwen4.engine.SiliconSanityResult
 import com.harmony.qwen4.engine.VoiceNpuStatus
+import com.harmony.qwen4.image.ImageUpscalerModelChoice
 import com.harmony.qwen4.mcp.DiscoveredMcpLanService
 import com.harmony.qwen4.mcp.McpApprovalChoice
 import com.harmony.qwen4.mcp.McpElicitationRequest
@@ -357,6 +360,12 @@ data class HarmonyUiState(
     val flux2VaeTiledBpbEnabled: Boolean = HarmonyPreferences.DEFAULT_FLUX2_VAE_TILED_BPB,
     val flux2VaeTilePx: Int = HarmonyPreferences.DEFAULT_FLUX2_VAE_TILE_PX,
     val flux2DiffDiffusionEnabled: Boolean = HarmonyPreferences.DEFAULT_FLUX2_DIFF_DIFFUSION,
+    val flux2Taef2PreviewEnabled: Boolean = HarmonyPreferences.DEFAULT_FLUX2_TAEF2_PREVIEW,
+    val flux2Taef2Installed: Boolean = false,
+    val flux2UpscalerChoice: ImageUpscalerModelChoice = HarmonyPreferences.DEFAULT_FLUX2_UPSCALER_CHOICE,
+    val flux2UpscalerInstalled: Boolean = false,
+    val flux2AutoUpscale4xEnabled: Boolean = HarmonyPreferences.DEFAULT_FLUX2_AUTO_UPSCALE_4X,
+    val upscalingImageRef: String? = null,
     val visionFreedNotice: Boolean = false,
     val pendingPhotoQaShortcut: Boolean = false,
     val isGenerating: Boolean = false,
@@ -471,6 +480,12 @@ data class HarmonyUiState(
     // Harmony v5.0 Clean-License Offline Bilingual Voice (Cohere 2.0 Nano + Android Native Offline TTS + Smart Turn v3.2 + Tilawa v3.2.0)
     val neuralVoiceTtsEnabled: Boolean = HarmonyPreferences.DEFAULT_NEURAL_VOICE_TTS_ENABLED,
     val audioAsrPackInstalled: Boolean = false,
+    val cohereAsrPackInstalled: Boolean = false,
+    val tinyAsrPackInstalled: Boolean = false,
+    val preferredAsrEngine: OfflineAsrEnginePreference = HarmonyPreferences.DEFAULT_PREFERRED_ASR_ENGINE,
+    val asrWordTimestampsEnabled: Boolean = HarmonyPreferences.DEFAULT_ASR_WORD_TIMESTAMPS,
+    val asrHotwordPreset: AsrHotwordPreset = HarmonyPreferences.DEFAULT_ASR_HOTWORD_PRESET,
+    val asrCustomHotwords: String = "",
     val audioTtsPackInstalled: Boolean = true,
     val audioSmartTurnInstalled: Boolean = false,
     val audioTilawaPackInstalled: Boolean = false,

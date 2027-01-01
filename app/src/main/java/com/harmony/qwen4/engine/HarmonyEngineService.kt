@@ -1189,6 +1189,13 @@ class HarmonyEngineService : Service() {
         val flux2Stream2Slot = intent.getBooleanExtra(EXTRA_IMAGE_FLUX2_STREAM_2SLOT, false)
         val flux2VaeTiledBpb = intent.getBooleanExtra(EXTRA_IMAGE_FLUX2_VAE_TILED_BPB, false)
         val flux2VaeTilePx = intent.getIntExtra(EXTRA_IMAGE_FLUX2_VAE_TILE_PX, 0)
+        val flux2Taef2PreviewPath = intent.getStringExtra(EXTRA_IMAGE_TAEF2_PREVIEW_PATH).orEmpty()
+        val flux2UpscalerPath = intent.getStringExtra(EXTRA_IMAGE_UPSCALER_PATH).orEmpty()
+        val flux2UpscaleFactor = intent.getIntExtra(
+            EXTRA_IMAGE_UPSCALE_FACTOR,
+            com.harmony.qwen4.image.ImagePreviewAndUpscalePolicy.UPSCALE_FACTOR_NONE,
+        )
+        val upscaleOnly = intent.getBooleanExtra(EXTRA_IMAGE_UPSCALE_ONLY, false)
         val targetServiceClass = intent.getStringExtra(EXTRA_EPHEMERAL_SERVICE_CLASS)
             ?.takeIf { it.isNotBlank() } ?: HarmonyImageService::class.java.name
         val workerProcessSuffix = intent.getStringExtra(EXTRA_EPHEMERAL_PROCESS_SUFFIX)
@@ -1458,38 +1465,54 @@ class HarmonyEngineService : Service() {
                             boundBinder = binder
                             val remoteMessenger = Messenger(binder)
                             activeImageServiceMessenger = remoteMessenger
-                            val req = Message.obtain(null, HarmonyImageService.MSG_GENERATE).apply {
-                                replyTo = replyMessenger
-                                data = Bundle().apply {
-                                    putString(HarmonyImageService.KEY_DIT_PATH, ditPath)
-                                    putString(HarmonyImageService.KEY_TE_PATH, tePath)
-                                    putString(HarmonyImageService.KEY_VAE_PATH, vaePath)
-                                    putString(HarmonyImageService.KEY_PROMPT, prompt)
-                                    putString(HarmonyImageService.KEY_REF_IMAGE_PATH, refImagePath)
-                                    putString(HarmonyImageService.KEY_OUT_PNG_PATH, outPngPath)
-                                    if (batchJson.isNotBlank()) {
-                                        putString(HarmonyImageService.KEY_BATCH_JSON, batchJson)
+                            val req = if (upscaleOnly) {
+                                Message.obtain(null, HarmonyImageService.MSG_UPSCALE).apply {
+                                    replyTo = replyMessenger
+                                    data = Bundle().apply {
+                                        putString(HarmonyImageService.KEY_UPSCALER_PATH, flux2UpscalerPath)
+                                        putString(HarmonyImageService.KEY_UPSCALE_IN_PNG_PATH, refImagePath)
+                                        putString(HarmonyImageService.KEY_OUT_PNG_PATH, outPngPath)
+                                        putInt(HarmonyImageService.KEY_UPSCALE_FACTOR, flux2UpscaleFactor)
+                                        putString(HarmonyImageService.KEY_MODEL_LABEL, modelLabel)
                                     }
-                                    putString(HarmonyImageService.KEY_MODEL_LABEL, modelLabel)
-                                    putInt(HarmonyImageService.KEY_WIDTH, width)
-                                    putInt(HarmonyImageService.KEY_HEIGHT, height)
-                                    putInt(HarmonyImageService.KEY_STEPS, steps)
-                                    putLong(HarmonyImageService.KEY_SEED, seed)
-                                    putBoolean(HarmonyImageService.KEY_OUTPUT_RGBA, outputRgba)
-                                    putInt(HarmonyImageService.KEY_LAYER_COUNT, layerCount)
-                                    putInt(HarmonyImageService.KEY_DIT_CACHE_MB, effectiveDitCacheMb)
-                                    putBoolean(HarmonyImageService.KEY_ENABLE_GPU_VAE, effectiveEnableGpuVae)
-                                    putString(HarmonyImageService.KEY_CANVAS_IMAGE_PATH, flux2CanvasPath)
-                                    putString(HarmonyImageService.KEY_MASK_IMAGE_PATH, flux2MaskPath)
-                                    putBoolean(HarmonyImageService.KEY_SNAPBACK_LOCK, flux2SnapbackLock)
-                                    putFloat(HarmonyImageService.KEY_DENOISE_STRENGTH, flux2DenoiseStrength)
-                                    putBoolean(HarmonyImageService.KEY_DIFF_DIFFUSION, flux2DiffDiffusion)
-                                    putInt(HarmonyImageService.KEY_MASK_FEATHER_PX, flux2MaskFeatherPx)
-                                    putBoolean(HarmonyImageService.KEY_FACEFIX, flux2Facefix)
-                                    putFloat(HarmonyImageService.KEY_FACEFIX_DENOISE, flux2FacefixDenoise)
-                                    putBoolean(HarmonyImageService.KEY_STREAM_2SLOT, flux2Stream2Slot)
-                                    putBoolean(HarmonyImageService.KEY_VAE_TILED_BPB, flux2VaeTiledBpb)
-                                    putInt(HarmonyImageService.KEY_VAE_TILE_PX, flux2VaeTilePx)
+                                }
+                            } else {
+                                Message.obtain(null, HarmonyImageService.MSG_GENERATE).apply {
+                                    replyTo = replyMessenger
+                                    data = Bundle().apply {
+                                        putString(HarmonyImageService.KEY_DIT_PATH, ditPath)
+                                        putString(HarmonyImageService.KEY_TE_PATH, tePath)
+                                        putString(HarmonyImageService.KEY_VAE_PATH, vaePath)
+                                        putString(HarmonyImageService.KEY_PROMPT, prompt)
+                                        putString(HarmonyImageService.KEY_REF_IMAGE_PATH, refImagePath)
+                                        putString(HarmonyImageService.KEY_OUT_PNG_PATH, outPngPath)
+                                        if (batchJson.isNotBlank()) {
+                                            putString(HarmonyImageService.KEY_BATCH_JSON, batchJson)
+                                        }
+                                        putString(HarmonyImageService.KEY_MODEL_LABEL, modelLabel)
+                                        putInt(HarmonyImageService.KEY_WIDTH, width)
+                                        putInt(HarmonyImageService.KEY_HEIGHT, height)
+                                        putInt(HarmonyImageService.KEY_STEPS, steps)
+                                        putLong(HarmonyImageService.KEY_SEED, seed)
+                                        putBoolean(HarmonyImageService.KEY_OUTPUT_RGBA, outputRgba)
+                                        putInt(HarmonyImageService.KEY_LAYER_COUNT, layerCount)
+                                        putInt(HarmonyImageService.KEY_DIT_CACHE_MB, effectiveDitCacheMb)
+                                        putBoolean(HarmonyImageService.KEY_ENABLE_GPU_VAE, effectiveEnableGpuVae)
+                                        putString(HarmonyImageService.KEY_CANVAS_IMAGE_PATH, flux2CanvasPath)
+                                        putString(HarmonyImageService.KEY_MASK_IMAGE_PATH, flux2MaskPath)
+                                        putBoolean(HarmonyImageService.KEY_SNAPBACK_LOCK, flux2SnapbackLock)
+                                        putFloat(HarmonyImageService.KEY_DENOISE_STRENGTH, flux2DenoiseStrength)
+                                        putBoolean(HarmonyImageService.KEY_DIFF_DIFFUSION, flux2DiffDiffusion)
+                                        putInt(HarmonyImageService.KEY_MASK_FEATHER_PX, flux2MaskFeatherPx)
+                                        putBoolean(HarmonyImageService.KEY_FACEFIX, flux2Facefix)
+                                        putFloat(HarmonyImageService.KEY_FACEFIX_DENOISE, flux2FacefixDenoise)
+                                        putBoolean(HarmonyImageService.KEY_STREAM_2SLOT, flux2Stream2Slot)
+                                        putBoolean(HarmonyImageService.KEY_VAE_TILED_BPB, flux2VaeTiledBpb)
+                                        putInt(HarmonyImageService.KEY_VAE_TILE_PX, flux2VaeTilePx)
+                                        putString(HarmonyImageService.KEY_TAEF2_PREVIEW_PATH, flux2Taef2PreviewPath)
+                                        putString(HarmonyImageService.KEY_UPSCALER_PATH, flux2UpscalerPath)
+                                        putInt(HarmonyImageService.KEY_UPSCALE_FACTOR, flux2UpscaleFactor)
+                                    }
                                 }
                             }
                             remoteMessenger.send(req)
@@ -2283,6 +2306,10 @@ class HarmonyEngineService : Service() {
         const val EXTRA_IMAGE_FLUX2_STREAM_2SLOT = "extra_image_flux2_stream_2slot"
         const val EXTRA_IMAGE_FLUX2_VAE_TILED_BPB = "extra_image_flux2_vae_tiled_bpb"
         const val EXTRA_IMAGE_FLUX2_VAE_TILE_PX = "extra_image_flux2_vae_tile_px"
+        const val EXTRA_IMAGE_TAEF2_PREVIEW_PATH = "extra_image_taef2_preview_path"
+        const val EXTRA_IMAGE_UPSCALER_PATH = "extra_image_upscaler_path"
+        const val EXTRA_IMAGE_UPSCALE_FACTOR = "extra_image_upscale_factor"
+        const val EXTRA_IMAGE_UPSCALE_ONLY = "extra_image_upscale_only"
         const val EXTRA_IMAGE_PHASE = "extra_image_phase"
         const val EXTRA_IMAGE_STEP = "extra_image_step"
         const val EXTRA_IMAGE_TOTAL_STEPS = "extra_image_total_steps"
@@ -2775,7 +2802,37 @@ class HarmonyEngineService : Service() {
                 putExtra(EXTRA_IMAGE_FLUX2_STREAM_2SLOT, flux2Config.stream2SlotEnabled)
                 putExtra(EXTRA_IMAGE_FLUX2_VAE_TILED_BPB, flux2Config.vaeTiledBpbEnabled)
                 putExtra(EXTRA_IMAGE_FLUX2_VAE_TILE_PX, flux2Config.vaeTilePx)
+                putExtra(EXTRA_IMAGE_TAEF2_PREVIEW_PATH, flux2Config.taef2PreviewPath)
+                putExtra(EXTRA_IMAGE_UPSCALER_PATH, flux2Config.upscalerModelPath)
+                putExtra(EXTRA_IMAGE_UPSCALE_FACTOR, flux2Config.upscaleFactor)
             }
+        }
+
+        /**
+         * Builds an ephemeral `:image` 4× super-resolution upscale intent (`QuickSRNetLarge`,
+         * `BSD-3-Clause`, scratch DIV2K) using the Single-Accelerator Hardware Lease.
+         */
+        fun buildRunImageUpscaleIntent(
+            context: Context,
+            jobId: String,
+            upscalerModelPath: String,
+            inPngPath: String,
+            outPngPath: String,
+            modelLabel: String,
+            isIncognito: Boolean,
+            scaleFactor: Int = com.harmony.qwen4.image.ImagePreviewAndUpscalePolicy.UPSCALE_FACTOR_4X,
+        ): Intent = Intent(context, HarmonyEngineService::class.java).apply {
+            action = ACTION_RUN_IMAGE_GENERATION
+            putExtra(EXTRA_IMAGE_JOB_ID, jobId)
+            putExtra(EXTRA_IMAGE_UPSCALE_ONLY, true)
+            putExtra(EXTRA_IMAGE_UPSCALER_PATH, upscalerModelPath)
+            putExtra(EXTRA_IMAGE_REF_PATH, inPngPath)
+            putExtra(EXTRA_IMAGE_OUT_PATH, outPngPath)
+            putExtra(EXTRA_IMAGE_UPSCALE_FACTOR, scaleFactor)
+            putExtra(EXTRA_IMAGE_MODEL_LABEL, modelLabel)
+            putExtra(EXTRA_IMAGE_STEPS, 1)
+            putExtra(EXTRA_IMAGE_REQUIRED_MB, 256L)
+            putExtra(EXTRA_IMAGE_IS_INCOGNITO, isIncognito)
         }
 
         fun buildCancelImageGenerationIntent(context: Context): Intent =

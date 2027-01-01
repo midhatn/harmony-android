@@ -63,8 +63,10 @@ class OnboardingEngramChoiceV072UnitTest {
             catalog = ModelCatalog.defaultArtifacts,
             includeImagePack = true,
         )
-        assertEquals(expectedCoreCount + 4, optInWithImage.size)
+        assertEquals(expectedCoreCount + 6, optInWithImage.size)
         assertTrue(optInWithImage.any { it.role == ModelRole.IMAGE_PACK && it.filename == com.harmony.qwen4.models.ImageModelCatalog.FLUX2_DIT_FILENAME })
+        assertTrue(optInWithImage.any { it.role == ModelRole.IMAGE_PACK && it.filename == com.harmony.qwen4.models.ImageModelCatalog.V5_TAEF2_PREVIEW_FILENAME })
+        assertTrue(optInWithImage.any { it.role == ModelRole.IMAGE_PACK && it.filename == com.harmony.qwen4.models.ImageModelCatalog.V5_UPSCALER_QUICKSRNET_FILENAME })
 
         val optInWithVoice = ModelCatalog.defaultBundleArtifacts(
             engramChoice = EngramChoice.Q4_FAST,
@@ -139,7 +141,7 @@ class OnboardingEngramChoiceV072UnitTest {
         val engramGb = ModelCatalog.formatApproxDecimalGb(ModelCatalog.ENGRAM_Q4_SIZE_BYTES)
 
         // English strings
-        assertEquals("Harmony v4 Setup", EnglishStrings.onboardingTitle)
+        assertEquals("Harmony v5 Setup", EnglishStrings.onboardingTitle)
         assertTrue(EnglishStrings.includedCoreAiChip.contains("Qwen4-35B"))
         assertTrue(EnglishStrings.includedFastBoostChip.contains("DFlash2"))
         assertTrue(EnglishStrings.qualityRecommendedMetric.contains("99.81%"))
@@ -151,7 +153,7 @@ class OnboardingEngramChoiceV072UnitTest {
         assertTrue(EnglishStrings.knowledgeMemoryAdd20Gb.contains("BYOM"))
 
         // Arabic strings
-        assertEquals("إعداد هارموني v4", ArabicStrings.onboardingTitle)
+        assertEquals("إعداد هارموني v5", ArabicStrings.onboardingTitle)
         assertTrue(OfflineTtsController.containsArabicScript(ArabicStrings.onboardingSubtitle))
         assertTrue(ArabicStrings.qualityRecommendedMetric.contains("99.81%"))
         assertFalse("Stale 96.02% legacy metric must not appear in Arabic", ArabicStrings.qualityStudioMetric.contains("96.02%"))

@@ -213,11 +213,12 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
 
     internal fun startFullDuplexLiveVoice(): Boolean {
         return with(vm) {
-            val hint = OfflineAudioOrchestrator.buildDurationAwareLangHint(
+            val hint = offlineAudioOrchestrator.buildConfiguredAsrLangHint(
                 explicitLangHint = "auto",
                 isArabicUi = _ui.value.appLanguage == AppLanguage.ARABIC,
                 lastTurnWasArabic = isLastTurnArabic(),
                 verbatim = false, // Live Voice always uses clean mode for crisp prompts to Qwen4
+                partialIntervalMs = com.harmony.qwen4.data.AsrHotwordPolicy.DEFAULT_PARTIAL_INTERVAL_MS,
             )
             fullDuplexSession.setLanguageHint(hint)
             fullDuplexSession.setSpeechRate(_ui.value.ttsSpeechRate)
@@ -318,7 +319,7 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
                 onResult(null)
                 return
             }
-            val hint = OfflineAudioOrchestrator.buildDurationAwareLangHint(
+            val hint = offlineAudioOrchestrator.buildConfiguredAsrLangHint(
                 explicitLangHint = "auto",
                 isArabicUi = _ui.value.appLanguage == AppLanguage.ARABIC,
                 lastTurnWasArabic = isLastTurnArabic(),
@@ -370,6 +371,50 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
         with(vm) {
             prefs.audioNoteVerbatimMode = enabled
             _ui.update { it.copy(audioNoteVerbatimMode = enabled) }
+        }
+    }
+
+    internal fun setPreferredAsrEngine(pref: com.harmony.qwen4.data.OfflineAsrEnginePreference) {
+        with(vm) {
+            prefs.preferredAsrEngine = pref
+            _ui.update { it.copy(preferredAsrEngine = pref) }
+            viewModelScope.launch(Dispatchers.IO) {
+                offlineAudioOrchestrator.setPreferredAsrEngine(pref)
+                refreshAudioPacksStatus()
+            }
+        }
+    }
+
+    internal fun setAsrWordTimestampsEnabled(enabled: Boolean) {
+        with(vm) {
+            prefs.asrWordTimestampsEnabled = enabled
+            offlineAudioOrchestrator.setAsrWordTimestampsEnabled(enabled)
+            _ui.update { it.copy(asrWordTimestampsEnabled = enabled) }
+        }
+    }
+
+    internal fun setAsrHotwordPreset(preset: com.harmony.qwen4.data.AsrHotwordPreset) {
+        with(vm) {
+            prefs.asrHotwordPreset = preset
+            val words = com.harmony.qwen4.data.AsrHotwordPolicy.resolveEffectiveHotwords(
+                preset = preset,
+                customRaw = _ui.value.asrCustomHotwords,
+            )
+            offlineAudioOrchestrator.setAsrHotwords(words)
+            _ui.update { it.copy(asrHotwordPreset = preset) }
+        }
+    }
+
+    internal fun setAsrCustomHotwords(raw: String) {
+        with(vm) {
+            val clamped = com.harmony.qwen4.data.AsrHotwordPolicy.clampCustomHotwordsInput(raw)
+            prefs.asrCustomHotwords = clamped
+            val words = com.harmony.qwen4.data.AsrHotwordPolicy.resolveEffectiveHotwords(
+                preset = _ui.value.asrHotwordPreset,
+                customRaw = clamped,
+            )
+            offlineAudioOrchestrator.setAsrHotwords(words)
+            _ui.update { it.copy(asrCustomHotwords = clamped) }
         }
     }
 
@@ -453,6 +498,8 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
                     withDerivedEngineState(
                         cur.copy(
                             audioAsrPackInstalled = status.asrValid,
+                            cohereAsrPackInstalled = status.cohereAsrValid,
+                            tinyAsrPackInstalled = status.tinyAsrValid,
                             audioTtsPackInstalled = status.ttsValid,
                             audioSmartTurnInstalled = status.smartTurnValid,
                             audioTilawaPackInstalled = status.tilawaPack.isCompletePackReady,

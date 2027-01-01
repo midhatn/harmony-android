@@ -28,6 +28,12 @@
 -keepclassmembers,includedescriptorclasses class * implements com.harmony.qwen4.service.PcmChunkCallback {
     public boolean onPcmChunk(short[], int, boolean);
 }
+-keep,includedescriptorclasses interface com.harmony.qwen4.service.AsrPartialCallback {
+    public boolean onPartial(java.lang.String, boolean);
+}
+-keepclassmembers,includedescriptorclasses class * implements com.harmony.qwen4.service.AsrPartialCallback {
+    public boolean onPartial(java.lang.String, boolean);
+}
 
 # Keep exact JNI entrypoints for libharmony_av_video_engine.so (v4.1 Audio-Visual Video Pack)
 -keep,includedescriptorclasses class com.harmony.qwen4.service.HarmonyAvVideoNative {
@@ -38,12 +44,6 @@
 # Keep exact JNI entrypoints for Day-One bundled libharmony_ocr_engine.so (Waraqa v1 Arabic OCR,
 # including additive nativeSetUthmaniNormalize and waraqa#26 nativeExportSearchablePdf)
 -keep,includedescriptorclasses class com.harmony.qwen4.ocr.WaraqaNativeBridge {
-    native <methods>;
-    public static <methods>;
-}
-
-# Keep exact JNI entrypoints for Tier-0 Reflex ARM64 CPU engine (libharmony_reflex_engine.so)
--keep,includedescriptorclasses class com.harmony.qwen4.reflex.ReflexNativeBridge {
     native <methods>;
     public static <methods>;
 }
@@ -59,11 +59,8 @@
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }
 
-# Defense-in-depth keep for system-instantiated JobService and Android 16+ AppFunctionService
+# Defense-in-depth keep for system-instantiated JobService
 -keep class com.harmony.qwen4.models.ModelTransferJobService {
-    public <init>();
-}
--keep class com.harmony.qwen4.appfunctions.HarmonyAppFunctionsService {
     public <init>();
 }
 

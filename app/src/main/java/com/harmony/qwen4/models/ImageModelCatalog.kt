@@ -97,11 +97,28 @@ object ImageModelCatalog {
     const val FLUX2_TOK_SIZE_BYTES = 11_422_654L
     const val FLUX2_TOK_SHA256 = "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
 
+    // Harmony v5.0 Image Studio add-ons (MidhatN/Harmony-v5/image/, verified #4280/#4282/#4283/#4285):
+    // - madebyollin/taef2 live step preview decoder (MIT, Q4_IMG_ARCH_VAE_TAEF2 = 24, Q4_IMG_COMP_VAE = 3)
+    // - qualcomm/ai-hub-models QuickSRNetLarge 4x sole shipped upscaler (BSD-3-Clause, scratch DIV2K, arch = 30, comp = 5)
+    const val V5_TAEF2_PREVIEW_FILENAME = "taef2_flux2_dec_bf16.q4img"
+    const val V5_TAEF2_PREVIEW_RELPATH = "image/taef2_flux2_dec_bf16.q4img"
+    const val V5_TAEF2_PREVIEW_SIZE_BYTES = 2_842_624L
+    const val V5_TAEF2_PREVIEW_SHA256 =
+        "f36392488d3c3d15c6732f688476add76c4fdeb32d9508afb65f5a1d33034aaf"
+
+    const val V5_UPSCALER_QUICKSRNET_FILENAME = "upscaler_quicksrnet_large_4x_bf16.q4img"
+    const val V5_UPSCALER_QUICKSRNET_RELPATH = "image/upscaler_quicksrnet_large_4x_bf16.q4img"
+    const val V5_UPSCALER_QUICKSRNET_SIZE_BYTES = 942_080L
+    const val V5_UPSCALER_QUICKSRNET_SHA256 =
+        "3b97b79b187654ef08ddcf41befa8359ced8d8ca5eb7b89e7b31ad2b4a11162a"
+
     const val FLUX2_TOTAL_DISK_BYTES: Long =
         FLUX2_DIT_SIZE_BYTES +
             FLUX2_TE_SIZE_BYTES +
             FLUX2_VAE_SIZE_BYTES +
-            FLUX2_TOK_SIZE_BYTES
+            FLUX2_TOK_SIZE_BYTES +
+            V5_TAEF2_PREVIEW_SIZE_BYTES +
+            V5_UPSCALER_QUICKSRNET_SIZE_BYTES
 
     // Preserved Harmony v4.0.0 FLUX.2 filenames for seamless local discovery of already-downloaded packs
     const val LEGACY_V40_FLUX2_DIT_FILENAME = "flux2_klein_4b_dit_photo_mixed_svd.q4img"
@@ -404,6 +421,30 @@ object ImageModelCatalog {
                 generation = ModelGeneration.V8,
                 remoteRelativePath = FLUX2_TOK_RELPATH,
             ),
+            ModelArtifact(
+                id = "img_taef2_flux2_dec_bf16",
+                name = "TAEF2 Live Step-by-Step Preview Decoder v5.0 (BF16 · MIT)",
+                filename = V5_TAEF2_PREVIEW_FILENAME,
+                role = ModelRole.IMAGE_PACK,
+                sizeBytes = V5_TAEF2_PREVIEW_SIZE_BYTES,
+                sha256 = V5_TAEF2_PREVIEW_SHA256,
+                description = "madebyollin/taef2 pure-C11 latent preview decoder (2.71 MiB, MIT) streaming sharp per-step denoising previews.",
+                generation = ModelGeneration.V50,
+                remoteRelativePath = V5_TAEF2_PREVIEW_RELPATH,
+                hfRepoId = ModelCatalog.HF_V5_REPO_ID,
+            ),
+            ModelArtifact(
+                id = "img_upscaler_quicksrnet_large_4x_bf16",
+                name = "QuickSRNetLarge 4× In-App Image Upscaler v5.0 (BF16 · BSD-3-Clause)",
+                filename = V5_UPSCALER_QUICKSRNET_FILENAME,
+                role = ModelRole.IMAGE_PACK,
+                sizeBytes = V5_UPSCALER_QUICKSRNET_SIZE_BYTES,
+                sha256 = V5_UPSCALER_QUICKSRNET_SHA256,
+                description = "qualcomm/ai-hub-models QuickSRNetLarge 4x super-resolution upscaler (0.90 MiB, BSD-3-Clause, scratch DIV2K).",
+                generation = ModelGeneration.V50,
+                remoteRelativePath = V5_UPSCALER_QUICKSRNET_RELPATH,
+                hfRepoId = ModelCatalog.HF_V5_REPO_ID,
+            ),
         )
         MING_IMAGE_02_PACK.id -> listOf(
             ModelArtifact(
@@ -547,6 +588,10 @@ object ImageModelCatalog {
             if (pack.tokenizerFilename.isNotBlank()) {
                 add(pack.tokenizerFilename)
             }
+            if (pack.id == FLUX2_KLEIN_4B_PACK.id) {
+                add(V5_TAEF2_PREVIEW_FILENAME)
+                add(V5_UPSCALER_QUICKSRNET_FILENAME)
+            }
         }
         return catalog.filter { art ->
             art.role == ModelRole.IMAGE_PACK &&
@@ -564,6 +609,10 @@ object ImageModelCatalog {
         add(pack.teFilename)
         add(pack.vaeFilename)
         if (pack.tokenizerFilename.isNotBlank()) add(pack.tokenizerFilename)
+        if (pack.id == FLUX2_KLEIN_4B_PACK.id) {
+            add(V5_TAEF2_PREVIEW_FILENAME)
+            add(V5_UPSCALER_QUICKSRNET_FILENAME)
+        }
         addAll(pack.legacyDitFilenames)
         addAll(pack.legacyTeFilenames)
         addAll(pack.legacyVaeFilenames)
@@ -655,4 +704,55 @@ object ImageModelCatalog {
      */
     fun validateByomPack(file: File): HarmonyBinaryValidator.ValidationResult =
         HarmonyBinaryValidator.validateQ4ImgFile(file, requireCommercialLicense = false)
+
+    /**
+     * Discovers a verified `madebyollin/taef2` (`MIT`, `Q4_IMG_ARCH_VAE_TAEF2 = 24`) live
+     * step-by-step preview decoder `.q4img` inside [imageDir].
+     */
+    fun findInstalledTaef2PreviewFile(imageDir: File): File? {
+        if (!imageDir.isDirectory) return null
+        val candidates = linkedSetOf(File(imageDir, V5_TAEF2_PREVIEW_FILENAME)).apply {
+            imageDir.listFiles { f ->
+                f.isFile && f.name.endsWith(".q4img", ignoreCase = true) && f.name.contains("taef2", ignoreCase = true)
+            }?.sortedBy { it.name.lowercase(Locale.ROOT) }?.let { addAll(it) }
+        }
+        for (f in candidates) {
+            if (!f.isFile) continue
+            val check = HarmonyBinaryValidator.validateQ4ImgFile(f, requireCommercialLicense = true)
+            if (check.valid && check.imgArchId == HarmonyBinaryValidator.Q4IMG_ARCH_VAE_TAEF2) {
+                return f
+            }
+        }
+        return null
+    }
+
+    /**
+     * Discovers a verified 4× super-resolution upscaler `.q4img` (`BSD-3-Clause`,
+     * `QuickSRNetLarge` `arch=30`) inside [imageDir].
+     */
+    fun findInstalledUpscalerFile(
+        imageDir: File,
+        @Suppress("UNUSED_PARAMETER")
+        choice: com.harmony.qwen4.image.ImageUpscalerModelChoice =
+            com.harmony.qwen4.image.ImageUpscalerModelChoice.AUTO,
+    ): File? {
+        if (!imageDir.isDirectory) return null
+        val official = File(imageDir, V5_UPSCALER_QUICKSRNET_FILENAME)
+        if (official.isFile) {
+            val check = HarmonyBinaryValidator.validateQ4ImgFile(official, requireCommercialLicense = true)
+            if (check.valid && check.imgArchId == HarmonyBinaryValidator.Q4IMG_ARCH_SR_QUICKSRNET_L) {
+                return official
+            }
+        }
+        val extras = imageDir.listFiles { f ->
+            f.isFile && f.name.endsWith(".q4img", ignoreCase = true) && f.name.contains("upscale", ignoreCase = true)
+        }?.sortedBy { it.name.lowercase(Locale.ROOT) }.orEmpty()
+        for (f in extras) {
+            val check = HarmonyBinaryValidator.validateQ4ImgFile(f, requireCommercialLicense = true)
+            if (check.valid && check.imgArchId == HarmonyBinaryValidator.Q4IMG_ARCH_SR_QUICKSRNET_L) {
+                return f
+            }
+        }
+        return null
+    }
 }

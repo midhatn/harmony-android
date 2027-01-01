@@ -20,6 +20,15 @@ fun interface PcmChunkCallback {
 }
 
 /**
+ * Streaming `500 ms` provisional ASR partial transcript callback passed to
+ * [HarmonyAudioNative.nativeTranscribePcm16Streaming] (`(Ljava/lang/String;Z)Z`).
+ * Return `false` to cancel streaming ASR cleanly.
+ */
+fun interface AsrPartialCallback {
+    fun onPartial(text: String, isFinal: Boolean): Boolean
+}
+
+/**
  * Timestamped word/phrase segment returned in the additive `"segments"` ASR JSON field
  * (`aux_ctc` alignment head or VAD-energy-weighted monotonic fallback).
  */
@@ -152,6 +161,29 @@ interface HarmonyAudioBackend {
         langHint: String = "auto",
     ): String = """{"ok":false,"text":"","error":"PCM16 transcription unavailable"}"""
 
+    /**
+     * Additive Harmony v5.0 `500 ms` provisional streaming ASR hook (`Cohere 2.0 Nano` + `TinyASR`).
+     * Defaults cleanly to batch [transcribePcm16] and emits a single final callback when an older
+     * `.so` binary or test double does not override it.
+     */
+    fun transcribePcm16Streaming(
+        handle: Long,
+        pcm16: ShortArray,
+        sampleRate: Int = 16_000,
+        langHint: String = "auto",
+        partialIntervalMs: Int = com.harmony.qwen4.data.AsrHotwordPolicy.DEFAULT_PARTIAL_INTERVAL_MS,
+        callback: AsrPartialCallback? = null,
+    ): String {
+        val raw = transcribePcm16(handle, pcm16, sampleRate, langHint)
+        if (callback != null) {
+            val parsed = HarmonyAudioNative.parseTranscriptionJson(raw)
+            if (parsed.ok && parsed.text.isNotBlank()) {
+                runCatching { callback.onPartial(parsed.text, true) }
+            }
+        }
+        return raw
+    }
+
     fun synthesizePcm16(
         handle: Long,
         text: String,
@@ -240,8 +272,11 @@ object HarmonyAudioNative {
     const val LEGACY_JNI_EXPORT_COUNT: Int =
         FROZEN_JNI_EXPORT_COUNT + ADDITIVE_STREAMING_JNI_EXPORT_COUNT + ADDITIVE_ABORT_JNI_EXPORT_COUNT
     const val ADDITIVE_SMART_TURN_JNI_EXPORT_COUNT: Int = 3
+    const val ADDITIVE_V5_STREAMING_ASR_JNI_EXPORT_COUNT: Int = 1
     const val TOTAL_JNI_EXPORT_COUNT: Int =
-        LEGACY_JNI_EXPORT_COUNT + ADDITIVE_SMART_TURN_JNI_EXPORT_COUNT
+        LEGACY_JNI_EXPORT_COUNT +
+            ADDITIVE_SMART_TURN_JNI_EXPORT_COUNT +
+            ADDITIVE_V5_STREAMING_ASR_JNI_EXPORT_COUNT
     const val SMART_TURN_DEFAULT_THRESHOLD: Float = 0.50f
     const val SMART_TURN_REQUIRED_SAMPLE_RATE_HZ: Int = 16_000
     const val STREAMING_CHUNK_HZ: Int = 50
@@ -465,6 +500,21 @@ object HarmonyAudioNative {
     @JvmStatic
     external fun nativeSmartTurnUnload(handle: Long)
 
+    /**
+     * Additive 15th JNI export (Harmony v5.0 `Cohere 2.0` / `TinyASR`): streams provisional
+     * partial transcripts every [partialIntervalMs] ms via [AsrPartialCallback.onPartial]
+     * (`(Ljava/lang/String;Z)Z`) and returns the final UTF-8 ASR JSON (including 10 ms `"segments"`).
+     */
+    @JvmStatic
+    external fun nativeTranscribePcm16Streaming(
+        handle: Long,
+        pcm16: ShortArray,
+        sampleRate: Int,
+        langHint: String?,
+        partialIntervalMs: Int,
+        callback: AsrPartialCallback?,
+    ): String
+
     fun chunkSamplesForRate(sampleRate: Int): Int =
         (sampleRate.coerceAtLeast(8_000) / STREAMING_CHUNK_HZ).coerceAtLeast(160)
 
@@ -630,6 +680,53 @@ object HarmonyAudioNative {
             buildErrorJson(nativeLoadError.orEmpty())
         } catch (t: Throwable) {
             buildErrorJson(t.message ?: "nativeTranscribePcm16 failed")
+        }
+    }
+
+    /**
+     * `UnsatisfiedLinkError`-safe wrapper around additive [nativeTranscribePcm16Streaming]:
+     * automatically falls back to batch [safeTranscribePcm16] and delivers a single final partial
+     * callback on older `.so` binaries lacking the v5.0 streaming symbol.
+     */
+    fun safeTranscribePcm16Streaming(
+        handle: Long,
+        pcm16: ShortArray,
+        sampleRate: Int = 16_000,
+        langHint: String = "auto",
+        partialIntervalMs: Int = com.harmony.qwen4.data.AsrHotwordPolicy.DEFAULT_PARTIAL_INTERVAL_MS,
+        callback: AsrPartialCallback? = null,
+    ): String {
+        if (!isNativeLoaded) {
+            val reason = nativeLoadError ?: if (!isHostCpuSimdSupported()) {
+                UNSUPPORTED_ISA_MESSAGE
+            } else {
+                "libharmony_audio_engine.so not loaded"
+            }
+            return buildErrorJson(reason)
+        }
+        if (handle == 0L) {
+            return buildErrorJson("Invalid audio engine handle")
+        }
+        if (pcm16.isEmpty()) {
+            return buildErrorJson("Empty PCM16 audio buffer")
+        }
+        val clampedInterval = partialIntervalMs.coerceIn(
+            com.harmony.qwen4.data.AsrHotwordPolicy.MIN_PARTIAL_INTERVAL_MS,
+            com.harmony.qwen4.data.AsrHotwordPolicy.MAX_PARTIAL_INTERVAL_MS,
+        )
+        return try {
+            nativeTranscribePcm16Streaming(handle, pcm16, sampleRate, langHint, clampedInterval, callback)
+        } catch (_: UnsatisfiedLinkError) {
+            val raw = safeTranscribePcm16(handle, pcm16, sampleRate, langHint)
+            if (callback != null) {
+                val parsed = parseTranscriptionJson(raw)
+                if (parsed.ok && parsed.text.isNotBlank()) {
+                    runCatching { callback.onPartial(parsed.text, true) }
+                }
+            }
+            raw
+        } catch (t: Throwable) {
+            buildErrorJson(t.message ?: "nativeTranscribePcm16Streaming failed")
         }
     }
 
@@ -912,6 +1009,22 @@ object NativeHarmonyAudioBackend : HarmonyAudioBackend {
         sampleRate: Int,
         langHint: String,
     ): String = HarmonyAudioNative.safeTranscribePcm16(handle, pcm16, sampleRate, langHint)
+
+    override fun transcribePcm16Streaming(
+        handle: Long,
+        pcm16: ShortArray,
+        sampleRate: Int,
+        langHint: String,
+        partialIntervalMs: Int,
+        callback: AsrPartialCallback?,
+    ): String = HarmonyAudioNative.safeTranscribePcm16Streaming(
+        handle = handle,
+        pcm16 = pcm16,
+        sampleRate = sampleRate,
+        langHint = langHint,
+        partialIntervalMs = partialIntervalMs,
+        callback = callback,
+    )
 
     override fun synthesizePcm16(
         handle: Long,

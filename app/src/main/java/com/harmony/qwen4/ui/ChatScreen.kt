@@ -241,6 +241,7 @@ import com.harmony.qwen4.arabic.TashkeelKitabEngine
 import com.harmony.qwen4.data.AgentMode
 import com.harmony.qwen4.data.AgentStep
 import com.harmony.qwen4.data.AgentStepStatus
+import com.harmony.qwen4.data.AsrHotwordPolicy
 import com.harmony.qwen4.data.ChatHistoryStore
 import com.harmony.qwen4.data.ContextMeter
 import com.harmony.qwen4.data.ConversationCompactor
@@ -1256,6 +1257,12 @@ fun ChatScreen(
                                             onBrushInpaintGeneratedImage = { ref ->
                                                 inpaintCanvasRef = ref
                                             },
+                                            upscalingImageRef = state.upscalingImageRef,
+                                            onUpscaleGeneratedImage = { ref ->
+                                                vm.upscaleGeneratedImage4x(msg.id, ref) { _, toastMsg ->
+                                                    onToast(toastMsg)
+                                                }
+                                            },
                                             onAdjustArabicTypography = { ref, arText, preset, dx, dy ->
                                                 vm.reharmonizeArabicImage(
                                                     messageId = msg.id,
@@ -2265,6 +2272,9 @@ fun ChatScreen(
 
     state.activeVoiceNoteTranscript?.let { note ->
         val isArabic = strings.isArabic
+        val subSecondTimestamps = remember(note.segments) {
+            AsrHotwordPolicy.hasSubSecondWordTimestamps(note.segments)
+        }
         val searchHits = remember(note.segments, state.voiceNoteSearchQuery) {
             VoiceNoteSegmentSearch.search(note.segments, state.voiceNoteSearchQuery)
         }
@@ -2363,7 +2373,7 @@ fun ChatScreen(
                                     .clickable {
                                         vm.jumpVoiceNoteToTimestamp(seg.startMs)
                                         onToast(
-                                            "${VoiceNoteSegmentSearch.formatTimestampMs(seg.startMs)} · ${seg.text.take(48)}",
+                                            "${AsrHotwordPolicy.formatTimestampMs(seg.startMs, subSecond = subSecondTimestamps)} · ${seg.text.take(48)}",
                                         )
                                     },
                             ) {
@@ -2379,7 +2389,7 @@ fun ChatScreen(
                                         shape = RoundedCornerShape(8.dp),
                                     ) {
                                         Text(
-                                            text = VoiceNoteSegmentSearch.formatTimestampMs(seg.startMs),
+                                            text = AsrHotwordPolicy.formatTimestampMs(seg.startMs, subSecond = subSecondTimestamps),
                                             style = MaterialTheme.typography.labelSmall.copy(
                                                 fontFamily = FontFamily.Monospace,
                                                 fontWeight = FontWeight.SemiBold,
@@ -2436,6 +2446,20 @@ fun ChatScreen(
                         Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text(if (isArabic) "إيقاف" else "Stop", maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val tsText = AsrHotwordPolicy.exportTimestampedTranscript(
+                                segments = note.segments,
+                                includeSubSecond = subSecondTimestamps,
+                            ).ifBlank { note.transcript }
+                            copyToClipboardSensitiveAware("timestamped_transcript", tsText)
+                            onToast(if (isArabic) "تم نسخ النص مع التوقيت" else "Timestamped transcript copied")
+                        },
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(strings.voiceNoteCopyWithTimestampsBtn, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                     Button(
                         onClick = {
@@ -5292,6 +5316,8 @@ private fun ChatMessageCard(
     onShareGeneratedImage: (String) -> Unit = {},
     onEditGeneratedImage: (String) -> Unit = {},
     onBrushInpaintGeneratedImage: (String) -> Unit = {},
+    upscalingImageRef: String? = null,
+    onUpscaleGeneratedImage: (String) -> Unit = {},
     onAdjustArabicTypography: (ref: String, text: String, preset: ArabicTypographyPreset, dxNorm: Float, dyNorm: Float) -> Unit = { _, _, _, _, _ -> },
     onPreviewArtifact: (WebArtifact) -> Unit,
     onShareArtifact: (WebArtifact) -> Unit,
@@ -5656,6 +5682,8 @@ private fun ChatMessageCard(
                             onShareImage = { onShareGeneratedImage(ref) },
                             onEditFix = { onEditGeneratedImage(ref) },
                             onBrushInpaint = { onBrushInpaintGeneratedImage(ref) },
+                            isUpscaling = upscalingImageRef == ref,
+                            onUpscale4x = { onUpscaleGeneratedImage(ref) },
                             onAdjustArabicTypography = { newText, newPreset, dx, dy ->
                                 onAdjustArabicTypography(ref, newText, newPreset, dx, dy)
                             },

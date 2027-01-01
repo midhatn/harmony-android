@@ -58,6 +58,7 @@ import com.harmony.qwen4.studio.NativePptxCompiler
 import com.harmony.qwen4.office.OfficeDocumentToolset
 import com.harmony.qwen4.studio.PictureToCodeEngine
 import com.harmony.qwen4.studio.PictureToCodePath
+import kotlinx.coroutines.CompletableDeferred
 import com.harmony.qwen4.studio.PreImplementationAnalysis
 import com.harmony.qwen4.studio.PreviewViewportPreset
 import com.harmony.qwen4.studio.SlideToPptxEngine
@@ -1277,6 +1278,7 @@ internal class HarmonyCreativeMediaController(private val vm: HarmonyViewModel) 
             }
 
             if (pending.messageId.isNotBlank()) {
+                val usingTaef2 = _ui.value.flux2Taef2PreviewEnabled && _ui.value.flux2Taef2Installed
                 updateAssistantMessage(pending.messageId) { m ->
                     val prev = m.imageGenState
                     m.copy(
@@ -1287,6 +1289,7 @@ internal class HarmonyCreativeMediaController(private val vm: HarmonyViewModel) 
                             totalSteps = total,
                             aspectRatio = pending.aspectRatio,
                             previewBitmap = prev?.previewBitmap,
+                            usingTaef2Preview = usingTaef2,
                         ),
                     )
                 }
@@ -1470,6 +1473,156 @@ internal class HarmonyCreativeMediaController(private val vm: HarmonyViewModel) 
         with(vm) {
             prefs.flux2DiffDiffusionEnabled = enabled
             _ui.update { it.copy(flux2DiffDiffusionEnabled = enabled) }
+        }
+    }
+
+    internal fun setFlux2Taef2PreviewEnabled(enabled: Boolean) {
+        with(vm) {
+            prefs.flux2Taef2PreviewEnabled = enabled
+            _ui.update { it.copy(flux2Taef2PreviewEnabled = enabled) }
+        }
+    }
+
+    internal fun setFlux2UpscalerChoice(choice: com.harmony.qwen4.image.ImageUpscalerModelChoice) {
+        with(vm) {
+            prefs.flux2UpscalerChoice = choice
+            _ui.update { it.copy(flux2UpscalerChoice = choice) }
+            viewModelScope.launch(Dispatchers.IO) {
+                val installed = ImageModelCatalog.findInstalledUpscalerFile(
+                    ImageModelCatalog.imageModelsDir(appContext),
+                    choice,
+                ) != null
+                _ui.update { it.copy(flux2UpscalerInstalled = installed) }
+            }
+        }
+    }
+
+    internal fun setFlux2AutoUpscale4xEnabled(enabled: Boolean) {
+        with(vm) {
+            prefs.flux2AutoUpscale4xEnabled = enabled
+            _ui.update { it.copy(flux2AutoUpscale4xEnabled = enabled) }
+        }
+    }
+
+    /**
+     * Runs an on-device 4× super-resolution upscale (`QuickSRNetLarge`, `BSD-3-Clause`,
+     * scratch DIV2K) on an existing generated image inside the ephemeral `:image` process
+     * (respecting Single-Accelerator Lease & Incognito zero-disk isolation).
+     */
+    internal fun upscaleGeneratedImage4x(
+        messageId: String,
+        mediaRef: String,
+        onResult: (Boolean, String) -> Unit = { _, _ -> },
+    ) {
+        with(vm) {
+            val snap = _ui.value
+            val isAr = resolveIsArabic(snap.appLanguage)
+            val strings = stringsForLanguage(isAr)
+            if (snap.upscalingImageRef != null || snap.isImageHandoffActive || pendingEphemeralBatch != null) {
+                onResult(false, if (isAr) "معالج الصور مشغول حالياً" else "Image Studio is currently busy")
+                return
+            }
+            _ui.update { it.copy(upscalingImageRef = mediaRef) }
+            viewModelScope.launch(Dispatchers.IO) {
+                val imageDir = ImageModelCatalog.imageModelsDir(appContext)
+                val upscalerFile = ImageModelCatalog.findInstalledUpscalerFile(imageDir, snap.flux2UpscalerChoice)
+                if (upscalerFile == null) {
+                    _ui.update { it.copy(upscalingImageRef = null, flux2UpscalerInstalled = false) }
+                    withContext(Dispatchers.Main) {
+                        onResult(false, strings.imageUpscalerPackMissingToast)
+                    }
+                    return@launch
+                }
+                val srcFile = MediaCache.resolveFullFile(appContext, mediaRef)
+                if (srcFile == null || !srcFile.isFile) {
+                    _ui.update { it.copy(upscalingImageRef = null) }
+                    withContext(Dispatchers.Main) {
+                        onResult(false, if (isAr) "تعذّر العثور على الصورة الأصلية" else "Source image not found")
+                    }
+                    return@launch
+                }
+
+                val isIncognito = _ui.value.isIncognito
+                val outDir = if (isIncognito) {
+                    MediaCache.incognitoGenDir(appContext)
+                } else {
+                    File(appContext.cacheDir, "image_staging").apply { mkdirs() }
+                }
+                val jobId = "upscale4x_${UUID.randomUUID().toString().take(8)}"
+                val stagedOut = File(outDir, "${jobId}.png")
+                val deferred = CompletableDeferred<Intent>()
+                pendingEphemeralBatch = PendingEphemeralBatch(
+                    jobId = jobId,
+                    messageId = messageId,
+                    aspectRatio = "1:1",
+                    resultDeferred = deferred,
+                    onProgress = { _, _, _, _, _ -> },
+                )
+                val intent = HarmonyEngineService.buildRunImageUpscaleIntent(
+                    context = appContext,
+                    jobId = jobId,
+                    upscalerModelPath = upscalerFile.absolutePath,
+                    inPngPath = srcFile.absolutePath,
+                    outPngPath = stagedOut.absolutePath,
+                    modelLabel = "Harmony Image Studio 4x (${upscalerFile.nameWithoutExtension})",
+                    isIncognito = isIncognito,
+                    scaleFactor = com.harmony.qwen4.image.ImagePreviewAndUpscalePolicy.UPSCALE_FACTOR_4X,
+                )
+                _ui.update { it.copy(isImageHandoffActive = true) }
+                try {
+                    withContext(Dispatchers.Main) {
+                        runCatching {
+                            androidx.core.content.ContextCompat.startForegroundService(appContext, intent)
+                        }.onFailure { err ->
+                            val failIntent = Intent().apply {
+                                putExtra(HarmonyEngineService.EXTRA_IMAGE_SUCCESS, false)
+                                putExtra(HarmonyEngineService.EXTRA_IMAGE_ERROR_MSG, "Could not launch 4x upscaler: ${err.message}")
+                            }
+                            deferred.complete(failIntent)
+                        }
+                    }
+                    val resIntent = kotlinx.coroutines.withTimeoutOrNull(120_000L) { deferred.await() }
+                    val ok = resIntent?.getBooleanExtra(HarmonyEngineService.EXTRA_IMAGE_SUCCESS, false) == true
+                    val outPath = resIntent?.getStringExtra(HarmonyEngineService.EXTRA_IMAGE_OUT_PATH).orEmpty()
+                    val errMsg = resIntent?.getStringExtra(HarmonyEngineService.EXTRA_IMAGE_ERROR_MSG).orEmpty()
+                    val outFile = outPath.takeIf { it.isNotBlank() }?.let { File(it) }
+                    if (ok && outFile != null && outFile.isFile && outFile.length() > 8L) {
+                        // Atomically replace target generated PNG in place and refresh card thumbnail
+                        val tmpTarget = File(srcFile.parentFile, "${srcFile.name}.4x.tmp")
+                        val replaced = runCatching {
+                            outFile.copyTo(tmpTarget, overwrite = true)
+                            if (!tmpTarget.renameTo(srcFile)) {
+                                tmpTarget.copyTo(srcFile, overwrite = true)
+                                tmpTarget.delete()
+                            }
+                            true
+                        }.getOrDefault(false)
+                        runCatching { if (outFile.absolutePath != srcFile.absolutePath) outFile.delete() }
+                        if (replaced) {
+                            MediaCache.invalidateMediaRef(appContext, mediaRef)
+                            updateAssistantMessage(messageId) { m ->
+                                m.copy(harmonizedImageRevision = m.harmonizedImageRevision + 1)
+                            }
+                            withContext(Dispatchers.Main) {
+                                onResult(true, strings.imageUpscaleSuccessToast)
+                            }
+                        } else {
+                            runCatching { tmpTarget.delete() }
+                            withContext(Dispatchers.Main) {
+                                onResult(false, if (isAr) "تعذّر حفظ الصورة المكبّرة" else "Could not save upscaled image")
+                            }
+                        }
+                    } else {
+                        runCatching { stagedOut.delete() }
+                        withContext(Dispatchers.Main) {
+                            onResult(false, errMsg.ifBlank { if (isAr) "فشل تكبير الصورة 4×" else "4× upscale failed" })
+                        }
+                    }
+                } finally {
+                    pendingEphemeralBatch = null
+                    _ui.update { it.copy(isImageHandoffActive = false, upscalingImageRef = null) }
+                }
+            }
         }
     }
 

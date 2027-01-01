@@ -1046,6 +1046,7 @@ object DevOpsSearchRegistry {
                 "tree", "gpu", "prefill", "two-pass", "state cache", "prefix cache", "prewarm",
                 "rsi", "cecar", "ace", "cold-miss", "gsp", "pd-lru", "primal-dual", "lru", "moe cache",
                 "auto effort", "noise gate", "image", "studio", "flux", "rgba", "transparent",
+                "taef2", "live preview", "upscale", "upscaler", "4x", "quicksrnet",
                 "typography", "harmonizer", "cam++", "ced-tiny", "lr-asd", "arabic itn", "itn",
             ),
             keywordsAr = listOf(
@@ -1053,7 +1054,7 @@ object DevOpsSearchRegistry {
                 "سياق", "رؤية", "ورقة", "تراث", "تشكيل", "حركات", "عربي", "خطوط", "أداء", "إحصائيات",
                 "فيديو", "فيديو سمعي", "تمييز المتحدثين", "عثماني", "إملائي",
                 "مسرعات", "المحرك", "معالج", "مسودة", "تخزين", "مؤقت", "تسخين", "تخزين خبراء",
-                "صور", "استوديو", "شفاف", "خط عربي", "تناغم", "ضوضاء", "تلقائي", "التفريغ الصوتي",
+                "صور", "استوديو", "شفاف", "معاينة", "تكبير", "مكبر", "خط عربي", "تناغم", "ضوضاء", "تلقائي", "التفريغ الصوتي",
             ),
         ),
         DevOpsSectionDescriptor(
@@ -1061,12 +1062,13 @@ object DevOpsSearchRegistry {
             keywordsEn = listOf(
                 "personalize", "instructions", "tone", "voice", "tts", "neural", "speech", "rate",
                 "mic", "microphone", "audio", "verbatim", "transcription", "asr", "cohere",
+                "tinyasr", "dialect", "timestamps", "ctc", "hotwords", "aho-corasick", "streaming",
                 "diarization", "itn", "arabic itn", "voice note",
                 "memory", "memories", "auto learn", "rules", "forget", "clear", "profile",
             ),
             keywordsAr = listOf(
                 "التخصيص", "تعليمات", "نبرة", "صوت", "صوتي", "سرعة", "ميكروفون", "نطق",
-                "تفريغ", "التفريغ الصوتي", "تمييز المتحدثين", "ملاحظات صوتية", "تطبيع الأرقام",
+                "تفريغ", "التفريغ الصوتي", "لهجة", "لهجات", "توقيت", "كلمات", "تمييز المتحدثين", "ملاحظات صوتية", "تطبيع الأرقام",
                 "الذاكرة", "ذكريات", "تعلم", "قواعد", "مسح",
             ),
         ),

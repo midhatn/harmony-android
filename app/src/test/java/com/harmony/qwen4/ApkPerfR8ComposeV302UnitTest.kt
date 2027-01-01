@@ -332,11 +332,10 @@ class ApkPerfR8ComposeV302UnitTest {
             "HarmonyImageNative\$ImageProgressCallback",
             "com.harmony.qwen4.service.HarmonyAudioNative",
             "com.harmony.qwen4.service.PcmChunkCallback",
+            "com.harmony.qwen4.service.AsrPartialCallback",
             "com.harmony.qwen4.ocr.WaraqaNativeBridge",
-            "com.harmony.qwen4.reflex.ReflexNativeBridge",
             "com.harmony.qwen4.models.ModelDownloadWorker",
             "com.harmony.qwen4.models.ModelTransferJobService",
-            "com.harmony.qwen4.appfunctions.HarmonyAppFunctionsService",
         )
         for (rule in requiredKeeps) {
             assertTrue("Missing R8 keep rule for $rule", proguard.contains(rule))

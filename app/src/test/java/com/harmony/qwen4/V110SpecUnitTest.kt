@@ -109,7 +109,7 @@ class V110SpecUnitTest {
         assertTrue(flagship.isDefault)
         assertEquals("Apache-2.0", flagship.licenseSpdx)
         assertEquals(4, flagship.defaultSteps)
-        assertEquals(4_625_501_118L, flagship.totalDiskBytes)
+        assertEquals(4_629_285_822L, flagship.totalDiskBytes)
         assertEquals("4.3 GB", ImageModelCatalog.formatPackSizeGb(flagship.totalDiskBytes))
         assertEquals("flux2_klein_4b_dit_v8_universal_8gb_etn2.q4img", flagship.ditFilename)
         assertEquals("qwen3_4b_te27_v8_w4g64_cv2_etn2_q8emb.q4img", flagship.teFilename)
@@ -133,10 +133,10 @@ class V110SpecUnitTest {
         assertEquals(listOf(legacyMing), ImageModelCatalog.legacyCompatPacks)
         assertEquals(listOf(ImageModelCatalog.FIRERED_EDIT_11_PACK), ImageModelCatalog.extraPacks)
 
-        // Flagship FLUX.2-klein-4B builds 4 verified artifacts + 3 .q4img.json companions totaling 6,662,429,648 B
+        // Flagship FLUX.2-klein-4B builds 6 verified artifacts (DiT + TE + v5 small-decoder VAE + tok + TAEF2 + QuickSRNetLarge 4x)
         assertTrue(flagship.availableForDownload)
         val fluxArts = ImageModelCatalog.builtInVerifiedArtifactsForPack(flagship)
-        assertEquals(4, fluxArts.size)
+        assertEquals(6, fluxArts.size)
         assertEquals(
             flagship.totalDiskBytes,
             fluxArts.sumOf { it.sizeBytes + (it.companionArtifact?.sizeBytes ?: 0L) },

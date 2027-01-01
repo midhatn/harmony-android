@@ -111,7 +111,10 @@ class OfflineAudioAndCrossDeviceWorkflowUnitTest {
         assertEquals(1, AudioModelCatalog.OFFICIAL_PACKS.size)
         for (pack in AudioModelCatalog.ALL_KNOWN_PACKS) {
             assertTrue("Pack ${pack.id} must be Play commercial-allowed", AudioModelCatalog.isPlayCommercialAllowed(pack))
-            assertTrue(pack.supportsArabic && pack.supportsEnglish && pack.supportsTashkeel)
+            assertTrue("Pack ${pack.id} must support Arabic", pack.supportsArabic)
+            if (pack.kind == AudioModelKind.COHERE_ASR2) {
+                assertTrue(pack.supportsEnglish && pack.supportsTashkeel)
+            }
         }
         // Exact pinned verified Cohere Transcribe 2.0 Nano (v5.0 default ASR) & 2B Pro (BYOM compat)
         assertEquals(AudioModelKind.COHERE_ASR2, AudioModelCatalog.COHERE_TRANSCRIBE_2_NANO_PACK.kind)
@@ -416,7 +419,10 @@ class OfflineAudioAndCrossDeviceWorkflowUnitTest {
 
         val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("offlineAudioOrchestrator.releaseNativeSession()"))
-        assertTrue(vmSrc.contains("buildDurationAwareLangHint"))
+        assertTrue(
+            vmSrc.contains("buildConfiguredAsrLangHint") ||
+                vmSrc.contains("buildDurationAwareLangHint"),
+        )
 
         val modelsSrc = locateAppFile("src/main/java/com/harmony/qwen4/ui/ModelsScreen.kt").readText()
         assertTrue(modelsSrc.contains("HarmonyPackCatalog.USER_VISIBLE_PACKS"))

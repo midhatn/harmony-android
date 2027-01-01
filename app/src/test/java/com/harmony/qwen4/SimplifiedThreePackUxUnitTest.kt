@@ -89,13 +89,14 @@ class SimplifiedThreePackUxUnitTest {
         assertFalse("Core AI must NOT include Image Generation files", core.any { it.role == ModelRole.IMAGE_PACK })
         assertFalse("Core AI must NOT include Voice files", core.any { it.role == ModelRole.AUDIO_PACK })
 
-        // Voice, AV-Video & Quran Hifz Pack (9 files, 344.27 MiB, 100% Apache-2.0/MIT/BSD/CC-BY-3.0):
-        // Cohere 2.0 Nano + Smart Turn v3.2 + 4 AV-Video (FaceDetector-small) + 3 Tilawa v3.2.0
-        assertEquals(9, voice.size)
+        // Voice, AV-Video & Quran Hifz Pack (10 files, 383.06 MiB, 100% Apache-2.0/MIT/BSD/CC-BY-3.0):
+        // Cohere 2.0 Nano + TinyASR 12-Dialect AR + Smart Turn v3.2 + 4 AV-Video (FaceDetector-small) + 3 Tilawa v3.2.0
+        assertEquals(10, voice.size)
         assertTrue(voice.all { it.role == ModelRole.AUDIO_PACK })
         assertEquals(
             setOf(
                 AudioModelCatalog.V5_COHERE_NANO_FILENAME,
+                AudioModelCatalog.V5_TINYASR_AR_FILENAME,
                 AudioModelCatalog.SMART_TURN_V3_FILENAME,
                 AudioModelCatalog.V41_AV_CED_TINY_FILENAME,
                 AudioModelCatalog.V41_AV_CAMPP_FILENAME,
@@ -112,8 +113,9 @@ class SimplifiedThreePackUxUnitTest {
             voice.sumOf { it.sizeBytes },
         )
 
-        // Image Generation Pack (4 self-contained Q4IM v1 files, 0 .q4img.json companions): FLUX.2-klein-4B Universal ET_N/2
-        assertEquals(4, image.size)
+        // Image Generation Pack (6 self-contained files, 0 .q4img.json companions):
+        // FLUX.2-klein-4B Universal ET_N/2 + v5 small-decoder VAE + TAEF2 live preview + QuickSRNetLarge 4x upscaler
+        assertEquals(6, image.size)
         assertTrue(image.all { it.role == ModelRole.IMAGE_PACK })
         assertEquals(
             setOf(
@@ -121,6 +123,8 @@ class SimplifiedThreePackUxUnitTest {
                 ImageModelCatalog.FLUX2_TE_FILENAME,
                 ImageModelCatalog.FLUX2_VAE_FILENAME,
                 ImageModelCatalog.FLUX2_TOK_FILENAME,
+                ImageModelCatalog.V5_TAEF2_PREVIEW_FILENAME,
+                ImageModelCatalog.V5_UPSCALER_QUICKSRNET_FILENAME,
             ),
             image.map { it.filename }.toSet(),
         )
@@ -244,7 +248,7 @@ class SimplifiedThreePackUxUnitTest {
     @Test
     fun unifiedPackProgressComputesNotInstalledDownloadingPausedAndInstalledAccurately() {
         val voiceArts = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.VOICE)
-        assertEquals(9, voiceArts.size)
+        assertEquals(10, voiceArts.size)
         val total = voiceArts.sumOf { it.sizeBytes }
         val asr = voiceArts[0]
         val tts = voiceArts[1]

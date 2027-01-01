@@ -239,12 +239,12 @@ class ForensicAuditP0FixesUnitTest {
             session.stop()
         }
 
-        // Verify nativeTtsAbort JNI export signature on HarmonyAudioNative (11 legacy + 3 V8 Smart Turn v3 = 14 total)
+        // Verify nativeTtsAbort JNI export signature on HarmonyAudioNative (11 legacy + 3 V8 Smart Turn v3 + 1 v5.0 streaming ASR = 15 total)
         val mAbort = HarmonyAudioNative::class.java.getDeclaredMethod("nativeTtsAbort", Long::class.javaPrimitiveType)
         assertTrue(Modifier.isStatic(mAbort.modifiers) && Modifier.isNative(mAbort.modifiers))
         assertEquals(Void.TYPE, mAbort.returnType)
         assertEquals(11, HarmonyAudioNative.LEGACY_JNI_EXPORT_COUNT)
-        assertEquals(14, HarmonyAudioNative.TOTAL_JNI_EXPORT_COUNT)
+        assertEquals(15, HarmonyAudioNative.TOTAL_JNI_EXPORT_COUNT)
         // Safe host-JVM call must never throw
         HarmonyAudioNative.safeTtsAbort(42L)
     }
@@ -620,6 +620,7 @@ class ForensicAuditP0FixesUnitTest {
         assertEquals(
             setOf(
                 AudioModelCatalog.V5_COHERE_NANO_FILENAME,
+                AudioModelCatalog.V5_TINYASR_AR_FILENAME,
                 AudioModelCatalog.SMART_TURN_V3_FILENAME,
                 AudioModelCatalog.V41_AV_CED_TINY_FILENAME,
                 AudioModelCatalog.V41_AV_CAMPP_FILENAME,

@@ -1123,7 +1123,7 @@ val EnglishStrings = AppStrings(
     disclosureNonAffiliation = "Harmony is an independent open-source app and is not affiliated with or endorsed by Alibaba Cloud, Qwen, Qualcomm, or Hugging Face.",
     privacyPolicyLabel = "Privacy Policy",
     continueLabel = "Continue",
-    onboardingTitle = "Harmony v4 Setup",
+    onboardingTitle = "Harmony v5 Setup",
     onboardingSubtitle = "Download Harmony V8 Core ($CATALOG_CORE_GIB_LABEL) once to chat offline with Vision, Nuqta Arabic/Uthmani OCR, Canonical Quran verification & bilingual speed boost. Add optional Voice ($CATALOG_VOICE_GIB_LABEL) or Image Generation ($CATALOG_IMAGE_GIB_LABEL) anytime.",
     qualityRecommendedTitle = "$CATALOG_ENGRAM_Q4_GB_LABEL Q4 Engram · Default",
     qualityRecommendedBadge = "Recommended · Fastest",
@@ -1674,7 +1674,7 @@ val ArabicStrings = AppStrings(
     disclosureNonAffiliation = "هارموني تطبيق مستقل مفتوح المصدر وليس تابعاً أو معتمداً من Alibaba Cloud أو Qwen أو Qualcomm أو Hugging Face.",
     privacyPolicyLabel = "سياسة الخصوصية",
     continueLabel = "متابعة",
-    onboardingTitle = "إعداد هارموني v4",
+    onboardingTitle = "إعداد هارموني v5",
     onboardingSubtitle = "حمّل نواة هارموني V8 (\u2066$CATALOG_CORE_GIB_LABEL\u2069) مرة واحدة للمحادثة بدون إنترنت مع الرؤية وقارئ نقطة للمصحف والعربية والتحقق القرآني والمسرّع. أضف حزمة الصوت (\u2066$CATALOG_VOICE_GIB_LABEL\u2069) أو توليد الصور (\u2066$CATALOG_IMAGE_GIB_LABEL\u2069) اختيارياً في أي وقت.",
     qualityRecommendedTitle = "ذاكرة \u2066$CATALOG_ENGRAM_Q4_GB_LABEL\u2069 · الافتراضية",
     qualityRecommendedBadge = "موصى به · الأسرع",
@@ -2772,15 +2772,15 @@ val AppStrings.devV41AceImportBtn: String get() = if (isArabic) {
 }
 
 val AppStrings.devV41VoiceNpuTitle: String get() = if (isArabic) {
-    "تفريغ الصوت إلى Hexagon NPU (مشرف CDSP)"
+    "محرك الصوت المحلي (معالج ARM64 NEON/i8mm)"
 } else {
-    "Voice Hexagon NPU Offload (CDSP Hypervisor)"
+    "Local Voice Engine (ARM64 NEON/i8mm CPU)"
 }
 
 val AppStrings.devV41VoiceNpuSubtitle: String get() = if (isArabic) {
-    "الافتراضي: تلقائي / احتياطي المعالج — يسرّع \u2066Cohere ASR\u2069 و \u2066Smart Turn\u2069 على \u2066Hexagon HMX\u2069 عند توفره مع رجوع تلقائي بدون فقدان إلى \u2066ARM64 CPU\u2069."
+    "يعمل محرك الصوت (\u2066Cohere ASR\u2069 و \u2066TinyASR\u2069 و \u2066Smart Turn\u2069) محلياً بالكامل على معالج \u2066ARM64 NEON/i8mm\u2069 بدون حجز مشترك مع \u2066Hexagon NPU\u2069."
 } else {
-    "Default: Auto / CPU Fallback — offloads Cohere ASR & Smart Turn onto the single-PD CDSP Hypervisor when available with lossless ARM64 CPU fallback."
+    "Runs offline voice engines (Cohere ASR, TinyASR, Smart Turn) strictly on ARM64 NEON/i8mm CPU with zero Hexagon NPU contention."
 }
 
 fun AppStrings.voiceNpuStatusLabel(status: com.harmony.qwen4.engine.VoiceNpuStatus): String = when (status) {
@@ -3599,4 +3599,141 @@ fun AppStrings.studioSlideReadySummary(
     "ملف \u2066.pptx\u2069 القابل للتعديل جاهز • $textBoxes مربعات نص، $nativeShapes أشكال، $croppedAssets أصول مقصوصة"
 } else {
     "Editable .pptx ready • $textBoxes text boxes, $nativeShapes shapes, $croppedAssets cropped assets"
+}
+
+// =========================================================================
+// Harmony v5.0 PR-3 Bilingual Localization:
+// TinyASR 12-Dialect Arabic, Cohere 10 ms CTC Timestamps & Hotwords,
+// TAEF2 Live Step Preview & 4x Image Studio Upscaler
+// =========================================================================
+
+val AppStrings.devV5AsrEngineTitle: String get() = if (isArabic) {
+    "محرك التعرف على الكلام المحلي (ASR)"
+} else {
+    "Offline Speech Recognition Engine (ASR)"
+}
+
+val AppStrings.devV5AsrEngineSubtitle: String get() = if (isArabic) {
+    "اختر بين \u2066Cohere 2.0 Nano\u2069 ثنائي اللغة (عربي/إنجليزي) أو \u2066TinyASR\u2069 فائق الخفة (\u206638.8 MiB\u2069، 12 لهجة عربية)."
+} else {
+    "Choose between bilingual Cohere 2.0 Nano (AR/EN) or ultra-light TinyASR (38.8 MiB, 12 Arabic dialects)."
+}
+
+fun AppStrings.asrEnginePrefLabel(pref: com.harmony.qwen4.data.OfflineAsrEnginePreference): String = when (pref) {
+    com.harmony.qwen4.data.OfflineAsrEnginePreference.AUTO -> if (isArabic) "تلقائي" else "Auto"
+    com.harmony.qwen4.data.OfflineAsrEnginePreference.COHERE_NANO -> if (isArabic) "Cohere 2.0 Nano" else "Cohere 2.0 Nano"
+    com.harmony.qwen4.data.OfflineAsrEnginePreference.TINYASR_AR -> if (isArabic) "TinyASR (12 لهجة)" else "TinyASR (12-Dialect AR)"
+}
+
+val AppStrings.devV5WordTimestampsTitle: String get() = if (isArabic) {
+    "توقيت الكلمات بدقة \u206610 ms CTC\u2069"
+} else {
+    "10 ms CTC Word Timestamps"
+}
+
+val AppStrings.devV5WordTimestampsSubtitle: String get() = if (isArabic) {
+    "يعرض توقيتاً دقيقاً لكل كلمة في الملاحظات الصوتية لسهولة البحث والقفز الصوتي الفوري (\u2066+0 B RAM\u2069)."
+} else {
+    "Attaches 10 ms CTC word-level timestamps to voice notes for instant tap-to-seek search (+0 B RAM)."
+}
+
+val AppStrings.devV5HotwordsTitle: String get() = if (isArabic) {
+    "تعزيز الكلمات المخصّصة (\u2066Aho-Corasick\u2069)"
+} else {
+    "Custom Arabic & Quranic Hotword Biasing"
+}
+
+val AppStrings.devV5HotwordsSubtitle: String get() = if (isArabic) {
+    "يحسّن دقة أسماء السور والمصطلحات القرآنية أو الخاصة بك محلياً أثناء التفريغ الصوتي."
+} else {
+    "Boosts recognition of Surah names, Tajweed terms, or your custom vocabulary locally during ASR."
+}
+
+fun AppStrings.asrHotwordPresetLabel(preset: com.harmony.qwen4.data.AsrHotwordPreset): String = when (preset) {
+    com.harmony.qwen4.data.AsrHotwordPreset.OFF -> if (isArabic) "متوقف" else "Off"
+    com.harmony.qwen4.data.AsrHotwordPreset.QURAN_ARABIC -> if (isArabic) "قرآني وعربي" else "Quran & Arabic"
+    com.harmony.qwen4.data.AsrHotwordPreset.CUSTOM -> if (isArabic) "مخصّص" else "Custom"
+}
+
+val AppStrings.devV5HotwordsPlaceholder: String get() = if (isArabic) {
+    "مثال: الفاتحة، تجويد، هارموني، المصحف (مفصولة بفواصل)"
+} else {
+    "e.g. Al-Fatihah, Tajweed, Harmony, Riyadh (comma-separated)"
+}
+
+val AppStrings.voiceNoteCopyWithTimestampsBtn: String get() = if (isArabic) {
+    "نسخ مع التوقيت"
+} else {
+    "Copy with timestamps"
+}
+
+val AppStrings.devV5Taef2PreviewTitle: String get() = if (isArabic) {
+    "معاينة حيّة خطوة بخطوة (\u2066TAEF2\u2069)"
+} else {
+    "TAEF2 Live Step-by-Step Preview"
+}
+
+val AppStrings.devV5Taef2PreviewSubtitle: String get() = if (isArabic) {
+    "يعرض معاينة واضحة لكل خطوة توليد صور عبر \u2066madebyollin/taef2\u2069 (\u20662.71 MiB\u2069، \u2066MIT\u2069) عند تثبيته."
+} else {
+    "Streams sharp per-step denoising previews via madebyollin/taef2 (2.71 MiB, MIT) when installed."
+}
+
+val AppStrings.imageLivePreviewTaef2Badge: String get() = if (isArabic) {
+    "معاينة حيّة · TAEF2"
+} else {
+    "Live Preview · TAEF2"
+}
+
+val AppStrings.devV5UpscalerTitle: String get() = if (isArabic) {
+    "مكبّر الصور الذكي \u20664×\u2069 (داخل التطبيق)"
+} else {
+    "4× Image Studio Upscaler"
+}
+
+val AppStrings.devV5UpscalerSubtitle: String get() = if (isArabic) {
+    "تكبير فائق الدقة \u20664×\u2069 محلياً بالكامل عبر \u2066QuickSRNetLarge\u2069 (\u20660.90 MiB\u2069، \u2066BSD-3-Clause\u2069)."
+} else {
+    "On-device 4× super-resolution via QuickSRNetLarge (0.90 MiB, BSD-3-Clause, scratch DIV2K)."
+}
+
+fun AppStrings.imageUpscalerChoiceLabel(choice: com.harmony.qwen4.image.ImageUpscalerModelChoice): String = when (choice) {
+    com.harmony.qwen4.image.ImageUpscalerModelChoice.AUTO -> if (isArabic) "تلقائي (QuickSRNet)" else "Auto (QuickSRNet)"
+    com.harmony.qwen4.image.ImageUpscalerModelChoice.QUICKSRNET_LARGE_4X -> if (isArabic) "QuickSRNet 4×" else "QuickSRNet 4×"
+}
+
+val AppStrings.devV5AutoUpscaleTitle: String get() = if (isArabic) {
+    "تكبير \u20664×\u2069 تلقائي بعد التوليد (\u2066QuickSRNetLarge\u2069)"
+} else {
+    "Auto 4× Upscale After Generation (QuickSRNetLarge)"
+}
+
+val AppStrings.devV5AutoUpscaleSubtitle: String get() = if (isArabic) {
+    "اختياري (\u20660.90 MiB\u2069، \u2066BSD-3-Clause\u2069): يكبّر الصور المولّدة تلقائياً \u20664×\u2069 فور اكتمالها؛ يمكنك دائماً الضغط على زر \u20664×\u2069 على أي صورة."
+} else {
+    "Optional (0.90 MiB, BSD-3-Clause): automatically 4× upscales finished images; you can always tap 4× Upscale on any generated image."
+}
+
+val AppStrings.imageActionUpscale4xLabel: String get() = if (isArabic) {
+    "تكبير 4×"
+} else {
+    "4× Upscale"
+}
+
+val AppStrings.imageUpscalingInProgressLabel: String get() = if (isArabic) {
+    "جارٍ التكبير 4×…"
+} else {
+    "Upscaling 4×…"
+}
+
+val AppStrings.imageUpscalerPackMissingToast: String get() = if (isArabic) {
+    "حزمة مكبّر الصور 4× غير مثبّتة بعد في النماذج."
+} else {
+    "4× Upscaler pack is not installed in Image Studio yet."
+}
+
+val AppStrings.imageUpscaleSuccessToast: String get() = if (isArabic) {
+    "تم تكبير الصورة 4× محلياً بنجاح"
+} else {
+    "Image upscaled 4× locally"
 }

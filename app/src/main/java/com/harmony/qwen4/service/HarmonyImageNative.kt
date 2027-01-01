@@ -40,6 +40,12 @@ object HarmonyImageNative {
             outPngPath: String,
             callback: ImageProgressCallback?,
         ): Int
+        fun upscale(
+            modelPath: String,
+            inPngPath: String,
+            outPngPath: String,
+            scaleFactor: Int,
+        ): Int = RC_UNSUPPORTED_SYMBOL
         fun cancel()
         fun close()
     }
@@ -90,6 +96,18 @@ object HarmonyImageNative {
             outputRgba = outputRgba,
             outPngPath = outPngPath,
             callback = callback,
+        )
+
+        override fun upscale(
+            modelPath: String,
+            inPngPath: String,
+            outPngPath: String,
+            scaleFactor: Int,
+        ): Int = nativeImageUpscale(
+            modelPath = modelPath,
+            inPngPath = inPngPath,
+            outPngPath = outPngPath,
+            scaleFactor = scaleFactor,
         )
 
         override fun cancel() = nativeImageCancel()
@@ -227,6 +245,19 @@ object HarmonyImageNative {
         outputRgba: Boolean,
         outPngPath: String,
         callback: ImageProgressCallback?,
+    ): Int
+
+    /**
+     * Additive Harmony v5.0 JNI export matching `src_img/q4_img_jni.c:nativeImageUpscale` 1:1:
+     * runs pure-C11 feathered-tile 4× super-resolution (`QuickSRNetLarge`, `BSD-3-Clause`,
+     * scratch DIV2K, `Q4IM` `Q4_IMG_COMP_UPSCALER = 5`).
+     */
+    @JvmStatic
+    external fun nativeImageUpscale(
+        modelPath: String,
+        inPngPath: String,
+        outPngPath: String,
+        scaleFactor: Int,
     ): Int
 
     @JvmStatic
@@ -383,6 +414,40 @@ object HarmonyImageNative {
                 RC_UNSUPPORTED_SYMBOL
             } catch (t: Throwable) {
                 nativeLoadError = t.message ?: "nativeImageGenerateLayered failed"
+                RC_EXCEPTION
+            }
+        }
+    }
+
+    /**
+     * `UnsatisfiedLinkError`-safe wrapper around additive [nativeImageUpscale] (`QuickSRNetLarge`
+     * 4× in-app Image Studio upscaler, zero legacy JNI ABI break).
+     */
+    fun safeImageUpscale(
+        modelPath: String,
+        inPngPath: String,
+        outPngPath: String,
+        scaleFactor: Int = com.harmony.qwen4.image.ImagePreviewAndUpscalePolicy.UPSCALE_FACTOR_4X,
+    ): Int {
+        if (!ensureLoaded()) return RC_NOT_LOADED
+        if (modelPath.isBlank() || inPngPath.isBlank() || outPngPath.isBlank()) {
+            nativeLoadError = "Missing upscaler model or image path"
+            return RC_EXCEPTION
+        }
+        nativeLoadError = null
+        return runGuardedNativeCall(allowResetDeferredClose = true) { ops ->
+            try {
+                ops.upscale(
+                    modelPath = modelPath,
+                    inPngPath = inPngPath,
+                    outPngPath = outPngPath,
+                    scaleFactor = scaleFactor,
+                )
+            } catch (t: UnsatisfiedLinkError) {
+                nativeLoadError = t.message ?: "nativeImageUpscale symbol unavailable"
+                RC_UNSUPPORTED_SYMBOL
+            } catch (t: Throwable) {
+                nativeLoadError = t.message ?: "nativeImageUpscale failed"
                 RC_EXCEPTION
             }
         }
