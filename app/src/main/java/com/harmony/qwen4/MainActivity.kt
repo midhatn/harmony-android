@@ -258,7 +258,7 @@ class MainActivity : ComponentActivity() {
             processText = runCatching { intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT) }.getOrNull(),
             processTextReadOnly = runCatching { intent.getBooleanExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, true) }.getOrDefault(true),
             extraText = extractSharedText(intent),
-            extraSubject = runCatching { intent.getStringExtra(Intent.EXTRA_SUBJECT) }.getOrNull(),
+            extraSubject = extractSharedSubject(intent),
             singleUriString = extractStreamUri(intent)?.toString()?.takeIf { isSafeIncomingShareUri(it, packageName) },
             multipleUriStrings = extractMultipleStreamUris(intent)
                 .map { it.toString() }
@@ -403,15 +403,40 @@ class MainActivity : ComponentActivity() {
         return collected.values.toList()
     }
 
+    private fun extractSharedSubject(intent: Intent): String? {
+        val cs = runCatching { intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT) }.getOrNull()?.toString()
+        if (!cs.isNullOrBlank()) return cs
+        return runCatching { intent.getStringExtra(Intent.EXTRA_SUBJECT) }.getOrNull()?.takeIf { it.isNotBlank() }
+    }
+
     private fun extractSharedText(intent: Intent): String? {
-        val extraText = runCatching { intent.getStringExtra(Intent.EXTRA_TEXT) }.getOrNull()
-        if (!extraText.isNullOrBlank()) return extraText
-        val clip = intent.clipData ?: return null
-        for (i in 0 until clip.itemCount) {
-            val txt = clip.getItemAt(i)?.text?.toString()
-            if (!txt.isNullOrBlank()) return txt
+        val singleExtra: CharSequence? = runCatching { intent.getCharSequenceExtra(Intent.EXTRA_TEXT) }.getOrNull()
+            ?: runCatching { intent.getStringExtra(Intent.EXTRA_TEXT) }.getOrNull()
+        val multiExtra: List<CharSequence> = if (intent.action == Intent.ACTION_SEND_MULTIPLE) {
+            runCatching { intent.getCharSequenceArrayListExtra(Intent.EXTRA_TEXT) }
+                .getOrNull()
+                ?.filterNotNull()
+                ?.takeIf { it.isNotEmpty() }
+                ?: runCatching { intent.getStringArrayListExtra(Intent.EXTRA_TEXT) }
+                    .getOrNull()
+                    ?.filterNotNull()
+                    .orEmpty()
+        } else {
+            emptyList()
         }
-        return null
+        val clipTexts = mutableListOf<CharSequence>()
+        val clip = intent.clipData
+        if (clip != null) {
+            for (i in 0 until clip.itemCount) {
+                val txt = clip.getItemAt(i)?.text
+                if (!txt.isNullOrBlank()) clipTexts += txt
+            }
+        }
+        return ShareTrampolineActivity.combineSharedTexts(
+            extraText = singleExtra,
+            extraTextMultiple = multiExtra,
+            clipDataTexts = clipTexts,
+        ).takeIf { it.isNotBlank() }
     }
 
     companion object {

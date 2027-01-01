@@ -297,7 +297,8 @@ class V41SotaVideoUnderstandingUnitTest {
             ),
         )
         assertEquals(768, reqJson.getInt("video_max_tokens"))
-        assertEquals(768, reqJson.getInt("vision_max_tokens"))
+        assertEquals(768L * HarmonyApiClient.VIDEO_VOLUME_PIXELS_PER_TOKEN, reqJson.getLong("video_max_pixels"))
+        assertEquals(128, reqJson.getInt("vision_max_tokens"))
 
         val parts = reqJson.getJSONArray("messages").getJSONObject(0).getJSONArray("content")
         assertEquals(3, parts.length())

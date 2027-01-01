@@ -14,6 +14,10 @@ object ConversationCompactor {
     const val MIN_PROMPT_BUDGET_TOKENS = 512
     const val ATTACHMENT_ESTIMATED_TOKENS = 256
     const val MESSAGE_OVERHEAD_TOKENS = 6
+    const val MAX_COMPACTION_PROMPT_CHARS = 12_000
+    const val MAX_COMPACTION_EXISTING_SUMMARY_CHARS = 2_400
+    const val MAX_COMPACTION_PROMPT_TURNS = 40
+    private const val MIN_RECAP_BUDGET_TOKENS = 48
 
     data class WireWindowResult(
         val messages: List<WireChatMessage>,
@@ -21,6 +25,7 @@ object ConversationCompactor {
         val estimatedPromptTokens: Int,
         val maxPromptTokens: Int,
         val wasTrimmed: Boolean,
+        val recapIncluded: Boolean = false,
     )
 
     data class CompactableMessage(
@@ -40,7 +45,9 @@ object ConversationCompactor {
 
     /**
      * Splits `messages` into older messages to compact and a recent live tail of size
-     * `keepRecentCount`. Returns `null` when there are too few messages (`<= keepRecentCount + 1`).
+     * `keepRecentCount` (or adjusted so the live tail never starts on an orphaned `assistant` turn).
+     * Returns a defensive copy of older messages, or `null` when there are too few messages
+     * (`<= keepRecentCount + 1`).
      */
     fun computeCompactionSplit(
         messages: List<CompactableMessage>,
@@ -48,40 +55,61 @@ object ConversationCompactor {
     ): CompactionSplit? {
         val keep = keepRecentCount.coerceAtLeast(2)
         if (messages.size <= keep + 1) return null
-        val splitIndex = messages.size - keep
-        val older = messages.subList(0, splitIndex)
+        var splitIndex = messages.size - keep
+        // Avoid leaving an orphaned leading assistant turn in the live recent tail (#241.6).
+        while (splitIndex < messages.size - 1 && messages[splitIndex].role == "assistant") {
+            splitIndex++
+        }
+        val older = messages.subList(0, splitIndex).toList()
         if (older.isEmpty()) return null
         return CompactionSplit(
             toCompact = older,
             upToSeq = older.last().seq,
-            recentCount = keep,
+            recentCount = messages.size - splitIndex,
         )
     }
 
     /**
      * Builds the compact summarization prompt sent to Qwen4 (fast mode) when compacting
-     * older messages into durable structured memory (<= 220 words).
+     * older messages into durable structured memory (<= 220 words), bounded to
+     * [MAX_COMPACTION_PROMPT_CHARS] and [MAX_COMPACTION_PROMPT_TURNS] (#241.6).
      */
     fun buildCompactionPrompt(
         olderMessages: List<CompactableMessage>,
         existingSummary: String = "",
-    ): String = buildString {
-        appendLine("Summarize the earlier conversation below into concise, high-signal working memory in 220 words or fewer.")
-        appendLine("Preserve all key facts, user preferences, decisions made, code identifiers/filenames, numbers, and active constraints.")
-        appendLine("Use clean bullet points. Do not include filler or preamble.")
-        if (existingSummary.isNotBlank()) {
-            appendLine()
-            appendLine("Previous compacted memory:")
-            appendLine(existingSummary.trim())
+    ): String {
+        val valid = olderMessages.filter { !it.redacted && it.content.isNotBlank() }
+        val selected = if (valid.size <= MAX_COMPACTION_PROMPT_TURNS) {
+            valid
+        } else {
+            val headCount = MAX_COMPACTION_PROMPT_TURNS / 3
+            val tailCount = MAX_COMPACTION_PROMPT_TURNS - headCount
+            valid.take(headCount) + valid.takeLast(tailCount)
         }
-        appendLine()
-        appendLine("Earlier conversation turns:")
-        for (m in olderMessages) {
-            if (m.redacted) continue
+        val sb = StringBuilder(minOf(MAX_COMPACTION_PROMPT_CHARS, 4096))
+        sb.appendLine("Summarize the earlier conversation below into concise, high-signal working memory in 220 words or fewer.")
+        sb.appendLine("Preserve all key facts, user preferences, decisions made, code identifiers/filenames, numbers, and active constraints.")
+        sb.appendLine("Use clean bullet points. Do not include filler or preamble.")
+        val cleanSummary = existingSummary.trim()
+        if (cleanSummary.isNotEmpty()) {
+            sb.appendLine()
+            sb.appendLine("Previous compacted memory:")
+            sb.appendLine(safeTakePrefixChars(cleanSummary, MAX_COMPACTION_EXISTING_SUMMARY_CHARS))
+        }
+        sb.appendLine()
+        sb.appendLine("Earlier conversation turns:")
+        for (m in selected) {
             val text = m.content.replace(Regex("\\s+"), " ").trim()
             if (text.isEmpty()) continue
             val who = if (m.role == "user") "User" else "Assistant"
-            appendLine("- $who: ${text.take(360)}")
+            val line = "- $who: ${safeTakePrefixChars(text, 360)}"
+            if (sb.length + line.length + 1 > MAX_COMPACTION_PROMPT_CHARS) break
+            sb.appendLine(line)
+        }
+        return if (sb.length <= MAX_COMPACTION_PROMPT_CHARS) {
+            sb.toString()
+        } else {
+            safeTakePrefixChars(sb.toString(), MAX_COMPACTION_PROMPT_CHARS)
         }
     }
 
@@ -110,11 +138,13 @@ object ConversationCompactor {
         }
         for (m in selected) {
             val who = if (m.role == "user") "User" else "Qwen4"
-            val snippet = m.content
-                .replace(Regex("```[\\s\\S]*?```"), "[code snippet]")
-                .replace(Regex("\\s+"), " ")
-                .trim()
-                .take(140)
+            val snippet = safeTakePrefixChars(
+                m.content
+                    .replace(Regex("```[\\s\\S]*?```"), "[code snippet]")
+                    .replace(Regex("\\s+"), " ")
+                    .trim(),
+                140,
+            )
             if (snippet.isNotEmpty()) {
                 lines += "- $who: $snippet"
             }
@@ -179,7 +209,41 @@ object ConversationCompactor {
         }
     }
 
-    private fun takePrefixWithinTokens(text: String, maxTokens: Int): String {
+    private fun isCombiningOrJoiner(ch: Char): Boolean {
+        val type = Character.getType(ch)
+        if (type == Character.NON_SPACING_MARK.toInt() ||
+            type == Character.ENCLOSING_MARK.toInt() ||
+            type == Character.COMBINING_SPACING_MARK.toInt()
+        ) {
+            return true
+        }
+        val code = ch.code
+        return code == 0x200D || (code in 0xFE00..0xFE0F)
+    }
+
+    private fun isInsideSurrogateOrGrapheme(text: String, idx: Int): Boolean {
+        if (idx <= 0 || idx >= text.length) return false
+        val prev = text[idx - 1]
+        val next = text[idx]
+        if (Character.isHighSurrogate(prev) && Character.isLowSurrogate(next)) return true
+        if (isCombiningOrJoiner(next) || prev == '\u200D') return true
+        return false
+    }
+
+    internal fun safeTakePrefixChars(text: String, maxChars: Int): String {
+        if (maxChars <= 0 || text.isEmpty()) return ""
+        if (text.length <= maxChars) return text
+        var end = maxChars
+        while (end > 0 && isInsideSurrogateOrGrapheme(text, end)) {
+            end--
+        }
+        while (end > 0 && Character.isHighSurrogate(text[end - 1])) {
+            end--
+        }
+        return text.substring(0, end)
+    }
+
+    internal fun takePrefixWithinTokens(text: String, maxTokens: Int): String {
         if (maxTokens <= 0 || text.isEmpty()) return ""
         if (ContextMeter.estimateTokens(text) <= maxTokens) return text
         var lo = 0
@@ -192,10 +256,18 @@ object ConversationCompactor {
                 hi = mid - 1
             }
         }
-        return text.substring(0, lo).trimEnd()
+        var end = lo
+        // Snap cut backward to a valid UTF-16 codepoint & combining-mark/ZWJ boundary (#241.6, #300).
+        while (end > 0 && isInsideSurrogateOrGrapheme(text, end)) {
+            end--
+        }
+        while (end > 0 && Character.isHighSurrogate(text[end - 1])) {
+            end--
+        }
+        return text.substring(0, end).trimEnd()
     }
 
-    private fun takeSuffixWithinTokens(text: String, maxTokens: Int): String {
+    internal fun takeSuffixWithinTokens(text: String, maxTokens: Int): String {
         if (maxTokens <= 0 || text.isEmpty()) return ""
         if (ContextMeter.estimateTokens(text) <= maxTokens) return text
         var lo = 0
@@ -208,7 +280,34 @@ object ConversationCompactor {
                 hi = mid - 1
             }
         }
-        return text.substring(text.length - lo).trimStart()
+        var start = text.length - lo
+        // Snap cut forward to a valid UTF-16 codepoint & combining-mark/ZWJ boundary (#241.6, #300).
+        while (start < text.length && isInsideSurrogateOrGrapheme(text, start)) {
+            start++
+        }
+        while (start < text.length && Character.isLowSurrogate(text[start])) {
+            start++
+        }
+        return text.substring(start).trimStart()
+    }
+
+    private fun stripLeadingOrphanAssistantMessages(wireMessages: List<WireChatMessage>): Pair<List<WireChatMessage>, Int> {
+        val sys = wireMessages.filter { it.role == "system" }
+        val nonSys = wireMessages.filter { it.role != "system" }
+        if (nonSys.size <= 1 || nonSys.first().role != "assistant") {
+            return wireMessages to 0
+        }
+        var drop = 0
+        while (nonSys.size - drop > 1 && nonSys[drop].role == "assistant") {
+            drop++
+        }
+        if (drop == 0) return wireMessages to 0
+        val rebuilt = ArrayList<WireChatMessage>(sys.size + nonSys.size - drop)
+        rebuilt.addAll(sys)
+        for (i in drop until nonSys.size) {
+            rebuilt.add(nonSys[i])
+        }
+        return rebuilt to drop
     }
 
     /**
@@ -234,19 +333,21 @@ object ConversationCompactor {
             )
         }
 
-        val initialTokens = estimateWireMessagesTokens(wireMessages)
+        val (sanitizedWire, leadingOrphansDropped) = stripLeadingOrphanAssistantMessages(wireMessages)
+        val initialTokens = estimateWireMessagesTokens(sanitizedWire)
         if (initialTokens <= maxPromptTokens) {
             return WireWindowResult(
-                messages = wireMessages,
-                droppedTurns = 0,
+                messages = sanitizedWire,
+                droppedTurns = leadingOrphansDropped,
                 estimatedPromptTokens = initialTokens,
                 maxPromptTokens = maxPromptTokens,
-                wasTrimmed = false,
+                wasTrimmed = leadingOrphansDropped > 0,
+                recapIncluded = false,
             )
         }
 
-        val systemMsgs = wireMessages.filter { it.role == "system" }
-        val turns = wireMessages.filter { it.role != "system" }
+        val systemMsgs = sanitizedWire.filter { it.role == "system" }
+        val turns = sanitizedWire.filter { it.role != "system" }
 
         // Keep system prompt bounded to <= 40% of prompt budget (at least preserving >= 512 tok for recent turns)
         val systemReserveForTurns = minOf(512, maxPromptTokens / 2)
@@ -308,27 +409,49 @@ object ConversationCompactor {
             droppedCount++
         }
 
-        // If older turns were dropped and spare budget remains, fold a tiny extractive recap into system memory.
+        // If older turns were dropped, guarantee budget for an extractive recap even under tight
+        // windows by shedding oldest extra kept turns (preserving the newest turn) and retrying
+        // with tightened token caps on rounding overshoot (#301).
+        var recapIncluded = false
         if (droppedCount > 0) {
+            while (keptTurns.size > 1 && (maxPromptTokens - usedTokens - 12) < MIN_RECAP_BUDGET_TOKENS) {
+                val shed = keptTurns.removeAt(0)
+                usedTokens -= estimateWireMessageTokens(shed)
+                droppedCount++
+                while (keptTurns.size > 1 && keptTurns.first().role == "assistant") {
+                    val orphan = keptTurns.removeAt(0)
+                    usedTokens -= estimateWireMessageTokens(orphan)
+                    droppedCount++
+                }
+            }
             val droppedSlice = turns.take(droppedCount).mapIndexed { idx, wm ->
                 CompactableMessage(seq = idx, role = wm.role, content = wm.content)
             }
-            val remainingForSummary = (maxPromptTokens - usedTokens - 24).coerceAtMost(240)
-            if (remainingForSummary >= 48 && droppedSlice.isNotEmpty()) {
+            var summaryBudget = (maxPromptTokens - usedTokens - 12).coerceAtMost(240)
+            if (summaryBudget >= 24 && droppedSlice.isNotEmpty()) {
                 val recap = buildExtractiveFallbackSummary(droppedSlice, maxWords = 120)
                 val recapBlock = "Earlier trimmed turns summary:\n$recap"
-                val boundedRecap = truncateTextToTokenBudget(recapBlock, remainingForSummary - MESSAGE_OVERHEAD_TOKENS)
-                if (boundedRecap.isNotBlank()) {
-                    val candidateSys = if (mergedSystem != null) {
-                        mergedSystem.copy(content = "${mergedSystem.content}\n\n$boundedRecap")
+                val prevSysTok = mergedSystem?.let { estimateWireMessageTokens(it) } ?: 0
+                repeat(4) {
+                    if (recapIncluded || summaryBudget < 16) return@repeat
+                    val targetTok = (summaryBudget - MESSAGE_OVERHEAD_TOKENS).coerceAtLeast(12)
+                    val boundedRecap = truncateTextToTokenBudget(recapBlock, targetTok)
+                    if (boundedRecap.isBlank()) return@repeat
+                    val curSys = mergedSystem
+                    val candidateSys = if (curSys != null) {
+                        curSys.copy(content = "${curSys.content}\n\n$boundedRecap")
                     } else {
                         WireChatMessage(role = "system", content = boundedRecap)
                     }
-                    val prevSysTok = mergedSystem?.let { estimateWireMessageTokens(it) } ?: 0
                     val newSysTok = estimateWireMessageTokens(candidateSys)
-                    if (usedTokens - prevSysTok + newSysTok <= maxPromptTokens) {
+                    val nextTotal = usedTokens - prevSysTok + newSysTok
+                    if (nextTotal <= maxPromptTokens) {
                         mergedSystem = candidateSys
-                        usedTokens = usedTokens - prevSysTok + newSysTok
+                        usedTokens = nextTotal
+                        recapIncluded = true
+                    } else {
+                        val overshoot = (nextTotal - maxPromptTokens).coerceAtLeast(4)
+                        summaryBudget -= (overshoot + 4)
                     }
                 }
             }
@@ -338,12 +461,14 @@ object ConversationCompactor {
         if (mergedSystem != null) finalMessages.add(mergedSystem)
         finalMessages.addAll(keptTurns)
 
+        val totalDropped = droppedCount + leadingOrphansDropped
         return WireWindowResult(
             messages = finalMessages,
-            droppedTurns = droppedCount,
+            droppedTurns = totalDropped,
             estimatedPromptTokens = estimateWireMessagesTokens(finalMessages),
             maxPromptTokens = maxPromptTokens,
-            wasTrimmed = droppedCount > 0 || estimateWireMessagesTokens(finalMessages) < initialTokens,
+            wasTrimmed = totalDropped > 0 || estimateWireMessagesTokens(finalMessages) < initialTokens,
+            recapIncluded = recapIncluded,
         )
     }
 
@@ -462,6 +587,7 @@ object ConversationCompactor {
             )
             idx++
         }
-        return out
+        val (cleanOut, _) = stripLeadingOrphanAssistantMessages(out)
+        return cleanOut
     }
 }

@@ -1414,6 +1414,9 @@ class ChatHistoryStore(context: Context) :
      * Collects every persisted disk media filename (both user attachments AND generated images)
      * currently referenced by any stored message so `MediaCache.pruneUnusedMedia` NEVER deletes
      * generated PNGs (`[P0-1]`).
+     *
+     * Fails closed by throwing [IllegalStateException] if ANY persisted JSON row is corrupt so
+     * callers NEVER prune valid uncorrupted media files due to a parse failure (#318).
      */
     fun listAllReferencedMediaRefs(): Set<String> {
         val db = readableDatabase
@@ -1421,17 +1424,30 @@ class ChatHistoryStore(context: Context) :
         db.rawQuery("SELECT media_refs_json FROM messages WHERE media_refs_json != '[]'", null).use { c ->
             while (c.moveToNext()) {
                 val raw = c.getString(0) ?: continue
-                refs += decodeStringListJson(raw)
+                val decoded = decodeStringListJsonOrNull(raw)
+                    ?: throw IllegalStateException("Corrupt media_refs_json row detected; aborting media GC fail-closed")
+                refs += decoded
             }
         }
         db.rawQuery("SELECT generated_media_json FROM messages WHERE generated_media_json != ''", null).use { c ->
             while (c.moveToNext()) {
                 val raw = c.getString(0) ?: continue
+                if (decodeGeneratedMediaJsonOrNull(raw) == null) {
+                    throw IllegalStateException("Corrupt generated_media_json row detected; aborting media GC fail-closed")
+                }
                 refs += decodeGeneratedMediaJson(raw).generatedImageRefs
             }
         }
         return refs
     }
+
+    /**
+     * Fail-closed wrapper around [listAllReferencedMediaRefs] returning `null` if any stored
+     * media JSON column is corrupt or unreadable (#318).
+     */
+    fun listAllReferencedMediaRefsOrNull(): Set<String>? = runCatching {
+        listAllReferencedMediaRefs()
+    }.getOrNull()
 
     private fun upsertMessageBatchInTx(db: SQLiteDatabase, messages: List<StoredMessage>) {
         if (messages.isEmpty()) return
@@ -2929,6 +2945,9 @@ class ChatHistoryStore(context: Context) :
             return bytes
         }
 
+        internal const val OVERFLOW_LITERAL_ESCAPE_PREFIX = "__harmony_literal_esc__:"
+        private val OVERFLOW_SHA16_HEX_RE = Regex("^[0-9a-f]{16}$")
+
         internal fun spillColumnIfOversized(
             overflowDir: File,
             msgId: String,
@@ -2936,14 +2955,27 @@ class ChatHistoryStore(context: Context) :
             value: String,
             byteLimit: Int = OVERFLOW_INLINE_BYTE_LIMIT,
         ): String {
-            if (isOverflowSentinel(value)) return value
-            val byteLen = if (value.length * 3 <= byteLimit) value.length else utf8ByteLengthFast(value)
-            if (byteLen <= byteLimit) {
+            // Never return literal user/model strings matching OVERFLOW_SENTINEL_PREFIX verbatim,
+            // which would be misinterpreted as overflow pointers on reload (#242.8).
+            val rawByteLen = if (value.length * 3 <= byteLimit) value.length else utf8ByteLengthFast(value)
+            if (rawByteLen > byteLimit) {
+                return writeOverflowColumnFile(overflowDir, msgId, colName, value) ?: value
+            }
+            val needsLiteralEscape = value.startsWith(OVERFLOW_SENTINEL_PREFIX) ||
+                value.startsWith(OVERFLOW_LITERAL_ESCAPE_PREFIX)
+            if (needsLiteralEscape) {
+                val escaped = "$OVERFLOW_LITERAL_ESCAPE_PREFIX$value"
+                val escapedByteLen = if (escaped.length * 3 <= byteLimit) escaped.length else utf8ByteLengthFast(escaped)
+                if (escapedByteLen > byteLimit) {
+                    return writeOverflowColumnFile(overflowDir, msgId, colName, value) ?: escaped
+                }
                 val stale = File(overflowDir, overflowFilename(msgId, colName))
                 if (stale.isFile) runCatching { stale.delete() }
-                return value
+                return escaped
             }
-            return writeOverflowColumnFile(overflowDir, msgId, colName, value) ?: value
+            val stale = File(overflowDir, overflowFilename(msgId, colName))
+            if (stale.isFile) runCatching { stale.delete() }
+            return value
         }
 
         internal fun prepareMessageColumnsForStorage(
@@ -2982,7 +3014,12 @@ class ChatHistoryStore(context: Context) :
                         }
                     }
                     if (maxIdx < 0 || maxSize <= 1024) break
-                    val (colName, rawVal) = entries[maxIdx]
+                    val (colName, storedCandidate) = entries[maxIdx]
+                    val rawVal = if (storedCandidate.startsWith(OVERFLOW_LITERAL_ESCAPE_PREFIX)) {
+                        storedCandidate.removePrefix(OVERFLOW_LITERAL_ESCAPE_PREFIX)
+                    } else {
+                        storedCandidate
+                    }
                     val sentinel = writeOverflowColumnFile(overflowDir, msgId, colName, rawVal) ?: break
                     entries[maxIdx] = colName to sentinel
                     total -= sizes[maxIdx]
@@ -3051,15 +3088,28 @@ class ChatHistoryStore(context: Context) :
             storedValue: String,
             fallbackOnMissing: String = "",
         ): String {
+            if (storedValue.startsWith(OVERFLOW_LITERAL_ESCAPE_PREFIX)) {
+                return storedValue.removePrefix(OVERFLOW_LITERAL_ESCAPE_PREFIX)
+            }
             if (!isOverflowSentinel(storedValue)) return storedValue
             val payload = storedValue.removePrefix(OVERFLOW_SENTINEL_PREFIX)
             val colonIdx = payload.indexOf(':')
-            val filename = if (colonIdx >= 0) payload.substring(0, colonIdx) else payload
-            val expectedSha16 = if (colonIdx >= 0) payload.substring(colonIdx + 1).trim() else ""
-            if (!SAFE_OVERFLOW_FILENAME_RE.matches(filename)) return fallbackOnMissing
+            if (colonIdx <= 0) {
+                runCatching { android.util.Log.w("ChatHistoryStore", "Rejected overflow sentinel missing mandatory :sha16") }
+                return fallbackOnMissing
+            }
+            val filename = payload.substring(0, colonIdx)
+            val expectedSha16 = payload.substring(colonIdx + 1).trim().lowercase()
+            if (!SAFE_OVERFLOW_FILENAME_RE.matches(filename) || !OVERFLOW_SHA16_HEX_RE.matches(expectedSha16)) {
+                runCatching { android.util.Log.w("ChatHistoryStore", "Rejected malformed overflow sentinel") }
+                return fallbackOnMissing
+            }
             val file = File(overflowDir, filename)
-            if (!file.isFile || file.length() <= 0L) return fallbackOnMissing
-            return runCatching {
+            if (!file.isFile || file.length() <= 0L) {
+                runCatching { android.util.Log.w("ChatHistoryStore", "Overflow file missing or empty: $filename") }
+                return fallbackOnMissing
+            }
+            return try {
                 val out = ByteArrayOutputStream()
                 val buf = ByteArray(16 * 1024)
                 var totalRead = 0
@@ -3077,11 +3127,15 @@ class ChatHistoryStore(context: Context) :
                     }
                 }
                 val bytes = out.toByteArray()
-                if (expectedSha16.isNotEmpty() && sha256Hex16(bytes) != expectedSha16) {
-                    return@runCatching fallbackOnMissing
+                if (sha256Hex16(bytes) != expectedSha16) {
+                    runCatching { android.util.Log.w("ChatHistoryStore", "Overflow SHA-256 mismatch for $filename") }
+                    return fallbackOnMissing
                 }
                 String(bytes, Charsets.UTF_8)
-            }.getOrDefault(fallbackOnMissing)
+            } catch (t: Throwable) {
+                runCatching { android.util.Log.w("ChatHistoryStore", "Failed reading overflow file $filename: ${t.message}") }
+                fallbackOnMissing
+            }
         }
 
         internal fun deleteOverflowFilesForMessage(overflowDir: File, msgId: String): Int {
@@ -3156,7 +3210,11 @@ class ChatHistoryStore(context: Context) :
             }.toString()
         }
 
-        fun decodeGeneratedMediaJson(raw: String): GeneratedMediaMeta {
+        /**
+         * Strict JSON parser returning `null` on malformed/corrupt `generated_media_json` so
+         * fail-closed media GC can abort instead of deleting uncorrupted images on disk (#318).
+         */
+        fun decodeGeneratedMediaJsonOrNull(raw: String): GeneratedMediaMeta? {
             if (raw.isBlank()) return GeneratedMediaMeta()
             return try {
                 val obj = JSONObject(raw)
@@ -3174,8 +3232,32 @@ class ChatHistoryStore(context: Context) :
                     officeArtifactPaths = officePaths,
                 )
             } catch (_: Throwable) {
-                GeneratedMediaMeta()
+                null
             }
+        }
+
+        fun decodeGeneratedMediaJson(raw: String): GeneratedMediaMeta =
+            decodeGeneratedMediaJsonOrNull(raw) ?: GeneratedMediaMeta()
+
+        /**
+         * Pure JVM-testable fail-closed media reference collector (#318): returns `null` if ANY
+         * persisted `media_refs_json` or `generated_media_json` row fails strict JSON decoding so
+         * callers skip `MediaCache.pruneUnusedMedia` rather than deleting referenced files.
+         */
+        fun collectReferencedMediaRefsFailClosed(
+            mediaRefsJsonRows: Iterable<String>,
+            generatedMediaJsonRows: Iterable<String>,
+        ): Set<String>? {
+            val refs = HashSet<String>()
+            for (raw in mediaRefsJsonRows) {
+                val decoded = decodeStringListJsonOrNull(raw) ?: return null
+                refs += decoded
+            }
+            for (raw in generatedMediaJsonRows) {
+                val decoded = decodeGeneratedMediaJsonOrNull(raw) ?: return null
+                refs += decoded.generatedImageRefs
+            }
+            return refs
         }
 
         /**
@@ -3336,14 +3418,22 @@ class ChatHistoryStore(context: Context) :
             return arr.toString()
         }
 
-        fun decodeStringListJson(raw: String): List<String> {
+        /**
+         * Strict JSON array parser returning `null` on malformed/corrupt `media_refs_json` so
+         * fail-closed media GC can abort instead of deleting referenced images (#318).
+         */
+        fun decodeStringListJsonOrNull(raw: String): List<String>? {
+            if (raw.isBlank()) return emptyList()
             return try {
                 val arr = JSONArray(raw)
                 List(arr.length()) { i -> arr.optString(i, "") }.filter { it.isNotBlank() }
             } catch (_: Throwable) {
-                emptyList()
+                null
             }
         }
+
+        fun decodeStringListJson(raw: String): List<String> =
+            decodeStringListJsonOrNull(raw) ?: emptyList()
 
         fun encodeSourcesJson(sources: List<WebSource>): String {
             val arr = JSONArray()

@@ -309,12 +309,18 @@ class SqliteAgentDatabase(context: Context) :
         redactedPayloadJson: String,
         nowMs: Long,
     ): Boolean = inWriteTx { db ->
-        // Fail closed if task is missing, in RECONCILE_REQUIRED, or already has an unresolved uncertain_call_id
+        // Fail closed if task is missing, terminal, paused, in RECONCILE_REQUIRED, or already has
+        // an unresolved uncertain_call_id (#241.2).
         db.query(TABLE_TASKS, arrayOf("status", "uncertain_call_id"), "id = ?", arrayOf(taskId), null, null, null, "1").use { c ->
             if (!c.moveToFirst()) return@inWriteTx false
             val st = AgentTaskStatus.fromWire(c.getString(0))
             val existingUncertain = if (c.isNull(1)) null else c.getString(1)
-            if (st == AgentTaskStatus.RECONCILE_REQUIRED || !existingUncertain.isNullOrBlank()) {
+            if (st.isTerminal ||
+                st == AgentTaskStatus.RECONCILE_REQUIRED ||
+                st == AgentTaskStatus.PAUSED_RESUMABLE ||
+                st == AgentTaskStatus.PAUSED_SCREEN_LOCK ||
+                !existingUncertain.isNullOrBlank()
+            ) {
                 return@inWriteTx false
             }
         }
@@ -794,7 +800,12 @@ class InMemoryAgentStateStore : AgentStateStore {
         nowMs: Long,
     ): Boolean = withAtomic {
         val t = tasks[taskId] ?: return@withAtomic false
-        if (!t.uncertainCallId.isNullOrBlank() || t.status == AgentTaskStatus.RECONCILE_REQUIRED) {
+        if (!t.uncertainCallId.isNullOrBlank() ||
+            t.status.isTerminal ||
+            t.status == AgentTaskStatus.RECONCILE_REQUIRED ||
+            t.status == AgentTaskStatus.PAUSED_RESUMABLE ||
+            t.status == AgentTaskStatus.PAUSED_SCREEN_LOCK
+        ) {
             return@withAtomic false
         }
         val prevReq = requestsByCallId[callId]

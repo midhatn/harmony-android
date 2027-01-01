@@ -22,8 +22,13 @@ class HarmonyApprovalActionReceiver : BroadcastReceiver() {
         val appCtx = context?.applicationContext ?: return
         val incoming = intent ?: return
         val result = handleDecisionIntent(incoming, HarmonyApprovalNotificationBus.registry)
-        if (result.accepted && result.requestId.isNotEmpty()) {
-            HarmonyNotificationCenter.cancelToolApprovalNotification(appCtx, result.requestId)
+        if (shouldDismissNotificationAfterDispatch(result)) {
+            val hintNotifId = runCatching { incoming.getIntExtra(EXTRA_NOTIFICATION_ID, -1) }.getOrDefault(-1)
+            HarmonyNotificationCenter.cancelToolApprovalNotification(
+                context = appCtx,
+                requestId = result.requestId,
+                fallbackNotificationId = hintNotifId,
+            )
         }
     }
 
@@ -33,6 +38,22 @@ class HarmonyApprovalActionReceiver : BroadcastReceiver() {
         const val EXTRA_AUTH_TOKEN: String = "extra_approval_auth_token"
         const val EXTRA_GENERATION_ID: String = "extra_approval_generation_id"
         const val EXTRA_DECISION: String = "extra_approval_decision"
+        const val EXTRA_NOTIFICATION_ID: String = "extra_approval_notification_id"
+
+        /**
+         * Determines whether the notification-shade card should be dismissed after dispatch (#331):
+         * - Dismisses on `ACCEPTED` (decision delivered), `EXPIRED` (ticket pruned), and
+         *   `UNKNOWN_REQUEST` (already resolved / post-restart stale shade notification).
+         * - Security invariant: NEVER dismisses on `INVALID_TOKEN`, `STALE_GENERATION`,
+         *   `INVALID_ACTION`, `MISSING_FIELDS`, or `UNSUPPORTED_DECISION` so forged or stale
+         *   broadcasts cannot suppress an active valid approval prompt.
+         */
+        internal fun shouldDismissNotificationAfterDispatch(result: ApprovalDispatchResult): Boolean =
+            result.requestId.isNotEmpty() && (
+                result.accepted ||
+                    result.status == ApprovalDispatchStatus.EXPIRED ||
+                    result.status == ApprovalDispatchStatus.UNKNOWN_REQUEST
+                )
 
         fun buildDecisionIntent(
             context: Context,
@@ -40,6 +61,7 @@ class HarmonyApprovalActionReceiver : BroadcastReceiver() {
             authToken: String,
             generationId: Long,
             decisionWire: String,
+            notificationId: Int = -1,
         ): Intent = Intent(context.applicationContext, HarmonyApprovalActionReceiver::class.java).apply {
             action = ACTION_APPROVAL_DECISION
             data = Uri.parse(
@@ -49,6 +71,9 @@ class HarmonyApprovalActionReceiver : BroadcastReceiver() {
             putExtra(EXTRA_AUTH_TOKEN, authToken)
             putExtra(EXTRA_GENERATION_ID, generationId)
             putExtra(EXTRA_DECISION, decisionWire)
+            if (notificationId > 0) {
+                putExtra(EXTRA_NOTIFICATION_ID, notificationId)
+            }
         }
 
         /**

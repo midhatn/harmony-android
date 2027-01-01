@@ -7,13 +7,18 @@ import com.harmony.qwen4.engine.NdGuardNpuLease
 import com.harmony.qwen4.models.HarmonyPackCatalog
 import com.harmony.qwen4.video.VideoTimelineFormatter
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -33,6 +38,7 @@ import java.io.IOException
 import java.io.InputStreamReader
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
 enum class EndpointMode(val label: String) {
@@ -224,27 +230,60 @@ class HarmonyApiClient {
     internal val streamClient: OkHttpClient by lazy {
         sharedBaseOkHttpClient.newBuilder()
             .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.SECONDS) // Long-running SSE generation stream
+            // Bounded read deadline aligned with Engine E-3 periodic SSE `: keepalive\n\n` (5 s):
+            // keepalives reset the read timer across long prefill/decode while wedged sockets fail cleanly (#308).
+            .readTimeout(DEFAULT_LOCAL_STREAM_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
             .followRedirects(false)
             .followSslRedirects(false)
             .build()
     }
 
+    internal val remoteStreamClient: OkHttpClient by lazy {
+        sharedBaseOkHttpClient.newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(DEFAULT_REMOTE_STREAM_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
+
+    private fun resolveStreamClient(
+        endpointMode: EndpointMode,
+        readTimeoutMsOverride: Long?,
+    ): OkHttpClient {
+        if (readTimeoutMsOverride != null && readTimeoutMsOverride > 0L) {
+            return streamClient.newBuilder()
+                .readTimeout(readTimeoutMsOverride, TimeUnit.MILLISECONDS)
+                .build()
+        }
+        return if (endpointMode == EndpointMode.CUSTOM_URL) remoteStreamClient else streamClient
+    }
+
     private suspend inline fun <T> executeShortCancellable(
         req: Request,
-        block: (Response) -> T,
-    ): T {
+        crossinline block: (Response) -> T,
+    ): T = coroutineScope {
         val call = shortClient.newCall(req)
-        val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
-            if (cause != null) {
-                call.cancel()
+        val completed = AtomicBoolean(false)
+        val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                if (!completed.get()) {
+                    call.cancel()
+                }
             }
         }
-        return try {
-            call.execute().use(block)
+        try {
+            call.execute().use { resp ->
+                val result = block(resp)
+                completed.set(true)
+                result
+            }
         } finally {
-            cancelHandle.dispose()
+            cancelWatcher.cancel()
         }
     }
 
@@ -256,8 +295,9 @@ class HarmonyApiClient {
                 .get()
                 .build()
             executeShortCancellable(req) { resp ->
-                if (!resp.isSuccessful) return@withContext null
-                val body = readBoundedBodyString(resp, MAX_CONTROL_BODY_BYTES) ?: return@withContext null
+                if (!resp.isSuccessful) return@executeShortCancellable null
+                val body = readBoundedBodyString(resp, MAX_CONTROL_BODY_BYTES, failOnTruncation = true)
+                    ?: return@executeShortCancellable null
                 EngineTelemetry.fromJson(body, fallbackPort = port)
             }
         } catch (e: CancellationException) {
@@ -275,8 +315,9 @@ class HarmonyApiClient {
                 .get()
                 .build()
             executeShortCancellable(req) { resp ->
-                if (!resp.isSuccessful) return@withContext null
-                val body = readBoundedBodyString(resp, MAX_CONTROL_BODY_BYTES) ?: return@withContext null
+                if (!resp.isSuccessful) return@executeShortCancellable null
+                val body = readBoundedBodyString(resp, MAX_CONTROL_BODY_BYTES, failOnTruncation = true)
+                    ?: return@executeShortCancellable null
                 EngineTelemetry.fromJson(body, fallbackPort = port)
             }
         } catch (e: CancellationException) {
@@ -327,8 +368,10 @@ class HarmonyApiClient {
                 .post(body.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
             executeShortCancellable(req) { resp ->
-                if (!resp.isSuccessful) return@withContext ElasticShrinkResult(ok = false, action = "trim:$safeLevel")
-                parseElasticShrinkJson(readBoundedBodyString(resp, MAX_CONTROL_BODY_BYTES).orEmpty(), fallbackAction = "trim:$safeLevel")
+                if (!resp.isSuccessful) return@executeShortCancellable ElasticShrinkResult(ok = false, action = "trim:$safeLevel")
+                val bodyStr = readBoundedBodyString(resp, MAX_CONTROL_BODY_BYTES, failOnTruncation = true)
+                    ?: return@executeShortCancellable ElasticShrinkResult(ok = false, action = "trim:$safeLevel")
+                parseElasticShrinkJson(bodyStr, fallbackAction = "trim:$safeLevel")
             }
         } catch (e: CancellationException) {
             throw e
@@ -363,7 +406,9 @@ class HarmonyApiClient {
                 .build()
             shortClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return ElasticShrinkResult(ok = false, action = "trim:$safeLevel")
-                parseElasticShrinkJson(readBoundedBodyString(resp, MAX_CONTROL_BODY_BYTES).orEmpty(), fallbackAction = "trim:$safeLevel")
+                val bodyStr = readBoundedBodyString(resp, MAX_CONTROL_BODY_BYTES, failOnTruncation = true)
+                    ?: return ElasticShrinkResult(ok = false, action = "trim:$safeLevel")
+                parseElasticShrinkJson(bodyStr, fallbackAction = "trim:$safeLevel")
             }
         } catch (_: Throwable) {
             ElasticShrinkResult(ok = false, action = "trim:$safeLevel")
@@ -388,8 +433,10 @@ class HarmonyApiClient {
                 .post("""{"action":"shrink"}""".toRequestBody(JSON_MEDIA_TYPE))
                 .build()
             executeShortCancellable(req) { resp ->
-                if (!resp.isSuccessful) return@withContext ElasticShrinkResult(ok = false, action = "shrink")
-                parseElasticShrinkJson(readBoundedBodyString(resp, MAX_CONTROL_BODY_BYTES).orEmpty(), fallbackAction = "shrink")
+                if (!resp.isSuccessful) return@executeShortCancellable ElasticShrinkResult(ok = false, action = "shrink")
+                val bodyStr = readBoundedBodyString(resp, MAX_CONTROL_BODY_BYTES, failOnTruncation = true)
+                    ?: return@executeShortCancellable ElasticShrinkResult(ok = false, action = "shrink")
+                parseElasticShrinkJson(bodyStr, fallbackAction = "shrink")
             }
         } catch (e: CancellationException) {
             throw e
@@ -415,8 +462,10 @@ class HarmonyApiClient {
                 .post("""{"action":"reclaim"}""".toRequestBody(JSON_MEDIA_TYPE))
                 .build()
             executeShortCancellable(req) { resp ->
-                if (!resp.isSuccessful) return@withContext ElasticShrinkResult(ok = false, action = "reclaim")
-                parseElasticShrinkJson(readBoundedBodyString(resp, MAX_CONTROL_BODY_BYTES).orEmpty(), fallbackAction = "reclaim")
+                if (!resp.isSuccessful) return@executeShortCancellable ElasticShrinkResult(ok = false, action = "reclaim")
+                val bodyStr = readBoundedBodyString(resp, MAX_CONTROL_BODY_BYTES, failOnTruncation = true)
+                    ?: return@executeShortCancellable ElasticShrinkResult(ok = false, action = "reclaim")
+                parseElasticShrinkJson(bodyStr, fallbackAction = "reclaim")
             }
         } catch (e: CancellationException) {
             throw e
@@ -476,7 +525,9 @@ class HarmonyApiClient {
 
                     override fun onResponse(call: Call, response: Response) {
                         val parsed = response.use { resp ->
-                            val rawBody = runCatching { readBoundedBodyString(resp, MAX_CONTROL_BODY_BYTES) }.getOrNull()
+                            val rawBody = runCatching {
+                                readBoundedBodyString(resp, MAX_CONTROL_BODY_BYTES, failOnTruncation = true)
+                            }.getOrNull()
                             parsePrewarmResponse(
                                 httpCode = resp.code,
                                 rawBody = rawBody,
@@ -513,6 +564,7 @@ class HarmonyApiClient {
         v8AutoEffort: Boolean? = null,
         v8NoiseGate: Boolean? = null,
         v8UseNotes: Boolean? = null,
+        readTimeoutMsOverride: Long? = null,
     ): Flow<ChatStreamEvent> {
         if (endpoint.mode == EndpointMode.DEMO_REPLAY) {
             return streamDemoPreview(messages = messages, reasoningEffort = reasoningEffort)
@@ -558,81 +610,116 @@ class HarmonyApiClient {
                 .post(payload.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
 
-            val call = streamClient.newCall(req)
-            val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
-                if (cause != null) {
-                    call.cancel()
-                }
-            }
-            var sawAnyStreamEvent = false
+            val activeStreamClient = resolveStreamClient(endpoint.mode, readTimeoutMsOverride)
+            val call = activeStreamClient.newCall(req)
             val isLocalNpu = endpoint.mode == EndpointMode.LOCAL_NPU
             val estimatedPromptTokens = if (isLocalNpu) estimateLocalPromptTokens(messages) else 0
-            var ndGuardTurnRecorded = false
-            if (isLocalNpu && estimatedPromptTokens >= NdGuardNpuLease.DEFAULT_LONG_PROMPT_TOKEN_THRESHOLD) {
-                NdGuardNpuLease.shared.recordInferenceTurn(estimatedPromptTokens)
-                ndGuardTurnRecorded = true
-            }
-            try {
-                call.execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        val errBody = readBoundedBodyString(resp, MAX_ERROR_BODY_BYTES).orEmpty().take(300)
-                        val cls = classifyHttpErrorResponse(
-                            httpCode = resp.code,
-                            dispatchHeader = resp.header(HEADER_HARMONY_DISPATCH),
-                            engineEpochHeader = resp.header(HEADER_HARMONY_ENGINE_EPOCH),
-                            rawBody = errBody,
-                        )
-                        emit(
-                            ChatStreamEvent.Error(
-                                message = "HTTP ${resp.code}: ${errBody.ifBlank { resp.message }}",
-                                httpCode = cls.httpCode,
-                                dispatched = cls.dispatched,
-                                engineEpoch = cls.engineEpoch,
-                                safeResourceWaiting = cls.safeResourceWaiting,
-                                interrupted = false,
-                            ),
-                        )
-                        return@flow
-                    }
-                    val body = resp.body ?: run {
-                        emit(ChatStreamEvent.Error("Empty response stream"))
-                        return@flow
-                    }
-                    // Zero-lock bulk Okio BufferedSource SSE reader ([P0-4] / [D2-6]): avoids
-                    // InputStreamReader + BufferedReader double buffering & per-char synchronized read().
-                    readSseStream(
-                        source = body.source(),
-                        port = endpoint.localPort,
-                        onEventObserved = { sawAnyStreamEvent = true },
-                        emitEvent = { ev ->
-                            if (isLocalNpu && !ndGuardTurnRecorded && ev is ChatStreamEvent.UsageUpdate && ev.promptTokens > 0) {
-                                NdGuardNpuLease.shared.recordInferenceTurn(ev.promptTokens)
-                                ndGuardTurnRecorded = true
-                            }
-                            emit(ev)
-                        },
-                    )
-                }
-            } catch (t: Throwable) {
-                if (t is CancellationException) throw t
-                // Mid-stream disconnect: assume dispatched == true (NEVER blind-replay!)
-                emit(
-                    ChatStreamEvent.Error(
-                        message = t.message ?: t::class.java.simpleName,
-                        httpCode = 0,
-                        dispatched = true,
-                        engineEpoch = 0L,
-                        safeResourceWaiting = false,
-                        interrupted = sawAnyStreamEvent,
-                    ),
-                )
-            } finally {
-                if (isLocalNpu && !ndGuardTurnRecorded && sawAnyStreamEvent) {
-                    NdGuardNpuLease.shared.recordInferenceTurn(estimatedPromptTokens)
-                }
-                cancelHandle.dispose()
-            }
+            executeStreamingCall(
+                call = call,
+                port = endpoint.localPort,
+                isLocalNpu = isLocalNpu,
+                estimatedPromptTokens = estimatedPromptTokens,
+            )
         }.flowOn(Dispatchers.IO)
+    }
+
+    private suspend fun FlowCollector<ChatStreamEvent>.executeStreamingCall(
+        call: Call,
+        port: Int,
+        isLocalNpu: Boolean,
+        estimatedPromptTokens: Int,
+    ) {
+        var sawAnyStreamEvent = false
+        var ndGuardTurnRecorded = false
+        if (isLocalNpu && estimatedPromptTokens >= NdGuardNpuLease.DEFAULT_LONG_PROMPT_TOKEN_THRESHOLD) {
+            NdGuardNpuLease.shared.recordInferenceTurn(estimatedPromptTokens)
+            ndGuardTurnRecorded = true
+        }
+        try {
+            // UNDISPATCHED awaitCancellation() watcher fires call.cancel() IMMEDIATELY when
+            // the collector cancels while blocked inside call.execute() or body.source().read(),
+            // eliminating the default invokeOnCompletion(onCancelling=false) deadlock (#308).
+            coroutineScope {
+                val callCompleted = AtomicBoolean(false)
+                val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        if (!callCompleted.get()) {
+                            call.cancel()
+                        }
+                    }
+                }
+                try {
+                    call.execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            val errBody = readBoundedBodyString(resp, MAX_ERROR_BODY_BYTES).orEmpty().take(300)
+                            val cls = classifyHttpErrorResponse(
+                                httpCode = resp.code,
+                                dispatchHeader = resp.header(HEADER_HARMONY_DISPATCH),
+                                engineEpochHeader = resp.header(HEADER_HARMONY_ENGINE_EPOCH),
+                                rawBody = errBody,
+                            )
+                            currentCoroutineContext().ensureActive()
+                            emit(
+                                ChatStreamEvent.Error(
+                                    message = "HTTP ${resp.code}: ${errBody.ifBlank { resp.message }}",
+                                    httpCode = cls.httpCode,
+                                    dispatched = cls.dispatched,
+                                    engineEpoch = cls.engineEpoch,
+                                    safeResourceWaiting = cls.safeResourceWaiting,
+                                    interrupted = false,
+                                ),
+                            )
+                            callCompleted.set(true)
+                            return@use
+                        }
+                        val body = resp.body ?: run {
+                            currentCoroutineContext().ensureActive()
+                            emit(ChatStreamEvent.Error("Empty response stream"))
+                            callCompleted.set(true)
+                            return@use
+                        }
+                        // Zero-lock bulk Okio BufferedSource SSE reader ([P0-4] / [D2-6]): avoids
+                        // InputStreamReader + BufferedReader double buffering & per-char synchronized read().
+                        readSseStream(
+                        source = body.source(),
+                            port = port,
+                            onEventObserved = { sawAnyStreamEvent = true },
+                            emitEvent = { ev ->
+                                if (isLocalNpu && !ndGuardTurnRecorded && ev is ChatStreamEvent.UsageUpdate && ev.promptTokens > 0) {
+                                    NdGuardNpuLease.shared.recordInferenceTurn(ev.promptTokens)
+                                    ndGuardTurnRecorded = true
+                                }
+                                emit(ev)
+                            },
+                        )
+                        callCompleted.set(true)
+                    }
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    // Never convert cancellation-induced SocketException/IOException into a synthetic Error (#308).
+                    currentCoroutineContext().ensureActive()
+                    // Mid-stream disconnect or read stall timeout: assume dispatched == true (NEVER blind-replay!)
+                    emit(
+                        ChatStreamEvent.Error(
+                            message = t.message ?: t::class.java.simpleName,
+                            httpCode = 0,
+                            dispatched = true,
+                            engineEpoch = 0L,
+                            safeResourceWaiting = false,
+                            interrupted = sawAnyStreamEvent || t is java.net.SocketTimeoutException,
+                        ),
+                    )
+                } finally {
+                    cancelWatcher.cancel()
+                }
+            }
+        } finally {
+            if (isLocalNpu && !ndGuardTurnRecorded && sawAnyStreamEvent) {
+                NdGuardNpuLease.shared.recordInferenceTurn(estimatedPromptTokens)
+            }
+        }
     }
 
     /**
@@ -711,6 +798,9 @@ class HarmonyApiClient {
 
         const val MAX_CONTROL_BODY_BYTES = 256 * 1024
         const val MAX_ERROR_BODY_BYTES = 4 * 1024
+        const val DEFAULT_LOCAL_STREAM_READ_TIMEOUT_MS = 45_000L
+        const val DEFAULT_REMOTE_STREAM_READ_TIMEOUT_MS = 90_000L
+        const val VIDEO_VOLUME_PIXELS_PER_TOKEN = 2_048L // 2 * 32 * 32 merged video volume px (Engine E-3 #304)
 
         /**
          * Conservative UTF-16 character + vision-frame prompt token estimator for NDGuard
@@ -734,21 +824,50 @@ class HarmonyApiClient {
         const val VIDEO_MIN_TOKENS = 384
         const val VIDEO_MAX_TOKENS = 1536
 
-        internal fun readBoundedBodyString(resp: Response, maxBytes: Int): String? {
+        internal data class BoundedBodyStringResult(
+            val text: String,
+            val truncated: Boolean,
+        )
+
+        /**
+         * Reads up to [maxBytes] from [resp] with a `+1`-byte overflow probe and UTF-8 boundary
+         * trimming when truncated (#347).
+         */
+        internal fun readBoundedBodyStringWithStatus(resp: Response, maxBytes: Int): BoundedBodyStringResult? {
             val body = resp.body ?: return null
+            val safeMax = maxBytes.coerceAtLeast(0)
             val out = ByteArrayOutputStream()
             val buf = ByteArray(4096)
             var total = 0
+            var truncated = false
             body.byteStream().use { ins ->
-                while (total < maxBytes) {
-                    val toRead = minOf(buf.size, maxBytes - total)
+                while (total < safeMax) {
+                    val toRead = minOf(buf.size, safeMax - total)
                     val n = ins.read(buf, 0, toRead)
                     if (n <= 0) break
                     out.write(buf, 0, n)
                     total += n
                 }
+                if (total == safeMax) {
+                    truncated = runCatching { ins.read() != -1 }.getOrDefault(false)
+                }
             }
-            return out.toString(Charsets.UTF_8.name())
+            val raw = out.toByteArray()
+            val safeBytes = if (truncated) WebResearchEngine.trimTrailingIncompleteUtf8(raw) else raw
+            return BoundedBodyStringResult(
+                text = String(safeBytes, Charsets.UTF_8),
+                truncated = truncated,
+            )
+        }
+
+        internal fun readBoundedBodyString(
+            resp: Response,
+            maxBytes: Int,
+            failOnTruncation: Boolean = false,
+        ): String? {
+            val res = readBoundedBodyStringWithStatus(resp, maxBytes) ?: return null
+            if (failOnTruncation && res.truncated) return null
+            return res.text
         }
 
         private const val LF_BYTE: Byte = '\n'.code.toByte()
@@ -850,6 +969,9 @@ class HarmonyApiClient {
             val temporalPairs = (totalVideoFrames.coerceAtLeast(2) + 1) / 2
             return (safePerImage * temporalPairs).coerceIn(VIDEO_MIN_TOKENS, VIDEO_MAX_TOKENS)
         }
+
+        fun computeVideoMaxPixels(videoTokenBudget: Int): Long =
+            videoTokenBudget.coerceIn(VIDEO_MIN_TOKENS, VIDEO_MAX_TOKENS).toLong() * VIDEO_VOLUME_PIXELS_PER_TOKEN
 
         fun buildTrimRequestJson(
             level: String = "moderate",
@@ -993,6 +1115,10 @@ class HarmonyApiClient {
                         )
                     }
                     if (visionMaxTokens != null && messages.any { it.attachments.isNotEmpty() }) {
+                        val safePerImage = visionMaxTokens.coerceAtLeast(32)
+                        // Always preserve per-image vision_max_tokens so still images in mixed/multi-turn
+                        // video threads are never inflated 4x-16x (#304).
+                        put("vision_max_tokens", safePerImage)
                         val maxVideoFrames = messages
                             .asSequence()
                             .flatMap { it.attachments.asSequence() }
@@ -1000,13 +1126,9 @@ class HarmonyApiClient {
                             .maxOfOrNull { it.dataUris.size }
                             ?: 0
                         if (maxVideoFrames > 0) {
-                            val videoBudget = computeVideoTokenBudget(visionMaxTokens, maxVideoFrames)
+                            val videoBudget = computeVideoTokenBudget(safePerImage, maxVideoFrames)
                             put("video_max_tokens", videoBudget)
-                            // Also scale vision_max_tokens for backward compatibility with native engines
-                            // that derive 3D video pixel volume directly from vision_max_tokens.
-                            put("vision_max_tokens", videoBudget)
-                        } else {
-                            put("vision_max_tokens", visionMaxTokens.coerceAtLeast(32))
+                            put("video_max_pixels", computeVideoMaxPixels(videoBudget))
                         }
                     }
                     put("draft_adaptive", draftAdaptive)

@@ -722,12 +722,14 @@ object HarmonyNotificationCenter {
                     ticket = ticket,
                     decisionWire = ApprovalTicketRegistry.DECISION_APPROVE,
                     requestCode = baseReqCode,
+                    notificationId = notifId,
                 )
                 val denyPi = buildApprovalActionPendingIntent(
                     context = appCtx,
                     ticket = ticket,
                     decisionWire = ApprovalTicketRegistry.DECISION_DENY,
                     requestCode = baseReqCode + 1,
+                    notificationId = notifId,
                 )
                 val approveAction = NotificationCompat.Action.Builder(
                     0,
@@ -754,15 +756,46 @@ object HarmonyNotificationCenter {
         }
     }
 
-    fun cancelToolApprovalNotification(context: Context, requestId: String) {
+    internal fun trackedApprovalNotificationCount(): Int = approvalNotifIdsByRequest.size
+
+    internal fun currentApprovalNotificationSeq(): Int = approvalNotifIdSeq.get()
+
+    internal fun removeTrackedApprovalNotificationId(requestId: String): Int? {
+        val cleanId = requestId.trim()
+        if (cleanId.isEmpty()) return null
+        return approvalNotifIdsByRequest.remove(cleanId)
+    }
+
+    fun cancelToolApprovalNotification(
+        context: Context,
+        requestId: String,
+        fallbackNotificationId: Int = -1,
+    ) {
         val cleanId = requestId.trim()
         if (cleanId.isEmpty()) return
         removeDeferredUnlockEntry("approval:$cleanId")
+        // Never call approvalNotificationId(cleanId) on a miss — that would permanently leak a map
+        // entry and advance approvalNotifIdSeq (#243.5). Instead, remove tracked ID if present and
+        // otherwise cancel by fallback ID or activeNotifications tag scan for post-restart cleanup (#331).
+        val trackedId = approvalNotifIdsByRequest.remove(cleanId)
+        val tag = approvalNotificationTag(cleanId)
         runCatching {
             val nm = context.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 ?: return
-            val notifId = approvalNotifIdsByRequest.remove(cleanId) ?: approvalNotificationId(cleanId)
-            nm.cancel(approvalNotificationTag(cleanId), notifId)
+            if (trackedId != null) {
+                nm.cancel(tag, trackedId)
+                return
+            }
+            if (fallbackNotificationId > 0) {
+                nm.cancel(tag, fallbackNotificationId)
+            }
+            runCatching {
+                nm.activeNotifications?.forEach { sbn ->
+                    if (sbn.tag == tag) {
+                        nm.cancel(sbn.tag, sbn.id)
+                    }
+                }
+            }
         }
     }
 
@@ -785,6 +818,7 @@ object HarmonyNotificationCenter {
         ticket: ApprovalNotificationTicket,
         decisionWire: String,
         requestCode: Int,
+        notificationId: Int = -1,
     ): PendingIntent {
         val intent = HarmonyApprovalActionReceiver.buildDecisionIntent(
             context = context,
@@ -792,6 +826,7 @@ object HarmonyNotificationCenter {
             authToken = ticket.authToken,
             generationId = ticket.generationId,
             decisionWire = decisionWire,
+            notificationId = notificationId,
         )
         return PendingIntent.getBroadcast(
             context,
