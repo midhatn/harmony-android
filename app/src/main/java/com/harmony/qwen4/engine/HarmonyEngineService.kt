@@ -44,6 +44,7 @@ import com.harmony.qwen4.models.SafZeroCopyMountSession
 import com.harmony.qwen4.service.HarmonyImageService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -83,7 +84,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class HarmonyEngineService : Service() {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val coroutineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        if (throwable is CancellationException) return@CoroutineExceptionHandler
+        handleUnexpectedStartupFailure(throwable)
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + coroutineExceptionHandler)
     private var monitorJob: Job? = null
     private var startJob: Job? = null
     private var probeJob: Job? = null
@@ -137,8 +143,11 @@ class HarmonyEngineService : Service() {
     @Volatile
     private var activeImageServiceMessenger: Messenger? = null
 
+    private val powerLockMutex = Any()
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastWakeLockAcquireElapsedMs: Long = 0L
+
+    @Volatile
     private var lastWakeLockInGrace: Boolean = false
     private var wifiLock: WifiManager.WifiLock? = null
     private var thermalListener: PowerManager.OnThermalStatusChangedListener? = null
@@ -146,6 +155,33 @@ class HarmonyEngineService : Service() {
 
     @Volatile
     private var activeNpuLeaseToken: NpuLeaseToken? = null
+
+    private fun releaseLlmNpuLease() {
+        val tok = activeNpuLeaseToken
+        activeNpuLeaseToken = null
+        NdGuardNpuLease.shared.release(tok)
+        NdGuardNpuLease.shared.releaseIfOwnedBy(NpuTenant.LLM_ENGINE)
+    }
+
+    private fun handleUnexpectedStartupFailure(t: Throwable) {
+        runCatching {
+            android.util.Log.e("HarmonyEngineService", "Engine coroutine failed unexpectedly", t)
+        }
+        if (!attachedExternal && HarmonyNative.safeIsRunning()) {
+            runCatching { HarmonyNative.safeStopServer() }
+        }
+        releaseLlmNpuLease()
+        closeActiveSafMountSession()
+        if (lkgHookLazy.isInitialized()) {
+            lkgHook.finishActiveBoot(EngineExitKind.STARTUP_CRASH)
+        }
+        if (!stopping.get()) {
+            failAndStop(
+                "Harmony Engine Error",
+                t.message?.takeIf { it.isNotBlank() } ?: "Engine startup failed (${t::class.java.simpleName})",
+            )
+        }
+    }
 
     private val thermalForwardLock = Any()
 
@@ -296,7 +332,9 @@ class HarmonyEngineService : Service() {
                     stopping.set(false)
                     nativeStopDispatched.set(false)
                     pendingLocalApiRebindAfterHandoff = false
-                    wakeLockGracePolicy.reset()
+                    synchronized(powerLockMutex) {
+                        wakeLockGracePolicy.reset()
+                    }
                     generationFence.nextGeneration()
                     lastStartConfig = cfg
                     activePort = cfg.port
@@ -402,22 +440,29 @@ class HarmonyEngineService : Service() {
         prevStartJob?.cancel()
         monitorJob?.cancel()
         startJob = scope.launch {
-            prevStartJob?.cancelAndJoin()
-            currentCoroutineContext().ensureActive()
-            if (lkgHookLazy.isInitialized()) {
-                lkgHook.finishActiveBoot(EngineExitKind.HEALTHY_STOP)
+            try {
+                prevStartJob?.cancelAndJoin()
+                currentCoroutineContext().ensureActive()
+                if (lkgHookLazy.isInitialized()) {
+                    lkgHook.finishActiveBoot(EngineExitKind.HEALTHY_STOP)
+                }
+                generationFence.nextGeneration()
+                recordProcessBreadcrumb("phase=RECONFIG_API;host=$newBindHost;port=$newPort")
+                updateNotificationIfChanged(
+                    title = "$activeModelLabel • Reconfiguring API…",
+                    text = "Rebinding $newBindHost:$newPort/v1…",
+                )
+                broadcastState(running = false, loadStage = "Rebinding local API ($newBindHost:$newPort)…")
+                HarmonyNative.safeStopServer()
+                releaseLlmNpuLease()
+                closeActiveSafMountSession()
+                currentCoroutineContext().ensureActive()
+                runEngineStartup(updatedStart)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                handleUnexpectedStartupFailure(t)
             }
-            generationFence.nextGeneration()
-            recordProcessBreadcrumb("phase=RECONFIG_API;host=$newBindHost;port=$newPort")
-            updateNotificationIfChanged(
-                title = "$activeModelLabel • Reconfiguring API…",
-                text = "Rebinding $newBindHost:$newPort/v1…",
-            )
-            broadcastState(running = false, loadStage = "Rebinding local API ($newBindHost:$newPort)…")
-            HarmonyNative.safeStopServer()
-            closeActiveSafMountSession()
-            currentCoroutineContext().ensureActive()
-            runEngineStartup(updatedStart)
         }
     }
 
@@ -443,8 +488,14 @@ class HarmonyEngineService : Service() {
     private fun launchEngine(cfg: StartConfig) {
         val prevStartJob = startJob
         startJob = scope.launch {
-            prevStartJob?.cancelAndJoin()
-            runEngineStartup(cfg)
+            try {
+                prevStartJob?.cancelAndJoin()
+                runEngineStartup(cfg)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                handleUnexpectedStartupFailure(t)
+            }
         }
     }
 
@@ -453,6 +504,14 @@ class HarmonyEngineService : Service() {
         if (stopping.get()) return
         // Serialize behind any in-flight native teardown from a prior Stop/onDestroy in the warm :engine process.
         awaitInFlightNativeStop()
+        // Stop any live native server strictly BEFORE closing SAF /proc/self/fd/<N> descriptors (#242.2).
+        if (HarmonyNative.safeIsRunning()) {
+            if (lkgHookLazy.isInitialized()) {
+                lkgHook.finishActiveBoot(EngineExitKind.HEALTHY_STOP)
+            }
+            runCatching { HarmonyNative.safeStopServer() }
+            releaseLlmNpuLease()
+        }
         closeActiveSafMountSession()
         currentCoroutineContext().ensureActive()
         if (stopping.get()) return
@@ -656,14 +715,16 @@ class HarmonyEngineService : Service() {
             if (enteredNativeStart && HarmonyNative.safeIsRunning()) {
                 runCatching { HarmonyNative.safeStopServer() }
             }
+            releaseLlmNpuLease()
             closeActiveSafMountSession()
+            if (t is CancellationException && lkgHookLazy.isInitialized()) {
+                lkgHook.finishActiveBoot(EngineExitKind.HEALTHY_STOP)
+            }
             throw t
         }
 
         if (!currentCoroutineContext().isActive || stopping.get()) {
-            NdGuardNpuLease.shared.release(activeNpuLeaseToken)
-            NdGuardNpuLease.shared.releaseIfOwnedBy(NpuTenant.LLM_ENGINE)
-            activeNpuLeaseToken = null
+            releaseLlmNpuLease()
             lkgHook.finishActiveBoot(EngineExitKind.HEALTHY_STOP)
             if (rc == 0 || HarmonyNative.safeIsRunning()) {
                 HarmonyNative.safeStopServer()
@@ -675,9 +736,7 @@ class HarmonyEngineService : Service() {
 
         if (rc != 0) {
             closeActiveSafMountSession()
-            NdGuardNpuLease.shared.release(activeNpuLeaseToken)
-            NdGuardNpuLease.shared.releaseIfOwnedBy(NpuTenant.LLM_ENGINE)
-            activeNpuLeaseToken = null
+            releaseLlmNpuLease()
             lkgHook.finishActiveBoot(EngineExitKind.STARTUP_CRASH)
             val nativeErr = HarmonyNative.nativeLoadError
             val telemetryErr = runCatching {
@@ -900,56 +959,66 @@ class HarmonyEngineService : Service() {
             isBusy = busy,
             isCharging = charging,
         )
-        val nowElapsed = SystemClock.elapsedRealtime()
-        val graceDecision = wakeLockGracePolicy.evaluate(
-            engineRunning = engineRunning,
-            baseShouldHold = baseHoldWake,
-            explicitStop = stopping.get(),
-            nowElapsedMs = nowElapsed,
-        )
-        if (graceDecision.shouldHold) {
-            if (wakeLock == null) {
-                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-                wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HarmonyQwen4::InferenceWake")?.apply {
-                    setReferenceCounted(false)
-                }
-            }
-            val needsRenew = BoundedWakeLockGracePolicy.shouldRenewWakeLock(
-                isHeld = wakeLock?.isHeld == true,
-                inGraceWindow = graceDecision.inGraceWindow,
-                wasInGraceWindow = lastWakeLockInGrace,
+        synchronized(powerLockMutex) {
+            val nowElapsed = SystemClock.elapsedRealtime()
+            val graceDecision = wakeLockGracePolicy.evaluate(
+                engineRunning = engineRunning,
+                baseShouldHold = baseHoldWake,
+                explicitStop = stopping.get(),
                 nowElapsedMs = nowElapsed,
-                lastAcquireElapsedMs = lastWakeLockAcquireElapsedMs,
-                renewIntervalMs = WAKELOCK_RENEW_INTERVAL_MS,
             )
-            if (needsRenew) {
-                wakeLock?.acquire(graceDecision.acquireTimeoutMs)
-                lastWakeLockAcquireElapsedMs = nowElapsed
-            }
-            lastWakeLockInGrace = graceDecision.inGraceWindow
-
-            if (lanMode) {
-                if (wifiLock == null) {
-                    val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-                    @Suppress("DEPRECATION")
-                    val mode = WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                    wifiLock = wm?.createWifiLock(mode, "HarmonyQwen4::LanLowLatency")?.apply {
+            if (graceDecision.shouldHold) {
+                if (wakeLock == null) {
+                    val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HarmonyQwen4::InferenceWake")?.apply {
                         setReferenceCounted(false)
                     }
                 }
-                if (wifiLock?.isHeld == false) {
-                    wifiLock?.acquire()
+                val wl = wakeLock
+                val needsRenew = BoundedWakeLockGracePolicy.shouldRenewWakeLock(
+                    isHeld = wl?.isHeld == true,
+                    inGraceWindow = graceDecision.inGraceWindow,
+                    wasInGraceWindow = lastWakeLockInGrace,
+                    nowElapsedMs = nowElapsed,
+                    lastAcquireElapsedMs = lastWakeLockAcquireElapsedMs,
+                    renewIntervalMs = WAKELOCK_RENEW_INTERVAL_MS,
+                )
+                if (needsRenew && wl != null) {
+                    wl.acquire(graceDecision.acquireTimeoutMs)
+                    lastWakeLockAcquireElapsedMs = nowElapsed
+                }
+                lastWakeLockInGrace = graceDecision.inGraceWindow
+
+                if (lanMode) {
+                    if (wifiLock == null) {
+                        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                        @Suppress("DEPRECATION")
+                        val mode = WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                        wifiLock = wm?.createWifiLock(mode, "HarmonyQwen4::LanLowLatency")?.apply {
+                            setReferenceCounted(false)
+                        }
+                    }
+                    val wfl = wifiLock
+                    if (wfl != null && !wfl.isHeld) {
+                        wfl.acquire()
+                    }
+                } else {
+                    releaseWifiLockLocked()
                 }
             } else {
-                releaseWifiLock()
+                releaseWakeLockLocked()
+                releaseWifiLockLocked()
             }
-        } else {
-            releaseWakeLock()
-            releaseWifiLock()
         }
     }
 
     private fun releaseWakeLock() {
+        synchronized(powerLockMutex) {
+            releaseWakeLockLocked()
+        }
+    }
+
+    private fun releaseWakeLockLocked() {
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (_: Throwable) {
@@ -962,6 +1031,12 @@ class HarmonyEngineService : Service() {
     }
 
     private fun releaseWifiLock() {
+        synchronized(powerLockMutex) {
+            releaseWifiLockLocked()
+        }
+    }
+
+    private fun releaseWifiLockLocked() {
         try {
             if (wifiLock?.isHeld == true) wifiLock?.release()
         } catch (_: Throwable) {
@@ -1159,15 +1234,27 @@ class HarmonyEngineService : Service() {
             profileRequiredMemMb = imgProfile.requiredMemMb,
         )
 
-        stopping.set(false)
-        nativeStopDispatched.set(false)
-        enterForeground(
-            title = "Harmony Image Engine",
-            text = "Preparing image engine…",
-        )
-        imageHandoffInProgress = true
+        val admitted = synchronized(lifecycleLock) {
+            if (imageHandoffInProgress) {
+                false
+            } else {
+                stopping.set(false)
+                nativeStopDispatched.set(false)
+                generationFence.nextGeneration()
+                enterForeground(
+                    title = "Harmony Image Engine",
+                    text = "Preparing image engine…",
+                )
+                imageHandoffInProgress = true
+                true
+            }
+        }
+        if (!admitted) {
+            broadcastImageResult(jobId, success = false, outPngPath = "", errorMsg = "Another hardware-lease stage is already active")
+            return
+        }
 
-        imageHandoffJob = scope.launch {
+        val launchedHandoffJob = scope.launch {
             val lease = HardwareLeaseMachine()
             lease.transitionTo(HardwareLeaseState.RUNNING_STAGE)
             // Strict zero-disk Incognito: statePath = "" skips .q4state UFS write completely!
@@ -1229,18 +1316,28 @@ class HarmonyEngineService : Service() {
                     lease.transitionTo(HardwareLeaseState.SUSPENDING)
                     recordProcessBreadcrumb("phase=SUSPENDING;incog=$isIncognito")
                     broadcastImageProgress(jobId, ImageHandoffPhase.SUSPENDING_ENGINE.wire, 0, steps)
-                    val sRc = HarmonyNative.safeSuspendEngine(suspendStatePath, 8_000)
-                    if (sRc == 0) {
-                        usedNativeSuspend = true
-                    } else if (sRc == HarmonyNative.RC_SUSPEND_UNSUPPORTED) {
-                        HarmonyNative.safeStopServer()
-                        closeActiveSafMountSession()
-                    } else {
-                        throw IllegalStateException("Could not suspend Qwen4 engine cleanly (rc=$sRc)")
+                    try {
+                        val sRc = HarmonyNative.safeSuspendEngine(suspendStatePath, 8_000)
+                        if (sRc == 0) {
+                            usedNativeSuspend = true
+                        } else if (sRc == HarmonyNative.RC_SUSPEND_UNSUPPORTED) {
+                            runCatching { HarmonyNative.safeStopServer() }
+                            closeActiveSafMountSession()
+                        } else {
+                            lease.transitionTo(HardwareLeaseState.FAILED)
+                            throw IllegalStateException("Could not suspend Qwen4 engine cleanly (rc=$sRc)")
+                        }
+                        releaseLlmNpuLease()
+                    } catch (t: Throwable) {
+                        if (!usedNativeSuspend) {
+                            // Fail closed (#316): stop native server, close SAF mount FDs, and release
+                            // LLM_ENGINE NPU lease before aborting so neither server nor lease leaks.
+                            runCatching { HarmonyNative.safeStopServer() }
+                            closeActiveSafMountSession()
+                        }
+                        releaseLlmNpuLease()
+                        throw t
                     }
-                    NdGuardNpuLease.shared.release(activeNpuLeaseToken)
-                    NdGuardNpuLease.shared.releaseIfOwnedBy(NpuTenant.LLM_ENGINE)
-                    activeNpuLeaseToken = null
                     recordProcessBreadcrumb("phase=PHASE_SUSPENDED")
                     broadcastImageProgress(jobId, ImageHandoffPhase.PHASE_SUSPENDED.wire, 0, steps)
                 }
@@ -1520,6 +1617,7 @@ class HarmonyEngineService : Service() {
                                     }
                                     if (resumed && !stopping.get() && scope.isActive) {
                                         broadcastState(running = true, attached = false, loadStage = "4/4 Ready")
+                                        startMonitorLoop(startedGeneration = generationFence.currentGeneration())
                                     } else if (!resumed && !stopping.get() && scope.isActive) {
                                         if (resumeLease.token != null) {
                                             NdGuardNpuLease.shared.release(resumeLease.token)
@@ -1550,7 +1648,9 @@ class HarmonyEngineService : Service() {
                             clearOrphanedSuspendState(cacheDir)
                         }
                         lease.resetToIdle()
-                        imageHandoffInProgress = false
+                        synchronized(lifecycleLock) {
+                            imageHandoffInProgress = false
+                        }
                         broadcastImageResult(
                             jobId = jobId,
                             success = resultSuccess,
@@ -1568,6 +1668,12 @@ class HarmonyEngineService : Service() {
                         }
                     }
                 }
+            }
+        }
+        synchronized(lifecycleLock) {
+            imageHandoffJob = launchedHandoffJob
+            if (stopping.get()) {
+                launchedHandoffJob.cancel()
             }
         }
     }
@@ -1661,6 +1767,7 @@ class HarmonyEngineService : Service() {
             stopping.set(true)
             pendingLocalApiRebindAfterHandoff = false
             apiHubKeepAwake = false
+            imageHandoffJob?.cancel()
             monitorJob?.cancel()
             startJob?.cancel()
             shouldDispatchNativeStop = !attachedExternal
@@ -1679,6 +1786,7 @@ class HarmonyEngineService : Service() {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
+        cancelActiveImageHandoff()
         if (shouldDispatchNativeStop) {
             dispatchNativeStopAsync()
         }

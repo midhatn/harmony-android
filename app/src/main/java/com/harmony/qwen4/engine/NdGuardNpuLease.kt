@@ -128,7 +128,7 @@ class NdGuardNpuLease(
     private val leaseCounter = AtomicLong(0L)
 
     private var currentToken: NpuLeaseToken? = null
-    private var currentReleaseCallback: (() -> Unit)? = null
+    private val currentReleaseCallbacks = ArrayList<() -> Unit>()
     private var remotePrimaryOwner: NpuTenant? = null
     private var remotePrimaryEpoch: Long = 0L
     private var epoch: Long = 0L
@@ -204,8 +204,10 @@ class NdGuardNpuLease(
         val active = currentToken
         if (active != null) {
             if (allowSameTenantReacquire && active.tenant == tenant) {
-                if (onRevoke != null) {
-                    currentReleaseCallback = onRevoke
+                if (onRevoke != null && currentReleaseCallbacks.none { it === onRevoke }) {
+                    if (currentReleaseCallbacks.size < MAX_CHAINED_REVOKE_CALLBACKS) {
+                        currentReleaseCallbacks.add(onRevoke)
+                    }
                 }
                 return@synchronized NpuLeaseAcquireResult(
                     granted = true,
@@ -231,7 +233,10 @@ class NdGuardNpuLease(
             acquiredAtElapsedMs = nowMs,
         )
         currentToken = token
-        currentReleaseCallback = onRevoke
+        currentReleaseCallbacks.clear()
+        if (onRevoke != null) {
+            currentReleaseCallbacks.add(onRevoke)
+        }
         NpuLeaseAcquireResult(
             granted = true,
             token = token,
@@ -253,7 +258,7 @@ class NdGuardNpuLease(
                 return@synchronized false
             }
             currentToken = null
-            currentReleaseCallback = null
+            currentReleaseCallbacks.clear()
             true
         }
     }
@@ -264,29 +269,29 @@ class NdGuardNpuLease(
     fun releaseIfOwnedBy(tenant: NpuTenant): Boolean = synchronized(lock) {
         if (currentToken?.tenant != tenant) return@synchronized false
         currentToken = null
-        currentReleaseCallback = null
+        currentReleaseCallbacks.clear()
         true
     }
 
     /**
      * Cooperatively revokes any active local or mirrored NPU lease, advances the monotonic [epoch]
-     * fence, and invokes the owner's teardown callback OUTSIDE the monitor lock to prevent deadlock.
+     * fence, and invokes the owner's teardown callback(s) OUTSIDE the monitor lock to prevent deadlock.
      */
     fun preemptAndRevoke(reason: String): NpuTenant? {
         val revokedTenant: NpuTenant?
-        val callback: (() -> Unit)?
+        val callbacks: List<() -> Unit>
         synchronized(lock) {
             revokedTenant = currentToken?.tenant ?: remotePrimaryOwner
-            callback = currentReleaseCallback
+            callbacks = if (currentReleaseCallbacks.isEmpty()) emptyList() else ArrayList(currentReleaseCallbacks)
             currentToken = null
-            currentReleaseCallback = null
+            currentReleaseCallbacks.clear()
             remotePrimaryOwner = null
             remotePrimaryEpoch = 0L
             epoch++
             lastRevokeReason = reason.trim().ifBlank { "preempted" }
         }
-        if (callback != null) {
-            runCatching { callback.invoke() }
+        for (cb in callbacks) {
+            runCatching { cb.invoke() }
         }
         return revokedTenant
     }
@@ -299,6 +304,10 @@ class NdGuardNpuLease(
      * When a remote primary tenant (`LLM_ENGINE` / `IMAGE_DIT`) becomes active while a local
      * secondary tenant (`OCR_HMX` / `VOICE_NPU`) holds a lease in `:app`, the secondary tenant is
      * immediately revoked outside the lock.
+     *
+     * Unfenced broadcasts (`remoteEpoch <= 0L`) are rejected once a fenced epoch
+     * (`remotePrimaryEpoch > 0L`) has been observed, preventing delayed progress broadcasts from
+     * clobbering newer `:engine` ownership state (#329).
      */
     fun syncFromRemoteProcess(
         remoteOwner: NpuTenant?,
@@ -308,7 +317,7 @@ class NdGuardNpuLease(
         remoteRevokeReason: String? = null,
         nowMs: Long = clockMs(),
     ): NdGuardSnapshot {
-        var secondaryRevokeCb: (() -> Unit)? = null
+        var secondaryRevokeCallbacks: List<() -> Unit> = emptyList()
         val snap = synchronized(lock) {
             if (remoteThermalStatus != null &&
                 ThermalCoolingHysteresis.isKnownAndroidThermalStatus(remoteThermalStatus)
@@ -319,14 +328,31 @@ class NdGuardNpuLease(
                 consecutiveLongPrompts = remoteConsecutiveLongPrompts
                 lastLongPromptAtMs = nowMs
             }
+            val ownerAccepted: Boolean
             if (remoteOwner == null) {
-                if (remoteEpoch == 0L || remoteEpoch >= remotePrimaryEpoch) {
+                val epochAllowed = if (remotePrimaryEpoch > 0L) {
+                    remoteEpoch >= remotePrimaryEpoch
+                } else {
+                    remoteEpoch >= 0L
+                }
+                ownerAccepted = epochAllowed
+                if (epochAllowed) {
                     remotePrimaryOwner = null
-                    remotePrimaryEpoch = 0L
+                    if (remoteEpoch > 0L) {
+                        remotePrimaryEpoch = remoteEpoch
+                    }
                 }
             } else {
-                // Accept monotonically advancing epochs or fresh :engine restart (epoch restarted at 1 while mirror was idle).
-                if (remotePrimaryOwner == null || remoteEpoch == 0L || remoteEpoch >= remotePrimaryEpoch) {
+                // Accept monotonically advancing fenced epochs or fresh :engine restart
+                // (epoch restarted >= 1 while mirror is idle). Reject unfenced remoteEpoch <= 0L
+                // whenever a fenced remotePrimaryEpoch > 0L is already established (#329).
+                val epochAllowed = if (remotePrimaryEpoch > 0L) {
+                    remoteEpoch > 0L && (remotePrimaryOwner == null || remoteEpoch >= remotePrimaryEpoch)
+                } else {
+                    remoteEpoch >= 0L
+                }
+                ownerAccepted = epochAllowed
+                if (epochAllowed) {
                     remotePrimaryOwner = remoteOwner
                     if (remoteEpoch > 0L) {
                         remotePrimaryEpoch = remoteEpoch
@@ -334,20 +360,24 @@ class NdGuardNpuLease(
                     // Preempt any local secondary NPU tenant in :app when :engine takes primary ownership.
                     val localActive = currentToken
                     if (localActive != null && !localActive.tenant.isPrimary) {
-                        secondaryRevokeCb = currentReleaseCallback
+                        secondaryRevokeCallbacks = if (currentReleaseCallbacks.isEmpty()) {
+                            emptyList()
+                        } else {
+                            ArrayList(currentReleaseCallbacks)
+                        }
                         currentToken = null
-                        currentReleaseCallback = null
+                        currentReleaseCallbacks.clear()
                         epoch++
                         lastRevokeReason = "preempted_by_remote_${remoteOwner.wire}"
                     }
                 }
             }
-            if (!remoteRevokeReason.isNullOrBlank()) {
+            if (ownerAccepted && !remoteRevokeReason.isNullOrBlank()) {
                 lastRevokeReason = remoteRevokeReason.trim()
             }
             buildSnapshotLocked(nowMs)
         }
-        secondaryRevokeCb?.let { cb ->
+        for (cb in secondaryRevokeCallbacks) {
             runCatching { cb.invoke() }
         }
         return snap
@@ -448,7 +478,7 @@ class NdGuardNpuLease(
 
     fun resetForTest() = synchronized(lock) {
         currentToken = null
-        currentReleaseCallback = null
+        currentReleaseCallbacks.clear()
         remotePrimaryOwner = null
         remotePrimaryEpoch = 0L
         epoch = 0L
@@ -495,6 +525,7 @@ class NdGuardNpuLease(
         const val DEFAULT_LONG_PROMPT_TOKEN_THRESHOLD: Int = 2_048
         const val DEFAULT_BACK_TO_BACK_WINDOW_MS: Long = 30_000L
         const val BACK_TO_BACK_LONG_PROMPT_COUNT: Int = 2
+        const val MAX_CHAINED_REVOKE_CALLBACKS: Int = 64
 
         const val JSON_KEY_OWNER: String = "ndguard_owner"
         const val JSON_KEY_EPOCH: String = "ndguard_epoch"
