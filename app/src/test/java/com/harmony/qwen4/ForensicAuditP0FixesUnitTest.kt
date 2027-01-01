@@ -620,7 +620,6 @@ class ForensicAuditP0FixesUnitTest {
         assertEquals(
             setOf(
                 AudioModelCatalog.V5_COHERE_NANO_FILENAME,
-                AudioModelCatalog.V5_TINYASR_AR_FILENAME,
                 AudioModelCatalog.SMART_TURN_V3_FILENAME,
                 AudioModelCatalog.V41_AV_CED_TINY_FILENAME,
                 AudioModelCatalog.V41_AV_CAMPP_FILENAME,

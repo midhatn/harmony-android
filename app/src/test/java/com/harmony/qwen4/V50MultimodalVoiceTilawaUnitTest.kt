@@ -197,10 +197,9 @@ class V50MultimodalVoiceTilawaUnitTest {
         assertTrue(notice.contains("FLUX.2-small-decoder"))
         assertTrue(notice.contains("yazinsai/tilawa"))
 
-        // 5. All 10 new/updated v5.0 multimodal packs strictly target MidhatN/Harmony-v5 (immutable v4 untouched!)
+        // 5. All 9 new/updated v5.0 multimodal packs strictly target MidhatN/Harmony-v5 (immutable v4 untouched!)
         val v5Filenames = setOf(
             AudioModelCatalog.V5_COHERE_NANO_FILENAME,
-            AudioModelCatalog.V5_TINYASR_AR_FILENAME,
             AudioModelCatalog.SMART_TURN_V3_FILENAME,
             AudioModelCatalog.V5_AV_FACEDET_FILENAME,
             AudioModelCatalog.V42_TILAWA_STREAM_FILENAME,
@@ -213,7 +212,7 @@ class V50MultimodalVoiceTilawaUnitTest {
         val allMultimodal = AudioModelCatalog.VOICE_PACK_ARTIFACTS +
             ImageModelCatalog.builtInVerifiedArtifactsForPack(ImageModelCatalog.FLUX2_KLEIN_4B_PACK)
         val resolvedV5 = allMultimodal.filter { it.filename in v5Filenames }
-        assertEquals("Exact 10 v5.0 multimodal artifacts must be present", 10, resolvedV5.size)
+        assertEquals("Exact 9 v5.0 multimodal artifacts must be present", 9, resolvedV5.size)
         for (art in resolvedV5) {
             assertEquals("Artifact ${art.filename} must target MidhatN/Harmony-v5", "MidhatN/Harmony-v5", art.hfRepoId)
             assertTrue(

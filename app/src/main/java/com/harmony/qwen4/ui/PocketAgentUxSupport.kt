@@ -1062,13 +1062,13 @@ object DevOpsSearchRegistry {
             keywordsEn = listOf(
                 "personalize", "instructions", "tone", "voice", "tts", "neural", "speech", "rate",
                 "mic", "microphone", "audio", "verbatim", "transcription", "asr", "cohere",
-                "tinyasr", "dialect", "timestamps", "ctc", "hotwords", "aho-corasick", "streaming",
+                "timestamps", "ctc", "hotwords", "aho-corasick", "streaming",
                 "diarization", "itn", "arabic itn", "voice note",
                 "memory", "memories", "auto learn", "rules", "forget", "clear", "profile",
             ),
             keywordsAr = listOf(
                 "التخصيص", "تعليمات", "نبرة", "صوت", "صوتي", "سرعة", "ميكروفون", "نطق",
-                "تفريغ", "التفريغ الصوتي", "لهجة", "لهجات", "توقيت", "كلمات", "تمييز المتحدثين", "ملاحظات صوتية", "تطبيع الأرقام",
+                "تفريغ", "التفريغ الصوتي", "توقيت", "كلمات", "تمييز المتحدثين", "ملاحظات صوتية", "تطبيع الأرقام",
                 "الذاكرة", "ذكريات", "تعلم", "قواعد", "مسح",
             ),
         ),

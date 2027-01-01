@@ -145,16 +145,17 @@ class V50Pr3TinyAsrTaef2UpscaleUnitTest {
 
     @Test
     fun audioCatalogDiscoversBothCohereNanoAndTinyAsrAndHonorsEnginePreference() {
-        // Exact verified #4286/#4289/#4291 TinyASR pack size & SHA-256 pin
-        assertEquals(40_670_400L, AudioModelCatalog.TINYASR_AR_VERIFIED_SIZE_BYTES)
-        assertEquals(
-            "82709271297838fc9b1399d75550b746c3b8d92e23a7f9e59178a3caf5559347",
-            AudioModelCatalog.TINYASR_AR_VERIFIED_SHA256,
+        // Single-ASR Option 2 UX Lock: Option 2 downloads ONE bilingual ASR (Cohere 2.0 Nano);
+        // TinyASR is NOT downloaded by Option 2 and stays strictly silent BYOM-only if side-loaded!
+        assertFalse(
+            "Option 2 Voice Pack must NOT download tinyasr_ar_q8.q4aud (Single-ASR UX lock)",
+            AudioModelCatalog.VOICE_PACK_ARTIFACTS.any { it.filename == AudioModelCatalog.V5_TINYASR_AR_FILENAME },
         )
-        assertEquals("MidhatN/Harmony-v5", AudioModelCatalog.TINYASR_AR_PACK.hfRepoId)
+        assertEquals(9, AudioModelCatalog.VOICE_PACK_ARTIFACTS.size)
+        assertEquals(360_994_326L, AudioModelCatalog.DEFAULT_VOICE_BUNDLE_TOTAL_BYTES)
 
         val audioDir = tempFolder.newFolder("audio_pr3_dual")
-        // Verify pinned SHA-256 rejects synthetic stubs using official Nano & TinyASR filenames
+        // Verify pinned SHA-256 rejects a synthetic stub using the official Nano filename
         val fakeOfficial = File(audioDir, AudioModelCatalog.V5_COHERE_NANO_FILENAME)
         fakeOfficial.writeBytes(buildSyntheticQ4auBytes(AudioModelKind.COHERE_ASR2.headerCode, 16_000))
         assertFalse(
@@ -162,14 +163,6 @@ class V50Pr3TinyAsrTaef2UpscaleUnitTest {
             AudioModelCatalog.validatePackFile(fakeOfficial, AudioModelKind.COHERE_ASR2).valid,
         )
         fakeOfficial.delete()
-
-        val fakeOfficialTiny = File(audioDir, AudioModelCatalog.V5_TINYASR_AR_FILENAME)
-        fakeOfficialTiny.writeBytes(buildSyntheticQ4auBytes(AudioModelKind.TINYASR_AR.headerCode, 16_000))
-        assertFalse(
-            "Official TinyASR filename must fail closed on synthetic SHA-256 mismatch",
-            AudioModelCatalog.validatePackFile(fakeOfficialTiny, AudioModelKind.TINYASR_AR).valid,
-        )
-        fakeOfficialTiny.delete()
 
         val cohereFile = File(audioDir, AudioModelCatalog.BYOM_COHERE_CUSTOM_FILENAME)
         val tinyFile = File(audioDir, AudioModelCatalog.BYOM_TINYASR_CUSTOM_FILENAME)
@@ -608,5 +601,10 @@ class V50Pr3TinyAsrTaef2UpscaleUnitTest {
         assertTrue(notice.contains("arXiv:2612.40881") && notice.contains("Shubham Gupta"))
         assertFalse("README must not link deleted BIGSCIENCE_OPEN_RAIL_M.txt", readme.contains("BIGSCIENCE_OPEN_RAIL_M.txt"))
         assertFalse("README must not link deleted AUDARAI_OPEN_LICENSE_1_0.txt", readme.contains("AUDARAI_OPEN_LICENSE_1_0.txt"))
+
+        // 7. Single-ASR UI lock (#4307): Settings/Developer Options must NOT expose an ASR engine picker
+        val settingsUi = locateProjectFile("app/src/main/java/com/harmony/qwen4/ui/ApiIntegrationsScreen.kt").readText()
+        assertFalse("Settings/DevOps must not expose OfflineAsrEnginePreference picker", settingsUi.contains("OfflineAsrEnginePreference"))
+        assertFalse("Settings/DevOps must not expose TinyAsrArabicDialect picker", settingsUi.contains("TinyAsrArabicDialect"))
     }
 }

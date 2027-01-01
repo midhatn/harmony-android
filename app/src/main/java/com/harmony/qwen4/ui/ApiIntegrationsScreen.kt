@@ -114,7 +114,6 @@ import com.harmony.qwen4.data.AppLanguage
 import com.harmony.qwen4.data.AsrHotwordPreset
 import com.harmony.qwen4.data.DiagnosticsReportBuilder
 import com.harmony.qwen4.data.MarkdownShareDeliveryMode
-import com.harmony.qwen4.data.OfflineAsrEnginePreference
 import com.harmony.qwen4.data.ContextMeter
 import com.harmony.qwen4.data.ContextPreset
 import com.harmony.qwen4.data.EndpointConfig
@@ -1368,47 +1367,6 @@ fun DeveloperOptionsScreen(
                                 checked = state.audioNoteVerbatimMode,
                                 onCheckedChange = null,
                             )
-                        }
-
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                        // v5.0 PR-3: Offline ASR Engine Selector (Auto / Cohere 2.0 Nano / TinyASR 12-Dialect AR)
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text(
-                                text = strings.devV5AsrEngineTitle,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            Text(
-                                text = strings.devV5AsrEngineSubtitle,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            FlowRow(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                OfflineAsrEnginePreference.entries.forEach { pref ->
-                                    FilterChip(
-                                        selected = state.preferredAsrEngine == pref,
-                                        onClick = {
-                                            vm.setPreferredAsrEngine(pref)
-                                            onToast(strings.asrEnginePrefLabel(pref))
-                                        },
-                                        label = {
-                                            Text(
-                                                text = strings.asrEnginePrefLabel(pref),
-                                                maxLines = 1,
-                                                softWrap = false,
-                                            )
-                                        },
-                                    )
-                                }
-                            }
                         }
 
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)

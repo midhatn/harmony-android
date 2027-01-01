@@ -89,14 +89,13 @@ class SimplifiedThreePackUxUnitTest {
         assertFalse("Core AI must NOT include Image Generation files", core.any { it.role == ModelRole.IMAGE_PACK })
         assertFalse("Core AI must NOT include Voice files", core.any { it.role == ModelRole.AUDIO_PACK })
 
-        // Voice, AV-Video & Quran Hifz Pack (10 files, 383.06 MiB, 100% Apache-2.0/MIT/BSD/CC-BY-3.0):
-        // Cohere 2.0 Nano + TinyASR 12-Dialect AR + Smart Turn v3.2 + 4 AV-Video (FaceDetector-small) + 3 Tilawa v3.2.0
-        assertEquals(10, voice.size)
+        // Voice, AV-Video & Quran Hifz Pack (9 files, 344.27 MiB, 100% Apache-2.0/MIT/BSD/CC-BY-3.0):
+        // Single bilingual Cohere 2.0 Nano + Smart Turn v3.2 + 4 AV-Video (FaceDetector-small) + 3 Tilawa v3.2.0
+        assertEquals(9, voice.size)
         assertTrue(voice.all { it.role == ModelRole.AUDIO_PACK })
         assertEquals(
             setOf(
                 AudioModelCatalog.V5_COHERE_NANO_FILENAME,
-                AudioModelCatalog.V5_TINYASR_AR_FILENAME,
                 AudioModelCatalog.SMART_TURN_V3_FILENAME,
                 AudioModelCatalog.V41_AV_CED_TINY_FILENAME,
                 AudioModelCatalog.V41_AV_CAMPP_FILENAME,
@@ -248,7 +247,7 @@ class SimplifiedThreePackUxUnitTest {
     @Test
     fun unifiedPackProgressComputesNotInstalledDownloadingPausedAndInstalledAccurately() {
         val voiceArts = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.VOICE)
-        assertEquals(10, voiceArts.size)
+        assertEquals(9, voiceArts.size)
         val total = voiceArts.sumOf { it.sizeBytes }
         val asr = voiceArts[0]
         val tts = voiceArts[1]

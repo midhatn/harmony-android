@@ -72,11 +72,11 @@ class V42TilawaHifzUnitTest {
         )
 
         val voiceArts = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.VOICE)
-        assertEquals(10, voiceArts.size)
+        assertEquals(9, voiceArts.size)
         assertTrue(voiceArts.all { it.role == ModelRole.AUDIO_PACK })
         assertTrue(voiceArts.all { ModelCatalog.isAllowedDownloadUrl(it.downloadUrl) })
         assertEquals(AudioModelCatalog.DEFAULT_VOICE_BUNDLE_TOTAL_BYTES, voiceArts.sumOf { it.sizeBytes })
-        assertEquals(401_664_726L, AudioModelCatalog.DEFAULT_VOICE_BUNDLE_TOTAL_BYTES)
+        assertEquals(360_994_326L, AudioModelCatalog.DEFAULT_VOICE_BUNDLE_TOTAL_BYTES)
 
         // ModelRole.fromWire maps .tflite and tilawa_ref_v6_45.json to AUDIO_PACK
         assertEquals(ModelRole.AUDIO_PACK, ModelRole.fromWire("", AudioModelCatalog.V42_TILAWA_STREAM_FILENAME))

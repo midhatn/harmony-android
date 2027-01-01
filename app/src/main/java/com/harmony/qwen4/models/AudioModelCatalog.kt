@@ -487,50 +487,11 @@ object AudioModelCatalog {
     )
 
     /**
-     * Harmony v5.0 Ultra-Light 12-Dialect Arabic ASR: `TelegramMessenger/TinyASR` (`Apache-2.0`,
-     * `model_kind = 11`, `voice/tinyasr_ar_q8.q4aud`, `40,670,400 B` / `38.79 MiB`).
-     */
-    val TINYASR_AR_PACK = AudioModelPack(
-        id = "tinyasr_ar_q8_q4aud",
-        kind = AudioModelKind.TINYASR_AR,
-        displayName = "Voice Ears: TinyASR 12-Dialect Arabic (38.8 MiB · Apache-2.0)",
-        licenseSpdx = "Apache-2.0",
-        commercialAllowed = true,
-        filename = V5_TINYASR_AR_FILENAME,
-        sizeBytes = TINYASR_AR_VERIFIED_SIZE_BYTES,
-        expectedSha256 = TINYASR_AR_VERIFIED_SHA256,
-        sampleRateHz = 16_000,
-        supportsArabic = true,
-        supportsEnglish = false,
-        supportsTashkeel = false,
-        description = "100% offline ultra-light 12-dialect Arabic ASR (TelegramMessenger/TinyASR Zipformer2-TDT, Apache-2.0, 38.79 MiB verified, ~125 MiB peak RSS).",
-        remoteRelativePath = V5_TINYASR_AR_RELPATH,
-        hfRepoId = ModelCatalog.HF_V5_REPO_ID,
-        recommended = true,
-    )
-
-    val TINYASR_AR_ARTIFACT = ModelArtifact(
-        id = TINYASR_AR_PACK.id,
-        name = TINYASR_AR_PACK.displayName,
-        filename = TINYASR_AR_PACK.filename,
-        role = ModelRole.AUDIO_PACK,
-        sizeBytes = TINYASR_AR_PACK.sizeBytes,
-        sha256 = TINYASR_AR_PACK.expectedSha256,
-        description = TINYASR_AR_PACK.description,
-        required = false,
-        recommended = false,
-        generation = ModelGeneration.V50,
-        remoteRelativePath = TINYASR_AR_PACK.remoteRelativePath,
-        hfRepoId = TINYASR_AR_PACK.hfRepoId,
-    )
-
-    /**
      * Combined size of Option 2 (Voice, AV-Video & Quran Hifz Pack):
-     * `294,189,952 + 40,670,400 + 8,289,344 + 15,116,608 + 43,398,422 = 401,664,726 B` (`~383.06 MiB`, `-960+ MiB` vs v4.2.2!).
+     * `294,189,952 + 8,289,344 + 15,116,608 + 43,398,422 = 360,994,326 B` (`~344.27 MiB`, `-1.00 GiB` vs v4.2.2!).
      */
     val DEFAULT_VOICE_BUNDLE_TOTAL_BYTES: Long =
         COHERE_TRANSCRIBE_2_NANO_PACK.sizeBytes +
-            TINYASR_AR_PACK.sizeBytes +
             SMART_TURN_V32_ARTIFACT.sizeBytes +
             AV_VIDEO_PACK_TOTAL_BYTES +
             TILAWA_PACK_TOTAL_BYTES
@@ -544,9 +505,9 @@ object AudioModelCatalog {
     )
 
     /**
-     * Complete 10-file Option 2 (Voice, AV-Video & Quran Hifz Pack, `383.06 MiB`, 100% Apache-2.0/MIT/BSD/CC-BY-3.0)
+     * Complete 9-file Option 2 (Voice, AV-Video & Quran Hifz Pack, `344.27 MiB`, 100% Apache-2.0/MIT/BSD/CC-BY-3.0)
      * downloaded atomically under one button (keeping `HarmonyPackCatalog.USER_VISIBLE_PACKS.size == 3`):
-     * - `Cohere Transcribe 2.0 Nano` (bilingual EN/AR ASR) + `TinyASR` (38.8 MiB 12-dialect AR ASR) + `Smart Turn v3.2 #50` (EoT)
+     * - `Cohere Transcribe 2.0 Nano` (single bilingual EN/AR ASR) + `Smart Turn v3.2 #50` (EoT)
      * - `CED-Tiny` + `CAM++` + `FaceDetector-small` + `LR-ASD` (`14.42 MiB` Audio-Visual Video Pack)
      * - `Tilawa v3.2.0` stream + verifier + `ref-v6-45` (`41.39 MiB` Live Offline Quran Hifz)
      */
@@ -565,17 +526,15 @@ object AudioModelCatalog {
             remoteRelativePath = COHERE_TRANSCRIBE_2_NANO_PACK.remoteRelativePath,
             hfRepoId = COHERE_TRANSCRIBE_2_NANO_PACK.hfRepoId,
         ),
-        TINYASR_AR_ARTIFACT,
         SMART_TURN_V32_ARTIFACT,
     ) + AV_VIDEO_PACK_ARTIFACTS + TILAWA_PACK_ARTIFACTS
 
-    /** No separate sub-pack picker in v5.0 — Cohere 2.0 Nano + TinyASR ship together inside Option 2! */
+    /** No separate sub-pack picker in v5.0 — Cohere 2.0 Nano is the single unified default Voice ASR! */
     val PRO_OPTIONAL_PACKS: List<AudioModelPack> = emptyList()
 
-    /** All known clean-license audio packs (v5 official Nano + TinyASR AR, followed by optional local BYOM 2B). */
+    /** All known clean-license audio packs (v5 official Nano first, followed by optional local BYOM 2B). */
     val ALL_KNOWN_PACKS: List<AudioModelPack> = listOf(
         COHERE_TRANSCRIBE_2_NANO_PACK,
-        TINYASR_AR_PACK,
         COHERE_TRANSCRIBE_2_2B_V4_PACK,
     )
 

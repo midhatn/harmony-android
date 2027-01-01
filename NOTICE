@@ -183,14 +183,13 @@ GPL, LGPL, AGPL, BUSL, or proprietary tracking/ad/analytics SDKs.
                  SHA-256 `9ecae1abe10dc36f623bed8d510c00c9d9cdde2d5e862e7585ee050844c1d392`,
                  `model_kind = 3`, `16 kHz`). Optional local BYOM compatibility retained for
                  `CohereLabs/cohere-transcribe-2.0` 2B (Apache-2.0).
-   - TinyASR 12-Dialect Arabic ASR (`TelegramMessenger/TinyASR`)
+   - TinyASR 12-Dialect Arabic ASR (`TelegramMessenger/TinyASR` — optional local BYOM compatibility)
      * License:  Apache License, Version 2.0
      * Source:   https://github.com/dkaraush/tinyasr
                  https://huggingface.co/TelegramMessenger/TinyASR
-     * Role:     Official Option 2 Voice Pack ultra-light 12-dialect Arabic ASR
-                 (`voice/tinyasr_ar_q8.q4aud`, `40,670,400 B`,
-                 SHA-256 `82709271297838fc9b1399d75550b746c3b8d92e23a7f9e59178a3caf5559347`,
-                 `model_kind = 11`, `16 kHz`).
+     * Role:     Optional silent local BYOM compatibility (`model_kind = 11`,
+                 `voice/tinyasr_ar_q8.q4aud`, `16 kHz`; not downloaded by Option 2 Voice Pack,
+                 which ships a single bilingual `Cohere Transcribe 2.0 Nano` ASR).
    - Offline Voice Synthesis (Android Native `TextToSpeech`)
      * Role:     Primary offline Voice Mouth using Android's built-in on-device `TextToSpeech`
                  with strict offline voice preference and 100% Sacred Quran bypass (`0 B` download,
