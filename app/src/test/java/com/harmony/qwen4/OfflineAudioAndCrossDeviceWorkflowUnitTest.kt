@@ -494,7 +494,7 @@ class OfflineAudioAndCrossDeviceWorkflowUnitTest {
         assertTrue(liveSrc.contains("vm.releaseAudioNativeSession()"))
         assertTrue(liveSrc.contains("Lifecycle.Event.ON_STOP"))
 
-        val vmSrc = locateAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("offlineAudioOrchestrator.releaseNativeSession()"))
         assertTrue(vmSrc.contains("buildDurationAwareLangHint"))
 

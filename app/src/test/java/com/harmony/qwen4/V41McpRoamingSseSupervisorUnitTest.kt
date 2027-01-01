@@ -1466,7 +1466,7 @@ class V41McpRoamingSseSupervisorUnitTest {
 
     @Test
     fun wiring_viewModelPersistsFallbacksDrivesSupervisorAndNoRawThreadOrSafeCallWarn() {
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         val confirmSection = vmSrc.substringAfter("fun confirmMcpPairDeepLink(").substringBefore("fun dismissMcpPairDeepLink(")
         assertTrue("confirmMcpPairDeepLink must persist fallbackEndpointUrls", confirmSection.contains("fallbackEndpointUrls = fallbackUrls"))
         assertTrue("confirmMcpPairDeepLink must consume parsed.tailscaleUrl", confirmSection.contains("parsed.tailscaleUrl"))

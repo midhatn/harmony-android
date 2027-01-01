@@ -16,8 +16,6 @@ import com.harmony.qwen4.models.EngramChoice
 import com.harmony.qwen4.models.HarmonyPackCatalog
 import com.harmony.qwen4.models.ImageModelCatalog
 import com.harmony.qwen4.models.ModelCatalog
-import com.harmony.qwen4.reflex.ReflexBackend
-import com.harmony.qwen4.reflex.ReflexNativeEngine
 import com.harmony.qwen4.studio.AssetGateOutcome
 import com.harmony.qwen4.studio.GeneratedWebCodePayload
 import com.harmony.qwen4.studio.MaterialRasterRegion
@@ -158,12 +156,12 @@ class V41NoHardcodesAndroidUnitTest {
         assertFalse(engineSrc.contains("Interactive ready"))
         assertFalse(engineSrc.contains("جاهز للتفاعل"))
 
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
-        assertFalse("Dummy IntArray(4) must be removed from HarmonyViewModel", vmSrc.contains("IntArray(4)"))
-        assertFalse("Fake Ming-Image progress theater must be removed", vmSrc.contains("Preparing visual-first Ming-Image direction"))
-        assertTrue("runVisualFirstPromptToCode must invoke live AgentStage.ImageT2iStage", vmSrc.contains("AgentStage.ImageT2iStage("))
-        assertTrue("Picture-to-Code must call live buildPreImplementationAnalysisPrompt", vmSrc.contains("PictureToCodeEngine.buildPreImplementationAnalysisPrompt("))
-        assertTrue("Picture-to-Code must invoke live runVisualValidationLoop", vmSrc.contains("PictureToCodeEngine.runVisualValidationLoop("))
+        val creativeSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyCreativeMediaController.kt").readText()
+        assertFalse("Dummy IntArray(4) must be removed from HarmonyCreativeMediaController", creativeSrc.contains("IntArray(4)"))
+        assertFalse("Fake Ming-Image progress theater must be removed", creativeSrc.contains("Preparing visual-first Ming-Image direction"))
+        assertTrue("runVisualFirstPromptToCode must invoke live AgentStage.ImageT2iStage", creativeSrc.contains("AgentStage.ImageT2iStage("))
+        assertTrue("Picture-to-Code must call live buildPreImplementationAnalysisPrompt", creativeSrc.contains("PictureToCodeEngine.buildPreImplementationAnalysisPrompt("))
+        assertTrue("Picture-to-Code must invoke live runVisualValidationLoop", creativeSrc.contains("PictureToCodeEngine.runVisualValidationLoop("))
 
         val sheetSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/CreativeStudioSheet.kt").readText()
         assertFalse("CreativeStudioSheet must not claim offline layout preview for Visual-First", sheetSrc.contains("offline layout preview"))
@@ -220,70 +218,8 @@ class V41NoHardcodesAndroidUnitTest {
         assertTrue(deepTurn.summaryLabel.contains("No local model loaded"))
 
         // enterPreviewDemoMode must not pre-fill canned "17 times 23" prompt
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
-        assertFalse(vmSrc.contains("What is 17 times 23?"))
-    }
-
-    // -------------------------------------------------------------------------
-    // (c) [HIGH-2] Live runtime entropy seed in ReflexNativeEngine
-    // -------------------------------------------------------------------------
-
-    @Test
-    fun high2_reflexNativeEngineDefaultSeedIsDynamicEntropyWhileExplicitSeedIsDeterministic() {
-        val observedStepSeeds = mutableListOf<Long>()
-        val observedGenSeeds = mutableListOf<Long>()
-        val backend = object : ReflexBackend {
-            override val isAvailable: Boolean = true
-            override val unavailableReason: String = ""
-            override fun open(q4rfPath: String, numThreads: Int, maxCtx: Int, coreMask: Long, busPaceMaxTokS: Float, verifySha256: Boolean): Long = 101L
-            override fun reset(handle: Long) = Unit
-            override fun setBusPace(handle: Long, maxTokS: Float): Int = 0
-            override fun setCoreAffinity(handle: Long, coreMask: Long): Long = coreMask
-            override fun cancel(handle: Long) = Unit
-            override fun clearCancel(handle: Long) = Unit
-            override fun prefill(handle: Long, tokenIds: IntArray): Int = 0
-            override fun step(handle: Long, tokenId: Int, temperature: Float, topK: Int, topP: Float, seed: Long): Int {
-                observedStepSeeds += seed
-                return 7
-            }
-            override fun generate(handle: Long, promptIds: IntArray, maxNewTokens: Int, temperature: Float, topK: Int, topP: Float, seed: Long): IntArray {
-                observedGenSeeds += seed
-                return intArrayOf(7, 8)
-            }
-            override fun getStatsJson(handle: Long): String = "{}"
-            override fun close(handle: Long) = Unit
-            override fun slotCreate(handle: Long): Int = 0
-            override fun slotReset(handle: Long, slotId: Int): Int = 0
-            override fun slotSelect(handle: Long, slotId: Int): Int = 0
-            override fun slotDestroy(handle: Long, slotId: Int): Int = 0
-            override fun setTpsCap(handle: Long, maxTps: Float): Int = 0
-            override fun routeIntentJson(handle: Long, promptIds: IntArray, routeTokenIds: IntArray, handleTokenIds: IntArray, enforceNoneForLocal: Boolean): String = "{}"
-        }
-
-        val engine = ReflexNativeEngine(backend)
-        val modelFile = tempFolder.newFile("reflex_entropy.q4rf").apply { writeBytes(ByteArray(64) { 1 }) }
-        assertTrue(engine.openIfAvailable(modelFile))
-
-        repeat(6) {
-            engine.step(tokenId = 10, temperature = 0.7f, topK = 40, topP = 0.9f)
-            engine.generate(promptIds = intArrayOf(10, 20), maxNewTokens = 4, temperature = 0.7f)
-        }
-        assertTrue("Default step() seeds must vary via runtime entropy", observedStepSeeds.toSet().size > 1)
-        assertTrue("Default generate() seeds must vary via runtime entropy", observedGenSeeds.toSet().size > 1)
-        assertFalse("Default step() seeds must not all be hardcoded 42L", observedStepSeeds.all { it == 42L })
-        assertFalse("Default generate() seeds must not all be hardcoded 42L", observedGenSeeds.all { it == 42L })
-
-        // Explicit caller seed stays 100% deterministic for tests
-        observedStepSeeds.clear()
-        observedGenSeeds.clear()
-        engine.step(tokenId = 10, seed = 987654321L)
-        engine.generate(promptIds = intArrayOf(10), seed = 123456789L)
-        assertEquals(listOf(987654321L), observedStepSeeds)
-        assertEquals(listOf(123456789L), observedGenSeeds)
-        engine.close()
-
-        val reflexSrc = resolveAppFile("src/main/java/com/harmony/qwen4/reflex/ReflexNativeEngine.kt").readText()
-        assertFalse("seed: Long = 42L must not exist in ReflexNativeEngine", reflexSrc.contains("seed: Long = 42L"))
+        val engineCtrlSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyEngineLifecycleController.kt").readText()
+        assertFalse(engineCtrlSrc.contains("What is 17 times 23?"))
     }
 
     // -------------------------------------------------------------------------
@@ -342,23 +278,6 @@ class V41NoHardcodesAndroidUnitTest {
         val policySrc = resolveAppFile("src/main/java/com/harmony/qwen4/engine/DeviceMemoryTierPolicy.kt").readText()
         assertFalse(policySrc.contains("isXiaomiHyperOsFamily"))
         assertFalse(policySrc.contains("hyperOsProactiveShrinkLocked"))
-    }
-
-    // -------------------------------------------------------------------------
-    // (e) [HIGH-4] Sideload CUA driver feeds live WindowMetrics/DisplayMetrics
-    // -------------------------------------------------------------------------
-
-    @Test
-    fun high4_sideloadCuaDriverRemovesHardcoded1080x2400AndUsesLiveDisplayMetrics() {
-        val driverSrc = resolveAppFile("src/sideload/java/com/harmony/app/cua/SideloadAdbShizukuDriver.kt").readText()
-        assertFalse("Hardcoded { 1080 } width must be removed", driverSrc.contains("{ 1080 }"))
-        assertFalse("Hardcoded { 2400 } height must be removed", driverSrc.contains("{ 2400 }"))
-        assertTrue(driverSrc.contains("resolveLiveDisplaySizePx"))
-
-        val controllerSrc = resolveAppFile("src/sideload/java/com/harmony/app/cua/SideloadCuaController.kt").readText()
-        assertTrue(controllerSrc.contains("currentWindowMetrics"))
-        assertTrue(controllerSrc.contains("displayMetrics"))
-        assertTrue(controllerSrc.contains("resolveLiveDisplaySizePx"))
     }
 
     // -------------------------------------------------------------------------

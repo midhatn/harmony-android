@@ -656,28 +656,17 @@ object HarmonyBinaryValidator {
                 }
             }
             ModelRole.OCR_PACK -> {
-                if (fileName.endsWith(".q4vo", ignoreCase = true) || fileName.endsWith(".q4vlocr", ignoreCase = true)) {
-                    if (magic == MAGIC_Q4VO) {
-                        ValidationResult(
-                            valid = true,
-                            detectedRole = ModelRole.OCR_PACK,
-                            magicTag = "Q4VO",
-                            badgeLabel = "Q4VO Vision-Language OCR Pack",
-                        )
-                    } else {
-                        mismatchError(expected = "Q4VO (.q4vo OCR pack)", actualMagic = magic, fileName = fileName)
-                    }
-                } else if (!fileName.endsWith(".q4ocr", ignoreCase = true)) {
+                if (!fileName.endsWith(".q4ocr", ignoreCase = true)) {
                     ValidationResult(
                         valid = false,
-                        errorMessage = "OCR pack must use .q4vo, .q4vlocr, or .q4ocr container extension: $fileName",
+                        errorMessage = "OCR pack must use pure-C11 .q4ocr container extension (waraqa_turath_h96_q8.q4ocr): $fileName",
                     )
-                } else if (com.harmony.qwen4.ocr.WaraqaAssetExtractor.hasQ4OcrMagic(headerBytes, headerBytes.size)) {
+                } else if (com.harmony.qwen4.ocr.WaraqaNativeBridge.hasQ4OcrMagic(headerBytes, headerBytes.size)) {
                     ValidationResult(
                         valid = true,
                         detectedRole = ModelRole.OCR_PACK,
-                        magicTag = com.harmony.qwen4.ocr.WaraqaAssetExtractor.Q4OCR_MAGIC_PREFIX,
-                        badgeLabel = "Q4OCR Pack",
+                        magicTag = com.harmony.qwen4.ocr.WaraqaNativeBridge.Q4OCR_MAGIC_PREFIX,
+                        badgeLabel = "Waraqa Q4OCR Pack",
                     )
                 } else {
                     mismatchError(expected = "Q4OCR (.q4ocr OCR pack)", actualMagic = magic, fileName = fileName)

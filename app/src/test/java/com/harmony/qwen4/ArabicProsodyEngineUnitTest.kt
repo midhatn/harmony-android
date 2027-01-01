@@ -633,7 +633,7 @@ class ArabicProsodyEngineUnitTest {
         assertFalse(engineSrc.contains("shawared", ignoreCase = true))
         assertFalse(toolSrc.contains("shawared", ignoreCase = true))
 
-        val vmSrc = resolveRepoFile("app/src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText(Charsets.UTF_8)
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(
             "verify_arabic_meter execution must run off the main thread on Dispatchers.Default",
             vmSrc.contains("withContext(Dispatchers.Default) { ArabicProsodyToolset.execute(call) }"),

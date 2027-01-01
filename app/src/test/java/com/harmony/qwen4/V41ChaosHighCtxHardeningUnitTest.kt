@@ -198,7 +198,7 @@ class V41ChaosHighCtxHardeningUnitTest {
         assertTrue(storeSrc.contains("fun loadPromptWindowMessages("))
         assertTrue(storeSrc.contains("val fullContextTokens: Int = -1"))
 
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("historyStore.loadPromptWindowMessages("))
         assertTrue(vmSrc.contains("window.fullContextTokens"))
         assertTrue(vmSrc.contains("priorTokensOverride = priorTokensOverride"))
@@ -224,7 +224,7 @@ class V41ChaosHighCtxHardeningUnitTest {
         assertTrue(enSkipped.contains("3") && enSkipped.contains("damaged"))
         assertTrue(arSkipped.contains("3") && arSkipped.contains("تالفة"))
 
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("val historyLoadErrorBanner: String = \"\""))
         assertTrue(vmSrc.contains("fun dismissHistoryLoadErrorBanner()"))
         assertTrue(vmSrc.contains("formatHistoryLoadErrorBanner("))
@@ -424,7 +424,7 @@ class V41ChaosHighCtxHardeningUnitTest {
         assertEquals("Continue", EnglishStrings.continueActionLabel)
         assertEquals("متابعة", ArabicStrings.continueActionLabel)
 
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("STREAM_CHECKPOINT_INTERVAL_MS"))
         assertTrue(vmSrc.contains("STREAM_CHECKPOINT_CHAR_DELTA"))
         assertTrue(vmSrc.contains("historyStore.upsertMessage(ckStored)"))
@@ -509,7 +509,7 @@ class V41ChaosHighCtxHardeningUnitTest {
         // Live Binder + DeathRecipient + ServiceConnection wiring verified
         val engSvcSrc = resolveAppFile("src/main/java/com/harmony/qwen4/engine/HarmonyEngineService.kt").readText()
         assertTrue(engSvcSrc.contains("override fun onBind(intent: Intent?): IBinder = clientMonitorBinder"))
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("IBinder.DeathRecipient"))
         assertTrue(vmSrc.contains("onServiceDisconnected"))
         assertTrue(vmSrc.contains("onBindingDied"))
@@ -589,7 +589,7 @@ class V41ChaosHighCtxHardeningUnitTest {
         }
 
         // Verify HarmonyViewModel wires StreamTurnCheckpointCoordinator on both checkpoint & final paths
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("val checkpointCoordinator = StreamTurnCheckpointCoordinator()"))
         assertTrue(vmSrc.contains("checkpointCoordinator.launchCheckpoint("))
         assertTrue(vmSrc.contains("checkpointCoordinator.markFinalized()"))
@@ -693,7 +693,7 @@ class V41ChaosHighCtxHardeningUnitTest {
         assertTrue(manifestSrc.contains("PROPERTY_SPECIAL_USE_FGS_SUBTYPE"))
         assertFalse(manifestSrc.contains("FOREGROUND_SERVICE_DATA_SYNC"))
 
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("acquireStreamKeepAlive("))
         assertTrue(vmSrc.contains("releaseStreamKeepAlive()"))
         assertTrue(vmSrc.contains("HarmonyStreamKeepAliveService.releaseAll("))

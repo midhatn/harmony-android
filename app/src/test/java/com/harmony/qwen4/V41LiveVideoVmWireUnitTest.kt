@@ -642,7 +642,7 @@ class V41LiveVideoVmWireUnitTest {
         assertEquals("BLOCKED_ZOOM_CALL_LIMIT", cappedSpam.decisionLabel)
 
         // 4. Source-level verification of live HarmonyViewModel wiring (AV + OfflineAudioOrchestrator + VideoZoomToolset)
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("VideoAudioTrackTranscriber.createOrchestratorTranscriber("))
         assertTrue(vmSrc.contains("audioModelsDir = audioDir"))
         assertTrue(vmSrc.contains("audioVisualAnalyzer = AudioVisualVideoAnalyzer"))

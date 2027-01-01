@@ -4519,7 +4519,6 @@ internal fun ChatHistoryDrawerSheet(
     onUndoDelete: () -> Unit,
     onDismissUndoDelete: () -> Unit,
     onSearchChange: (String) -> Unit,
-    onOpenUserNotes: () -> Unit = {},
     onOpenModels: () -> Unit,
     onOpenApiHub: () -> Unit = {},
     onOpenSettings: () -> Unit,
@@ -4663,50 +4662,6 @@ internal fun ChatHistoryDrawerSheet(
     }
 
     @Composable
-    fun DrawerPersonalNotesCard() {
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-            shape = RoundedCornerShape(14.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 48.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .semantics(mergeDescendants = true) { role = Role.Button }
-                .clickable(onClick = onOpenUserNotes),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.EditNote,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(18.dp),
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = strings.userNotesTitle,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = strings.userNotesDrawerSubtitle,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
-    }
-
-    @Composable
     fun DrawerSheetBody() {
         Column(
             modifier = Modifier
@@ -4725,8 +4680,6 @@ internal fun ChatHistoryDrawerSheet(
                         onSelectMode = { selectedFilterMode = it },
                     )
                 }
-                // Quick Personal Memory / Editable Notes trigger (bilingual EN+AR, scrub-erase on disk)
-                DrawerPersonalNotesCard()
             }
 
             val hasLscHits = state.historySearchQuery.isNotBlank() && state.lscSearchHits.isNotEmpty()
@@ -4772,11 +4725,6 @@ internal fun ChatHistoryDrawerSheet(
                                         onSelectMode = { selectedFilterMode = it },
                                     )
                                 }
-                            }
-                        }
-                        item(key = "drawer_personal_notes_scrollable") {
-                            Box(modifier = Modifier.padding(bottom = 8.dp)) {
-                                DrawerPersonalNotesCard()
                             }
                         }
                     }

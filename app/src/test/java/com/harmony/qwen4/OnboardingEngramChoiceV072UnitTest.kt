@@ -49,7 +49,7 @@ class OnboardingEngramChoiceV072UnitTest {
         assertTrue(compactBundle.any { it.role == ModelRole.TOKENIZER && it.filename == ModelCatalog.TOKENIZER_FILENAME })
         assertTrue(compactBundle.any { it.role == ModelRole.VISION && it.filename == ModelCatalog.VISION_FILENAME })
         assertTrue(compactBundle.any { it.role == ModelRole.ENGRAM && it.filename == ModelCatalog.ENGRAM_Q4_FILENAME })
-        assertTrue(compactBundle.any { it.role == ModelRole.OCR_PACK && it.filename == ModelCatalog.V8_NUQTA_OCR_FILENAME })
+        assertTrue(compactBundle.any { it.role == ModelRole.OCR_PACK && it.filename == ModelCatalog.OCR_WARAQA_TURATH_H96_FILENAME })
         assertTrue(compactBundle.any { it.role == ModelRole.WARMSEED && it.filename == ModelCatalog.V8_PLE_WARMSEED_FILENAME })
         assertTrue(compactBundle.any { it.role == ModelRole.QURAN_DB && it.filename == ModelCatalog.V8_QURAN_DB_FILENAME })
         // Simplified 3-Pack UX: Voice (Option 2) and Image Generation (Option 3) are separate optional 1-click packs
@@ -334,7 +334,7 @@ class OnboardingEngramChoiceV072UnitTest {
 
     @Test
     fun viewModelPersistsEngramSelectionAndUsesDefaultBundleWithVision() {
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("ModelCatalog.defaultBundleArtifacts("))
         assertTrue(vmSrc.contains("fun startRecommendedDownload("))
         assertTrue(vmSrc.contains("fun selectActiveEngram("))

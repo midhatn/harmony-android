@@ -382,9 +382,11 @@ object MediaCache {
      */
     fun invalidateMediaRef(context: Context, ref: String) {
         if (ref.isBlank()) return
-        evictMemoryCachePrefix("r:$ref@")
-        resolveThumbFile(context, ref)?.let { f ->
-            if (f.isFile) runCatching { f.delete() }
+        evictMemoryCachePrefix("${cacheIdPart(ref)}@")
+        if (!ref.startsWith("data:")) {
+            resolveThumbFile(context, ref)?.let { f ->
+                if (f.isFile) runCatching { f.delete() }
+            }
         }
     }
 
@@ -815,13 +817,27 @@ object MediaCache {
         thumbCache.evictAll()
     }
 
-    private fun cacheKey(refOrDataUri: String, maxDim: Int): String {
-        val idPart = if (refOrDataUri.startsWith("data:")) {
-            "d:${refOrDataUri.length}:${refOrDataUri.hashCode()}"
+    internal fun cacheIdPart(refOrDataUri: String): String {
+        return if (refOrDataUri.startsWith("data:")) {
+            // Cryptographic SHA-256 identity eliminates length+hashCode collisions (#351)
+            // and allows invalidateMediaRef() to evict cached data-URI bitmaps cleanly.
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(refOrDataUri.toByteArray(Charsets.UTF_8))
+            val sb = StringBuilder(digest.size * 2 + 2)
+            sb.append("d:")
+            for (b in digest) {
+                val v = b.toInt() and 0xFF
+                sb.append(HEX_CHARS[v ushr 4])
+                sb.append(HEX_CHARS[v and 0x0F])
+            }
+            sb.toString()
         } else {
             "r:$refOrDataUri"
         }
-        return "$idPart@$maxDim"
+    }
+
+    internal fun cacheKey(refOrDataUri: String, maxDim: Int): String {
+        return "${cacheIdPart(refOrDataUri)}@$maxDim"
     }
 
     private fun decodeDataUriBytes(dataUri: String): ByteArray? {

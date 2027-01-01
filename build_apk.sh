@@ -68,13 +68,28 @@ chmod +x "$REPO_ROOT/gradlew"
 (cd "$REPO_ROOT" && ./gradlew "${TASKS[@]}")
 
 ZIPALIGN="$(ls -1d "$SDK_DIR"/build-tools/*/zipalign 2>/dev/null | sort -V | tail -n 1 || true)"
-if [[ -n "$ZIPALIGN" ]]; then
+if [[ -z "$ZIPALIGN" ]]; then
+  ZIPALIGN="$(command -v zipalign 2>/dev/null || true)"
+fi
+if [[ "${SKIP_ALIGN:-0}" == "1" ]]; then
+  echo "[build_apk] WARNING: SKIP_ALIGN=1 set — 16 KB zipalign verification explicitly SKIPPED." >&2
+elif [[ -z "$ZIPALIGN" || ! -x "$ZIPALIGN" ]]; then
+  echo "[build_apk] ERROR: zipalign not found under $SDK_DIR/build-tools or PATH — 16 KB gate cannot run. Install Android build-tools or pass SKIP_ALIGN=1 to skip deliberately." >&2
+  exit 1
+else
   echo "[build_apk] Verifying 16 KB page alignment ($ZIPALIGN -c -P 16 4):"
+  APK_COUNT=0
   while IFS= read -r apk; do
+    [[ -z "$apk" ]] && continue
+    APK_COUNT=$((APK_COUNT + 1))
     echo "  -> Checking $apk"
     "$ZIPALIGN" -c -P 16 4 "$apk" >/dev/null
   done < <(find "$REPO_ROOT/app/build/outputs/apk" -name '*.apk' | sort)
-  echo "[build_apk] 16 KB zipalign verification PASSED for all APKs!"
+  if [[ "$APK_COUNT" -eq 0 ]]; then
+    echo "[build_apk] ERROR: No built APKs found under $REPO_ROOT/app/build/outputs/apk for 16 KB verification." >&2
+    exit 1
+  fi
+  echo "[build_apk] 16 KB zipalign verification PASSED for all $APK_COUNT APK(s)!"
 fi
 
 echo "[build_apk] Built artifacts:"

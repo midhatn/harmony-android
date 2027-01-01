@@ -202,11 +202,13 @@ class V400CatalogAndComplianceUnitTest {
         val elf = le32Bytes(HarmonyBinaryValidator.MAGIC_ELF)
         val badMagic = le32Bytes(0xDEADBEEF.toInt())
 
-        // Q4VO (.q4vo)
-        assertTrue(HarmonyBinaryValidator.validateBytes(le32Bytes(HarmonyBinaryValidator.MAGIC_Q4VO), "nuqta.q4vo", ModelRole.OCR_PACK).valid)
-        assertFalse(HarmonyBinaryValidator.validateBytes(badMagic, "nuqta.q4vo", ModelRole.OCR_PACK).valid)
-        assertTrue(HarmonyBinaryValidator.validateBytes(elf, "nuqta.q4vo", ModelRole.OCR_PACK).isBlockedEngineBinary)
-        assertTrue(ModelRepository.validateSafImportBytes(le32Bytes(HarmonyBinaryValidator.MAGIC_Q4VO), "nuqta.q4vo").valid)
+        // Q4OCR (.q4ocr — Harmony v5.0 pure-C11 Waraqa Turath single OCR container; Nuqta Q4VO purged)
+        val q4ocrHeader = ("Q4OCR001" + "\u0000".repeat(24)).toByteArray(Charsets.US_ASCII)
+        assertTrue(HarmonyBinaryValidator.validateBytes(q4ocrHeader, "waraqa_turath_h96_q8.q4ocr", ModelRole.OCR_PACK).valid)
+        assertFalse(HarmonyBinaryValidator.validateBytes(badMagic, "waraqa_turath_h96_q8.q4ocr", ModelRole.OCR_PACK).valid)
+        assertTrue(HarmonyBinaryValidator.validateBytes(elf, "waraqa_turath_h96_q8.q4ocr", ModelRole.OCR_PACK).isBlockedEngineBinary)
+        assertTrue(ModelRepository.validateSafImportBytes(q4ocrHeader, "waraqa_turath_h96_q8.q4ocr").valid)
+        assertFalse(HarmonyBinaryValidator.validateBytes(le32Bytes(HarmonyBinaryValidator.MAGIC_Q4VO), "nuqta.q4vo", ModelRole.OCR_PACK).valid)
 
         // HQUR (.q4qr)
         assertTrue(HarmonyBinaryValidator.validateBytes(le32Bytes(HarmonyBinaryValidator.MAGIC_HQUR), "hqur_v1.q4qr", ModelRole.QURAN_DB).valid)
@@ -304,11 +306,9 @@ class V400CatalogAndComplianceUnitTest {
         }
         assertFalse("NOTICE must not point official hub at legacy Qwen4-35B-A3B-HexagonV81", notice.contains("Qwen4-35B-A3B-HexagonV81"))
 
-        val railmFile = resolveAppFile("src/main/assets/licenses/BIGSCIENCE_OPEN_RAIL_M.txt")
-        assertTrue("Bundled BIGSCIENCE_OPEN_RAIL_M.txt must exist", railmFile.isFile)
-        val railmText = railmFile.readText(Charsets.UTF_8)
-        assertTrue(railmText.contains("BigScience Open RAIL-M"))
-        assertTrue(railmText.contains("Attachment A"))
+        val railmExists = File("src/main/assets/licenses/BIGSCIENCE_OPEN_RAIL_M.txt").exists() ||
+            File("app/src/main/assets/licenses/BIGSCIENCE_OPEN_RAIL_M.txt").exists()
+        assertFalse("OpenRAIL-M BIGSCIENCE_OPEN_RAIL_M.txt must be purged from APK assets in Harmony v5.0", railmExists)
 
         val evRoot = resolveRepoFile("ENGINE_VERSION.json").readText(Charsets.UTF_8)
         val evAsset = resolveAppFile("src/main/assets/ENGINE_VERSION.json").readText(Charsets.UTF_8)

@@ -4,10 +4,7 @@ package com.harmony.qwen4
 import android.app.job.JobService
 import com.harmony.qwen4.data.EndpointConfig
 import com.harmony.qwen4.data.HarmonyApiClient
-import com.harmony.qwen4.mcp.HarmonyMcpToolHost
 import com.harmony.qwen4.mcp.McpContentBlock
-import com.harmony.qwen4.mcp.McpLocalHttpServer
-import com.harmony.qwen4.mcp.McpLocalServerHandler
 import com.harmony.qwen4.mcp.McpNetworkSecurityGuard
 import com.harmony.qwen4.mcp.McpNetworkTier
 import com.harmony.qwen4.mcp.McpOAuthPkceClient
@@ -100,44 +97,6 @@ class QaSecurityHardeningUnitTest {
         throw AssertionError("Could not locate $relativePath from cwd=${File(".").absolutePath}")
     }
 
-    private fun fakeMcpHost(executed: MutableList<String> = mutableListOf()): HarmonyMcpToolHost =
-        object : HarmonyMcpToolHost {
-            override suspend fun harmonyChat(prompt: String, systemPrompt: String?, reasoningEffort: String?, maxTokens: Int?) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyOcrArabic(imageBase64: String, autoOrient: Boolean) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyGenerateImage(prompt: String, aspectRatio: String?, qualityMode: String?) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyStatus() =
-                McpToolCallResult(listOf(McpContentBlock.Text("""{"running":true}""")))
-            override suspend fun phoneClipboardAction(action: String, text: String?): McpToolCallResult {
-                executed += "clipboard:$action"
-                return McpToolCallResult(listOf(McpContentBlock.Text("clip")))
-            }
-            override suspend fun phoneSetTimerAlarm(kind: String, seconds: Int?, hour: Int?, minute: Int?, label: String?): McpToolCallResult {
-                executed += "clock:$kind"
-                return McpToolCallResult(listOf(McpContentBlock.Text("timer")))
-            }
-            override suspend fun phoneCreateNoteCalendar(kind: String, title: String, body: String?, startEpochMs: Long?, endEpochMs: Long?): McpToolCallResult {
-                executed += "note:$kind:$title"
-                return McpToolCallResult(listOf(McpContentBlock.Text("note")))
-            }
-            override suspend fun phoneOpenAppOrUrl(url: String?, packageName: String?): McpToolCallResult {
-                executed += "open:${url ?: packageName}"
-                return McpToolCallResult(listOf(McpContentBlock.Text("opened")))
-            }
-            override suspend fun phoneShareContent(text: String, subject: String?, mimeType: String?): McpToolCallResult {
-                executed += "share:$text"
-                return McpToolCallResult(listOf(McpContentBlock.Text("shared")))
-            }
-            override suspend fun phoneOcrSearchablePdf(imageBase64: String, filename: String?): McpToolCallResult {
-                executed += "ocr_pdf:$filename"
-                return McpToolCallResult(listOf(McpContentBlock.Text("pdf")))
-            }
-        }
-
-    // ---- 1. SEC-03: Hardened Creative Studio WebView Sandbox ----
-
     @Test
     fun sec03CreativeStudioWebViewHardensSandboxAllowlistCspAndLifecycle() {
         assertTrue(StudioWebViewSandbox.isAllowedStudioRequestUrl(StudioWebViewSandbox.STUDIO_BASE_URL))
@@ -185,105 +144,6 @@ class QaSecurityHardeningUnitTest {
     }
 
     // ---- 2. SEC-02 / SEC-07: Local MCP Fail-Closed Confirmation, Host/Origin, HTTP 431 & No *.local Origin ----
-
-    @Test
-    fun sec02LocalMcpServerFailsClosedWithoutCallbackEnforcesHostOriginOnHealthAndRejectsOversizedHeadersWith431() = runBlocking {
-        val executed = mutableListOf<String>()
-        val handlerNoCb = McpLocalServerHandler(
-            host = fakeMcpHost(executed),
-            requireAuthProvider = { false },
-            lanExposureProvider = { true },
-            localControlConfirmCallback = null,
-        )
-
-        // 1. ALL 6 mutating @me phone-control tools MUST fail closed when localControlConfirmCallback == null,
-        // even when caller supplies "confirmed": true!
-        val spoofedCalls = listOf(
-            "phone_clipboard_action" to """{"action":"read","confirmed":true}""",
-            "phone_set_timer_alarm" to """{"kind":"timer","seconds":60,"confirmed":true}""",
-            "phone_create_note_calendar" to """{"kind":"note","title":"Secret","confirmed":true}""",
-            "phone_open_app_or_url" to """{"url":"https://example.org","confirmed":true}""",
-            "phone_share_content" to """{"text":"Exfil","confirmed":true}""",
-            "phone_ocr_searchable_pdf" to """{"image_base64":"AAAA","confirmed":true}""",
-        )
-        for ((tool, args) in spoofedCalls) {
-            val req = """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"$tool","arguments":$args}}"""
-            val resp = handlerNoCb.handleHttpRequest("POST", "/mcp", mapOf("Host" to "127.0.0.1:8081"), req)
-            assertEquals(200, resp.statusCode)
-            val result = JSONObject(String(resp.bodyBytes, Charsets.UTF_8)).getJSONObject("result")
-            assertTrue("Tool $tool MUST fail closed without callback even with confirmed=true", result.getBoolean("isError"))
-            assertTrue(result.toString().contains("confirmation_required"))
-        }
-        assertTrue("No host tool may execute without confirmation callback", executed.isEmpty())
-
-        // 2. Empty/missing Host header MUST return 403 on BOTH /mcp and /health
-        val pingBody = """{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}"""
-        assertEquals(403, handlerNoCb.handleHttpRequest("POST", "/mcp", emptyMap(), pingBody).statusCode)
-        assertEquals(403, handlerNoCb.handleHttpRequest("POST", "/mcp", mapOf("Host" to "   "), pingBody).statusCode)
-        assertEquals(403, handlerNoCb.handleHttpRequest("GET", "/health", emptyMap(), "").statusCode)
-        assertEquals(403, handlerNoCb.handleHttpRequest("GET", "/health", mapOf("Host" to "attacker.example:8081"), "").statusCode)
-        assertEquals(
-            403,
-            handlerNoCb.handleHttpRequest("GET", "/health", mapOf("Host" to "127.0.0.1:8081", "Origin" to "https://evil.example"), "").statusCode,
-        )
-        assertEquals(200, handlerNoCb.handleHttpRequest("GET", "/health", mapOf("Host" to "127.0.0.1:8081"), "").statusCode)
-
-        // 3. Wildcard *.local Origins & Host headers MUST be rejected EVEN when LAN mode is enabled!
-        for (dotLocalOrigin in listOf(
-            "https://studio.harmony.local",
-            "https://harmony.local",
-            "http://attacker.local:8080",
-            "https://evil.local",
-        )) {
-            assertFalse(
-                "Wildcard .local origin $dotLocalOrigin MUST be rejected in LAN mode",
-                McpNetworkSecurityGuard.isAllowedOrigin(dotLocalOrigin, allowPrivateLan = true),
-            )
-            assertFalse(
-                "McpLocalServerHandler must reject .local origin $dotLocalOrigin",
-                McpLocalServerHandler.isAllowedOriginHeader(dotLocalOrigin, allowPrivateLan = true),
-            )
-            val originResp = handlerNoCb.handleHttpRequest(
-                "POST",
-                "/mcp",
-                mapOf("Host" to "127.0.0.1:8081", "Origin" to dotLocalOrigin),
-                pingBody,
-            )
-            assertEquals("Expected 403 for $dotLocalOrigin", 403, originResp.statusCode)
-        }
-        assertFalse(McpLocalServerHandler.isAllowedHostHeader("studio.harmony.local:8081", allowPrivateLan = true))
-        assertTrue(McpNetworkSecurityGuard.isAllowedOrigin("http://127.0.0.1:5173", allowPrivateLan = false))
-        assertTrue(McpNetworkSecurityGuard.isAllowedOrigin("http://192.168.1.42:3000", allowPrivateLan = true))
-        assertTrue(McpNetworkSecurityGuard.isAllowedOrigin("https://pc.tailnet.ts.net", allowPrivateLan = true))
-        assertFalse(McpNetworkSecurityGuard.isAllowedOrigin("http://192.168.1.42:3000", allowPrivateLan = false))
-
-        // 4. Live raw TCP socket test: header line > 8192 bytes returns HTTP 431 (never splits into fake Host/Auth headers!)
-        val server = McpLocalHttpServer(handlerNoCb)
-        val port = server.start(bindHost = "127.0.0.1", port = 0)
-        try {
-            val oversizedSmuggle = buildString {
-                append("POST /mcp HTTP/1.1\r\n")
-                append("X-Padding: ")
-                append("A".repeat(8200))
-                append("Host: 127.0.0.1:$port\r\n")
-                append("Content-Length: 0\r\n\r\n")
-            }
-            val reply431 = sendRawHttp(port, oversizedSmuggle)
-            assertTrue("Expected HTTP 431 for >8192 B header line, got: $reply431", reply431.startsWith("HTTP/1.1 431"))
-
-            // Missing Host over raw socket -> 403
-            val missingHostRaw = "GET /health HTTP/1.1\r\nConnection: close\r\n\r\n"
-            val reply403 = sendRawHttp(port, missingHostRaw)
-            assertTrue("Expected HTTP 403 for missing Host on /health, got: $reply403", reply403.startsWith("HTTP/1.1 403"))
-
-            // Duplicate Host headers -> 400
-            val dupHostRaw = "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nHost: evil.example\r\nConnection: close\r\n\r\n"
-            val reply400 = sendRawHttp(port, dupHostRaw)
-            assertTrue("Expected HTTP 400 for duplicate Host headers, got: $reply400", reply400.startsWith("HTTP/1.1 400"))
-        } finally {
-            server.stop()
-        }
-    }
 
     private fun sendRawHttp(port: Int, rawRequest: String): String =
         Socket("127.0.0.1", port).use { sock ->

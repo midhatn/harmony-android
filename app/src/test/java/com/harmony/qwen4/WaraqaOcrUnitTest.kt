@@ -8,7 +8,6 @@ import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.data.MediaAttachment
 import com.harmony.qwen4.data.OfflineTtsController
 import com.harmony.qwen4.data.WireChatMessage
-import com.harmony.qwen4.ocr.WaraqaAssetExtractor
 import com.harmony.qwen4.ocr.WaraqaDocumentPage
 import com.harmony.qwen4.ocr.WaraqaDocumentResult
 import com.harmony.qwen4.ocr.WaraqaLineResult
@@ -332,85 +331,9 @@ class WaraqaOcrUnitTest {
         assertTrue(res.error.contains("x86_64 JVM"))
 
         val badBuf = WaraqaOcrSessionManager(backend = FakeWaraqaBackend())
-            .recognizePageRgba("/data/waraqa_v1_q8.q4ocr", ByteArray(3), 4, 4)
+            .recognizePageRgba("/data/waraqa_turath_h96_q8.q4ocr", ByteArray(3), 4, 4)
         assertFalse(badBuf.isSuccess)
         assertTrue(badBuf.error.contains("Invalid RGBA"))
-    }
-
-    @Test
-    fun assetExtractorExtractsCachesReExtractsOnVersionBumpAndRejectsElf() {
-        val destDir = tempFolder.newFolder("waraqa_extract")
-        val payloadV1 = ("Q4OCR001" + "A".repeat(120)).toByteArray(Charsets.UTF_8)
-        var openCount = 0
-
-        // 1. Fresh extraction on v15
-        val first = WaraqaAssetExtractor.extractFromStream(
-            destDir = destDir,
-            versionKey = "v15-1.1.0",
-            knownAssetSizeBytes = payloadV1.size.toLong(),
-            openAssetStream = {
-                openCount++
-                ByteArrayInputStream(payloadV1)
-            },
-        )
-        assertTrue(first.available)
-        assertTrue(first.extractedFresh)
-        assertEquals(payloadV1.size.toLong(), first.sizeBytes)
-        assertEquals(1, openCount)
-        assertTrue(first.modelFile!!.isFile)
-
-        // 2. Instant < 1 ms cache hit on same version + size (0 stream opens!)
-        val cached = WaraqaAssetExtractor.extractFromStream(
-            destDir = destDir,
-            versionKey = "v15-1.1.0",
-            knownAssetSizeBytes = payloadV1.size.toLong(),
-            openAssetStream = {
-                openCount++
-                ByteArrayInputStream(payloadV1)
-            },
-        )
-        assertTrue(cached.available)
-        assertFalse(cached.extractedFresh)
-        assertEquals(1, openCount)
-
-        // 3. App version bump forces clean re-extraction
-        val payloadV2 = ("Q4OCR001" + "B".repeat(140)).toByteArray(Charsets.UTF_8)
-        val upgraded = WaraqaAssetExtractor.extractFromStream(
-            destDir = destDir,
-            versionKey = "v16-1.1.1",
-            knownAssetSizeBytes = payloadV2.size.toLong(),
-            openAssetStream = {
-                openCount++
-                ByteArrayInputStream(payloadV2)
-            },
-        )
-        assertTrue(upgraded.available)
-        assertTrue(upgraded.extractedFresh)
-        assertEquals(payloadV2.size.toLong(), upgraded.sizeBytes)
-        assertEquals(2, openCount)
-
-        // 4. Unstaged asset fails gracefully with available=false
-        val emptyDir = tempFolder.newFolder("waraqa_unstaged")
-        val missing = WaraqaAssetExtractor.extractFromStream(
-            destDir = emptyDir,
-            versionKey = "v15-1.1.0",
-            knownAssetSizeBytes = -1L,
-            openAssetStream = { null },
-        )
-        assertFalse(missing.available)
-        assertNull(missing.modelFile)
-
-        // 5. Rejects ELF binary disguised in Waraqa slot
-        val elfDir = tempFolder.newFolder("waraqa_elf")
-        val elfBytes = byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte(), 2, 1, 1, 0, 0, 0)
-        val rejected = WaraqaAssetExtractor.extractFromStream(
-            destDir = elfDir,
-            versionKey = "v15-1.1.0",
-            knownAssetSizeBytes = elfBytes.size.toLong(),
-            openAssetStream = { ByteArrayInputStream(elfBytes) },
-        )
-        assertFalse(rejected.available)
-        assertTrue(rejected.error.contains("ELF"))
     }
 
     @Test
@@ -499,7 +422,7 @@ class WaraqaOcrUnitTest {
     fun gradleBuildProGuardNoticeAndBilingualStringsAreWiredForDayOneWaraqa() {
         val gradle = resolveAppFile("build.gradle.kts").readText()
         assertFalse("Must NOT depend on onnxruntime-android", gradle.contains("onnxruntime"))
-        assertTrue("Must keep .q4ocr uncompressed in APK/AAB", gradle.contains("\"q4ocr\""))
+        assertFalse("Unbundled .q4ocr must NOT be listed in APK noCompress in v5.0", gradle.contains("\"q4ocr\""))
 
         val proguard = resolveAppFile("proguard-rules.pro").readText()
         assertTrue("ProGuard must preserve WaraqaNativeBridge JNI methods", proguard.contains("com.harmony.qwen4.ocr.WaraqaNativeBridge"))
@@ -675,26 +598,12 @@ class WaraqaOcrUnitTest {
     }
 
     @Test
-    fun assetExtractorRejectsTruncatedAndInvalidMagicPayloads() {
-        val truncDir = tempFolder.newFolder("waraqa_trunc")
-        val trunc = WaraqaAssetExtractor.extractFromStream(
-            destDir = truncDir,
-            versionKey = "v15-1.1.0",
-            knownAssetSizeBytes = 4L,
-            openAssetStream = { ByteArrayInputStream("Q4OC".toByteArray()) },
-        )
-        assertFalse(trunc.available)
-        assertTrue(trunc.error.contains("truncated"))
-
-        val badMagicDir = tempFolder.newFolder("waraqa_bad_magic")
-        val badMagic = WaraqaAssetExtractor.extractFromStream(
-            destDir = badMagicDir,
-            versionKey = "v15-1.1.0",
-            knownAssetSizeBytes = 32L,
-            openAssetStream = { ByteArrayInputStream("NOT_Q4OCR_HEADER_000000000000000".toByteArray()) },
-        )
-        assertFalse(badMagic.available)
-        assertTrue(badMagic.error.contains("Invalid Waraqa container magic"))
+    fun waraqaNativeBridgeValidatesQ4OcrMagicAndRejectsElf() {
+        assertTrue(WaraqaNativeBridge.hasQ4OcrMagic("Q4OCR001_DATA".toByteArray()))
+        assertFalse(WaraqaNativeBridge.hasQ4OcrMagic("Q4OC".toByteArray()))
+        assertFalse(WaraqaNativeBridge.hasQ4OcrMagic("NOT_Q4OCR_HEADER_000000000000000".toByteArray()))
+        assertTrue(WaraqaNativeBridge.isElfHeader(byteArrayOf(0x7F, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte())))
+        assertFalse(WaraqaNativeBridge.isElfHeader("Q4OCR001".toByteArray()))
     }
 
     @Test

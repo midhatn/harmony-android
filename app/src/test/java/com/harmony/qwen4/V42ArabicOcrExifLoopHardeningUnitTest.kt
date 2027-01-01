@@ -131,26 +131,22 @@ class V42ArabicOcrExifLoopHardeningUnitTest {
         val backend = object : WaraqaOcrBackend {
             override val isAvailable: Boolean = true
             override val unavailableReason: String = ""
-            override fun init(q4ocrPath: String, numThreads: Int): Long = 0L
-            override fun recognizePageRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, autoOrient: Boolean): String = "{}"
+            override fun init(q4ocrPath: String, numThreads: Int): Long = 555L
+            override fun recognizePageRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, autoOrient: Boolean): String =
+                JSONObject().put("text", nextOutput).put("elapsed_ms", 25.0).toString()
             override fun recognizeLineRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int): String = "{}"
             override fun destroy(handle: Long) {}
-            override fun vlocrOpen(q4vlocrPath: String, numThreads: Int, verifyCrc32: Boolean): Long = 555L
-            override fun vlocrRecognizeRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, maxTokens: Int): String =
-                JSONObject().put("text", nextOutput).put("elapsed_ms", 25.0).toString()
-            override fun vlocrClose(handle: Long) {}
         }
 
-        val session = WaraqaOcrSessionManager(backend = backend, vlocrIdleTtlMs = 0L)
+        val session = WaraqaOcrSessionManager(backend = backend)
         val rgba = ByteArray(16 * 16 * 4)
 
         // Degenerate counting loop is flagged WITHOUT mutating returned text
-        val loopRes = session.recognizeAutoFormatRgba(
+        val loopRes = session.recognizePageRgba(
             modelPath = modelFile.absolutePath,
             rgbaBytes = rgba,
             width = 16,
             height = 16,
-            expectedSha256 = sha,
             scriptPolicy = OcrScriptPolicy.AS_WRITTEN,
         )
         assertTrue(loopRes.isSuccess)
@@ -161,12 +157,11 @@ class V42ArabicOcrExifLoopHardeningUnitTest {
         // Clean Sacred Quran output has 0 warnings and stays 100% verbatim
         val quran = "بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ ٱلْحَمْدُ لِلَّهِ رَبِّ ٱلْعَٰلَمِينَ"
         nextOutput = quran
-        val quranRes = session.recognizeAutoFormatRgba(
+        val quranRes = session.recognizePageRgba(
             modelPath = modelFile.absolutePath,
             rgbaBytes = rgba,
             width = 16,
             height = 16,
-            expectedSha256 = sha,
             scriptPolicy = OcrScriptPolicy.SACRED_QURAN_UTHMANI_VERBATIM,
         )
         assertTrue(quranRes.isSuccess)
@@ -211,11 +206,10 @@ class V42ArabicOcrExifLoopHardeningUnitTest {
         assertTrue(cacheSrc.contains("MediaEncoder.applyExifOrientation(decoded, orientation)"))
 
         val ocrSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ocr/WaraqaOcrService.kt").readText()
-        assertTrue(ocrSrc.contains("fun recognizeVlocrUri("))
         assertTrue(ocrSrc.contains("fun recognizeImageUri("))
         assertTrue(ocrSrc.contains("MediaEncoder.decodeAndOrientBitmapFromUri("))
 
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("MediaEncoder.readExifOrientationFromFile(imgFile)"))
         assertTrue(vmSrc.contains("MediaEncoder.readExifOrientationFromBytes(bytes)"))
     }

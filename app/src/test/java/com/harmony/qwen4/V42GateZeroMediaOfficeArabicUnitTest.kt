@@ -62,7 +62,6 @@ import com.harmony.qwen4.ui.formatDownloadEta
 import com.harmony.qwen4.ui.formatDownloadEtaLabel
 import com.harmony.qwen4.ui.isolateLtr
 import com.harmony.qwen4.ui.localizeByomUrlValidationError
-import com.harmony.qwen4.ui.resolveEffectiveMcpPort
 import com.harmony.qwen4.ui.studioSlideCompileFailed
 import com.harmony.qwen4.ui.studioSlideDecodeError
 import com.harmony.qwen4.ui.studioSlideReadySummary
@@ -536,8 +535,7 @@ class V42GateZeroMediaOfficeArabicUnitTest {
         assertEquals(0, compiled.imageFilledShapeCount)
         assertEquals(1, compiled.pictureCount)
 
-        // API Hub port collision resolution + masked snippet verification + localization parity
-        assertEquals(8081, resolveEffectiveMcpPort(httpPort = 8080, configuredMcpPort = 8080))
+        // API Hub masked snippet verification + localization parity
         val secret = "hrm_secret_live_token_1234567890"
         val masked = formatApiHubPresetSnippet("Authorization: Bearer $secret", AgentPresetKind.CURL, secret, revealToken = false)
         assertFalse(masked.contains(secret))

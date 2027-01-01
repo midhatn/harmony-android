@@ -127,18 +127,13 @@ fun ApiHubScreen(
     }
 
     val bindMode = if (state.lanEnabled) ApiHubBindMode.LOCAL_LAN else ApiHubBindMode.USB_LOOPBACK
-    val endpoint = remember(bindMode, state.port, state.mcpLocalServerPort, state.localLanIpv4, state.apiKey, state.telemetry.modelProfile) {
-        val base = ApiHubConfig.buildEndpoint(
+    val endpoint = remember(bindMode, state.port, state.localLanIpv4, state.apiKey, state.telemetry.modelProfile) {
+        ApiHubConfig.buildEndpoint(
             mode = bindMode,
             port = state.port,
             lanIpv4 = state.localLanIpv4,
             bearerToken = state.apiKey,
             modelProfile = state.telemetry.modelProfile,
-        )
-        val effectiveMcpPort = resolveEffectiveMcpPort(httpPort = base.port, configuredMcpPort = state.mcpLocalServerPort)
-        base.copy(
-            mcpPort = effectiveMcpPort,
-            mcpEndpointUrl = "http://${base.advertiseHost}:$effectiveMcpPort/mcp",
         )
     }
     val isPreviewDemo = remember(state.endpointMode, state.telemetry) {
@@ -296,20 +291,6 @@ fun ApiHubScreen(
                             enabled = state.apiHubKeepAwake,
                             onToggle = { vm.setApiHubKeepAwake(it) },
                         )
-                        ApiHubLocalMcpCard(
-                            running = state.mcpLocalServerRunning,
-                            endpoint = endpoint,
-                            mcpPort = endpoint.mcpPort,
-                            onToggleRunning = { next ->
-                                vm.setMcpLocalServerRunning(next) { _, msg -> onToast(msg) }
-                            },
-                            onCopyEndpoint = { url ->
-                                copyWithFeedback(context.getString(R.string.api_hub_mcp_endpoint_label), url, false)
-                            },
-                            onCopyConfig = { json ->
-                                copyWithFeedback(context.getString(R.string.api_hub_mcp_copy_config), json, true)
-                            },
-                        )
                     }
                     Column(
                         modifier = Modifier.weight(1f),
@@ -372,20 +353,6 @@ fun ApiHubScreen(
                 ApiHubKeepAwakeCard(
                     enabled = state.apiHubKeepAwake,
                     onToggle = { vm.setApiHubKeepAwake(it) },
-                )
-                ApiHubLocalMcpCard(
-                    running = state.mcpLocalServerRunning,
-                    endpoint = endpoint,
-                    mcpPort = endpoint.mcpPort,
-                    onToggleRunning = { next ->
-                        vm.setMcpLocalServerRunning(next) { _, msg -> onToast(msg) }
-                    },
-                    onCopyEndpoint = { url ->
-                        copyWithFeedback(context.getString(R.string.api_hub_mcp_endpoint_label), url, false)
-                    },
-                    onCopyConfig = { json ->
-                        copyWithFeedback(context.getString(R.string.api_hub_mcp_copy_config), json, true)
-                    },
                 )
                 ApiHubQrPairingCard(
                     endpoint = endpoint,
@@ -1107,167 +1074,6 @@ private fun ApiHubPresetsCard(
             }
         }
     }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun ApiHubLocalMcpCard(
-    running: Boolean,
-    endpoint: ApiHubEndpoint,
-    mcpPort: Int,
-    onToggleRunning: (Boolean) -> Unit,
-    onCopyEndpoint: (String) -> Unit,
-    onCopyConfig: (String) -> Unit,
-) {
-    val mcpUrl = "http://${endpoint.advertiseHost}:$mcpPort/mcp"
-    val mcpSnippet = remember(endpoint, mcpPort) {
-        unescapeJsonSlashes(ApiHubConfig.buildMcpClientSnippet(endpoint, mcpPort))
-    }
-
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        shape = RoundedCornerShape(20.dp),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            val isDark = LocalHarmonyDarkTheme.current
-            val mcpRunningAccent = if (isDark) Color(0xFF34D399) else Color(0xFF047857)
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = stringResource(R.string.api_hub_mcp_title),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.semantics { heading() },
-                    )
-                    Surface(
-                        color = if (running) {
-                            mcpRunningAccent.copy(alpha = if (isDark) 0.16f else 0.10f)
-                        } else {
-                            MaterialTheme.colorScheme.surfaceVariant
-                        },
-                        shape = RoundedCornerShape(999.dp),
-                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                    ) {
-                        Text(
-                            text = stringResource(if (running) R.string.api_hub_mcp_running else R.string.api_hub_mcp_stopped),
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (running) mcpRunningAccent else MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        )
-                    }
-                }
-                Text(
-                    text = stringResource(R.string.api_hub_mcp_subtitle),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                        Text(
-                            text = mcpUrl,
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontFamily = FontFamily.Monospace,
-                                textDirection = TextDirection.Ltr,
-                            ),
-                            modifier = Modifier.weight(1f),
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    IconButton(
-                        onClick = { onCopyEndpoint(mcpUrl) },
-                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
-                    ) {
-                        Icon(
-                            Icons.Default.ContentCopy,
-                            contentDescription = stringResource(R.string.api_hub_copy_mcp_url_cd),
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                }
-            }
-
-            Text(
-                text = stringResource(R.string.api_hub_mcp_tools_label),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Button(
-                    onClick = { onToggleRunning(!running) },
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp),
-                ) {
-                    Icon(
-                        imageVector = if (running) Icons.Default.Stop else Icons.Default.PlayArrow,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = stringResource(if (running) R.string.api_hub_mcp_stop else R.string.api_hub_mcp_start),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                OutlinedButton(
-                    onClick = { onCopyConfig(mcpSnippet) },
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp),
-                ) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = stringResource(R.string.api_hub_mcp_copy_config),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
-    }
-}
-
-internal fun resolveEffectiveMcpPort(httpPort: Int, configuredMcpPort: Int): Int {
-    val safeHttp = httpPort.coerceIn(1024, 65535)
-    val safeMcp = configuredMcpPort.coerceIn(1024, 65535)
-    if (safeMcp != safeHttp) return safeMcp
-    return if (safeHttp == 65535) 65534 else safeHttp + 1
 }
 
 internal fun unescapeJsonSlashes(raw: String): String = raw.replace("\\/", "/")

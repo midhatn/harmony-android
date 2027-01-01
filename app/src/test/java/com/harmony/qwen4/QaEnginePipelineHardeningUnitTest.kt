@@ -586,7 +586,7 @@ class QaEnginePipelineHardeningUnitTest {
         assertTrue(voiceSrc.contains("if (playbackTrack == null)"))
 
         // S4-4 / PRIV-02 / S2-6 / UI-S4: HarmonyViewModel guards
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         val runLlmSection = vmSrc.substringAfter("override suspend fun runLlmStage(")
             .substringBefore("override suspend fun runEphemeralImageBatch(")
         assertTrue(runLlmSection.contains("ThinkingMode.FAST.wireEffort"))
@@ -651,13 +651,13 @@ class QaEnginePipelineHardeningUnitTest {
         )
 
         // Source-level verification of Incognito web-research guards in HarmonyViewModel.kt
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         val setAgentSection = vmSrc.substringAfter("fun setAgentMode(").substringBefore("fun setCustomSearchEndpoint(")
         assertTrue(
             "setAgentMode must block arming WEB_SEARCH/DEEP_RESEARCH while in Incognito",
             setAgentSection.contains("cur.isIncognito") && setAgentSection.contains("Web search is disabled in Temporary Chat"),
         )
-        val genSection = vmSrc.substringAfter("private fun launchAssistantGeneration(")
+        val genSection = vmSrc.substringAfter("internal fun launchAssistantGeneration(")
             .substringBefore("fun abortGeneration(")
         assertTrue(genSection.contains("val allowOutboundWeb = !voiceMode && !isIncognitoTurn"))
         assertTrue(
@@ -808,7 +808,7 @@ class QaEnginePipelineHardeningUnitTest {
         assertTrue(HarmonyViewModel.isAudioPackFilename("cohere_transcribe_2_nano_q4q8.q4aud"))
         assertFalse(HarmonyViewModel.isAudioPackFilename("Qwen4-35B-A3B-Harmony-V6B_fitq_10g_ac.q4rm"))
 
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         val refreshSection = vmSrc.substringAfter("fun refreshLocalModels()").substringBefore("private fun syncReflexEngineWithLocalFiles(")
         assertTrue(refreshSection.contains("offlineAudioOrchestrator.inspectPacks()"))
         assertTrue(refreshSection.contains("audioTtsPackInstalled"))

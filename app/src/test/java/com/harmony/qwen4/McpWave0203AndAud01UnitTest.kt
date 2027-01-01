@@ -8,7 +8,6 @@ import com.harmony.qwen4.data.FullDuplexState
 import com.harmony.qwen4.data.FullDuplexTurnCallbacks
 import com.harmony.qwen4.data.FullDuplexVoiceSession
 import com.harmony.qwen4.data.InMemoryDocumentChunkIndex
-import com.harmony.qwen4.mcp.HarmonyMcpToolHost
 import com.harmony.qwen4.mcp.InMemoryMcpConfigPersistence
 import com.harmony.qwen4.mcp.InMemoryMcpSecretStorage
 import com.harmony.qwen4.mcp.McpApprovalChoice
@@ -16,7 +15,6 @@ import com.harmony.qwen4.mcp.McpAuthMode
 import com.harmony.qwen4.mcp.McpCancelledNotification
 import com.harmony.qwen4.mcp.McpContentBlock
 import com.harmony.qwen4.mcp.McpLanMdnsDiscovery
-import com.harmony.qwen4.mcp.McpLocalServerHandler
 import com.harmony.qwen4.mcp.McpPairUriParser
 import com.harmony.qwen4.mcp.McpPcControlClient
 import com.harmony.qwen4.mcp.McpPolicyProfile
@@ -569,50 +567,6 @@ class McpWave0203AndAud01UnitTest {
     }
 
     // ---- MCP-03: Bounded activeSessions LRU Cap (64) + TTL Eviction in McpLocalServerHandler ----
-
-    @Test
-    fun mcp03LocalServerBoundsActiveSessionsWithLruCapAndTtlEviction() = runBlocking {
-        val nowMs = AtomicLong(1_000_000L)
-        val fakeHost = object : HarmonyMcpToolHost {
-            override suspend fun harmonyChat(prompt: String, systemPrompt: String?, reasoningEffort: String?, maxTokens: Int?) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyOcrArabic(imageBase64: String, autoOrient: Boolean) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyGenerateImage(prompt: String, aspectRatio: String?, qualityMode: String?) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyStatus() =
-                McpToolCallResult(listOf(McpContentBlock.Text("{}")))
-        }
-        val handler = McpLocalServerHandler(
-            host = fakeHost,
-            requireAuthProvider = { false },
-            maxActiveSessions = McpLocalServerHandler.MAX_ACTIVE_SESSIONS,
-            sessionTtlMs = 60_000L,
-            clockMs = { nowMs.get() },
-        )
-
-        val initBody = """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"""
-        val issuedIds = mutableListOf<String>()
-        repeat(70) {
-            nowMs.addAndGet(100L)
-            val resp = handler.handleHttpRequest("POST", "/mcp", mapOf("Host" to "127.0.0.1:8081"), initBody)
-            assertEquals(200, resp.statusCode)
-            val sid = resp.extraHeaders[McpProtocolConstants.HEADER_SESSION_ID].orEmpty()
-            assertTrue(sid.isNotBlank())
-            issuedIds += sid
-        }
-        assertEquals(64, handler.activeSessionCount())
-        assertFalse(handler.isSessionActive(issuedIds[0]))
-        assertFalse(handler.isSessionActive(issuedIds[5]))
-        assertTrue(handler.isSessionActive(issuedIds[6]))
-        assertTrue(handler.isSessionActive(issuedIds.last()))
-
-        nowMs.addAndGet(65_000L)
-        assertEquals(0, handler.activeSessionCount())
-        assertFalse(handler.isSessionActive(issuedIds.last()))
-    }
-
-    // ---- MCP-03: Live harmony_mcp /api/v1/events SSE & /api/v1/control cancel_all / pause / resume ----
 
     @Test
     fun mcp03PcControlClientStreamsLiveEventsAndDispatchesEmergencyStopAndPause() = runBlocking {

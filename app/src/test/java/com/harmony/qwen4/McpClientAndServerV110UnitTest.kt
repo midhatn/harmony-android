@@ -5,7 +5,6 @@ import com.harmony.qwen4.data.ApiHubBindMode
 import com.harmony.qwen4.data.ApiHubConfig
 import com.harmony.qwen4.data.MediaAttachment
 import com.harmony.qwen4.data.SecureKeyVault
-import com.harmony.qwen4.mcp.HarmonyMcpToolHost
 import com.harmony.qwen4.mcp.InMemoryMcpConfigPersistence
 import com.harmony.qwen4.mcp.InMemoryMcpSecretStorage
 import com.harmony.qwen4.mcp.McpApprovalChoice
@@ -15,8 +14,6 @@ import com.harmony.qwen4.mcp.McpConfigImporter
 import com.harmony.qwen4.mcp.McpContentBlock
 import com.harmony.qwen4.mcp.McpDevicePresetKind
 import com.harmony.qwen4.mcp.McpFirewallAction
-import com.harmony.qwen4.mcp.McpLocalHttpServer
-import com.harmony.qwen4.mcp.McpLocalServerHandler
 import com.harmony.qwen4.mcp.McpNetworkSecurityGuard
 import com.harmony.qwen4.mcp.McpNetworkTier
 import com.harmony.qwen4.mcp.McpOAuthPkceClient
@@ -1001,150 +998,6 @@ class McpClientAndServerV110UnitTest {
     }
 
     @Test
-    fun harmonyLocalMcpServerFullRoundTripJsonSseAndBearerAuth() = runBlocking<Unit> {
-        val token = ApiHubConfig.generateEphemeralBearerToken()
-        val fakePngB64 = Base64.getEncoder().encodeToString(byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8))
-
-        val fakeHost = object : HarmonyMcpToolHost {
-            override suspend fun harmonyChat(
-                prompt: String,
-                systemPrompt: String?,
-                reasoningEffort: String?,
-                maxTokens: Int?,
-            ): McpToolCallResult = McpToolCallResult(
-                content = listOf(McpContentBlock.Text("Qwen4 reply to: $prompt (effort=${reasoningEffort ?: "default"})")),
-            )
-
-            override suspend fun harmonyOcrArabic(imageBase64: String, autoOrient: Boolean): McpToolCallResult =
-                McpToolCallResult(
-                    content = listOf(McpContentBlock.Text("بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ")),
-                )
-
-            override suspend fun harmonyGenerateImage(
-                prompt: String,
-                aspectRatio: String?,
-                qualityMode: String?,
-            ): McpToolCallResult = McpToolCallResult(
-                content = listOf(
-                    McpContentBlock.Text("Generated local image for: $prompt"),
-                    McpContentBlock.Image(dataBase64 = fakePngB64, mimeType = "image/png"),
-                ),
-            )
-
-            override suspend fun harmonyStatus(): McpToolCallResult = McpToolCallResult(
-                content = listOf(McpContentBlock.Text("""{"engine_running":true,"model_profile":"qwen4-35b-a3b"}""")),
-            )
-        }
-
-        val handler = McpLocalServerHandler(
-            host = fakeHost,
-            bearerTokenProvider = { token },
-            requireAuthProvider = { true },
-            serverVersion = "1.1.0",
-        )
-        val server = McpLocalHttpServer(handler)
-
-        // Fail-closed: LAN bind MUST reject short/empty Bearer token!
-        try {
-            server.start(bindHost = "0.0.0.0", port = 0, requireValidLanToken = "short")
-            fail("Expected LAN MCP server bind to fail closed without >=24 char Bearer token")
-        } catch (_: IllegalStateException) {
-            // Expected
-        }
-
-        val port = server.start(bindHost = "127.0.0.1", port = 0)
-        try {
-            val endpoint = "http://127.0.0.1:$port/mcp"
-            val client = McpStreamableHttpClient()
-
-            // 1. Unauthorized call rejected with HTTP 401
-            try {
-                client.initialize(endpoint)
-                fail("Expected HTTP 401 without Bearer token")
-            } catch (e: McpProtocolException) {
-                assertEquals(401, e.httpStatus)
-            }
-
-            // 2. Authorized Streamable HTTP round-trip across all 4 tools
-            val auth = StaticBearerMcpProvider { token }
-            val init = client.initialize(endpoint, auth)
-            assertEquals("Harmony", init.serverName)
-            assertEquals("1.1.0", init.serverVersion)
-            assertNotNull(init.sessionId)
-            assertTrue(init.sessionId!!.startsWith("hrm_mcp_"))
-
-            val tools = client.listTools(endpoint, auth)
-            assertEquals(
-                McpLocalServerHandler.ALL_TOOL_NAMES,
-                tools.map { it.name },
-            )
-            assertTrue(tools.map { it.name }.containsAll(McpLocalServerHandler.CORE_TOOL_NAMES))
-            assertTrue(tools.map { it.name }.containsAll(McpLocalServerHandler.PHONE_CONTROL_TOOL_NAMES))
-            assertEquals(true, tools.first { it.name == "harmony_status" }.annotations.readOnlyHint)
-            assertEquals(true, tools.first { it.name == "harmony_ocr_arabic" }.annotations.readOnlyHint)
-
-            val chatRes = client.callTool(
-                endpoint,
-                "harmony_chat",
-                JSONObject().put("prompt", "Explain Hexagon HVX").put("reasoning_effort", "high"),
-                auth,
-            )
-            assertFalse(chatRes.isError)
-            assertTrue(chatRes.combinedText.contains("Explain Hexagon HVX"))
-            assertTrue(chatRes.combinedText.contains("effort=high"))
-
-            val ocrRes = client.callTool(
-                endpoint,
-                "harmony_ocr_arabic",
-                JSONObject().put("image_base64", fakePngB64).put("auto_orient", true),
-                auth,
-            )
-            assertFalse(ocrRes.isError)
-            assertTrue(ocrRes.combinedText.contains("بِسْمِ اللَّهِ"))
-
-            val imgRes = client.callTool(
-                endpoint,
-                "harmony_generate_image",
-                JSONObject().put("prompt", "Desert dunes at sunrise").put("aspect_ratio", "16:9"),
-                auth,
-            )
-            assertFalse(imgRes.isError)
-            assertEquals(1, imgRes.images.size)
-            assertEquals(fakePngB64, imgRes.images.single().dataBase64)
-
-            val statusRes = client.callTool(endpoint, "harmony_status", JSONObject(), auth)
-            assertFalse(statusRes.isError)
-            assertTrue(statusRes.combinedText.contains("qwen4-35b-a3b"))
-
-            // 3. Explicit SSE response mode from Harmony's /mcp server
-            val rawClient = OkHttpClient()
-            val sseReq = Request.Builder()
-                .url(endpoint)
-                .header("Authorization", "Bearer $token")
-                .header("Accept", "text/event-stream")
-                .post("""{"jsonrpc":"2.0","id":77,"method":"ping","params":{}}""".toRequestBody("application/json".toMediaType()))
-                .build()
-            rawClient.newCall(sseReq).execute().use { resp ->
-                assertEquals(200, resp.code)
-                assertTrue(resp.header("Content-Type").orEmpty().contains("text/event-stream"))
-                val body = resp.body?.string().orEmpty()
-                val parsed = McpStreamableParser.extractJsonRpcResponse(resp.header("Content-Type"), body, 77L)
-                assertEquals(77, parsed.getInt("id"))
-                assertNotNull(parsed.optJSONObject("result"))
-            }
-
-            // 4. GET /health and DELETE /mcp session close
-            rawClient.newCall(Request.Builder().url("http://127.0.0.1:$port/health").get().build()).execute().use { resp ->
-                assertEquals(200, resp.code)
-                assertEquals("harmony-mcp", JSONObject(resp.body!!.string()).getString("service"))
-            }
-            client.closeSession(endpoint, auth)
-        } finally {
-            server.stop()
-        }
-    }
-
-    @Test
     fun zeroNewPermissionsZeroExternalDepsAndBilingualMcpStringsVerified() {
         // 1. Short @handle device presets (@me, @pc, @mac, @server, custom @notes/@home/@git)
         assertEquals("@me", ApiHubConfig.LOCAL_MCP_HANDLE)
@@ -1203,99 +1056,6 @@ class McpClientAndServerV110UnitTest {
         val buildGradle = resolveAppFile("build.gradle.kts").readText()
         assertFalse("Must not add external MCP SDK dependency", buildGradle.contains("modelcontextprotocol", ignoreCase = true))
         assertFalse("Must not add ktor dependency", buildGradle.contains("io.ktor", ignoreCase = true))
-    }
-
-    @Test
-    fun localServerEnforcesDnsRebinding403AndParsesChunkedHttpRequestBodies() = runBlocking<Unit> {
-        val fakeHost = object : HarmonyMcpToolHost {
-            override suspend fun harmonyChat(prompt: String, systemPrompt: String?, reasoningEffort: String?, maxTokens: Int?) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyOcrArabic(imageBase64: String, autoOrient: Boolean) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyGenerateImage(prompt: String, aspectRatio: String?, qualityMode: String?) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyStatus() =
-                McpToolCallResult(listOf(McpContentBlock.Text("{\"status\":\"ready\"}")))
-        }
-        val handler = McpLocalServerHandler(host = fakeHost, requireAuthProvider = { false }, lanExposureProvider = { false })
-        val server = McpLocalHttpServer(handler)
-        val port = server.start(bindHost = "127.0.0.1", port = 0)
-        val raw = OkHttpClient.Builder()
-            .connectTimeout(10L, TimeUnit.SECONDS)
-            .readTimeout(15L, TimeUnit.SECONDS)
-            .writeTimeout(10L, TimeUnit.SECONDS)
-            .build()
-        try {
-            val url = "http://127.0.0.1:$port/mcp"
-            val pingJson = """{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}"""
-
-            // 1. Malicious Origin -> 403 Forbidden (DNS-rebinding defense!)
-            val evilOriginReq = Request.Builder()
-                .url(url)
-                .header("Origin", "https://evil.example")
-                .post(pingJson.toRequestBody("application/json".toMediaType()))
-                .build()
-            raw.newCall(evilOriginReq).execute().use { resp ->
-                assertEquals(403, resp.code)
-            }
-
-            // 2. Origin: null -> 403 Forbidden
-            val nullOriginReq = Request.Builder()
-                .url(url)
-                .header("Origin", "null")
-                .post(pingJson.toRequestBody("application/json".toMediaType()))
-                .build()
-            raw.newCall(nullOriginReq).execute().use { resp ->
-                assertEquals(403, resp.code)
-            }
-
-            // 3. Rebound Host header -> 403 Forbidden (direct handler + socket test)
-            val evilHostResp = handler.handleHttpRequest(
-                method = "POST",
-                path = "/mcp",
-                headers = mapOf("Host" to "rebind.attacker.example:$port"),
-                body = pingJson,
-            )
-            assertEquals(403, evilHostResp.statusCode)
-
-            // 4. Loopback Origin -> 200 OK
-            val okOriginReq = Request.Builder()
-                .url(url)
-                .header("Origin", "http://127.0.0.1:5173")
-                .post(pingJson.toRequestBody("application/json".toMediaType()))
-                .build()
-            raw.newCall(okOriginReq).execute().use { resp ->
-                assertEquals(200, resp.code)
-            }
-
-            // 5. Transfer-Encoding: chunked raw TCP request (Node/Python/Go MCP client compat!)
-            val part1 = """{"jsonrpc":"2.0","id":9,"method":"""
-            val part2 = """"tools/call","params":{"name":"harmony_status","arguments":{}}}"""
-            val rawChunkedHttp = buildString {
-                append("POST /mcp HTTP/1.1\r\n")
-                append("Host: 127.0.0.1:$port\r\n")
-                append("Content-Type: application/json\r\n")
-                append("Transfer-Encoding: chunked\r\n")
-                append("Connection: close\r\n\r\n")
-                append(Integer.toHexString(part1.toByteArray(Charsets.UTF_8).size)).append("\r\n")
-                append(part1).append("\r\n")
-                append(Integer.toHexString(part2.toByteArray(Charsets.UTF_8).size)).append("\r\n")
-                append(part2).append("\r\n")
-                append("0\r\n\r\n")
-            }
-            val rawReply = Socket("127.0.0.1", port).use { sock ->
-                sock.soTimeout = 10_000
-                sock.getOutputStream().write(rawChunkedHttp.toByteArray(Charsets.UTF_8))
-                sock.getOutputStream().flush()
-                sock.getInputStream().readBytes().toString(Charsets.UTF_8)
-            }
-            assertTrue("Expected HTTP 200 for chunked POST, got: $rawReply", rawReply.startsWith("HTTP/1.1 200"))
-            assertTrue("Expected harmony_status result in chunked response", rawReply.contains("ready"))
-        } finally {
-            server.stop()
-            runCatching { raw.connectionPool.evictAll() }
-            runCatching { raw.dispatcher.executorService.shutdown() }
-        }
     }
 
     @Test
@@ -1651,42 +1411,4 @@ class McpClientAndServerV110UnitTest {
         assertTrue(sg.mcpProxyCommand.contains("mcp-proxy"))
     }
 
-    @Test
-    fun localServerStopUnderConcurrentClientDisconnectNeverThrowsNoSuchElementException() = runBlocking<Unit> {
-        val fakeHost = object : HarmonyMcpToolHost {
-            override suspend fun harmonyChat(prompt: String, systemPrompt: String?, reasoningEffort: String?, maxTokens: Int?) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyOcrArabic(imageBase64: String, autoOrient: Boolean) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyGenerateImage(prompt: String, aspectRatio: String?, qualityMode: String?) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyStatus() =
-                McpToolCallResult(listOf(McpContentBlock.Text("{\"status\":\"ready\"}")))
-        }
-        val handler = McpLocalServerHandler(host = fakeHost, requireAuthProvider = { false }, lanExposureProvider = { false })
-        val bodyBytes = """{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}""".toByteArray(Charsets.UTF_8)
-        val reqBytes = (
-            "POST /mcp HTTP/1.1\r\n" +
-                "Host: 127.0.0.1\r\n" +
-                "Content-Type: application/json\r\n" +
-                "Content-Length: ${bodyBytes.size}\r\n" +
-                "Connection: close\r\n\r\n"
-            ).toByteArray(Charsets.ISO_8859_1) + bodyBytes
-        // Exercise the exact activeClientSockets size==1 teardown window (client reads reply and
-        // immediately calls server.stop() while the server handler coroutine removes the socket).
-        repeat(40) {
-            val server = McpLocalHttpServer(handler)
-            val port = server.start(bindHost = "127.0.0.1", port = 0)
-            try {
-                Socket("127.0.0.1", port).use { sock ->
-                    sock.soTimeout = 5_000
-                    sock.getOutputStream().write(reqBytes)
-                    sock.getOutputStream().flush()
-                    sock.getInputStream().readBytes()
-                }
-            } finally {
-                server.stop()
-            }
-        }
-    }
 }

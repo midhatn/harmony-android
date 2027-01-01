@@ -233,16 +233,6 @@
             android:noHistory="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
-        <!-- Android 16/17 Play-safe AppFunctions structured schema service (0 extra uses-permission) -->
-        <service
-            android:name=".appfunctions.HarmonyAppFunctionsService"
-            android:exported="true"
-            android:permission="android.permission.BIND_APP_FUNCTION_SERVICE">
-            <intent-filter>
-                <action android:name="android.app.appfunctions.AppFunctionService" />
-            </intent-filter>
-        </service>
-
         <!-- Android 14-16 User-Initiated Data Transfer Job for multi-GB HF model downloads -->
         <service
             android:name=".models.ModelTransferJobService"

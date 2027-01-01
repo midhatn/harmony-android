@@ -578,7 +578,7 @@ class MemoryEngineTest {
         assertTrue(dataExtraction.contains("harmony_chat_history.db"))
 
         // Verify Incognito zero-SQLite & zero-disk-media guards (incl. forkConversationFrom & cacheAttachmentAsync)
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("if (_ui.value.isIncognito || convId.isBlank()) return"))
         assertTrue(vmSrc.contains("memoryRepo.clearAll()"))
         assertTrue(vmSrc.contains("fun toggleIncognitoChat()"))
@@ -591,7 +591,7 @@ class MemoryEngineTest {
             "Incognito guard in forkConversationFrom must run before historyStore.restoreConversationSnapshot",
             forkSection.indexOf("if (state.isIncognito)") < forkSection.indexOf("historyStore.restoreConversationSnapshot"),
         )
-        val cacheSection = vmSrc.substringAfter("private fun cacheAttachmentAsync(").substringBefore("fun attachImageUri(")
+        val cacheSection = vmSrc.substringAfter("internal fun cacheAttachmentAsync(").substringBefore("fun attachImageUri(")
         assertTrue("cacheAttachmentAsync must guard _ui.value.isIncognito before disk media cache", cacheSection.contains("if (_ui.value.isIncognito) return"))
 
         // WebResearchEngine must NEVER reference memorySnapshot or recalledContext

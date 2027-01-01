@@ -797,7 +797,7 @@ class V41TashkeelTtsFluxContribUnitTest {
         assertFalse(normalBody.contains("AutoTashkeel"))
 
         // 6. Verify HarmonyViewModel wires runtime pre-diacritizer and ArabicTypographyHarmonizer
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("TashkeelKitabPreDiacritizer.configureRuntime("))
         assertTrue(vmSrc.contains("TashkeelKitabPreDiacritizer.warmRuntimeCachesIo("))
         assertTrue(vmSrc.contains("verifiedTashkeelTtfFile = tashkeelState.verifiedTtfFile"))

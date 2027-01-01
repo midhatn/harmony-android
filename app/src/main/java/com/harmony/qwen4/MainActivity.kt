@@ -26,7 +26,6 @@ import androidx.compose.runtime.remember
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
-import com.harmony.app.cua.SideloadCuaController
 import com.harmony.qwen4.data.IncomingIntentParser
 import com.harmony.qwen4.data.ParsedIncomingEntry
 import com.harmony.qwen4.data.StartupStageTimeline
@@ -114,14 +113,6 @@ class MainActivity : ComponentActivity() {
         StartupStageTimeline.markFirstResumed(SystemClock.elapsedRealtime())?.let { timeline ->
             runCatching { Log.i(STARTUP_LOG_TAG, "Startup timeline: ${timeline.formatSummaryLine()}") }
         }
-        vm.refreshSideloadCuaState()
-    }
-
-    override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
-        if (SideloadCuaController.isSupported) {
-            SideloadCuaController.onDispatchTouchEvent(ev)
-        }
-        return super.dispatchTouchEvent(ev)
     }
 
     override fun onStop() {

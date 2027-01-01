@@ -235,8 +235,8 @@ class V41McpWebSecurityHardeningUnitTest {
             ),
         )
 
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
-        val genSection = vmSrc.substringAfter("private fun launchAssistantGeneration(")
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
+        val genSection = vmSrc.substringAfter("internal fun launchAssistantGeneration(")
             .substringBefore("fun abortGeneration(")
         assertTrue(
             "allowOutboundWeb MUST require state.webResearchConsentAccepted",
@@ -731,7 +731,7 @@ class V41McpWebSecurityHardeningUnitTest {
         assertEquals("Summary of findings.", HarmonyViewModel.finalizePostToolLoopContent(proseWithTrailingCall))
 
         assertEquals(4, McpToolBridge.MAX_TOOL_CALLS_PER_ROUND)
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("parsedCalls.take(McpToolBridge.MAX_TOOL_CALLS_PER_ROUND)"))
         assertTrue(vmSrc.contains("toolsJson = if (isFinalToolRound) null else combinedOpenAiTools"))
         assertTrue(vmSrc.contains("finalizePostToolLoopContent("))

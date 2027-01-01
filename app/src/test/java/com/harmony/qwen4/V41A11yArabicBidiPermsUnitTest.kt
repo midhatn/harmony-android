@@ -742,7 +742,7 @@ class V41A11yArabicBidiPermsUnitTest {
         assertTrue("Must flush playback on fatal mic failure", flushCount.get() >= 1)
         session.stop()
 
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("onCaptureError = { errorCode -> handleFullDuplexCaptureError(errorCode) }"))
         assertTrue(vmSrc.contains("fullDuplexSession.handleCaptureFailure(errorCode)"))
     }

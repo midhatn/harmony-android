@@ -665,7 +665,7 @@ class CookbookStudioUnitTest {
         assertTrue(chatSrc.contains("CreativeStudioSheetContent"))
         assertTrue(chatSrc.contains("strings.studio.entryTitle"))
 
-        val vmSrc = File(root, "src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("fun runSlideToPptxFromUri"))
         assertTrue(vmSrc.contains("fun runPictureToCodeFromUri"))
         assertTrue(vmSrc.contains("fun runVisualFirstPromptToCode"))

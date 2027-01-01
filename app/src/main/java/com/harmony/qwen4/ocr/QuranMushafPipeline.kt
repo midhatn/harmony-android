@@ -638,15 +638,22 @@ object QuranMushafPipeline {
     }
 
     /**
-     * Decides whether an attached photo should enter the Mushaf pipeline when `Q4VLOCR`
-     * (`Nuqta-0.8B`) is installed: triggers for tall Mushaf pages (`height > 1.35 * width`) OR
-     * explicit Quran/Tajweed prompts.
+     * Decides whether an attached photo should enter the Mushaf pipeline when Waraqa Turath OCR
+     * (`waraqa_turath_h96_q8.q4ocr`) is installed: triggers for tall Mushaf pages
+     * (`height > 1.35 * width`) OR explicit Quran/Tajweed prompts.
      */
+    fun shouldAttemptMushafOcr(
+        width: Int,
+        height: Int,
+        userPrompt: String,
+    ): Boolean = (width > 0 && height > 0 && height > width * 1.35) || hasQuranPromptIntent(userPrompt)
+
+    /** Backwards-compatible alias for [shouldAttemptMushafOcr]. */
     fun shouldAttemptMushafVlocr(
         width: Int,
         height: Int,
         userPrompt: String,
-    ): Boolean = WaraqaNativeBridge.shouldAutoTileMushaf(width, height) || hasQuranPromptIntent(userPrompt)
+    ): Boolean = shouldAttemptMushafOcr(width, height, userPrompt)
 
     /**
      * Parses local loopback `POST /v1/harmony/quran/verify` JSON cleanly, handling both direct
@@ -986,7 +993,7 @@ object QuranMushafPipeline {
      * Stage 1.5 verification when `verifyClient == null`.
      */
     suspend fun runTwoStagePipeline(
-        vlocrModelPath: String,
+        ocrModelPath: String,
         rgbaBytes: ByteArray,
         width: Int,
         height: Int,
@@ -996,10 +1003,8 @@ object QuranMushafPipeline {
         backend: WaraqaOcrBackend = NativeWaraqaOcrBackend,
         tajweedClient: QuranTajweedEndpointClient = OkHttpQuranTajweedClient(),
         numThreads: Int = WaraqaOcrSessionManager.DEFAULT_NUM_THREADS,
-        maxTokens: Int = WaraqaNativeBridge.DEFAULT_VLOCR_MAX_TOKENS,
-        maxStrips: Int = WaraqaNativeBridge.DEFAULT_VLOCR_MAX_STRIPS,
     ): QuranMushafPipelineResult = runThreeStagePipeline(
-        vlocrModelPath = vlocrModelPath,
+        ocrModelPath = ocrModelPath,
         rgbaBytes = rgbaBytes,
         width = width,
         height = height,
@@ -1010,13 +1015,12 @@ object QuranMushafPipeline {
         verifyClient = null,
         tajweedClient = tajweedClient,
         numThreads = numThreads,
-        maxTokens = maxTokens,
-        maxStrips = maxStrips,
     )
 
     /**
-     * Executes Harmony V8's full **3-Stage Zero-Corruption Quran Mushaf Photo Pipeline**:
-     * 1. **Stage 1 (`Nuqta-0.8B` `Q4VLOCR`):** Runs tiled/single-pass Uthmani Mushaf OCR.
+     * Executes Harmony v5.0's full **3-Stage Zero-Corruption Quran Mushaf Photo Pipeline**:
+     * 1. **Stage 1 (Waraqa Turath H=96 `waraqa_turath_h96_q8.q4ocr`):** Runs pure-C11 Uthmani Mushaf OCR
+     *    with `SACRED_QURAN_UTHMANI_VERBATIM` lock (never normalizes sacred Quran text).
      * 2. **Stage 1.5 (Canonical Hafs Verifier `/v1/harmony/quran/verify`):**
      *    - When verified as Quran (`EXACT_MATCH` / `VERIFIED_WITH_CORRECTIONS`), snaps to
      *      **100.000% verbatim canonical Hafs Uthmani text**, preserves the exact word-diff list
@@ -1031,7 +1035,7 @@ object QuranMushafPipeline {
      *    `<quran_verification>` + `<quran_tajweed_analysis>` for `Qwen4-35B-A3B`.
      */
     suspend fun runThreeStagePipeline(
-        vlocrModelPath: String,
+        ocrModelPath: String,
         rgbaBytes: ByteArray,
         width: Int,
         height: Int,
@@ -1042,18 +1046,15 @@ object QuranMushafPipeline {
         verifyClient: QuranVerifyEndpointClient? = OkHttpQuranVerifyClient(),
         tajweedClient: QuranTajweedEndpointClient = OkHttpQuranTajweedClient(),
         numThreads: Int = WaraqaOcrSessionManager.DEFAULT_NUM_THREADS,
-        maxTokens: Int = WaraqaNativeBridge.DEFAULT_VLOCR_MAX_TOKENS,
-        maxStrips: Int = WaraqaNativeBridge.DEFAULT_VLOCR_MAX_STRIPS,
         sessionManager: WaraqaOcrSessionManager? = null,
-        expectedSha256: String = "",
     ): QuranMushafPipelineResult {
-        if (vlocrModelPath.isBlank()) {
-            return QuranMushafPipelineResult(triggered = false, skipReason = "vlocr_model_missing")
+        if (ocrModelPath.isBlank()) {
+            return QuranMushafPipelineResult(triggered = false, skipReason = "ocr_model_missing")
         }
-        val modelFile = File(vlocrModelPath)
+        val modelFile = File(ocrModelPath)
         val container = WaraqaNativeBridge.detectContainerFormat(modelFile)
-        if (container != OcrContainerFormat.Q4VLOCR) {
-            return QuranMushafPipelineResult(triggered = false, skipReason = "not_q4vlocr_container")
+        if (container != OcrContainerFormat.Q4OCR) {
+            return QuranMushafPipelineResult(triggered = false, skipReason = "not_q4ocr_container")
         }
         if (!backend.isAvailable) {
             return QuranMushafPipelineResult(triggered = false, skipReason = "ocr_backend_unavailable")
@@ -1062,52 +1063,41 @@ object QuranMushafPipeline {
             return QuranMushafPipelineResult(triggered = false, skipReason = "invalid_rgba_buffer")
         }
 
-        val forceTile = hasQuranPromptIntent(userPrompt)
-        val useTiled = forceTile || WaraqaNativeBridge.shouldAutoTileMushaf(width, height)
-        // Route Stage 1 through WaraqaOcrService / WaraqaOcrSessionManager so pinned SHA-256 pack
-        // verification, single warm ~1.01 GiB native handle reuse, and hardware lease hooks are
-        // strictly enforced, while hard-locking SACRED_QURAN_UTHMANI_VERBATIM (#204, Track 4.2-1B).
+        // Route Stage 1 through pure-C11 Waraqa Turath H=96 (`waraqa_turath_h96_q8.q4ocr`) with
+        // hard-locked SACRED_QURAN_UTHMANI_VERBATIM isolation (zero Uthmani->Imla'i mutation!).
         val pageRes = when {
-            sessionManager != null -> sessionManager.recognizeAutoFormatRgba(
-                modelPath = vlocrModelPath,
+            sessionManager != null -> sessionManager.recognizePageRgba(
+                modelPath = ocrModelPath,
                 rgbaBytes = rgbaBytes,
                 width = width,
                 height = height,
-                maxTokens = maxTokens,
-                maxStrips = maxStrips,
-                forceTile = forceTile,
-                expectedSha256 = expectedSha256,
+                autoOrient = true,
                 scriptPolicy = OcrScriptPolicy.SACRED_QURAN_UTHMANI_VERBATIM,
+                isVerifiedSacredQuran = true,
             )
-            backend === NativeWaraqaOcrBackend -> WaraqaOcrService.recognizeVlocrRgba(
-                vlocrModelPath = vlocrModelPath,
+            backend === NativeWaraqaOcrBackend -> WaraqaOcrService.recognizePageRgba(
+                modelPath = ocrModelPath,
                 rgbaBytes = rgbaBytes,
                 width = width,
                 height = height,
-                forceTile = forceTile,
-                maxTokens = maxTokens,
-                maxStrips = maxStrips,
-                expectedSha256 = expectedSha256,
+                autoOrient = true,
                 scriptPolicy = OcrScriptPolicy.SACRED_QURAN_UTHMANI_VERBATIM,
-                leaseReason = "quran_mushaf_vlocr",
+                isVerifiedSacredQuran = true,
             )
             else -> {
                 val scopedSession = WaraqaOcrSessionManager(
                     backend = backend,
                     numThreads = numThreads.coerceIn(1, 8),
-                    vlocrIdleTtlMs = 0L,
                 )
                 try {
-                    scopedSession.recognizeAutoFormatRgba(
-                        modelPath = vlocrModelPath,
+                    scopedSession.recognizePageRgba(
+                        modelPath = ocrModelPath,
                         rgbaBytes = rgbaBytes,
                         width = width,
                         height = height,
-                        maxTokens = maxTokens,
-                        maxStrips = maxStrips,
-                        forceTile = forceTile,
-                        expectedSha256 = expectedSha256,
+                        autoOrient = true,
                         scriptPolicy = OcrScriptPolicy.SACRED_QURAN_UTHMANI_VERBATIM,
+                        isVerifiedSacredQuran = true,
                     )
                 } finally {
                     runCatching { scopedSession.close() }
@@ -1118,9 +1108,9 @@ object QuranMushafPipeline {
         if (!pageRes.isSuccess || pageRes.text.isBlank()) {
             return QuranMushafPipelineResult(
                 triggered = false,
-                usedTiledVlocr = useTiled,
+                usedTiledVlocr = false,
                 ocrElapsedMs = pageRes.elapsedMs,
-                skipReason = pageRes.error.ifBlank { "empty_vlocr_output" },
+                skipReason = pageRes.error.ifBlank { "empty_ocr_output" },
             )
         }
 
@@ -1132,7 +1122,7 @@ object QuranMushafPipeline {
                 triggered = false,
                 uthmaniText = rawOcrText,
                 rawOcrText = rawOcrText,
-                usedTiledVlocr = useTiled,
+                usedTiledVlocr = false,
                 tileCount = pageRes.tileCount,
                 ocrElapsedMs = pageRes.elapsedMs,
                 skipReason = "not_quran_mushaf_content",
@@ -1174,7 +1164,7 @@ object QuranMushafPipeline {
                         triggered = false,
                         uthmaniText = rawOcrText,
                         rawOcrText = rawOcrText,
-                        usedTiledVlocr = useTiled,
+                        usedTiledVlocr = false,
                         tileCount = pageRes.tileCount,
                         ocrElapsedMs = pageRes.elapsedMs,
                         canonicalVerified = false,
@@ -1227,7 +1217,7 @@ object QuranMushafPipeline {
                     val label = if (canonicalVerified) {
                         "[Verified Canonical Hafs Uthmani${if (verifiedRef.isNotBlank()) " · $verifiedRef" else ""}]"
                     } else {
-                        "[Uthmani OCR (Nuqta-0.8B · Unverified)]"
+                        "[Uthmani OCR (Waraqa Turath · Unverified)]"
                     }
                     val closeLabel = if (canonicalVerified) {
                         "[/Verified Canonical Hafs Uthmani]"
@@ -1247,8 +1237,8 @@ object QuranMushafPipeline {
                 uthmaniText = effectiveUthmaniText,
                 rawOcrText = rawOcrText,
                 injectedBlock = combined,
-                usedTiledVlocr = useTiled,
-                tileCount = pageRes.tileCount.coerceAtLeast(if (useTiled) 1 else 0),
+                usedTiledVlocr = false,
+                tileCount = pageRes.tileCount.coerceAtLeast(1),
                 ocrElapsedMs = pageRes.elapsedMs,
                 canonicalVerified = canonicalVerified,
                 verificationStatus = verifyStatus,
@@ -1276,8 +1266,8 @@ object QuranMushafPipeline {
                 uthmaniText = effectiveUthmaniText,
                 rawOcrText = rawOcrText,
                 injectedBlock = fallbackBlock,
-                usedTiledVlocr = useTiled,
-                tileCount = pageRes.tileCount.coerceAtLeast(if (useTiled) 1 else 0),
+                usedTiledVlocr = false,
+                tileCount = pageRes.tileCount.coerceAtLeast(1),
                 ocrElapsedMs = pageRes.elapsedMs,
                 canonicalVerified = canonicalVerified,
                 verificationStatus = verifyStatus,

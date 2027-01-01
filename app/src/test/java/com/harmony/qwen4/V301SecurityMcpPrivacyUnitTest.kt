@@ -25,7 +25,6 @@ import com.harmony.qwen4.data.NetworkStatus
 import com.harmony.qwen4.data.PngProvenanceWriter
 import com.harmony.qwen4.data.SecureKeyVault
 import com.harmony.qwen4.data.WireChatMessage
-import com.harmony.qwen4.mcp.HarmonyMcpToolHost
 import com.harmony.qwen4.mcp.InMemoryMcpConfigPersistence
 import com.harmony.qwen4.mcp.InMemoryMcpSecretStorage
 import com.harmony.qwen4.mcp.McpAuthMode
@@ -33,8 +32,6 @@ import com.harmony.qwen4.mcp.McpAuthorizationProvider
 import com.harmony.qwen4.mcp.McpConfigImporter
 import com.harmony.qwen4.mcp.McpContentBlock
 import com.harmony.qwen4.mcp.McpDevicePresetKind
-import com.harmony.qwen4.mcp.McpLocalHttpServer
-import com.harmony.qwen4.mcp.McpLocalServerHandler
 import com.harmony.qwen4.mcp.McpNetworkSecurityGuard
 import com.harmony.qwen4.mcp.McpNetworkTier
 import com.harmony.qwen4.mcp.McpPairUriParser
@@ -98,41 +95,6 @@ class V301SecurityMcpPrivacyUnitTest {
             ?: error("Could not locate repo file '$relPath' from cwd=${File(".").absolutePath}")
     }
 
-    private fun stubToolHost(): HarmonyMcpToolHost = object : HarmonyMcpToolHost {
-        override suspend fun harmonyChat(
-            prompt: String,
-            systemPrompt: String?,
-            reasoningEffort: String?,
-            maxTokens: Int?,
-        ): McpToolCallResult =
-            McpToolCallResult(content = listOf(McpContentBlock.Text("ok:$prompt")))
-
-        override suspend fun harmonyOcrArabic(imageBase64: String, autoOrient: Boolean): McpToolCallResult =
-            McpToolCallResult(content = listOf(McpContentBlock.Text("ocr")))
-
-        override suspend fun harmonyGenerateImage(
-            prompt: String,
-            aspectRatio: String?,
-            qualityMode: String?,
-        ): McpToolCallResult =
-            McpToolCallResult(content = listOf(McpContentBlock.Text("img")))
-
-        override suspend fun harmonyStatus(): McpToolCallResult =
-            McpToolCallResult(content = listOf(McpContentBlock.Text("status")))
-
-        override suspend fun phoneClipboardAction(action: String, text: String?): McpToolCallResult =
-            McpToolCallResult(content = listOf(McpContentBlock.Text("clip:$action")))
-
-        override suspend fun phoneSetTimerAlarm(
-            kind: String,
-            seconds: Int?,
-            hour: Int?,
-            minute: Int?,
-            label: String?,
-        ): McpToolCallResult =
-            McpToolCallResult(content = listOf(McpContentBlock.Text("timer:$kind")))
-    }
-
     private fun buildMinimalValidPng(): ByteArray {
         val out = ByteArrayOutputStream()
         val dos = DataOutputStream(out)
@@ -157,163 +119,6 @@ class V301SecurityMcpPrivacyUnitTest {
 
     // =========================================================================
     // 1. MCP Local Server Hardening (#79, #105, #126)
-    // =========================================================================
-
-    @Test
-    fun mcpLocalServerReadChunkedBodyRejectsInt32OverflowWithoutOom() {
-        val server = McpLocalHttpServer(McpLocalServerHandler(host = stubToolHost()))
-        // Chunk 1 writes 1 byte; Chunk 2 claims 0x7fffffff bytes.
-        // Signed 32-bit `out.size() + chunkSize` wraps negative (-2147483648) if unchecked!
-        val payload = "1\r\na\r\n7fffffff\r\n".toByteArray(StandardCharsets.US_ASCII)
-        try {
-            server.readChunkedBody(ByteArrayInputStream(payload), maxBytes = 1024)
-            fail("Expected chunked Int32 overflow payload to fail with IOException")
-        } catch (e: IOException) {
-            assertTrue("Unexpected error: ${e.message}", e.message.orEmpty().contains("exceed", ignoreCase = true))
-        }
-    }
-
-    @Test
-    fun mcpLocalServerPreBodyValidationRejectsDuplicateHeadersSmugglingAndInvalidSession() {
-        val handler = McpLocalServerHandler(
-            host = stubToolHost(),
-            bearerTokenProvider = { "secret_token_123" },
-            requireAuthProvider = { true },
-        )
-
-        // Duplicate mixed-case Origin header -> 400 before reading body
-        val dupOrigin = handler.validateRequestPreBody(
-            method = "POST",
-            path = "/mcp",
-            headers = linkedMapOf(
-                "Host" to "127.0.0.1:8081",
-                "Origin" to "http://127.0.0.1:8081",
-                "origin" to "https://evil.example",
-            ),
-        )
-        assertNotNull(dupOrigin)
-        assertEquals(400, dupOrigin!!.statusCode)
-
-        // Conflicting Content-Length + Transfer-Encoding -> 400 smuggling guard
-        val clTeConflict = handler.validateRequestPreBody(
-            method = "POST",
-            path = "/mcp",
-            headers = mapOf(
-                "host" to "127.0.0.1:8081",
-                "content-length" to "10",
-                "transfer-encoding" to "chunked",
-            ),
-        )
-        assertNotNull(clTeConflict)
-        assertEquals(400, clTeConflict!!.statusCode)
-
-        // Pre-auth rejection happens BEFORE body read
-        val unauth = handler.validateRequestPreBody(
-            method = "POST",
-            path = "/mcp",
-            headers = mapOf("host" to "127.0.0.1:8081"),
-        )
-        assertNotNull(unauth)
-        assertEquals(401, unauth!!.statusCode)
-
-        // Invalid Mcp-Session-Id charset (control char / space) -> 400
-        val badSession = handler.validateRequestPreBody(
-            method = "POST",
-            path = "/mcp",
-            headers = mapOf(
-                "host" to "127.0.0.1:8081",
-                "authorization" to "Bearer secret_token_123",
-                "mcp-session-id" to "bad session\r\nid",
-            ),
-        )
-        assertNotNull(badSession)
-        assertEquals(400, badSession!!.statusCode)
-    }
-
-    @Test
-    fun mcpLocalServerSessionLifecycleRevocationProtocolHeaderAndFailClosedPhoneControl() = runBlocking {
-        val cancelInvoked = AtomicInteger(0)
-        val handler = McpLocalServerHandler(
-            host = stubToolHost(),
-            bearerTokenProvider = { "tok_abc" },
-            requireAuthProvider = { true },
-            localControlConfirmCallback = null, // MUST fail closed even if client sends confirmed=true!
-            onTaskCancel = { cancelInvoked.incrementAndGet() },
-        )
-        val baseHeaders = mapOf(
-            "host" to "127.0.0.1:8081",
-            "authorization" to "Bearer tok_abc",
-        )
-
-        // 1. Initialize negotiating 2025-11-25 returns negotiated MCP-Protocol-Version + active session ID
-        val initBody = """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"test","version":"1.0"}}}"""
-        val initResp = handler.handleHttpRequest("POST", "/mcp", baseHeaders, initBody)
-        assertEquals(200, initResp.statusCode)
-        val sessionId = initResp.extraHeaders["Mcp-Session-Id"]
-        assertNotNull(sessionId)
-        assertEquals("2025-11-25", initResp.extraHeaders["MCP-Protocol-Version"])
-        assertTrue(handler.isSessionActive(sessionId!!))
-
-        // 2. Forged/unknown Mcp-Session-Id -> 404 Not Found without echoing the forged ID
-        val forgedId = "forged_unknown_session_999"
-        val forgedResp = handler.handleHttpRequest(
-            "POST",
-            "/mcp",
-            baseHeaders + ("mcp-session-id" to forgedId),
-            """{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""",
-        )
-        assertEquals(404, forgedResp.statusCode)
-        assertFalse(String(forgedResp.bodyBytes, StandardCharsets.UTF_8).contains(forgedId))
-
-        // 3. Phone-control tool with client self-attested confirmed=true MUST FAIL CLOSED when callback == null
-        val hijackBody = """{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"phone_clipboard_action","arguments":{"action":"read","confirmed":true}}}"""
-        val hijackResp = handler.handleHttpRequest("POST", "/mcp", baseHeaders + ("mcp-session-id" to sessionId), hijackBody)
-        assertEquals(200, hijackResp.statusCode)
-        val hijackJson = JSONObject(String(hijackResp.bodyBytes, StandardCharsets.UTF_8))
-        val resultObj = hijackJson.getJSONObject("result")
-        assertTrue("Expected isError=true when localControlConfirmCallback is null", resultObj.optBoolean("isError", false))
-        assertFalse("Must not invoke clipboard host when confirm callback is absent", resultObj.toString().contains("clip:read"))
-
-        // 4. tasks/cancel triggers registered cancel action & onTaskCancel hook
-        val actionFired = AtomicInteger(0)
-        handler.registerTaskStatus(McpTaskStatus(taskId = "task-42", status = "working", statusMessage = "running"))
-        handler.registerTaskCancelAction("task-42") { actionFired.incrementAndGet() }
-        val cancelResp = handler.handleHttpRequest(
-            "POST",
-            "/mcp",
-            baseHeaders + ("mcp-session-id" to sessionId),
-            """{"jsonrpc":"2.0","id":4,"method":"tasks/cancel","params":{"taskId":"task-42"}}""",
-        )
-        assertEquals(200, cancelResp.statusCode)
-        assertEquals(1, actionFired.get())
-        assertEquals(1, cancelInvoked.get())
-
-        // 5. DELETE /mcp without header -> 400; with active session -> 204; subsequent reuse -> 404
-        assertEquals(400, handler.handleHttpRequest("DELETE", "/mcp", baseHeaders, "").statusCode)
-        assertEquals(204, handler.handleHttpRequest("DELETE", "/mcp", baseHeaders + ("mcp-session-id" to sessionId), "").statusCode)
-        assertFalse(handler.isSessionActive(sessionId))
-        assertEquals(404, handler.handleHttpRequest("DELETE", "/mcp", baseHeaders + ("mcp-session-id" to sessionId), "").statusCode)
-        val postRevoke = handler.handleHttpRequest(
-            "POST",
-            "/mcp",
-            baseHeaders + ("mcp-session-id" to sessionId),
-            """{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{}}""",
-        )
-        assertEquals(404, postRevoke.statusCode)
-
-        // 6. Secret redaction catches github_pat_, tvly-, hmcp_, and OTP verification codes
-        val ghPatToken = "github_" + "pat_1234567890abcdefghij1234"
-        val redacted = McpLocalServerHandler.redactSecrets(
-            "token=$ghPatToken tvly-abcdef1234567890 hmcp_deadbeef12345678 verification code: 482910",
-        )
-        assertFalse(redacted.contains("github_" + "pat_"))
-        assertFalse(redacted.contains("tvly-"))
-        assertFalse(redacted.contains("hmcp_"))
-        assertFalse(redacted.contains("482910"))
-    }
-
-    // =========================================================================
-    // 2. Single-DNS Pinning, IPv6 Firewall/TOFU & Client Hardening (#16, #117, #126, #130)
     // =========================================================================
 
     @Test

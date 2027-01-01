@@ -29,7 +29,6 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.harmony.qwen4.R
-import com.harmony.qwen4.ocr.WaraqaAssetExtractor
 import com.harmony.qwen4.service.HarmonyNotificationPrivacy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -586,33 +585,19 @@ class ModelDownloadWorker(
                 }
 
                 ModelRole.OCR_PACK -> {
-                    if (fileName.endsWith(".q4vo", ignoreCase = true) || fileName.endsWith(".q4vlocr", ignoreCase = true)) {
-                        if (magic == HarmonyBinaryValidator.MAGIC_Q4VO) {
-                            HarmonyBinaryValidator.ValidationResult(
-                                valid = true,
-                                detectedRole = ModelRole.OCR_PACK,
-                                magicTag = "Q4VO",
-                                badgeLabel = "Q4VO Vision-Language OCR Pack",
-                            )
-                        } else {
-                            HarmonyBinaryValidator.ValidationResult(
-                                valid = false,
-                                errorMessage = "Invalid Q4VO OCR container header in $fileName",
-                            )
-                        }
-                    } else if (!fileName.endsWith(".q4ocr", ignoreCase = true)) {
+                    if (!fileName.endsWith(".q4ocr", ignoreCase = true)) {
                         HarmonyBinaryValidator.ValidationResult(
                             valid = false,
-                            errorMessage = "OCR pack must use .q4vo, .q4vlocr, or .q4ocr container extension: $fileName",
+                            errorMessage = "OCR pack must use pure-C11 .q4ocr container extension: $fileName",
                         )
                     } else {
-                        val ok = WaraqaAssetExtractor.hasQ4OcrMagic(prefix, prefix.size)
+                        val ok = com.harmony.qwen4.ocr.WaraqaNativeBridge.hasQ4OcrMagic(prefix, prefix.size)
                         if (ok) {
                             HarmonyBinaryValidator.ValidationResult(
                                 valid = true,
                                 detectedRole = ModelRole.OCR_PACK,
-                                magicTag = WaraqaAssetExtractor.Q4OCR_MAGIC_PREFIX,
-                                badgeLabel = "Q4OCR Pack",
+                                magicTag = com.harmony.qwen4.ocr.WaraqaNativeBridge.Q4OCR_MAGIC_PREFIX,
+                                badgeLabel = "Waraqa Q4OCR Pack",
                             )
                         } else {
                             HarmonyBinaryValidator.ValidationResult(
@@ -1533,10 +1518,13 @@ class ModelTransferJobService : JobService() {
             return arr.toString()
         }
 
-        internal fun deserializePendingQueue(json: String): List<PendingUidtTransfer> {
+        internal fun deserializePendingQueue(json: String): List<PendingUidtTransfer> =
+            runCatching { deserializePendingQueueStrict(json) }.getOrDefault(emptyList())
+
+        internal fun deserializePendingQueueStrict(json: String): List<PendingUidtTransfer> {
             val trimmed = json.trim()
             if (trimmed.isEmpty()) return emptyList()
-            val arr = runCatching { JSONArray(trimmed) }.getOrNull() ?: return emptyList()
+            val arr = JSONArray(trimmed)
             val out = ArrayList<PendingUidtTransfer>(arr.length())
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
@@ -1576,36 +1564,112 @@ class ModelTransferJobService : JobService() {
             return out
         }
 
-        internal fun savePendingQueueAtomic(file: File, items: Collection<PendingUidtTransfer>) {
-            runCatching {
-                file.parentFile?.mkdirs()
-                val tmp = File(file.parentFile, "${file.name}.tmp")
-                if (items.isEmpty()) {
-                    if (file.exists()) file.delete()
-                    if (tmp.exists()) tmp.delete()
-                    return
-                }
-                val payload = serializePendingQueue(items).toByteArray(Charsets.UTF_8)
+        @Volatile
+        internal var lastQueueRecoveryError: String = ""
+            private set
+
+        internal fun backupQueueFileFor(file: File): File =
+            File(file.parentFile, "${file.name}.bak")
+
+        private fun moveAtomicallyOrReplace(src: File, dst: File) {
+            try {
+                java.nio.file.Files.move(
+                    src.toPath(),
+                    dst.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: Throwable) {
+                java.nio.file.Files.move(
+                    src.toPath(),
+                    dst.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+        }
+
+        private fun writeSyncedFileViaTemp(target: File, payload: ByteArray) {
+            val parent = target.parentFile ?: File(".")
+            parent.mkdirs()
+            val tmp = File(parent, "${target.name}.tmp.${System.nanoTime()}")
+            try {
                 FileOutputStream(tmp).use { fos ->
                     fos.write(payload)
                     fos.flush()
                     runCatching { fos.fd.sync() }
                 }
-                if (!tmp.renameTo(file)) {
+                moveAtomicallyOrReplace(tmp, target)
+            } catch (t: Throwable) {
+                runCatching { tmp.delete() }
+                throw t
+            }
+        }
+
+        internal fun savePendingQueueAtomic(file: File, items: Collection<PendingUidtTransfer>) {
+            runCatching {
+                file.parentFile?.mkdirs()
+                val bak = backupQueueFileFor(file)
+                // Deduplicate by jobId (last entry wins) before serializing (#310).
+                val deduped = LinkedHashMap<Int, PendingUidtTransfer>()
+                for (item in items) {
+                    deduped[item.jobId] = item
+                }
+                if (deduped.isEmpty()) {
                     if (file.exists()) file.delete()
-                    if (!tmp.renameTo(file)) {
-                        file.writeBytes(payload)
-                        tmp.delete()
+                    if (bak.exists()) bak.delete()
+                    return
+                }
+                // Preserve previous known-good queue as .bak before replacing live file (#310).
+                if (file.isFile && file.length() > 0L) {
+                    runCatching {
+                        val prevBytes = file.readBytes()
+                        if (prevBytes.isNotEmpty()) {
+                            writeSyncedFileViaTemp(bak, prevBytes)
+                        }
                     }
                 }
+                val payload = serializePendingQueue(deduped.values).toByteArray(Charsets.UTF_8)
+                // Strictly tmp + fsync + Files.move (NEVER fall back to destructive in-place write!).
+                writeSyncedFileViaTemp(file, payload)
             }
         }
 
         internal fun loadPendingQueueFromFile(file: File): List<PendingUidtTransfer> {
-            if (!file.isFile || file.length() <= 0L) return emptyList()
-            return runCatching {
-                deserializePendingQueue(file.readText(Charsets.UTF_8))
-            }.getOrDefault(emptyList())
+            val bak = backupQueueFileFor(file)
+            if (file.isFile && file.length() > 0L) {
+                val primaryResult = runCatching {
+                    val parsed = deserializePendingQueueStrict(file.readText(Charsets.UTF_8))
+                    val deduped = LinkedHashMap<Int, PendingUidtTransfer>()
+                    for (item in parsed) deduped[item.jobId] = item
+                    deduped.values.toList()
+                }
+                if (primaryResult.isSuccess) {
+                    lastQueueRecoveryError = ""
+                    return primaryResult.getOrDefault(emptyList())
+                }
+                // Quarantine corrupt primary queue file instead of silently discarding it (#310).
+                val corruptCopy = File(file.parentFile, "${file.name}.corrupt-${System.currentTimeMillis()}")
+                runCatching { moveAtomicallyOrReplace(file, corruptCopy) }
+                lastQueueRecoveryError = "Recovered pending download queue from corrupt primary store (${corruptCopy.name})"
+            }
+            if (bak.isFile && bak.length() > 0L) {
+                val bakResult = runCatching {
+                    val parsed = deserializePendingQueueStrict(bak.readText(Charsets.UTF_8))
+                    val deduped = LinkedHashMap<Int, PendingUidtTransfer>()
+                    for (item in parsed) deduped[item.jobId] = item
+                    deduped.values.toList()
+                }
+                if (bakResult.isSuccess) {
+                    val recovered = bakResult.getOrDefault(emptyList())
+                    if (recovered.isNotEmpty()) {
+                        runCatching {
+                            writeSyncedFileViaTemp(file, serializePendingQueue(recovered).toByteArray(Charsets.UTF_8))
+                        }
+                    }
+                    return recovered
+                }
+            }
+            return emptyList()
         }
 
         private fun hydratePendingQueueLocked(queueFile: File?) {

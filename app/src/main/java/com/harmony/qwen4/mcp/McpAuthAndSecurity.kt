@@ -429,13 +429,69 @@ object McpNetworkSecurityGuard {
         return false
     }
 
+    /**
+     * Canonical hostname normalizer stripping surrounding brackets and ANY trailing DNS root dots
+     * (CVE-2026-129482 / trailing-`.` hostname guard so `localhost.`, `127.0.0.1.`, `foo.ts.net.`,
+     * or `foo.local.` NEVER bypass host/origin/SSRF/redirect checks).
+     */
+    fun normalizeHostname(host: String): String {
+        val cleaned = host.trim().lowercase(Locale.ROOT).removeSurrounding("[", "]")
+        val noTrailingDot = cleaned.trimEnd('.').removeSurrounding("[", "]")
+        return noTrailingDot.trim()
+    }
+
+    /**
+     * Enforces strict same-origin matching (`scheme`, canonicalized host without trailing `.`,
+     * and effective port) for MCP client redirect & OAuth callback guards.
+     */
+    fun isSameOriginUrl(originUrl: String, candidateUrl: String): Boolean {
+        val a = originUrl.trim().toHttpUrlOrNull() ?: return false
+        val b = candidateUrl.trim().toHttpUrlOrNull() ?: return false
+        if (!a.scheme.equals(b.scheme, ignoreCase = true)) return false
+        if (a.port != b.port) return false
+        val hostA = normalizeHostname(a.host)
+        val hostB = normalizeHostname(b.host)
+        return hostA.isNotEmpty() && hostA == hostB
+    }
+
+    /**
+     * Validates an HTTP 3xx `Location` header for MCP client calls: resolves relative targets
+     * against [requestUrl], hard-blocks embedded userinfo, rejects trailing-`.` spoofing and
+     * cross-origin redirects (`scheme`, canonical host, and port MUST match), and enforces [tier].
+     */
+    fun validateSameOriginRedirect(
+        requestUrl: String,
+        locationHeader: String,
+        tier: McpNetworkTier,
+    ): String {
+        val base = requestUrl.trim().toHttpUrlOrNull()
+            ?: throw IOException("Invalid base URL for redirect validation")
+        val loc = locationHeader.trim()
+        if (loc.isEmpty()) {
+            throw IOException("Empty HTTP redirect Location header")
+        }
+        val resolved = base.resolve(loc)
+            ?: throw IOException("Malformed HTTP redirect Location '$loc'")
+        if (resolved.username.isNotEmpty() || resolved.password.isNotEmpty()) {
+            throw IOException("Blocked redirect containing embedded credentials (userinfo)")
+        }
+        if (!isSameOriginUrl(base.toString(), resolved.toString())) {
+            throw IOException(
+                "Blocked cross-origin MCP redirect from ${base.scheme}://${normalizeHostname(base.host)}:${base.port} " +
+                    "to ${resolved.scheme}://${normalizeHostname(resolved.host)}:${resolved.port}",
+            )
+        }
+        validateUrlForNetworkTier(resolved.toString(), tier)
+        return resolved.toString()
+    }
+
     fun isLoopbackHostname(host: String): Boolean {
-        val h = host.trim().lowercase(Locale.ROOT).removeSurrounding("[", "]")
+        val h = normalizeHostname(host)
         return h == "localhost" || h == "127.0.0.1" || h == "::1"
     }
 
     fun isPrivateOrTailscaleHostname(host: String): Boolean {
-        val h = host.trim().lowercase(Locale.ROOT).removeSurrounding("[", "]")
+        val h = normalizeHostname(host)
         if (isLoopbackHostname(h) || h.endsWith(".local") || h.endsWith(".ts.net")) return true
         return McpPolicyFirewall.isLoopbackOrPrivateHost(h)
     }
@@ -527,7 +583,7 @@ object McpNetworkSecurityGuard {
      * address falls in loopback, RFC1918, Tailscale CGNAT, link-local, unspecified, or multicast space.
      */
     fun isLiteralNonPublicIp(host: String): Boolean {
-        val h = host.trim().lowercase(Locale.ROOT).removeSurrounding("[", "]")
+        val h = normalizeHostname(host)
         if (h.isEmpty()) return false
         val isLiteralIpv4 = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(h)
         val isLiteralIpv6 = h.contains(':') && Regex("^[0-9a-f:.]+$").matches(h)
@@ -543,7 +599,7 @@ object McpNetworkSecurityGuard {
      * while explicitly REJECTING wildcard `*.local` origins.
      */
     fun isPrivateLanOrTailscaleOriginHost(host: String): Boolean {
-        val h = host.trim().lowercase(Locale.ROOT).removeSurrounding("[", "]")
+        val h = normalizeHostname(host)
         if (h.isEmpty()) return false
         if (isLoopbackHostname(h)) return true
         if (h.endsWith(".local") || h == "local") return false
@@ -586,7 +642,7 @@ object McpNetworkSecurityGuard {
         val uri = runCatching { URI(clean) }.getOrNull() ?: return false
         val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
         if (scheme != "http" && scheme != "https") return false
-        val host = uri.host?.lowercase(Locale.ROOT)?.removeSurrounding("[", "]").orEmpty()
+        val host = uri.host?.let { normalizeHostname(it) }.orEmpty()
         if (host.isEmpty()) return false
         if (isLoopbackHostname(host)) return true
         if (allowPrivateLan && isPrivateLanOrTailscaleOriginHost(host)) return true
@@ -746,7 +802,7 @@ class McpTieredDns(
     private val pinnedByThread = ThreadLocal<MutableMap<String, List<InetAddress>>>()
 
     internal fun pinValidatedAddresses(hostname: String, addresses: List<InetAddress>) {
-        val key = hostname.trim().lowercase(Locale.ROOT)
+        val key = McpNetworkSecurityGuard.normalizeHostname(hostname)
         var map = pinnedByThread.get()
         if (map == null) {
             map = HashMap(2)
@@ -757,14 +813,14 @@ class McpTieredDns(
 
     internal fun clearPinnedAddresses(hostname: String) {
         val map = pinnedByThread.get() ?: return
-        map.remove(hostname.trim().lowercase(Locale.ROOT))
+        map.remove(McpNetworkSecurityGuard.normalizeHostname(hostname))
         if (map.isEmpty()) {
             pinnedByThread.remove()
         }
     }
 
     override fun lookup(hostname: String): List<InetAddress> {
-        val key = hostname.trim().lowercase(Locale.ROOT)
+        val key = McpNetworkSecurityGuard.normalizeHostname(hostname)
         pinnedByThread.get()?.get(key)?.let { pinned ->
             if (pinned.isNotEmpty()) return pinned
         }
@@ -809,7 +865,11 @@ class McpTransportSecurityInterceptor(
         val req = chain.request()
         val url = req.url
         val scheme = url.scheme.lowercase(Locale.ROOT)
-        val host = url.host
+        val rawHost = url.host
+        if (rawHost.trim().endsWith('.')) {
+            throw IOException("Blocked MCP host with trailing DNS root dot '$rawHost'")
+        }
+        val host = McpNetworkSecurityGuard.normalizeHostname(rawHost)
         if (scheme != "http" && scheme != "https") {
             throw IOException("Unsupported MCP URI scheme '$scheme'")
         }
@@ -824,7 +884,7 @@ class McpTransportSecurityInterceptor(
         }
         if (tier == McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE && scheme == "http") {
             // Fast fail on literal public IPv4 or IPv6 before DNS lookup
-            val cleanHost = host.trim().lowercase(Locale.ROOT).removeSurrounding("[", "]")
+            val cleanHost = host
             val isLiteralIp = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(cleanHost) ||
                 (cleanHost.contains(':') && Regex("^[0-9a-f:.]+$").matches(cleanHost))
             if (isLiteralIp && !McpNetworkSecurityGuard.isPrivateOrTailscaleHostname(cleanHost)) {
@@ -1356,10 +1416,21 @@ class McpOAuthPkceClient(
 
         clientFor(authEndpoint, networkTier).newCall(req).execute().use { resp ->
             if (resp.code in 300..399) {
-                val loc = resp.header("Location").orEmpty()
+                val loc = resp.header("Location").orEmpty().trim()
                 val parsed = loc.toHttpUrlOrNull()
-                val code = parsed?.queryParameter("code")?.trim().orEmpty()
-                val returnedState = parsed?.queryParameter("state")?.trim().orEmpty()
+                    ?: throw IOException("OAuth redirect Location is missing or malformed")
+                val expectedRedirect = redirectUri.trim().toHttpUrlOrNull()
+                if (expectedRedirect != null) {
+                    val sameOrigin = McpNetworkSecurityGuard.isSameOriginUrl(expectedRedirect.toString(), parsed.toString())
+                    val samePath = parsed.encodedPath.trimEnd('/') == expectedRedirect.encodedPath.trimEnd('/')
+                    if (!sameOrigin || !samePath) {
+                        throw IOException("Blocked OAuth redirect outside expected callback origin/path")
+                    }
+                } else if (!McpNetworkSecurityGuard.isSameOriginUrl(authEndpoint, parsed.toString())) {
+                    throw IOException("Blocked cross-origin OAuth redirect")
+                }
+                val code = parsed.queryParameter("code")?.trim().orEmpty()
+                val returnedState = parsed.queryParameter("state")?.trim().orEmpty()
                 if (returnedState.isNotEmpty() && returnedState != stateNonce) {
                     throw IOException("OAuth state mismatch during PIN pairing")
                 }
@@ -2756,7 +2827,11 @@ object McpPolicyFirewall {
         if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) {
             return "Rejected MCP URL containing embedded credentials (userinfo)."
         }
-        val host = parsed.host.lowercase(Locale.ROOT)
+        val rawHost = parsed.host
+        if (rawHost.trim().endsWith('.')) {
+            return "Blocked MCP hostname with trailing DNS root dot '$rawHost'."
+        }
+        val host = McpNetworkSecurityGuard.normalizeHostname(rawHost)
         if (McpNetworkSecurityGuard.isAlwaysBlockedMetadataOrInvalidHost(host)) {
             return "Blocked cloud metadata, link-local, unspecified, or multicast host '$host'."
         }
@@ -2780,7 +2855,7 @@ object McpPolicyFirewall {
     }
 
     fun isLoopbackOrPrivateHost(host: String): Boolean {
-        val h = host.trim().lowercase(Locale.ROOT).removeSurrounding("[", "]")
+        val h = McpNetworkSecurityGuard.normalizeHostname(host)
         if (h == "localhost" || h == "127.0.0.1" || h == "::1" || h.endsWith(".local") || h.endsWith(".ts.net")) {
             return true
         }

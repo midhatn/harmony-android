@@ -8,8 +8,6 @@ import com.harmony.qwen4.mcp.McpToolApprovalRequest
 import com.harmony.qwen4.mcp.McpToolBridge
 import com.harmony.qwen4.mcp.McpToolExecutionOutcome
 import com.harmony.qwen4.mcp.ParsedMcpToolCall
-import com.harmony.qwen4.reflex.ReflexBusPacingPolicy
-import com.harmony.qwen4.reflex.ReflexNativeEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -153,7 +151,6 @@ class ParallelAgentOrchestrator(
     val store: AgentStateStore,
     private val mcpToolBridge: McpToolBridge? = null,
     private val webViewWorker: WebViewCuaWorker? = null,
-    private val reflexEngine: ReflexNativeEngine? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     initialRecoveryEnabled: Boolean = AgentRecoverySettings.DEFAULT_AGENT_RESTART_RECOVERY,
@@ -161,14 +158,6 @@ class ParallelAgentOrchestrator(
     private val recoveryCheckpointFile: File? = null,
 ) {
     val qwenPriorityArbiter = Qwen4PriorityArbiter()
-
-    val isReflexEngineReady: Boolean
-        get() = reflexEngine?.isReady == true
-
-    fun applyReflexLeasePacing(leaseState: HardwareLeaseState, isVaePhase: Boolean = false): Float {
-        val engine = reflexEngine ?: return ReflexBusPacingPolicy.tpsCapForLeaseState(leaseState, isVaePhase)
-        return engine.applyLeasePacing(leaseState, isVaePhase)
-    }
 
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val activeJobs = ConcurrentHashMap<String, Job>()
@@ -1115,7 +1104,6 @@ class ParallelAgentOrchestrator(
         if (!hasForegroundWebCua) {
             webViewWorker?.cancelAll()
         }
-        reflexEngine?.cancel()
         store.appendEvent("global", "KILL_SWITCH_ALL_BACKGROUND", AgentLane.TIER0_REFLEX, "Cancelled ${cancelledIds.size} background agent(s)", now)
         publishSnapshot()
         return cancelledIds.size
@@ -1146,7 +1134,6 @@ class ParallelAgentOrchestrator(
         if (!hasForegroundWebCua) {
             webViewWorker?.cancelAll()
         }
-        reflexEngine?.cancel()
         cancelAllPendingWebApprovals()
         store.appendEvent("global", "KILL_SWITCH_ALL", AgentLane.TIER0_REFLEX, "Cancelled ${cancelledIds.size} agent(s)", now)
         publishSnapshot()
@@ -1172,7 +1159,6 @@ class ParallelAgentOrchestrator(
         if (!hasForegroundWebCua) {
             webViewWorker?.cancelAll()
         }
-        reflexEngine?.cancel()
         cancelAllPendingWebApprovals()
         store.purgeAllPersistedState()
         AgentRecoverySettings.deleteRecoverySnapshot(recoveryCheckpointFile)

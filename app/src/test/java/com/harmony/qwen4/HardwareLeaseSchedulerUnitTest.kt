@@ -480,11 +480,10 @@ class HardwareLeaseSchedulerUnitTest {
         assertEquals(1, directExec.resumeIncognitoFlags.size)
 
         // Verify live Android executor delegates suspend & post-suspend mem check to HarmonyEngineService
-        val vmFile = listOf(
-            File("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt"),
-            File("app/src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt"),
-        ).first { it.exists() }
-        assertTrue(vmFile.readText().contains("override val defersSuspendAndMemCheckToService: Boolean = true"))
+        assertTrue(
+            ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
+                .contains("override val defersSuspendAndMemCheckToService: Boolean = true"),
+        )
     }
 
     @Test

@@ -322,14 +322,14 @@ object HarmonyPackCatalog {
         )
         add(
             HarmonyCorePackArtifactEntry(
-                id = "nuqta_08b_v8_uthmani_q8",
+                id = "waraqa_turath_h96_q8",
                 role = "arabic_ocr",
                 required = true,
-                filename = ModelCatalog.V8_NUQTA_OCR_FILENAME,
-                bytes = ModelCatalog.V8_NUQTA_OCR_SIZE_BYTES,
-                sha256 = ModelCatalog.V8_NUQTA_OCR_SHA256,
-                relativePath = ModelCatalog.V8_NUQTA_OCR_RELPATH,
-                description = "Nuqta-Arabic-OCR-0.8B Harmony V8 Uthmani Q8 (.q4vo)",
+                filename = ModelCatalog.OCR_WARAQA_TURATH_H96_FILENAME,
+                bytes = ModelCatalog.OCR_WARAQA_TURATH_H96_SIZE_BYTES,
+                sha256 = ModelCatalog.OCR_WARAQA_TURATH_H96_SHA256,
+                relativePath = ModelCatalog.OCR_WARAQA_TURATH_H96_RELPATH,
+                description = "Waraqa Turath H=96 Pure-C11 Arabic OCR (33.4 MiB · .q4ocr)",
             ),
         )
         add(

@@ -5,10 +5,8 @@ import androidx.compose.ui.graphics.Color
 import com.harmony.qwen4.data.QuranQuoteGuard
 import com.harmony.qwen4.data.QuranQuoteVerdict
 import com.harmony.qwen4.data.WireChatMessage
-import com.harmony.qwen4.mcp.HarmonyMcpToolHost
 import com.harmony.qwen4.mcp.McpContentBlock
 import com.harmony.qwen4.mcp.McpContentSanitizer
-import com.harmony.qwen4.mcp.McpLocalServerHandler
 import com.harmony.qwen4.mcp.McpToolBridge
 import com.harmony.qwen4.mcp.McpToolCallResult
 import com.harmony.qwen4.mcp.McpToolDescriptor
@@ -122,9 +120,9 @@ class V8QuranVerifyAndTajweedUnitTest {
 
     @Test
     fun threeStageMushafPipelineSnapsCorruptedOcrToCanonicalHafsRecordsDiffsAndFailsClosedOnNonQuran() = runBlocking {
-        val dir = tempFolder.newFolder("vlocr_v8_3stage")
-        val nuqtaModel = File(dir, "nuqta_arabic_ocr_08b_q4.q4vlocr").apply {
-            writeBytes("Q4VO\u0001\u0000\u0000\u0000nuqta08b".toByteArray(Charsets.US_ASCII))
+        val dir = tempFolder.newFolder("turath_v5_3stage")
+        val turathModel = File(dir, "waraqa_turath_h96_q8.q4ocr").apply {
+            writeBytes("Q4OCR001turath_h96".toByteArray(Charsets.US_ASCII))
         }
 
         // Exact Task 1.3 Ayat al-Kursi OCR corruption fixture (ٱلسَّمَٰتِ & لَتَّٰلࣱا -> ٱلسَّمَـٰوَٰتِ)
@@ -137,18 +135,15 @@ class V8QuranVerifyAndTajweedUnitTest {
         val fakeBackend = object : WaraqaOcrBackend {
             override val isAvailable: Boolean = true
             override val unavailableReason: String = ""
-            override fun init(q4ocrPath: String, numThreads: Int): Long = 0L
-            override fun recognizePageRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, autoOrient: Boolean): String = "{}"
-            override fun recognizeLineRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int): String = "{}"
-            override fun destroy(handle: Long) {}
-            override fun vlocrOpen(q4vlocrPath: String, numThreads: Int, verifyCrc32: Boolean): Long = 701L
-            override fun vlocrRecognizeTiledRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, maxTokens: Int, maxStrips: Int): String =
+            override fun init(q4ocrPath: String, numThreads: Int): Long = 701L
+            override fun recognizePageRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, autoOrient: Boolean): String =
                 JSONObject()
                     .put("text", ocrTextRef.get())
                     .put("elapsed_ms", 280.0)
-                    .put("tile_count", 5)
+                    .put("backend", "arm64_i8mm")
                     .toString()
-            override fun vlocrClose(handle: Long) {}
+            override fun recognizeLineRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int): String = "{}"
+            override fun destroy(handle: Long) {}
         }
 
         val tajweedReceivedText = AtomicReference("")
@@ -210,7 +205,7 @@ class V8QuranVerifyAndTajweedUnitTest {
         }
 
         val res = QuranMushafPipeline.runThreeStagePipeline(
-            vlocrModelPath = nuqtaModel.absolutePath,
+            ocrModelPath = turathModel.absolutePath,
             rgbaBytes = ByteArray(10 * 16 * 4),
             width = 10,
             height = 16,
@@ -251,7 +246,7 @@ class V8QuranVerifyAndTajweedUnitTest {
         }
         val tajweedCalledOnNonQuran = AtomicReference(false)
         val nonQuranRes = QuranMushafPipeline.runThreeStagePipeline(
-            vlocrModelPath = nuqtaModel.absolutePath,
+            ocrModelPath = turathModel.absolutePath,
             rgbaBytes = ByteArray(10 * 16 * 4),
             width = 10,
             height = 16,
@@ -377,13 +372,10 @@ class V8QuranVerifyAndTajweedUnitTest {
 
     @Test
     fun harmonyViewModelStrictlyUsesEffectiveLocalServiceApiKeyForAllQuranEndpoints() {
-        val vmFile = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt")
-        val src = vmFile.readText()
-        assertTrue(src.contains("private val quranVerifyClient = OkHttpQuranVerifyClient()"))
+        val src = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
+        assertTrue(src.contains("internal val quranVerifyClient = OkHttpQuranVerifyClient()"))
         assertTrue(src.contains("QuranMushafPipeline.runThreeStagePipeline("))
         assertTrue(src.contains("QuranQuoteGuard.verifyAndGuardAssistantOutput("))
-        assertTrue(src.contains("override suspend fun quranVerifyQuote("))
-        assertTrue(src.contains("override suspend fun quranLookupAyah("))
         assertTrue(src.contains("engineApiKey = effectiveLocalServiceApiKey(state)"))
         assertTrue(src.contains("engineApiKey = effectiveLocalServiceApiKey(curState)"))
         assertFalse("Cloud apiKey must NEVER be passed to Quran verifier", src.contains("quranVerifyClient.verifyText(\n                text = text,\n                port = s.port,\n                apiKey = s.apiKey"))
@@ -457,139 +449,6 @@ class V8QuranVerifyAndTajweedUnitTest {
         assertNull(QuranMetadataCatalog.parseVerseRef("115:1"))
         assertNull(QuranMetadataCatalog.pageForAyah(0, 1))
     }
-
-    @Test
-    fun mcpLocalServerExposesAndExecutesAllFourOfflineQuranToolsWithFailClosedSemantics() = runBlocking {
-        val verifyCapturedText = AtomicReference("")
-        val liveHost = object : HarmonyMcpToolHost {
-            override suspend fun harmonyChat(prompt: String, systemPrompt: String?, reasoningEffort: String?, maxTokens: Int?) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyOcrArabic(imageBase64: String, autoOrient: Boolean) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyGenerateImage(prompt: String, aspectRatio: String?, qualityMode: String?) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyStatus() =
-                McpToolCallResult(listOf(McpContentBlock.Text("{}")))
-
-            override suspend fun quranVerifyQuote(text: String, expectedRef: String?): McpToolCallResult {
-                verifyCapturedText.set(text)
-                val out = JSONObject()
-                    .put("ok", true)
-                    .put("verified", true)
-                    .put("status", "exact_match")
-                    .put("verse_key", expectedRef ?: "112:1")
-                    .put("canonical_uthmani", text)
-                return McpToolCallResult(listOf(McpContentBlock.Text(out.toString())), structuredContentJson = out.toString())
-            }
-
-            override suspend fun quranLookupAyah(ref: String?, surah: Int?, ayah: Int?, ayahEnd: Int?, query: String?): McpToolCallResult {
-                val out = JSONObject()
-                    .put("ok", true)
-                    .put("count", 1)
-                    .put(
-                        "verses",
-                        JSONArray().put(
-                            QuranLookupVerse(2, 255, "2:255", "ٱللَّهُ لَآ إِلَـٰهَ إِلَّا هُوَ ٱلْحَىُّ ٱلْقَيُّومُ", 42, 3, false).toJson(),
-                        ),
-                    )
-                return McpToolCallResult(listOf(McpContentBlock.Text(out.toString())), structuredContentJson = out.toString())
-            }
-        }
-
-        val handler = McpLocalServerHandler(host = liveHost)
-        val advertised = handler.advertisedTools()
-        assertTrue(advertised.map { it.name }.containsAll(McpLocalServerHandler.QURAN_TOOL_NAMES))
-        for (qTool in McpLocalServerHandler.QURAN_TOOL_NAMES) {
-            val desc = advertised.first { it.name == qTool }
-            assertEquals("$qTool must be readOnlyHint=true", true, desc.annotations.readOnlyHint)
-            assertEquals("$qTool must be openWorldHint=false (100% offline)", false, desc.annotations.openWorldHint)
-        }
-
-        suspend fun callTool(h: McpLocalServerHandler, name: String, args: JSONObject): JSONObject {
-            val req = JSONObject()
-                .put("jsonrpc", "2.0")
-                .put("id", 1)
-                .put("method", "tools/call")
-                .put("params", JSONObject().put("name", name).put("arguments", args))
-            val resp = h.handleHttpRequest("POST", "/mcp", mapOf("Host" to "127.0.0.1:8081"), req.toString())
-            assertEquals(200, resp.statusCode)
-            return JSONObject(String(resp.bodyBytes, Charsets.UTF_8)).getJSONObject("result")
-        }
-
-        // 1. quran_grounding_rules mints unique hgnd-<16hex> nonce
-        val g1 = callTool(handler, McpLocalServerHandler.TOOL_QURAN_GROUNDING_RULES, JSONObject())
-        assertFalse(g1.getBoolean("isError"))
-        val nonce = g1.getJSONObject("structuredContent").getString("grounding_nonce")
-        assertTrue("Nonce must match hgnd-<16hex>: $nonce", Regex("^hgnd-[0-9a-f]{16}$").matches(nonce))
-
-        // 2. quran_verify_quote preserves U+06DD (۝) while stripping bidi overrides
-        val vRes = callTool(
-            handler,
-            McpLocalServerHandler.TOOL_QURAN_VERIFY_QUOTE,
-            JSONObject().put("text", "قُلْ هُوَ ٱللَّهُ أَحَدٌ \u06DD١\u202E").put("expected_ref", "112:1"),
-        )
-        assertFalse(vRes.getBoolean("isError"))
-        assertEquals("قُلْ هُوَ ٱللَّهُ أَحَدٌ \u06DD١", verifyCapturedText.get())
-
-        // 3. quran_lookup_ayah warns if grounding_nonce omitted, clean when provided, and fails closed on OOB refs
-        val lNoNonce = callTool(handler, McpLocalServerHandler.TOOL_QURAN_LOOKUP_AYAH, JSONObject().put("ref", "2:255"))
-        assertFalse(lNoNonce.getBoolean("isError"))
-        assertTrue(lNoNonce.toString().contains("grounding_warning"))
-
-        val lWithNonce = callTool(
-            handler,
-            McpLocalServerHandler.TOOL_QURAN_LOOKUP_AYAH,
-            JSONObject().put("ref", "2:255").put("grounding_nonce", "<grounding_nonce>$nonce</grounding_nonce>"),
-        )
-        assertFalse(lWithNonce.getBoolean("isError"))
-        assertFalse(lWithNonce.toString().contains("grounding_warning"))
-
-        val lBadRef = callTool(handler, McpLocalServerHandler.TOOL_QURAN_LOOKUP_AYAH, JSONObject().put("ref", "2:287"))
-        assertTrue("Out-of-bounds ref 2:287 MUST fail closed", lBadRef.getBoolean("isError"))
-
-        // 4. quran_metadata returns 100% offline 114/6236/30/604/15 incl. 22:77
-        val mSummary = callTool(handler, McpLocalServerHandler.TOOL_QURAN_METADATA, JSONObject())
-        assertFalse(mSummary.getBoolean("isError"))
-        val mSc = mSummary.getJSONObject("structuredContent")
-        assertEquals(114, mSc.getInt("total_surahs"))
-        assertEquals(6_236, mSc.getInt("total_ayahs"))
-        assertEquals(30, mSc.getInt("total_juz"))
-        assertEquals(604, mSc.getInt("total_madani_pages"))
-        assertEquals(15, mSc.getInt("total_sajdahs"))
-
-        val m2277 = callTool(handler, McpLocalServerHandler.TOOL_QURAN_METADATA, JSONObject().put("ref", "22:77"))
-        assertFalse(m2277.getBoolean("isError"))
-        val m2277Sc = m2277.getJSONObject("structuredContent")
-        assertTrue("22:77 must report is_sajdah=true", m2277Sc.getBoolean("is_sajdah"))
-        assertEquals(341, m2277Sc.getInt("madani_page"))
-
-        // 5. Default unbound HarmonyMcpToolHost fails closed for quran_verify_quote and quran_lookup_ayah
-        val defaultUnboundHost = object : HarmonyMcpToolHost {
-            override suspend fun harmonyChat(prompt: String, systemPrompt: String?, reasoningEffort: String?, maxTokens: Int?) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyOcrArabic(imageBase64: String, autoOrient: Boolean) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyGenerateImage(prompt: String, aspectRatio: String?, qualityMode: String?) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyStatus() =
-                McpToolCallResult(listOf(McpContentBlock.Text("{}")))
-        }
-        val unboundHandler = McpLocalServerHandler(host = defaultUnboundHost)
-        val uVerify = callTool(unboundHandler, McpLocalServerHandler.TOOL_QURAN_VERIFY_QUOTE, JSONObject().put("text", "ٱللَّهُ"))
-        assertTrue("Unbound verifier MUST fail closed", uVerify.getBoolean("isError"))
-        assertTrue(uVerify.toString().contains("fail_closed"))
-        val uLookup = callTool(unboundHandler, McpLocalServerHandler.TOOL_QURAN_LOOKUP_AYAH, JSONObject().put("ref", "1:1"))
-        assertTrue("Unbound lookup MUST fail closed", uLookup.getBoolean("isError"))
-        assertTrue(uLookup.toString().contains("fail_closed"))
-        // Metadata still works 100% offline even when engine/host is unbound!
-        val uMeta = callTool(unboundHandler, McpLocalServerHandler.TOOL_QURAN_METADATA, JSONObject().put("page", 42))
-        assertFalse(uMeta.getBoolean("isError"))
-        assertEquals(42, uMeta.getJSONObject("structuredContent").getInt("page"))
-    }
-
-    // =========================================================================
-    // 4. [P0] StreamGuards.QuranQuoteGuard Deterministic Verification
-    // =========================================================================
 
     @Test
     fun quranQuoteGuardExtractsRepairsCorruptedQuotesAndFailsClosedOnUnverifiedQuotes() = runBlocking {
@@ -974,38 +833,6 @@ class V8QuranVerifyAndTajweedUnitTest {
         assertEquals("94:3", metaRes.getString("ref"))
         // Round-2 Fix #5a: Tanzil 1405H Madani page alignment (94:3 -> p.596, matching :engine HQUR v1 & harmony_mcp!)
         assertEquals(596, metaRes.getInt("madani_page"))
-
-        // MCP tools with explicit JSON null optional arguments (e.g. LLM passing "expected_ref": null / "ref": null)
-        val fakeHost = object : HarmonyMcpToolHost {
-            override suspend fun harmonyChat(prompt: String, systemPrompt: String?, reasoningEffort: String?, maxTokens: Int?) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyOcrArabic(imageBase64: String, autoOrient: Boolean) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyGenerateImage(prompt: String, aspectRatio: String?, qualityMode: String?) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyStatus() = McpToolCallResult(listOf(McpContentBlock.Text("{}")))
-            override suspend fun quranVerifyQuote(text: String, expectedRef: String?): McpToolCallResult {
-                assertNull("expected_ref:null must arrive as Kotlin null", expectedRef)
-                return McpToolCallResult(listOf(McpContentBlock.Text("""{"ok":true}""")), structuredContentJson = """{"ok":true}""")
-            }
-            override suspend fun quranLookupAyah(ref: String?, surah: Int?, ayah: Int?, ayahEnd: Int?, query: String?): McpToolCallResult {
-                assertEquals("2:255", ref)
-                assertNull(query)
-                return McpToolCallResult(listOf(McpContentBlock.Text("""{"ok":true}""")), structuredContentJson = """{"ok":true}""")
-            }
-        }
-        val handler = McpLocalServerHandler(host = fakeHost)
-        val vReq = JSONObject()
-            .put("jsonrpc", "2.0").put("id", 1).put("method", "tools/call")
-            .put("params", JSONObject().put("name", McpLocalServerHandler.TOOL_QURAN_VERIFY_QUOTE).put("arguments", JSONObject().put("text", "ٱللَّهُ").put("expected_ref", JSONObject.NULL)))
-        val vResp = JSONObject(String(handler.handleHttpRequest("POST", "/mcp", mapOf("Host" to "127.0.0.1:8081"), vReq.toString()).bodyBytes, Charsets.UTF_8)).getJSONObject("result")
-        assertFalse("expected_ref:null must NOT fail validation", vResp.getBoolean("isError"))
-
-        val lReq = JSONObject()
-            .put("jsonrpc", "2.0").put("id", 2).put("method", "tools/call")
-            .put("params", JSONObject().put("name", McpLocalServerHandler.TOOL_QURAN_LOOKUP_AYAH).put("arguments", JSONObject().put("ref", JSONObject.NULL).put("surah", 2).put("ayah", 255).put("query", JSONObject.NULL)))
-        val lResp = JSONObject(String(handler.handleHttpRequest("POST", "/mcp", mapOf("Host" to "127.0.0.1:8081"), lReq.toString()).bodyBytes, Charsets.UTF_8)).getJSONObject("result")
-        assertFalse("ref:null + surah/ayah must succeed cleanly", lResp.getBoolean("isError"))
     }
 
     @Test
@@ -1066,41 +893,6 @@ class V8QuranVerifyAndTajweedUnitTest {
             server.close()
             worker.join(3_000L)
         }
-
-        // 4b. MCP quran_lookup_ayah fails closed on surah-only (without ayah/query) and ranges > 20 ayahs
-        val hostCalled = AtomicReference(false)
-        val fakeHost = object : HarmonyMcpToolHost {
-            override suspend fun harmonyChat(prompt: String, systemPrompt: String?, reasoningEffort: String?, maxTokens: Int?) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyOcrArabic(imageBase64: String, autoOrient: Boolean) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyGenerateImage(prompt: String, aspectRatio: String?, qualityMode: String?) =
-                McpToolCallResult(listOf(McpContentBlock.Text("ok")))
-            override suspend fun harmonyStatus() = McpToolCallResult(listOf(McpContentBlock.Text("{}")))
-            override suspend fun quranLookupAyah(ref: String?, surah: Int?, ayah: Int?, ayahEnd: Int?, query: String?): McpToolCallResult {
-                hostCalled.set(true)
-                return McpToolCallResult(listOf(McpContentBlock.Text("""{"ok":true}""")), structuredContentJson = """{"ok":true}""")
-            }
-        }
-        val handler = McpLocalServerHandler(host = fakeHost)
-        suspend fun callLookup(args: JSONObject): JSONObject {
-            val req = JSONObject()
-                .put("jsonrpc", "2.0").put("id", 1).put("method", "tools/call")
-                .put("params", JSONObject().put("name", McpLocalServerHandler.TOOL_QURAN_LOOKUP_AYAH).put("arguments", args))
-            return JSONObject(String(handler.handleHttpRequest("POST", "/mcp", mapOf("Host" to "127.0.0.1:8081"), req.toString()).bodyBytes, Charsets.UTF_8)).getJSONObject("result")
-        }
-
-        val surahOnly = callLookup(JSONObject().put("surah", 112))
-        assertTrue("surah-only lookup without ayah/query MUST fail closed", surahOnly.getBoolean("isError"))
-        val tooWideRef = callLookup(JSONObject().put("ref", "2:1-50"))
-        assertTrue("ref range > 20 ayahs MUST fail closed", tooWideRef.getBoolean("isError"))
-        val tooWideInt = callLookup(JSONObject().put("surah", 2).put("ayah", 1).put("ayah_end", 25))
-        assertTrue("int range > 20 ayahs MUST fail closed", tooWideInt.getBoolean("isError"))
-        assertFalse("Host must NOT be invoked for invalid/oversized lookup args", hostCalled.get())
-
-        val validMax20 = callLookup(JSONObject().put("ref", "2:1-20"))
-        assertFalse("Exact 20-ayah range must be allowed", validMax20.getBoolean("isError"))
-        assertTrue(hostCalled.get())
     }
 
     @Test

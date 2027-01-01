@@ -105,7 +105,6 @@ class V41Stage2QaFixesUnitTest {
         assertTrue(drawerSection.contains("shouldScrollFullDrawerBody(adaptive.isCompactHeight, fontScale)"))
         assertTrue(drawerSection.contains("item(key = \"drawer_header_scrollable\")"))
         assertTrue(drawerSection.contains("item(key = \"drawer_search_scrollable\")"))
-        assertTrue(drawerSection.contains("item(key = \"drawer_personal_notes_scrollable\")"))
         assertTrue(drawerSection.contains("item(key = \"drawer_footer_scrollable\")"))
         assertTrue(drawerSection.contains("shouldStackDrawerHeader(fontScale)"))
     }
@@ -251,8 +250,8 @@ class V41Stage2QaFixesUnitTest {
         assertTrue(EnglishStrings.packInsufficientStorageNotice(coreBytes, storage10GbFree.freeBytes).contains("Not enough storage"))
 
         // Defense-in-depth VM check in startOneTapOnboardingDownloadWithStatus
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
-        val onboardingStartSection = vmSrc.substringAfter("private fun startOneTapOnboardingDownloadWithStatus(")
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
+        val onboardingStartSection = vmSrc.substringAfter("internal fun startOneTapOnboardingDownloadWithStatus(")
             .substringBefore("fun startRecommendedDownload(")
         assertTrue(onboardingStartSection.contains("cur.hardwareCompatibility.blocksOfficial35bDownload"))
     }
@@ -415,7 +414,7 @@ class V41Stage2QaFixesUnitTest {
         assertTrue(realAbortFailure.canRetry)
 
         // 7. Wiring check: steerWithPrompt & steerQueuedPrompt route through abortGenerationForSteer()
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         val steerSection = vmSrc.substringAfter("fun steerWithPrompt(")
             .substringBefore("fun editQueuedPrompt(")
         assertTrue(steerSection.contains("abortGenerationForSteer()"))

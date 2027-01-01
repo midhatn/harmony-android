@@ -847,6 +847,8 @@ object AudioModelCatalog {
     private data class ShaCacheEntry(
         val sizeBytes: Long,
         val lastModifiedMs: Long,
+        val fileKey: String,
+        val quickFingerprint: String,
         val sha256: String,
     )
 
@@ -857,29 +859,97 @@ object AudioModelCatalog {
         shaCache.clear()
     }
 
+    private fun readFileKeyToken(file: File): String = runCatching {
+        val attrs = java.nio.file.Files.readAttributes(
+            file.toPath(),
+            java.nio.file.attribute.BasicFileAttributes::class.java,
+        )
+        "${attrs.fileKey() ?: ""}|${attrs.creationTime().toMillis()}"
+    }.getOrDefault("")
+
     /**
-     * Computes or returns a cached SHA-256 digest keyed by `(canonicalPath, fileSize, lastModifiedMs)`,
-     * avoiding 1–2 GB of redundant flash reads on every ASR/TTS turn while re-statting after
-     * hashing to prevent TOCTOU cache poisoning.
+     * Constant-time (`<= 12 KiB`) head + middle + tail content fingerprint so same-size &
+     * same-mtime in-place file replacements NEVER hit a stale cached SHA-256 digest (#371).
+     */
+    private fun computeQuickContentFingerprint(file: File, sizeBytes: Long): String {
+        if (!file.isFile || sizeBytes < 0L) return ""
+        return runCatching {
+            val md = MessageDigest.getInstance("SHA-256")
+            md.update(sizeBytes.toString().toByteArray(Charsets.US_ASCII))
+            val sampleLen = 4096
+            val buf = ByteArray(sampleLen)
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                val offsets = if (sizeBytes <= sampleLen.toLong() * 3L) {
+                    longArrayOf(0L)
+                } else {
+                    longArrayOf(
+                        0L,
+                        ((sizeBytes - sampleLen) / 2L).coerceAtLeast(0L),
+                        (sizeBytes - sampleLen).coerceAtLeast(0L),
+                    )
+                }
+                if (offsets.size == 1) {
+                    var rem = sizeBytes
+                    while (rem > 0L) {
+                        val n = raf.read(buf, 0, minOf(buf.size.toLong(), rem).toInt())
+                        if (n <= 0) break
+                        md.update(buf, 0, n)
+                        rem -= n
+                    }
+                } else {
+                    for (off in offsets) {
+                        raf.seek(off)
+                        val n = raf.read(buf, 0, sampleLen)
+                        if (n > 0) md.update(buf, 0, n)
+                    }
+                }
+            }
+            md.digest().joinToString("") { String.format(Locale.ROOT, "%02x", it.toInt() and 0xFF) }
+        }.getOrDefault("")
+    }
+
+    /**
+     * Computes or returns a cached SHA-256 digest keyed by `(canonicalPath, fileSize,
+     * lastModifiedMs, fileKey/ctime, head+mid+tail content fingerprint)`, avoiding 1–2 GB of
+     * redundant flash reads while closing same-size/same-mtime cache poisoning (#371).
      */
     fun computeFileSha256Cached(file: File): String {
         val key = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
         val sizeBefore = file.length()
         val mtimeBefore = file.lastModified()
+        val fileKeyBefore = readFileKeyToken(file)
+        val quickFpBefore = computeQuickContentFingerprint(file, sizeBefore)
         synchronized(shaCacheLock) {
             val cached = shaCache[key]
             if (cached != null &&
                 cached.sizeBytes == sizeBefore &&
                 cached.lastModifiedMs == mtimeBefore &&
+                cached.fileKey == fileKeyBefore &&
+                quickFpBefore.isNotEmpty() &&
+                cached.quickFingerprint == quickFpBefore &&
                 cached.sha256.length == 64
             ) {
                 return cached.sha256
             }
         }
         val computed = computeFileSha256(file)
+        val fileKeyAfter = readFileKeyToken(file)
+        val quickFpAfter = computeQuickContentFingerprint(file, file.length())
         synchronized(shaCacheLock) {
-            if (file.isFile && file.length() == sizeBefore && file.lastModified() == mtimeBefore) {
-                shaCache[key] = ShaCacheEntry(sizeBefore, mtimeBefore, computed)
+            if (file.isFile &&
+                file.length() == sizeBefore &&
+                file.lastModified() == mtimeBefore &&
+                fileKeyAfter == fileKeyBefore &&
+                quickFpAfter.isNotEmpty() &&
+                quickFpAfter == quickFpBefore
+            ) {
+                shaCache[key] = ShaCacheEntry(
+                    sizeBytes = sizeBefore,
+                    lastModifiedMs = mtimeBefore,
+                    fileKey = fileKeyBefore,
+                    quickFingerprint = quickFpBefore,
+                    sha256 = computed,
+                )
             }
         }
         return computed

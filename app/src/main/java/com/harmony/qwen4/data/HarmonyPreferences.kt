@@ -7,6 +7,7 @@ import com.harmony.qwen4.agent.AgentRecoverySettings
 import com.harmony.qwen4.engine.HorizonKvRefreshMode
 import com.harmony.qwen4.engine.MoeCacheMode
 import com.harmony.qwen4.engine.VoiceNpuStatusResolver
+import org.json.JSONObject
 
 enum class ThemeMode {
     SYSTEM,
@@ -48,7 +49,8 @@ enum class WebSearchProvider {
 }
 
 /**
- * Lightweight SharedPreferences configuration shared across UI and :engine startup intents.
+ * Pruned Harmony v5.0 SharedPreferences store (`93 -> 25` `KEY_*` keys) with seamless read-through
+ * migration from legacy v4.x keys and hardware-backed `SecureKeyVault` secret storage.
  */
 class HarmonyPreferences(context: Context) {
     private val appContext: Context = context.applicationContext
@@ -56,13 +58,57 @@ class HarmonyPreferences(context: Context) {
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val secretVault: SecureKeyVault by lazy { SecureKeyVault(appContext) }
 
+    // --- Consolidated JSON feature/consent store (KEY_FEATURE_FLAGS_JSON) ---
+    @Synchronized
+    private fun readFlagsObj(): JSONObject {
+        val raw = prefs.getString(KEY_FEATURE_FLAGS_JSON, "").orEmpty().trim()
+        if (raw.isEmpty()) return JSONObject()
+        return runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
+    }
+
+    @Synchronized
+    private fun writeFlag(name: String, value: Any) {
+        val obj = readFlagsObj()
+        obj.put(name, value)
+        prefs.edit().putString(KEY_FEATURE_FLAGS_JSON, obj.toString()).apply()
+    }
+
+    private fun getBoolFlag(name: String, default: Boolean, legacyKey: String = name): Boolean {
+        val obj = readFlagsObj()
+        if (obj.has(name)) return obj.optBoolean(name, default)
+        if (prefs.contains(legacyKey)) return prefs.getBoolean(legacyKey, default)
+        return default
+    }
+
+    private fun getIntFlag(name: String, default: Int, legacyKey: String = name): Int {
+        val obj = readFlagsObj()
+        if (obj.has(name)) return obj.optInt(name, default)
+        if (prefs.contains(legacyKey)) return prefs.getInt(legacyKey, default)
+        return default
+    }
+
+    private fun getLongFlag(name: String, default: Long, legacyKey: String = name): Long {
+        val obj = readFlagsObj()
+        if (obj.has(name)) return obj.optLong(name, default)
+        if (prefs.contains(legacyKey)) return prefs.getLong(legacyKey, default)
+        return default
+    }
+
+    private fun getStringFlag(name: String, default: String, legacyKey: String = name): String {
+        val obj = readFlagsObj()
+        if (obj.has(name)) return obj.optString(name, default)
+        if (prefs.contains(legacyKey)) return prefs.getString(legacyKey, default) ?: default
+        return default
+    }
+
+    // --- Network & Local OpenAI /v1 API (in-app @me McpLocalServer dropped in v5.0) ---
     var port: Int
         get() = prefs.getInt(KEY_PORT, DEFAULT_PORT).coerceIn(1024, 65535)
         set(value) = prefs.edit().putInt(KEY_PORT, value.coerceIn(1024, 65535)).apply()
 
     var localApiServerEnabled: Boolean
-        get() = prefs.getBoolean(KEY_LOCAL_API_SERVER_ENABLED, DEFAULT_LOCAL_API_SERVER_ENABLED)
-        set(value) = prefs.edit().putBoolean(KEY_LOCAL_API_SERVER_ENABLED, value).apply()
+        get() = getBoolFlag("local_api_server_enabled", DEFAULT_LOCAL_API_SERVER_ENABLED)
+        set(value) = writeFlag("local_api_server_enabled", value)
 
     var lanEnabled: Boolean
         get() = prefs.getBoolean(KEY_LAN_ENABLED, false)
@@ -85,8 +131,8 @@ class HarmonyPreferences(context: Context) {
         get() = if (localApiServerEnabled) apiKey.trim() else ""
 
     var apiKey: String
-        get() = readProtectedSecret(vaultKey = VAULT_KEY_LOCAL_API_KEY, legacyPrefKey = KEY_API_KEY)
-        set(value) = writeProtectedSecret(vaultKey = VAULT_KEY_LOCAL_API_KEY, legacyPrefKey = KEY_API_KEY, rawValue = value)
+        get() = readProtectedSecret(vaultKey = VAULT_KEY_LOCAL_API_KEY, legacyPrefKey = "api_key")
+        set(value) = writeProtectedSecret(vaultKey = VAULT_KEY_LOCAL_API_KEY, legacyPrefKey = "api_key", rawValue = value)
 
     var selectedModelFile: String
         get() = prefs.getString(KEY_SELECTED_MODEL, "") ?: ""
@@ -113,48 +159,40 @@ class HarmonyPreferences(context: Context) {
         set(value) = prefs.edit().putInt(KEY_MAX_CONTEXT, clampMaxContext(value)).apply()
 
     var ramBudgetMb: Int
-        get() = prefs.getInt(KEY_RAM_BUDGET_MB, 0)
-        set(value) = prefs.edit().putInt(KEY_RAM_BUDGET_MB, value.coerceAtLeast(0)).apply()
+        get() = getIntFlag("ram_budget_mb", 0)
+        set(value) = writeFlag("ram_budget_mb", value.coerceAtLeast(0))
 
     var enableShortlist: Boolean
-        get() = prefs.getBoolean(KEY_ENABLE_SHORTLIST, true)
-        set(value) = prefs.edit().putBoolean(KEY_ENABLE_SHORTLIST, value).apply()
+        get() = getBoolFlag("enable_shortlist", true)
+        set(value) = writeFlag("enable_shortlist", value)
 
     var moeTier2Mode: String
-        get() = prefs.getString(KEY_MOE_TIER2_MODE, "dma40") ?: "dma40"
-        set(value) = prefs.edit().putString(KEY_MOE_TIER2_MODE, value).apply()
+        get() = getStringFlag("moe_tier2_mode", "dma40")
+        set(value) = writeFlag("moe_tier2_mode", value)
 
     var disclaimerAccepted: Boolean
         get() = prefs.getBoolean(KEY_DISCLAIMER_ACCEPTED, false)
         set(value) = prefs.edit().putBoolean(KEY_DISCLAIMER_ACCEPTED, value).apply()
 
     var wifiOnlyDownloads: Boolean
-        get() = prefs.getBoolean(KEY_WIFI_ONLY_DL, true)
-        set(value) = prefs.edit().putBoolean(KEY_WIFI_ONLY_DL, value).apply()
+        get() = getBoolFlag("wifi_only_downloads", true)
+        set(value) = writeFlag("wifi_only_downloads", value)
 
     var keepEngineLoaded: Boolean
-        get() = prefs.getBoolean(KEY_KEEP_ENGINE_LOADED, false)
-        set(value) = prefs.edit().putBoolean(KEY_KEEP_ENGINE_LOADED, value).apply()
+        get() = getBoolFlag("keep_engine_loaded", false)
+        set(value) = writeFlag("keep_engine_loaded", value)
 
     var apiHubKeepAwake: Boolean
-        get() = prefs.getBoolean(KEY_API_HUB_KEEP_AWAKE, DEFAULT_API_HUB_KEEP_AWAKE)
-        set(value) = prefs.edit().putBoolean(KEY_API_HUB_KEEP_AWAKE, value).apply()
-
-    var mcpServerEnabled: Boolean
-        get() = prefs.getBoolean(KEY_MCP_SERVER_ENABLED, DEFAULT_MCP_SERVER_ENABLED)
-        set(value) = prefs.edit().putBoolean(KEY_MCP_SERVER_ENABLED, value).apply()
-
-    var mcpServerPort: Int
-        get() = prefs.getInt(KEY_MCP_SERVER_PORT, DEFAULT_MCP_SERVER_PORT).coerceIn(1024, 65535)
-        set(value) = prefs.edit().putInt(KEY_MCP_SERVER_PORT, value.coerceIn(1024, 65535)).apply()
+        get() = getBoolFlag("api_hub_keep_awake", DEFAULT_API_HUB_KEEP_AWAKE)
+        set(value) = writeFlag("api_hub_keep_awake", value)
 
     var lastHandledCrashTimestampMs: Long
-        get() = prefs.getLong(KEY_LAST_CRASH_TS, 0L)
-        set(value) = prefs.edit().putLong(KEY_LAST_CRASH_TS, value).apply()
+        get() = getLongFlag("last_handled_crash_ts", 0L)
+        set(value) = writeFlag("last_handled_crash_ts", value)
 
     var cachedCpuFallback: Boolean
-        get() = prefs.getBoolean(KEY_CACHED_CPU_FALLBACK, false)
-        set(value) = prefs.edit().putBoolean(KEY_CACHED_CPU_FALLBACK, value).apply()
+        get() = getBoolFlag("cached_cpu_fallback", false)
+        set(value) = writeFlag("cached_cpu_fallback", value)
 
     var endpointModeName: String
         get() = prefs.getString(KEY_ENDPOINT_MODE, "LOCAL_NPU") ?: "LOCAL_NPU"
@@ -165,17 +203,12 @@ class HarmonyPreferences(context: Context) {
         set(value) = prefs.edit().putString(KEY_CUSTOM_ENDPOINT_URL, value.trim()).apply()
 
     var customEndpointApiKey: String
-        get() = readProtectedSecret(vaultKey = VAULT_KEY_CUSTOM_ENDPOINT_KEY, legacyPrefKey = KEY_CUSTOM_ENDPOINT_KEY)
-        set(value) = writeProtectedSecret(vaultKey = VAULT_KEY_CUSTOM_ENDPOINT_KEY, legacyPrefKey = KEY_CUSTOM_ENDPOINT_KEY, rawValue = value)
-
-    var appFunctionsEnabled: Boolean
-        get() = prefs.getBoolean(KEY_APP_FUNCTIONS_ENABLED, DEFAULT_APP_FUNCTIONS_ENABLED)
-        set(value) = prefs.edit().putBoolean(KEY_APP_FUNCTIONS_ENABLED, value).apply()
+        get() = readProtectedSecret(vaultKey = VAULT_KEY_CUSTOM_ENDPOINT_KEY, legacyPrefKey = "custom_endpoint_api_key")
+        set(value) = writeProtectedSecret(vaultKey = VAULT_KEY_CUSTOM_ENDPOINT_KEY, legacyPrefKey = "custom_endpoint_api_key", rawValue = value)
 
     private fun readProtectedSecret(vaultKey: String, legacyPrefKey: String): String {
         val vaulted = runCatching { secretVault.getSecret(vaultKey) }.getOrDefault("")
         if (vaulted.isNotBlank()) {
-            // Scrub any leftover legacy plaintext entry from harmony_qwen4_prefs.xml
             if (prefs.contains(legacyPrefKey)) {
                 prefs.edit().remove(legacyPrefKey).apply()
             }
@@ -202,37 +235,37 @@ class HarmonyPreferences(context: Context) {
         if (storedInVault) {
             prefs.edit().remove(legacyPrefKey).apply()
         } else {
-            // Only fallback if hardware Keystore is completely unavailable (e.g., broken OEM HAL)
             prefs.edit().putString(legacyPrefKey, clean).apply()
         }
     }
 
     var lastEngineStatusJson: String
-        get() = prefs.getString(KEY_LAST_STATUS_JSON, "") ?: ""
-        set(value) = prefs.edit().putString(KEY_LAST_STATUS_JSON, value).apply()
+        get() = getStringFlag("last_status_json", "")
+        set(value) = writeFlag("last_status_json", value)
 
     var visionPresetName: String
         get() = prefs.getString(KEY_VISION_PRESET, VisionPreset.BALANCED.name) ?: VisionPreset.BALANCED.name
         set(value) = prefs.edit().putString(KEY_VISION_PRESET, value).apply()
 
     var hybridArabicVisionGrounding: Boolean
-        get() = prefs.getBoolean(KEY_HYBRID_ARABIC_VISION_GROUNDING, DEFAULT_HYBRID_ARABIC_VISION_GROUNDING)
-        set(value) = prefs.edit().putBoolean(KEY_HYBRID_ARABIC_VISION_GROUNDING, value).apply()
+        get() = getBoolFlag("hybrid_arabic_vision_grounding", DEFAULT_HYBRID_ARABIC_VISION_GROUNDING)
+        set(value) = writeFlag("hybrid_arabic_vision_grounding", value)
 
+    // Consolidated Harmony v5.0 single pure-C11 OCR pack (waraqa_turath_h96_q8.q4ocr)
     var selectedWaraqaOcrPackWire: String
-        get() = prefs.getString(KEY_SELECTED_WARAQA_OCR_PACK, "day_one_v1") ?: "day_one_v1"
-        set(value) = prefs.edit().putString(KEY_SELECTED_WARAQA_OCR_PACK, value.trim().ifBlank { "day_one_v1" }).apply()
+        get() = "turath_h96_pro"
+        set(_) = Unit
 
-    // GAP-A09 (nuqta-ocr#6): opt-in Uthmani -> Imla'i orthographic normalization in libharmony_ocr_engine.so
+    // GAP-A09 (nuqta-ocr#6): opt-in Uthmani -> Imla'i orthographic normalization
     var ocrUthmaniNormalizeEnabled: Boolean
         get() = prefs.getBoolean(KEY_OCR_UTHMANI_NORMALIZE, DEFAULT_OCR_UTHMANI_NORMALIZE)
         set(value) = prefs.edit().putBoolean(KEY_OCR_UTHMANI_NORMALIZE, value).apply()
 
+    // Founder-Locked Keep: Arabic Typography Overlay Harmonizer (In-App Image Studio)
     var arabicTypographyHarmonizerEnabled: Boolean
-        get() = prefs.getBoolean(KEY_ARABIC_TYPOGRAPHY_HARMONIZER, DEFAULT_ARABIC_TYPOGRAPHY_HARMONIZER)
-        set(value) = prefs.edit().putBoolean(KEY_ARABIC_TYPOGRAPHY_HARMONIZER, value).apply()
+        get() = getBoolFlag("arabic_typography_harmonizer", DEFAULT_ARABIC_TYPOGRAPHY_HARMONIZER)
+        set(value) = writeFlag("arabic_typography_harmonizer", value)
 
-    // v4.1 Live Arabic Auto-Tashkeel (TashkeelKitab-Harmony) mode & COLR/CPAL palette
     var autoTashkeelModeWire: String
         get() = com.harmony.qwen4.arabic.AutoTashkeelMode.fromWire(
             prefs.getString(KEY_AUTO_TASHKEEL_MODE, DEFAULT_AUTO_TASHKEEL_MODE.wire),
@@ -249,193 +282,174 @@ class HarmonyPreferences(context: Context) {
             .putString(KEY_AUTO_TASHKEEL_PALETTE, com.harmony.qwen4.arabic.TashkeelPaletteChoice.fromWire(value).wire)
             .apply()
 
+    // Founder-Locked Keep: In-App FLUX.2-klein-4B Image Studio knobs
     var mingPromptEnhanceEnabled: Boolean
-        get() = prefs.getBoolean(KEY_MING_PROMPT_ENHANCE, DEFAULT_MING_PROMPT_ENHANCE)
-        set(value) = prefs.edit().putBoolean(KEY_MING_PROMPT_ENHANCE, value).apply()
+        get() = getBoolFlag("ming_prompt_enhance", DEFAULT_MING_PROMPT_ENHANCE)
+        set(value) = writeFlag("ming_prompt_enhance", value)
 
     var imageTransparentRgbaEnabled: Boolean
-        get() = prefs.getBoolean(KEY_IMAGE_TRANSPARENT_RGBA, DEFAULT_IMAGE_TRANSPARENT_RGBA)
-        set(value) = prefs.edit().putBoolean(KEY_IMAGE_TRANSPARENT_RGBA, value).apply()
+        get() = getBoolFlag("image_transparent_rgba", DEFAULT_IMAGE_TRANSPARENT_RGBA)
+        set(value) = writeFlag("image_transparent_rgba", value)
 
     var flux2SnapbackLockEnabled: Boolean
-        get() = prefs.getBoolean(KEY_FLUX2_SNAPBACK_LOCK, DEFAULT_FLUX2_SNAPBACK_LOCK)
-        set(value) = prefs.edit().putBoolean(KEY_FLUX2_SNAPBACK_LOCK, value).apply()
+        get() = getBoolFlag("v42_flux2_snapback_lock", DEFAULT_FLUX2_SNAPBACK_LOCK)
+        set(value) = writeFlag("v42_flux2_snapback_lock", value)
 
     var flux2FacefixEnabled: Boolean
-        get() = prefs.getBoolean(KEY_FLUX2_FACEFIX, DEFAULT_FLUX2_FACEFIX)
-        set(value) = prefs.edit().putBoolean(KEY_FLUX2_FACEFIX, value).apply()
+        get() = getBoolFlag("v42_flux2_facefix", DEFAULT_FLUX2_FACEFIX)
+        set(value) = writeFlag("v42_flux2_facefix", value)
 
     var flux2Stream2SlotEnabled: Boolean
-        get() = prefs.getBoolean(KEY_FLUX2_STREAM_2SLOT, DEFAULT_FLUX2_STREAM_2SLOT)
-        set(value) = prefs.edit().putBoolean(KEY_FLUX2_STREAM_2SLOT, value).apply()
+        get() = getBoolFlag("v42_flux2_stream_2slot", DEFAULT_FLUX2_STREAM_2SLOT)
+        set(value) = writeFlag("v42_flux2_stream_2slot", value)
 
     var flux2VaeTiledBpbEnabled: Boolean
-        get() = prefs.getBoolean(KEY_FLUX2_VAE_TILED_BPB, DEFAULT_FLUX2_VAE_TILED_BPB)
-        set(value) = prefs.edit().putBoolean(KEY_FLUX2_VAE_TILED_BPB, value).apply()
+        get() = getBoolFlag("v42_flux2_vae_tiled_bpb", DEFAULT_FLUX2_VAE_TILED_BPB)
+        set(value) = writeFlag("v42_flux2_vae_tiled_bpb", value)
 
     var flux2VaeTilePx: Int
         get() = com.harmony.qwen4.image.Flux2StudioConfig.clampVaeTilePx(
-            prefs.getInt(KEY_FLUX2_VAE_TILE_PX, DEFAULT_FLUX2_VAE_TILE_PX),
+            getIntFlag("v42_flux2_vae_tile_px", DEFAULT_FLUX2_VAE_TILE_PX),
         )
-        set(value) = prefs.edit().putInt(
-            KEY_FLUX2_VAE_TILE_PX,
+        set(value) = writeFlag(
+            "v42_flux2_vae_tile_px",
             com.harmony.qwen4.image.Flux2StudioConfig.clampVaeTilePx(value),
-        ).apply()
+        )
 
     var flux2DiffDiffusionEnabled: Boolean
-        get() = prefs.getBoolean(KEY_FLUX2_DIFF_DIFFUSION, DEFAULT_FLUX2_DIFF_DIFFUSION)
-        set(value) = prefs.edit().putBoolean(KEY_FLUX2_DIFF_DIFFUSION, value).apply()
+        get() = getBoolFlag("v42_flux2_diff_diffusion", DEFAULT_FLUX2_DIFF_DIFFUSION)
+        set(value) = writeFlag("v42_flux2_diff_diffusion", value)
 
     var agentRestartRecoveryEnabled: Boolean
-        get() = prefs.getBoolean(
+        get() = getBoolFlag(
             AgentRecoverySettings.PREF_KEY_AGENT_RESTART_RECOVERY,
             AgentRecoverySettings.DEFAULT_AGENT_RESTART_RECOVERY,
         )
-        set(value) = prefs.edit().putBoolean(AgentRecoverySettings.PREF_KEY_AGENT_RESTART_RECOVERY, value).apply()
+        set(value) = writeFlag(AgentRecoverySettings.PREF_KEY_AGENT_RESTART_RECOVERY, value)
 
     var neuralVoiceTtsEnabled: Boolean
-        get() = prefs.getBoolean(KEY_NEURAL_VOICE_TTS_ENABLED, DEFAULT_NEURAL_VOICE_TTS_ENABLED)
-        set(value) = prefs.edit().putBoolean(KEY_NEURAL_VOICE_TTS_ENABLED, value).apply()
+        get() = getBoolFlag("neural_voice_tts_enabled", DEFAULT_NEURAL_VOICE_TTS_ENABLED)
+        set(value) = writeFlag("neural_voice_tts_enabled", value)
 
     var ttsVoiceQualityModeWire: String
-        get() = prefs.getString(KEY_TTS_VOICE_QUALITY_MODE, TtsVoiceQualityMode.CONVERSATIONAL_10.wire)
-            ?: TtsVoiceQualityMode.CONVERSATIONAL_10.wire
-        set(value) = prefs.edit().putString(KEY_TTS_VOICE_QUALITY_MODE, value).apply()
-
-    // V8 Supertonic-3 (model_kind=5, 44.1 kHz) steps: 5 (Fast default) vs 8 (High Quality in DevOps)
-    var supertonic3Steps: Int
-        get() = clampSupertonic3Steps(prefs.getInt(KEY_SUPERTONIC3_STEPS, DEFAULT_SUPERTONIC3_STEPS))
-        set(value) = prefs.edit().putInt(KEY_SUPERTONIC3_STEPS, clampSupertonic3Steps(value)).apply()
-
-    // V8 Engine Intelligence & Fastpath knobs (all toggleable cleanly inside Developer Options)
-    var v8ReflexFastpathEnabled: Boolean
-        get() = prefs.getBoolean(KEY_V8_REFLEX_FASTPATH, DEFAULT_V8_REFLEX_FASTPATH)
-        set(value) = prefs.edit().putBoolean(KEY_V8_REFLEX_FASTPATH, value).apply()
+        get() = getStringFlag("tts_voice_quality_mode", TtsVoiceQualityMode.CONVERSATIONAL_10.wire)
+        set(value) = writeFlag("tts_voice_quality_mode", value)
 
     var v8AutoEffortEnabled: Boolean
-        get() = prefs.getBoolean(KEY_V8_AUTO_EFFORT, DEFAULT_V8_AUTO_EFFORT)
-        set(value) = prefs.edit().putBoolean(KEY_V8_AUTO_EFFORT, value).apply()
+        get() = getBoolFlag("v8_auto_effort_enabled", DEFAULT_V8_AUTO_EFFORT)
+        set(value) = writeFlag("v8_auto_effort_enabled", value)
 
     var v8NoiseGateEnabled: Boolean
-        get() = prefs.getBoolean(KEY_V8_NOISE_GATE, DEFAULT_V8_NOISE_GATE)
-        set(value) = prefs.edit().putBoolean(KEY_V8_NOISE_GATE, value).apply()
+        get() = getBoolFlag("v8_noise_gate_enabled", DEFAULT_V8_NOISE_GATE)
+        set(value) = writeFlag("v8_noise_gate_enabled", value)
 
-    var v8NotesDbEnabled: Boolean
-        get() = prefs.getBoolean(KEY_V8_NOTES_DB, DEFAULT_V8_NOTES_DB)
-        set(value) = prefs.edit().putBoolean(KEY_V8_NOTES_DB, value).apply()
-
-    // Harmony v4.1 Developer & Engine Tools controls (strictly inside Developer Options)
     var moeCacheMode: MoeCacheMode
-        get() = parseMoeCacheMode(prefs.getString(KEY_MOE_CACHE_MODE, DEFAULT_MOE_CACHE_MODE.wire))
-        set(value) = prefs.edit().putString(KEY_MOE_CACHE_MODE, value.wire).apply()
+        get() = parseMoeCacheMode(getStringFlag("v41_moe_cache_mode", DEFAULT_MOE_CACHE_MODE.wire))
+        set(value) = writeFlag("v41_moe_cache_mode", value.wire)
 
     var aceColdMissSkipEnabled: Boolean
-        get() = prefs.getBoolean(KEY_ACE_COLD_MISS_SKIP, DEFAULT_ACE_COLD_MISS_SKIP)
-        set(value) = prefs.edit().putBoolean(KEY_ACE_COLD_MISS_SKIP, value).apply()
+        get() = getBoolFlag("v41_ace_cold_miss_skip_enabled", DEFAULT_ACE_COLD_MISS_SKIP)
+        set(value) = writeFlag("v41_ace_cold_miss_skip_enabled", value)
 
+    // Voice Hexagon HMX (`dsp/q4_audio_hmx.*`) removed in v5.0 -> permanently OFF
     var voiceHexagonNpuOffloadEnabled: Boolean
-        get() = prefs.getBoolean(KEY_VOICE_HEXAGON_NPU_OFFLOAD, DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD)
-        set(value) = prefs.edit().putBoolean(KEY_VOICE_HEXAGON_NPU_OFFLOAD, value).apply()
+        get() = false
+        set(_) = Unit
 
-    // Harmony v4.2 HorizonKV v0.5.1 + Ephemeral AEAD + [q4:perf] Strict Gate (Developer Options ONLY)
     var horizonKvRefreshMode: HorizonKvRefreshMode
-        get() = HorizonKvRefreshMode.fromWire(prefs.getString(KEY_HORIZON_KV_REFRESH_MODE, DEFAULT_HORIZON_KV_REFRESH_MODE.wire))
-        set(value) = prefs.edit().putString(KEY_HORIZON_KV_REFRESH_MODE, value.wire).apply()
+        get() = HorizonKvRefreshMode.fromWire(
+            getStringFlag("v42_horizon_kv_refresh_mode", DEFAULT_HORIZON_KV_REFRESH_MODE.wire),
+        )
+        set(value) = writeFlag("v42_horizon_kv_refresh_mode", value.wire)
 
     var kvAeadEncryptionEnabled: Boolean
-        get() = prefs.getBoolean(KEY_KV_AEAD_ENCRYPTION, DEFAULT_KV_AEAD_ENCRYPTION)
-        set(value) = prefs.edit().putBoolean(KEY_KV_AEAD_ENCRYPTION, value).apply()
+        get() = getBoolFlag("v42_kv_aead_encryption_enabled", DEFAULT_KV_AEAD_ENCRYPTION)
+        set(value) = writeFlag("v42_kv_aead_encryption_enabled", value)
 
     var strictFastPathEnabled: Boolean
-        get() = prefs.getBoolean(KEY_STRICT_FASTPATH, DEFAULT_STRICT_FASTPATH)
-        set(value) = prefs.edit().putBoolean(KEY_STRICT_FASTPATH, value).apply()
+        get() = getBoolFlag("v42_strict_fastpath_enabled", DEFAULT_STRICT_FASTPATH)
+        set(value) = writeFlag("v42_strict_fastpath_enabled", value)
 
     var fullDuplexMicConsentAccepted: Boolean
-        get() = prefs.getBoolean(KEY_FULL_DUPLEX_MIC_CONSENT, false)
-        set(value) = prefs.edit().putBoolean(KEY_FULL_DUPLEX_MIC_CONSENT, value).apply()
+        get() = getBoolFlag("full_duplex_mic_consent_accepted", false)
+        set(value) = writeFlag("full_duplex_mic_consent_accepted", value)
 
     var recordAudioPermissionRequested: Boolean
-        get() = prefs.getBoolean(KEY_RECORD_AUDIO_PERM_REQUESTED, false)
-        set(value) = prefs.edit().putBoolean(KEY_RECORD_AUDIO_PERM_REQUESTED, value).apply()
+        get() = getBoolFlag("record_audio_permission_requested", false)
+        set(value) = writeFlag("record_audio_permission_requested", value)
 
     var postNotificationsPermissionRequested: Boolean
-        get() = prefs.getBoolean(KEY_POST_NOTIFICATIONS_PERM_REQUESTED, false)
-        set(value) = prefs.edit().putBoolean(KEY_POST_NOTIFICATIONS_PERM_REQUESTED, value).apply()
+        get() = getBoolFlag("post_notifications_permission_requested", false)
+        set(value) = writeFlag("post_notifications_permission_requested", value)
 
-    // SAF voice-note / interview transcription style: false = clean (default), true = verbatim (",verbatim")
     var audioNoteVerbatimMode: Boolean
-        get() = prefs.getBoolean(KEY_AUDIO_NOTE_VERBATIM_MODE, false)
-        set(value) = prefs.edit().putBoolean(KEY_AUDIO_NOTE_VERBATIM_MODE, value).apply()
+        get() = getBoolFlag("audio_note_verbatim_mode", false)
+        set(value) = writeFlag("audio_note_verbatim_mode", value)
 
-    // Selected built-in synthetic voice preset for Audar-TTS-V1-Flash (demo_male_1..3, demo_female_1..3)
     var neuralVoicePresetId: String
-        get() = NeuralVoicePreset.fromId(prefs.getString(KEY_NEURAL_VOICE_PRESET, NeuralVoicePreset.DEFAULT.id)).id
-        set(value) = prefs.edit().putString(KEY_NEURAL_VOICE_PRESET, NeuralVoicePreset.fromId(value).id).apply()
+        get() = NeuralVoicePreset.fromId(getStringFlag("neural_voice_preset", NeuralVoicePreset.DEFAULT.id)).id
+        set(value) = writeFlag("neural_voice_preset", NeuralVoicePreset.fromId(value).id)
 
-    // AUD-01 opt-in Media-Friendly Mic Mode (VOICE_RECOGNITION + AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK + pause-mic-during-TTS)
     var mediaFriendlyMicMode: Boolean
-        get() = prefs.getBoolean(KEY_MEDIA_FRIENDLY_MIC_MODE, false)
-        set(value) = prefs.edit().putBoolean(KEY_MEDIA_FRIENDLY_MIC_MODE, value).apply()
+        get() = getBoolFlag("media_friendly_mic_mode", false)
+        set(value) = writeFlag("media_friendly_mic_mode", value)
 
     var activeConversationId: String
         get() = prefs.getString(KEY_ACTIVE_CONV_ID, "") ?: ""
         set(value) = prefs.edit().putString(KEY_ACTIVE_CONV_ID, value).apply()
 
-    // V1.1 / v0.4.0 Wave-13B / 14C-1 / 15B engine knobs (0 JNI ABI changes)
     var swiftOverlayEnabled: Boolean
-        get() = prefs.getBoolean(KEY_SWIFT_OVERLAY_ENABLED, false)
-        set(value) = prefs.edit().putBoolean(KEY_SWIFT_OVERLAY_ENABLED, value).apply()
+        get() = getBoolFlag("swift_overlay_enabled", false)
+        set(value) = writeFlag("swift_overlay_enabled", value)
 
     var prefixCacheRamSlots: Int
-        get() = clampPrefixCacheRamSlots(prefs.getInt(KEY_PREFIX_CACHE_RAM_SLOTS, PREFIX_RAM_SLOTS_AUTO))
-        set(value) = prefs.edit().putInt(KEY_PREFIX_CACHE_RAM_SLOTS, clampPrefixCacheRamSlots(value)).apply()
+        get() = clampPrefixCacheRamSlots(getIntFlag("prefix_cache_ram_slots", PREFIX_RAM_SLOTS_AUTO))
+        set(value) = writeFlag("prefix_cache_ram_slots", clampPrefixCacheRamSlots(value))
 
     var moeTopK: Int
-        get() = clampMoeTopK(prefs.getInt(KEY_MOE_TOP_K, DEFAULT_MOE_TOP_K))
-        set(value) = prefs.edit().putInt(KEY_MOE_TOP_K, clampMoeTopK(value)).apply()
+        get() = clampMoeTopK(getIntFlag("moe_top_k", DEFAULT_MOE_TOP_K))
+        set(value) = writeFlag("moe_top_k", clampMoeTopK(value))
 
     var prefillGpuShare: Int
-        get() = clampPrefillGpuShare(prefs.getInt(KEY_PREFILL_GPU_SHARE, DEFAULT_PREFILL_GPU_SHARE))
-        set(value) = prefs.edit().putInt(KEY_PREFILL_GPU_SHARE, clampPrefillGpuShare(value)).apply()
+        get() = clampPrefillGpuShare(getIntFlag("prefill_gpu_share", DEFAULT_PREFILL_GPU_SHARE))
+        set(value) = writeFlag("prefill_gpu_share", clampPrefillGpuShare(value))
 
     var draftAdaptiveEnabled: Boolean
-        get() = prefs.getBoolean(KEY_DRAFT_ADAPTIVE_ENABLED, DEFAULT_DRAFT_ADAPTIVE)
-        set(value) = prefs.edit().putBoolean(KEY_DRAFT_ADAPTIVE_ENABLED, value).apply()
+        get() = getBoolFlag("draft_adaptive_enabled", DEFAULT_DRAFT_ADAPTIVE)
+        set(value) = writeFlag("draft_adaptive_enabled", value)
 
     var draftTreeEnabled: Boolean
-        get() = prefs.getBoolean(KEY_DRAFT_TREE_ENABLED, DEFAULT_DRAFT_TREE)
-        set(value) = prefs.edit().putBoolean(KEY_DRAFT_TREE_ENABLED, value).apply()
+        get() = getBoolFlag("draft_tree_enabled", DEFAULT_DRAFT_TREE)
+        set(value) = writeFlag("draft_tree_enabled", value)
 
     var typingPrewarmEnabled: Boolean
-        get() = prefs.getBoolean(KEY_TYPING_PREWARM_ENABLED, DEFAULT_TYPING_PREWARM)
-        set(value) = prefs.edit().putBoolean(KEY_TYPING_PREWARM_ENABLED, value).apply()
+        get() = getBoolFlag("typing_prewarm_enabled", DEFAULT_TYPING_PREWARM)
+        set(value) = writeFlag("typing_prewarm_enabled", value)
 
     var stateCacheEnabled: Boolean
-        get() = prefs.getBoolean(KEY_STATE_CACHE_ENABLED, DEFAULT_STATE_CACHE_ENABLED)
-        set(value) = prefs.edit().putBoolean(KEY_STATE_CACHE_ENABLED, value).apply()
+        get() = getBoolFlag("state_cache_enabled", DEFAULT_STATE_CACHE_ENABLED)
+        set(value) = writeFlag("state_cache_enabled", value)
 
     var selectedImagePackId: String
-        get() = prefs.getString(KEY_SELECTED_IMAGE_PACK_ID, DEFAULT_IMAGE_PACK_ID)
-            ?.takeIf { it.isNotBlank() } ?: DEFAULT_IMAGE_PACK_ID
-        set(value) = prefs.edit().putString(KEY_SELECTED_IMAGE_PACK_ID, value.trim().ifBlank { DEFAULT_IMAGE_PACK_ID }).apply()
+        get() = DEFAULT_IMAGE_PACK_ID
+        set(_) = Unit
 
     var twoPassPrefillEnabled: Boolean
-        get() = prefs.getBoolean(KEY_TWO_PASS_PREFILL_ENABLED, DEFAULT_TWO_PASS_PREFILL)
-        set(value) = prefs.edit().putBoolean(KEY_TWO_PASS_PREFILL_ENABLED, value).apply()
+        get() = getBoolFlag("two_pass_prefill_enabled", DEFAULT_TWO_PASS_PREFILL)
+        set(value) = writeFlag("two_pass_prefill_enabled", value)
 
     var showPerformanceStats: Boolean
-        get() = prefs.getBoolean(KEY_SHOW_PERFORMANCE_STATS, DEFAULT_SHOW_PERFORMANCE_STATS)
-        set(value) = prefs.edit().putBoolean(KEY_SHOW_PERFORMANCE_STATS, value).apply()
+        get() = getBoolFlag("show_performance_stats", DEFAULT_SHOW_PERFORMANCE_STATS)
+        set(value) = writeFlag("show_performance_stats", value)
 
     var rsiPresetName: String
-        get() = prefs.getString(KEY_RSI_PRESET, RsiPreset.OFF.name) ?: RsiPreset.OFF.name
-        set(value) = prefs.edit().putString(KEY_RSI_PRESET, value).apply()
+        get() = getStringFlag("rsi_preset", RsiPreset.OFF.name)
+        set(value) = writeFlag("rsi_preset", value)
 
     var v4MigrationDismissed: Boolean
-        get() = prefs.getBoolean(KEY_V4_MIGRATION_DISMISSED, false)
-        set(value) = prefs.edit().putBoolean(KEY_V4_MIGRATION_DISMISSED, value).apply()
+        get() = getBoolFlag("v4_migration_dismissed", false)
+        set(value) = writeFlag("v4_migration_dismissed", value)
 
-    // Bring Your Own Model (BYOM — locked bundled engine only; zero engine .so override keys!)
     var customProfilesJson: String
         get() = prefs.getString(KEY_CUSTOM_PROFILES_JSON, "") ?: ""
         set(value) = prefs.edit().putString(KEY_CUSTOM_PROFILES_JSON, value).apply()
@@ -444,7 +458,6 @@ class HarmonyPreferences(context: Context) {
         get() = prefs.getString(KEY_ACTIVE_CUSTOM_PROFILE_ID, "") ?: ""
         set(value) = prefs.edit().putString(KEY_ACTIVE_CUSTOM_PROFILE_ID, value.trim()).apply()
 
-    // Personalization & Live Voice (Claude Styles + ChatGPT Custom Instructions + TTS speed)
     var responseStyleName: String
         get() = prefs.getString(KEY_RESPONSE_STYLE, ResponseStyle.NATURAL.name) ?: ResponseStyle.NATURAL.name
         set(value) = prefs.edit().putString(KEY_RESPONSE_STYLE, ResponseStyle.fromName(value).name).apply()
@@ -457,63 +470,52 @@ class HarmonyPreferences(context: Context) {
         get() = clampSpeechRate(prefs.getFloat(KEY_TTS_SPEECH_RATE, DEFAULT_TTS_SPEECH_RATE))
         set(value) = prefs.edit().putFloat(KEY_TTS_SPEECH_RATE, clampSpeechRate(value)).apply()
 
-    // Optional Custom Search Endpoint / BYO SearXNG Instance URL (100% free self-hosted)
     var customSearchEndpoint: String
-        get() = prefs.getString(KEY_CUSTOM_SEARCH_ENDPOINT, "") ?: ""
-        set(value) = prefs.edit().putString(KEY_CUSTOM_SEARCH_ENDPOINT, value.trim()).apply()
-
-    var searxngUrl: String
-        get() = (prefs.getString(KEY_SEARXNG_URL, null) ?: customSearchEndpoint).trim()
+        get() = searxngUrl
         set(value) {
-            val clean = value.trim()
-            prefs.edit()
-                .putString(KEY_SEARXNG_URL, clean)
-                .putString(KEY_CUSTOM_SEARCH_ENDPOINT, clean)
-                .apply()
+            searxngUrl = value
         }
 
-    // Free zero-key JS Markdown Reader (r.jina.ai) automatic SPA fallback (default ON when Web Research is consented)
-    var jsMarkdownReaderEnabled: Boolean
-        get() = prefs.getBoolean(KEY_JS_MARKDOWN_READER_ENABLED, DEFAULT_JS_MARKDOWN_READER_ENABLED)
-        set(value) = prefs.edit().putBoolean(KEY_JS_MARKDOWN_READER_ENABLED, value).apply()
+    var searxngUrl: String
+        get() = (prefs.getString(KEY_SEARXNG_URL, null)
+            ?: prefs.getString("custom_search_endpoint", "")
+            ?: "").trim()
+        set(value) = prefs.edit().putString(KEY_SEARXNG_URL, value.trim()).apply()
 
-    // Hybrid Web Search Provider (Auto: Tavily primary -> DuckDuckGo fallback; or Tavily / DuckDuckGo)
+    var jsMarkdownReaderEnabled: Boolean
+        get() = getBoolFlag("js_markdown_reader_enabled", DEFAULT_JS_MARKDOWN_READER_ENABLED)
+        set(value) = writeFlag("js_markdown_reader_enabled", value)
+
     var webSearchProvider: WebSearchProvider
         get() = WebSearchProvider.fromName(
-            prefs.getString(KEY_WEB_SEARCH_PROVIDER, DEFAULT_WEB_SEARCH_PROVIDER.name)
-                ?: DEFAULT_WEB_SEARCH_PROVIDER.name,
+            getStringFlag("web_search_provider", DEFAULT_WEB_SEARCH_PROVIDER.name),
         )
-        set(value) = prefs.edit().putString(KEY_WEB_SEARCH_PROVIDER, value.name).apply()
+        set(value) = writeFlag("web_search_provider", value.name)
 
     var tavilySearchDepth: String
-        get() = clampTavilySearchDepth(prefs.getString(KEY_TAVILY_SEARCH_DEPTH, DEFAULT_TAVILY_SEARCH_DEPTH) ?: DEFAULT_TAVILY_SEARCH_DEPTH)
-        set(value) = prefs.edit().putString(KEY_TAVILY_SEARCH_DEPTH, clampTavilySearchDepth(value)).apply()
+        get() = clampTavilySearchDepth(getStringFlag("tavily_search_depth", DEFAULT_TAVILY_SEARCH_DEPTH))
+        set(value) = writeFlag("tavily_search_depth", clampTavilySearchDepth(value))
 
-    // Opt-in toggle allowing Serial Agents (/team) to run pre-plan web grounding when Web Research consent is accepted (strictly OFF by default so Agent Team stays offline)
     var serialTeamWebEnabled: Boolean
-        get() = prefs.getBoolean(KEY_SERIAL_TEAM_WEB_ENABLED, DEFAULT_SERIAL_TEAM_WEB_ENABLED)
-        set(value) = prefs.edit().putBoolean(KEY_SERIAL_TEAM_WEB_ENABLED, value).apply()
+        get() = getBoolFlag("serial_team_web_enabled", DEFAULT_SERIAL_TEAM_WEB_ENABLED)
+        set(value) = writeFlag("serial_team_web_enabled", value)
 
-    // First-time prominent disclosure consents (Play Store transparency — all default false)
     var cameraConsentAccepted: Boolean
-        get() = prefs.getBoolean(KEY_CAMERA_CONSENT, DEFAULT_CAMERA_CONSENT)
-        set(value) = prefs.edit().putBoolean(KEY_CAMERA_CONSENT, value).apply()
+        get() = getBoolFlag("camera_consent_accepted", DEFAULT_CAMERA_CONSENT)
+        set(value) = writeFlag("camera_consent_accepted", value)
 
     var voiceConsentAccepted: Boolean
-        get() = prefs.getBoolean(KEY_VOICE_CONSENT, DEFAULT_VOICE_CONSENT)
-        set(value) = prefs.edit().putBoolean(KEY_VOICE_CONSENT, value).apply()
+        get() = getBoolFlag("voice_consent_accepted", DEFAULT_VOICE_CONSENT)
+        set(value) = writeFlag("voice_consent_accepted", value)
 
-    // Explicit opt-in consent to route voice audio to Android's system speech servers when an
-    // offline speech pack is unavailable (strictly OFF by default, ALWAYS overridden in Incognito!)
     var voiceOnlineFallbackConsented: Boolean
-        get() = prefs.getBoolean(KEY_VOICE_ONLINE_FALLBACK_CONSENT, DEFAULT_VOICE_ONLINE_FALLBACK_CONSENT)
-        set(value) = prefs.edit().putBoolean(KEY_VOICE_ONLINE_FALLBACK_CONSENT, value).apply()
+        get() = getBoolFlag("voice_online_fallback_consented", DEFAULT_VOICE_ONLINE_FALLBACK_CONSENT)
+        set(value) = writeFlag("voice_online_fallback_consented", value)
 
     var webResearchConsentAccepted: Boolean
-        get() = prefs.getBoolean(KEY_WEB_RESEARCH_CONSENT, DEFAULT_WEB_RESEARCH_CONSENT)
-        set(value) = prefs.edit().putBoolean(KEY_WEB_RESEARCH_CONSENT, value).apply()
+        get() = getBoolFlag("web_research_consent_accepted", DEFAULT_WEB_RESEARCH_CONSENT)
+        set(value) = writeFlag("web_research_consent_accepted", value)
 
-    // Appearance & Per-App Language (both default to SYSTEM!)
     var themeMode: ThemeMode
         get() = ThemeMode.fromName(prefs.getString(KEY_THEME_MODE, DEFAULT_THEME_MODE.name) ?: DEFAULT_THEME_MODE.name)
         set(value) = prefs.edit().putString(KEY_THEME_MODE, value.name).apply()
@@ -522,22 +524,28 @@ class HarmonyPreferences(context: Context) {
         get() = AppLanguage.fromName(prefs.getString(KEY_APP_LANGUAGE, DEFAULT_APP_LANGUAGE.name) ?: DEFAULT_APP_LANGUAGE.name)
         set(value) = prefs.edit().putString(KEY_APP_LANGUAGE, value.name).apply()
 
-    // On-device Memory & Rules toggles (100% local, zero cloud sync)
     var memoryEnabled: Boolean
-        get() = prefs.getBoolean(KEY_MEMORY_ENABLED, DEFAULT_MEMORY_ENABLED)
-        set(value) = prefs.edit().putBoolean(KEY_MEMORY_ENABLED, value).apply()
+        get() = getBoolFlag("memory_enabled", DEFAULT_MEMORY_ENABLED)
+        set(value) = writeFlag("memory_enabled", value)
 
     var memoryAutoLearn: Boolean
-        get() = prefs.getBoolean(KEY_MEMORY_AUTO_LEARN, DEFAULT_MEMORY_AUTO_LEARN)
-        set(value) = prefs.edit().putBoolean(KEY_MEMORY_AUTO_LEARN, value).apply()
+        get() = getBoolFlag("memory_auto_learn", DEFAULT_MEMORY_AUTO_LEARN)
+        set(value) = writeFlag("memory_auto_learn", value)
 
     fun resetFeatureConsents() {
+        val obj = readFlagsObj()
+        obj.put("camera_consent_accepted", DEFAULT_CAMERA_CONSENT)
+        obj.put("voice_consent_accepted", DEFAULT_VOICE_CONSENT)
+        obj.put("voice_online_fallback_consented", DEFAULT_VOICE_ONLINE_FALLBACK_CONSENT)
+        obj.put("web_research_consent_accepted", DEFAULT_WEB_RESEARCH_CONSENT)
+        obj.put("full_duplex_mic_consent_accepted", false)
         prefs.edit()
-            .putBoolean(KEY_CAMERA_CONSENT, DEFAULT_CAMERA_CONSENT)
-            .putBoolean(KEY_VOICE_CONSENT, DEFAULT_VOICE_CONSENT)
-            .putBoolean(KEY_VOICE_ONLINE_FALLBACK_CONSENT, DEFAULT_VOICE_ONLINE_FALLBACK_CONSENT)
-            .putBoolean(KEY_WEB_RESEARCH_CONSENT, DEFAULT_WEB_RESEARCH_CONSENT)
-            .putBoolean(KEY_FULL_DUPLEX_MIC_CONSENT, false)
+            .putString(KEY_FEATURE_FLAGS_JSON, obj.toString())
+            .remove("camera_consent_accepted")
+            .remove("voice_consent_accepted")
+            .remove("voice_online_fallback_consented")
+            .remove("web_research_consent_accepted")
+            .remove("full_duplex_mic_consent_accepted")
             .apply()
     }
 
@@ -552,10 +560,7 @@ class HarmonyPreferences(context: Context) {
     companion object {
         const val PREFS_NAME = "harmony_qwen4_prefs"
         const val DEFAULT_PORT = 8080
-        const val DEFAULT_MCP_SERVER_PORT = 8081
-        const val DEFAULT_MCP_SERVER_ENABLED = false
         const val DEFAULT_LOCAL_API_SERVER_ENABLED = false
-        const val DEFAULT_APP_FUNCTIONS_ENABLED = true
         const val MIN_LAN_KEY_LENGTH = 24
         const val MIN_CONTEXT = 1024
         const val DEFAULT_MAX_CONTEXT = 32_768
@@ -564,7 +569,7 @@ class HarmonyPreferences(context: Context) {
         const val MAX_PREFIX_RAM_SLOTS = 2
         const val DEFAULT_MOE_TOP_K = 8
         const val HIGH_REASONING_MOE_TOP_K = 16
-        const val MIN_MEM_TOTAL_FOR_TOP16_MB = 14_500L // 16 GB physical DRAM floor (~14.5 GiB kernel MemTotal)
+        const val MIN_MEM_TOTAL_FOR_TOP16_MB = 14_500L
         const val DEFAULT_PREFILL_GPU_SHARE = 55
         const val MAX_PREFILL_GPU_SHARE = 80
         val PREFILL_GPU_SHARE_PRESETS: List<Int> = listOf(0, 35, 50, 55, 65)
@@ -609,12 +614,8 @@ class HarmonyPreferences(context: Context) {
         const val DEFAULT_FLUX2_VAE_TILED_BPB = false
         const val DEFAULT_FLUX2_VAE_TILE_PX = 0
         const val DEFAULT_FLUX2_DIFF_DIFFUSION = false
-        const val DEFAULT_SUPERTONIC3_STEPS = 5
-        const val HQ_SUPERTONIC3_STEPS = 8
-        const val DEFAULT_V8_REFLEX_FASTPATH = true
         const val DEFAULT_V8_AUTO_EFFORT = true
         const val DEFAULT_V8_NOISE_GATE = true
-        const val DEFAULT_V8_NOTES_DB = true
         val DEFAULT_MOE_CACHE_MODE: MoeCacheMode = MoeCacheMode.LOSSLESS
         const val DEFAULT_ACE_COLD_MISS_SKIP = false
         const val DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD =
@@ -625,13 +626,6 @@ class HarmonyPreferences(context: Context) {
 
         fun parseMoeCacheMode(raw: String?): MoeCacheMode = MoeCacheMode.fromWire(raw)
 
-        fun clampSupertonic3Steps(steps: Int): Int =
-            if (steps >= HQ_SUPERTONIC3_STEPS) HQ_SUPERTONIC3_STEPS else DEFAULT_SUPERTONIC3_STEPS
-
-        /**
-         * Resolves effective V8 Auto-Effort enablement: ON when user selected `"auto"` effort OR
-         * explicitly enabled Auto-Effort in Developer Options (unless reasoning is explicitly `"off"`).
-         */
         fun resolveEffectiveV8AutoEffort(
             reasoningEffort: String,
             prefAutoEffortEnabled: Boolean,
@@ -686,11 +680,6 @@ class HarmonyPreferences(context: Context) {
 
         fun clampStateCacheMaxMb(maxMb: Int): Int = maxMb.coerceIn(64, 16_384)
 
-        /**
-         * Dynamic storage-gated default-ON evaluation for `.q4state` v2:
-         * enabled when user preference is ON AND free storage meets the `>= 4 GiB` floor
-         * (only negative `availableBytes < 0L` means unknown stats; `0L` is a full disk and fails closed).
-         */
         fun isEffectiveStateCacheEnabled(prefEnabled: Boolean, availableBytes: Long): Boolean {
             if (!prefEnabled) return false
             if (availableBytes < 0L) return true
@@ -716,101 +705,36 @@ class HarmonyPreferences(context: Context) {
 
         fun clampPrefillGpuShare(pct: Int): Int = pct.coerceIn(0, MAX_PREFILL_GPU_SHARE)
 
-        private const val KEY_PORT = "port"
-        private const val KEY_LOCAL_API_SERVER_ENABLED = "local_api_server_enabled"
-        private const val KEY_LAN_ENABLED = "lan_enabled"
-        private const val KEY_API_KEY = "api_key"
+        // Hardware Keystore vault keys (zero plaintext SharedPreferences storage for secrets)
         private const val VAULT_KEY_LOCAL_API_KEY = "local_api_key"
         private const val VAULT_KEY_CUSTOM_ENDPOINT_KEY = "custom_endpoint_api_key"
-        private const val KEY_APP_FUNCTIONS_ENABLED = "app_functions_enabled"
+
+        // Exactly 25 persisted SharedPreferences keys (pruned from 93 in Harmony v5.0)
+        private const val KEY_THEME_MODE = "theme_mode"
+        private const val KEY_APP_LANGUAGE = "app_language"
+        private const val KEY_ONBOARDING_DISMISSED = "onboarding_dismissed"
+        private const val KEY_DISCLAIMER_ACCEPTED = "disclaimer_accepted"
+        private const val KEY_ACTIVE_CONV_ID = "active_conversation_id"
         private const val KEY_SELECTED_MODEL = "selected_model"
         private const val KEY_SELECTED_ENGRAM = "selected_engram_file"
-        private const val KEY_ONBOARDING_DISMISSED = "onboarding_dismissed"
         private const val KEY_CUSTOM_EXTERNAL_DIR = "custom_external_dir"
-        private const val KEY_EFFORT = "reasoning_effort"
-        private const val KEY_MAX_CONTEXT = "max_context"
-        private const val KEY_RAM_BUDGET_MB = "ram_budget_mb"
-        private const val KEY_ENABLE_SHORTLIST = "enable_shortlist"
-        private const val KEY_MOE_TIER2_MODE = "moe_tier2_mode"
-        private const val KEY_DISCLAIMER_ACCEPTED = "disclaimer_accepted"
-        private const val KEY_WIFI_ONLY_DL = "wifi_only_downloads"
-        private const val KEY_KEEP_ENGINE_LOADED = "keep_engine_loaded"
-        private const val KEY_API_HUB_KEEP_AWAKE = "api_hub_keep_awake"
-        private const val KEY_MCP_SERVER_ENABLED = "mcp_server_enabled"
-        private const val KEY_MCP_SERVER_PORT = "mcp_server_port"
-        private const val KEY_LAST_CRASH_TS = "last_handled_crash_ts"
-        private const val KEY_CACHED_CPU_FALLBACK = "cached_cpu_fallback"
-        private const val KEY_ENDPOINT_MODE = "endpoint_mode"
-        private const val KEY_CUSTOM_ENDPOINT_URL = "custom_endpoint_url"
-        private const val KEY_CUSTOM_ENDPOINT_KEY = "custom_endpoint_api_key"
-        private const val KEY_LAST_STATUS_JSON = "last_status_json"
-        private const val KEY_VISION_PRESET = "vision_preset"
-        private const val KEY_HYBRID_ARABIC_VISION_GROUNDING = "hybrid_arabic_vision_grounding"
-        private const val KEY_SELECTED_WARAQA_OCR_PACK = "selected_waraqa_ocr_pack"
-        private const val KEY_OCR_UTHMANI_NORMALIZE = "ocr_uthmani_normalize"
-        private const val KEY_ARABIC_TYPOGRAPHY_HARMONIZER = "arabic_typography_harmonizer"
-        private const val KEY_AUTO_TASHKEEL_MODE = "v41_auto_tashkeel_mode"
-        private const val KEY_AUTO_TASHKEEL_PALETTE = "v41_auto_tashkeel_palette"
-        private const val KEY_MING_PROMPT_ENHANCE = "ming_prompt_enhance"
-        private const val KEY_IMAGE_TRANSPARENT_RGBA = "image_transparent_rgba"
-        private const val KEY_FLUX2_SNAPBACK_LOCK = "v42_flux2_snapback_lock"
-        private const val KEY_FLUX2_FACEFIX = "v42_flux2_facefix"
-        private const val KEY_FLUX2_STREAM_2SLOT = "v42_flux2_stream_2slot"
-        private const val KEY_FLUX2_VAE_TILED_BPB = "v42_flux2_vae_tiled_bpb"
-        private const val KEY_FLUX2_VAE_TILE_PX = "v42_flux2_vae_tile_px"
-        private const val KEY_FLUX2_DIFF_DIFFUSION = "v42_flux2_diff_diffusion"
-        private const val KEY_ACTIVE_CONV_ID = "active_conversation_id"
-        private const val KEY_SWIFT_OVERLAY_ENABLED = "swift_overlay_enabled"
-        private const val KEY_PREFIX_CACHE_RAM_SLOTS = "prefix_cache_ram_slots"
-        private const val KEY_MOE_TOP_K = "moe_top_k"
-        private const val KEY_PREFILL_GPU_SHARE = "prefill_gpu_share"
-        private const val KEY_RSI_PRESET = "rsi_preset"
-        private const val KEY_V4_MIGRATION_DISMISSED = "v4_migration_dismissed"
         private const val KEY_CUSTOM_PROFILES_JSON = "custom_profiles_json"
         private const val KEY_ACTIVE_CUSTOM_PROFILE_ID = "active_custom_profile_id"
-        private const val KEY_DRAFT_ADAPTIVE_ENABLED = "draft_adaptive_enabled"
-        private const val KEY_DRAFT_TREE_ENABLED = "draft_tree_enabled"
-        private const val KEY_TYPING_PREWARM_ENABLED = "typing_prewarm_enabled"
-        private const val KEY_STATE_CACHE_ENABLED = "state_cache_enabled"
-        private const val KEY_SELECTED_IMAGE_PACK_ID = "selected_image_pack_id"
-        private const val KEY_TWO_PASS_PREFILL_ENABLED = "two_pass_prefill_enabled"
-        private const val KEY_SHOW_PERFORMANCE_STATS = "show_performance_stats"
+        private const val KEY_EFFORT = "reasoning_effort"
+        private const val KEY_MAX_CONTEXT = "max_context"
+        private const val KEY_VISION_PRESET = "vision_preset"
+        private const val KEY_OCR_UTHMANI_NORMALIZE = "ocr_uthmani_normalize"
+        private const val KEY_AUTO_TASHKEEL_MODE = "v41_auto_tashkeel_mode"
+        private const val KEY_AUTO_TASHKEEL_PALETTE = "v41_auto_tashkeel_palette"
         private const val KEY_RESPONSE_STYLE = "response_style"
         private const val KEY_CUSTOM_INSTRUCTIONS = "custom_instructions"
         private const val KEY_TTS_SPEECH_RATE = "tts_speech_rate"
-        private const val KEY_NEURAL_VOICE_TTS_ENABLED = "neural_voice_tts_enabled"
-        private const val KEY_TTS_VOICE_QUALITY_MODE = "tts_voice_quality_mode"
-        private const val KEY_SUPERTONIC3_STEPS = "v8_supertonic3_steps"
-        private const val KEY_V8_REFLEX_FASTPATH = "v8_reflex_fastpath_enabled"
-        private const val KEY_V8_AUTO_EFFORT = "v8_auto_effort_enabled"
-        private const val KEY_V8_NOISE_GATE = "v8_noise_gate_enabled"
-        private const val KEY_V8_NOTES_DB = "v8_notes_db_enabled"
-        private const val KEY_MOE_CACHE_MODE = "v41_moe_cache_mode"
-        private const val KEY_ACE_COLD_MISS_SKIP = "v41_ace_cold_miss_skip_enabled"
-        private const val KEY_VOICE_HEXAGON_NPU_OFFLOAD = "v41_voice_hexagon_npu_offload"
-        private const val KEY_HORIZON_KV_REFRESH_MODE = "v42_horizon_kv_refresh_mode"
-        private const val KEY_KV_AEAD_ENCRYPTION = "v42_kv_aead_encryption_enabled"
-        private const val KEY_STRICT_FASTPATH = "v42_strict_fastpath_enabled"
-        private const val KEY_FULL_DUPLEX_MIC_CONSENT = "full_duplex_mic_consent_accepted"
-        private const val KEY_RECORD_AUDIO_PERM_REQUESTED = "record_audio_permission_requested"
-        private const val KEY_POST_NOTIFICATIONS_PERM_REQUESTED = "post_notifications_permission_requested"
-        private const val KEY_AUDIO_NOTE_VERBATIM_MODE = "audio_note_verbatim_mode"
-        private const val KEY_NEURAL_VOICE_PRESET = "neural_voice_preset"
-        private const val KEY_MEDIA_FRIENDLY_MIC_MODE = "media_friendly_mic_mode"
-        private const val KEY_CUSTOM_SEARCH_ENDPOINT = "custom_search_endpoint"
+        private const val KEY_PORT = "port"
+        private const val KEY_LAN_ENABLED = "lan_enabled"
+        private const val KEY_ENDPOINT_MODE = "endpoint_mode"
+        private const val KEY_CUSTOM_ENDPOINT_URL = "custom_endpoint_url"
         private const val KEY_SEARXNG_URL = "searxng_url"
-        private const val KEY_JS_MARKDOWN_READER_ENABLED = "js_markdown_reader_enabled"
-        private const val KEY_WEB_SEARCH_PROVIDER = "web_search_provider"
-        private const val KEY_TAVILY_SEARCH_DEPTH = "tavily_search_depth"
-        private const val KEY_SERIAL_TEAM_WEB_ENABLED = "serial_team_web_enabled"
-        private const val KEY_CAMERA_CONSENT = "camera_consent_accepted"
-        private const val KEY_VOICE_CONSENT = "voice_consent_accepted"
-        private const val KEY_VOICE_ONLINE_FALLBACK_CONSENT = "voice_online_fallback_consented"
-        private const val KEY_WEB_RESEARCH_CONSENT = "web_research_consent_accepted"
-        private const val KEY_THEME_MODE = "theme_mode"
-        private const val KEY_APP_LANGUAGE = "app_language"
-        private const val KEY_MEMORY_ENABLED = "memory_enabled"
-        private const val KEY_MEMORY_AUTO_LEARN = "memory_auto_learn"
+        private const val KEY_FEATURE_FLAGS_JSON = "v5_feature_flags_json"
 
         fun generateApiKey(): String = LocalApiServerConfig.generateBearerToken256()
 

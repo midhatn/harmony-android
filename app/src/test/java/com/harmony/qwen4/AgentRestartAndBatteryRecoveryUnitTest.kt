@@ -377,7 +377,7 @@ class AgentRestartAndBatteryRecoveryUnitTest {
         assertTrue(panelSrc.contains("pausedResumableCount"))
         assertTrue(panelSrc.contains("onResumePausedAgents"))
 
-        val vmSrc = File(root, "src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("Intent.ACTION_BATTERY_CHANGED"))
         assertTrue(vmSrc.contains("Intent.ACTION_BATTERY_LOW"))
         assertTrue(vmSrc.contains("Intent.ACTION_SHUTDOWN"))

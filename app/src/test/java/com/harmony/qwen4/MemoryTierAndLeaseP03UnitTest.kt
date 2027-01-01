@@ -1079,11 +1079,7 @@ class MemoryTierAndLeaseP03UnitTest {
         assertEquals("12 GB keeps warm audio handle mapped during Live Voice", 0, exec12.voiceReleaseCalls)
 
         // Verify HarmonyViewModel production wiring for all 3 P0-3 audit invariants
-        val vmFile = listOf(
-            File("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt"),
-            File("app/src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt"),
-        ).first { it.exists() }
-        val vmSrc = vmFile.readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("audioHandleLease = offlineAudioOrchestrator"))
         assertTrue(vmSrc.contains("override fun onAssistantPlaybackDrained(epoch: Long)"))
         assertTrue(vmSrc.contains("completeActiveFullDuplexTtsLease("))

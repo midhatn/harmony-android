@@ -13,7 +13,6 @@ import com.harmony.qwen4.data.HarmonyApiClient
 import com.harmony.qwen4.data.ImageGenPhase
 import com.harmony.qwen4.data.ImageOrchestrator
 import com.harmony.qwen4.data.LocalLscFusedSearch
-import com.harmony.qwen4.data.LocalScrubbingNotesStore
 import com.harmony.qwen4.data.LscSourceKind
 import com.harmony.qwen4.data.MediaAttachment
 import com.harmony.qwen4.data.MediaCache
@@ -23,8 +22,6 @@ import com.harmony.qwen4.data.QuranQuoteGuard
 import com.harmony.qwen4.data.SerialAgentRunner
 import com.harmony.qwen4.data.ThermalAndBatterySnapshot
 import com.harmony.qwen4.data.ThermalRetryPolicy
-import com.harmony.qwen4.data.UserNotesClient
-import com.harmony.qwen4.data.UserNotesHttpTransport
 import com.harmony.qwen4.data.VitCritiqueOutcome
 import com.harmony.qwen4.data.VitCritiqueResult
 import com.harmony.qwen4.data.WebSource
@@ -641,53 +638,6 @@ class V42SecChatLeaseHardeningUnitTest {
         val pref2 = MemoryExtractor.extractTier1("أنا أفضل الرد المختصر والواضح")
         assertEquals(1, pref2.size)
         assertEquals(MemoryCategory.PREFERENCE, (pref2.first() as MemoryExtractor.Tier1Action.Save).category)
-    }
-
-    @Test
-    fun localNotesRecoversTmpAfterCrashAndClientMigratesFallbackWhenEngineReturns() = runBlocking {
-        val tmpDir = Files.createTempDirectory("harmony_notes_v42").toFile()
-        try {
-            val backing = File(tmpDir, "harmony_notes_fallback.json")
-            val tmpFile = File(tmpDir, "harmony_notes_fallback.json.tmp")
-            // Simulate crash where backing file was zeroed/deleted but .tmp holds valid JSON
-            backing.writeBytes(ByteArray(32))
-            tmpFile.writeText("""{"notes":[{"id":7,"subject":"Offline","body":"Saved offline","tags":"test","updated_at_ms":1000}]}""")
-
-            val store = LocalScrubbingNotesStore(backing)
-            val recovered = store.listAll()
-            assertEquals(1, recovered.size)
-            assertEquals("Offline", recovered.first().subject)
-
-            // Now engine comes online: UserNotesClient.listNotes() must migrate fallback note and scrub fallback store
-            val postedPayloads = mutableListOf<String>()
-            val fakeTransport = object : UserNotesHttpTransport {
-                override suspend fun request(method: String, url: String, apiKey: String, jsonBody: String?): Pair<Int, String>? {
-                    return when (method) {
-                        "POST" -> {
-                            postedPayloads += jsonBody.orEmpty()
-                            200 to """{"id":101}"""
-                        }
-                        "GET" -> {
-                            val notesJson = if (postedPayloads.isNotEmpty()) {
-                                """{"notes":[{"id":101,"subject":"Offline","body":"Saved offline","tags":"test","updated_at_ms":1000}]}"""
-                            } else {
-                                """{"notes":[]}"""
-                            }
-                            200 to notesJson
-                        }
-                        else -> 200 to "{}"
-                    }
-                }
-            }
-            val client = UserNotesClient(transport = fakeTransport, fallbackStore = store)
-            val listed = client.listNotes(port = 8080)
-            assertTrue(listed.fromEngine)
-            assertEquals(1, postedPayloads.size)
-            assertEquals(1, listed.notes.size)
-            assertTrue("Fallback store must be scrubbed after migration to engine", store.listAll().isEmpty())
-        } finally {
-            tmpDir.deleteRecursively()
-        }
     }
 
     @Test

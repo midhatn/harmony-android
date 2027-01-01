@@ -1297,12 +1297,7 @@ internal fun friendlyArtifactTitle(artifact: ModelArtifact, isArabic: Boolean = 
         else -> if (isArabic) "الوضع السريع" else "Swift Reasoning Mode"
     }
     ModelRole.TOKENIZER -> if (isArabic) "محلّل اللغة (\u2066Tokenizer\u2069)" else "Language Tokenizer"
-    ModelRole.REFLEX -> if (isArabic) "مساعد \u2066Reflex 0.8B\u2069 الفوري على المعالج" else "Tier-0 Reflex 0.8B (Instant CPU Triage)"
-    ModelRole.OCR_PACK -> if (artifact.filename.endsWith(".q4vo", ignoreCase = true) || artifact.filename.endsWith(".q4vlocr", ignoreCase = true)) {
-        if (isArabic) "قارئ نقطة \u2066Nuqta-0.8B\u2069 للعربية والمصحف العثماني" else "Nuqta-0.8B Arabic & Uthmani Mushaf OCR"
-    } else {
-        if (isArabic) "حزمة ورقة التراثية \u2066H=96\u2069 للقراءة العربية" else "Waraqa Turath H=96 Classical Arabic OCR"
-    }
+    ModelRole.OCR_PACK -> if (isArabic) "حزمة ورقة التراثية \u2066H=96\u2069 للقراءة العربية" else "Waraqa Turath H=96 Classical Arabic OCR"
     ModelRole.QURAN_DB -> if (isArabic) "قاعدة التحقق القرآني العثماني (\u2066HQUR\u2069)" else "Canonical Hafs Uthmani Quran Verifier DB"
     ModelRole.WARMSEED -> if (isArabic) "بذرة تسريع الذاكرة (\u2066PLE Warm-Seed\u2069)" else "Engram PLE Warm-Seed"
     ModelRole.PROFILE -> if (artifact.filename.endsWith(".q4vp", ignoreCase = true)) {

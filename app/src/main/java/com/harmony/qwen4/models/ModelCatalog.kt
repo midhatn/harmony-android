@@ -186,11 +186,6 @@ object ModelCatalog {
     const val TOKENIZER_SIZE_BYTES = 6_074_368L
     const val TOKENIZER_SHA256 = "759339ff07fa61016bd108b19fdc45b8e95975a2d625316ec6a0655c33e92a1e"
 
-    const val V8_NUQTA_OCR_FILENAME = "nuqta_08b_harmony_v8_uthmani_v6_q8.q4vo"
-    const val V8_NUQTA_OCR_RELPATH = "core/nuqta_08b_harmony_v8_uthmani_v6_q8.q4vo"
-    const val V8_NUQTA_OCR_SIZE_BYTES = 952_755_712L
-    const val V8_NUQTA_OCR_SHA256 = "a0b2195a3eb35f5b50f52afdc470750443907d562249c9483b98bb88cd745cc1"
-
     const val V8_PLE_WARMSEED_FILENAME = "ple_warmseed_226k.bin"
     const val V8_PLE_WARMSEED_RELPATH = "core/ple_warmseed_226k.bin"
     const val V8_PLE_WARMSEED_SIZE_BYTES = 906_816L
@@ -200,6 +195,11 @@ object ModelCatalog {
     const val V8_QURAN_DB_RELPATH = "core/hqur_v1.q4qr"
     const val V8_QURAN_DB_SIZE_BYTES = 321_532L
     const val V8_QURAN_DB_SHA256 = "035ffbbcb29868a53572f36710c57ae895e885fbbb21f9076b31ed3300260dfd"
+
+    const val OCR_WARAQA_TURATH_H96_FILENAME = "waraqa_turath_h96_q8.q4ocr"
+    const val OCR_WARAQA_TURATH_H96_RELPATH = "core/waraqa_turath_h96_q8.q4ocr"
+    const val OCR_WARAQA_TURATH_H96_SIZE_BYTES = 35_021_728L
+    const val OCR_WARAQA_TURATH_H96_SHA256 = "6b8d8d601236dd9d661088a679f8458e712b909cf7f998d035165f10cd14b6a8"
 
     // Locked Harmony v4.1.0 core/ artifacts verified on MidhatN/Harmony-v4 (HEAD 7756796c):
     const val V8_TRUNK_FILENAME = "Qwen4-35B-A3B-Harmony-V41-2.02bpw-srow180.q4rm"
@@ -310,7 +310,7 @@ object ModelCatalog {
             V8_LM_HEAD_COMPANION_SIZE_BYTES +
             V8_ACE_GSP_SIZE_BYTES +
             VISION_SIZE_BYTES +
-            V8_NUQTA_OCR_SIZE_BYTES +
+            OCR_WARAQA_TURATH_H96_SIZE_BYTES +
             V8_PLE_WARMSEED_SIZE_BYTES +
             V8_QURAN_DB_SIZE_BYTES +
             V8_FRSPEC_VOCAB_SIZE_BYTES
@@ -456,14 +456,6 @@ object ModelCatalog {
     }
 
     const val ENGRAM_I8_FILENAME = "engram_page4k_i8.q4e2"
-    const val REFLEX_QWEN35_FILENAME = "qwen35_0.8b_reflex_v1.q4rf"
-    const val REFLEX_QWEN35_SIZE_BYTES = 334_288_384L
-    const val REFLEX_QWEN35_SHA256 = "a44079dea297dbb9531ba4e367000d0fc99f7104ea592d5ba5551cb3d0976a54"
-
-    const val OCR_WARAQA_TURATH_H96_FILENAME = "waraqa_turath_h96_q8.q4ocr"
-    const val OCR_WARAQA_TURATH_H96_RELPATH = "core/waraqa_turath_h96_q8.q4ocr"
-    const val OCR_WARAQA_TURATH_H96_SIZE_BYTES = 35_021_728L
-    const val OCR_WARAQA_TURATH_H96_SHA256 = "6b8d8d601236dd9d661088a679f8458e712b909cf7f998d035165f10cd14b6a8"
 
     const val AUDIO_COHERE_NANO_FILENAME = "cohere_transcribe_2_nano_q4q8.q4aud"
     const val AUDIO_AUDAR_TTS_Q8_FILENAME = "audar_tts_v1_flash_neucodec_q8.q4aud"
@@ -703,17 +695,17 @@ object ModelCatalog {
         )
         add(
             ModelArtifact(
-                id = "nuqta_08b_v8_uthmani_q8",
-                name = "Nuqta-Arabic-OCR-0.8B Harmony V8 Uthmani Q8 (.q4vo · Apache-2.0)",
-                filename = V8_NUQTA_OCR_FILENAME,
+                id = "waraqa_turath_h96_q8",
+                name = "Waraqa Turath H=96 Pure-C11 Arabic OCR (33.4 MiB · Apache-2.0)",
+                filename = OCR_WARAQA_TURATH_H96_FILENAME,
                 role = ModelRole.OCR_PACK,
-                sizeBytes = V8_NUQTA_OCR_SIZE_BYTES,
-                sha256 = V8_NUQTA_OCR_SHA256,
-                description = "Harmony V8 Uthmani V6c fine-tuned Arabic & Quranic Mushaf Vision-Language OCR (952.8 MB, Q4VO v1, Apache-2.0).",
+                sizeBytes = OCR_WARAQA_TURATH_H96_SIZE_BYTES,
+                sha256 = OCR_WARAQA_TURATH_H96_SHA256,
+                description = "Pure-C11 classical & modern printed Arabic OCR (33.4 MiB Q8, 0.60% Base CER, Apache-2.0) with deskew, page_clean, and Uthmani->Imla'i normalizer paired with Qwen4 27L Vision.",
                 required = true,
                 recommended = true,
                 generation = ModelGeneration.V8,
-                remoteRelativePath = V8_NUQTA_OCR_RELPATH,
+                remoteRelativePath = OCR_WARAQA_TURATH_H96_RELPATH,
             ),
         )
         add(

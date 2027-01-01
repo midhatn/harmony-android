@@ -277,7 +277,7 @@ class AdaptiveAndHardeningV070UnitTest {
         assertTrue(chatSrc.contains("Key.Enter"))
         assertTrue(chatSrc.contains("sizeIn(minWidth = 48.dp, minHeight = 48.dp)"))
 
-        val vmSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyViewModel.kt").readText()
+        val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         assertTrue(vmSrc.contains("MediaCache.clearMemoryCache()"))
         assertTrue(vmSrc.contains("MarkdownParser.clearParsedCache()"))
         assertTrue(vmSrc.contains("historyStore.close()"))

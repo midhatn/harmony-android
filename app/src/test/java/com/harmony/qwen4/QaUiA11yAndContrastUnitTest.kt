@@ -173,8 +173,8 @@ class QaUiA11yAndContrastUnitTest {
 
         val engram = ModelCatalog.defaultArtifacts.first { it.filename == ModelCatalog.ENGRAM_Q4_FILENAME }
         assertTrue(friendlyArtifactTitle(engram).contains("Knowledge Memory"))
-        val nuqta = ModelCatalog.defaultArtifacts.first { it.filename == ModelCatalog.V8_NUQTA_OCR_FILENAME }
-        assertTrue(friendlyArtifactTitle(nuqta).contains("Nuqta"))
+        val turath = ModelCatalog.defaultArtifacts.first { it.filename == ModelCatalog.OCR_WARAQA_TURATH_H96_FILENAME }
+        assertTrue(friendlyArtifactTitle(turath).contains("Waraqa Turath"))
         val quran = ModelCatalog.defaultArtifacts.first { it.filename == ModelCatalog.V8_QURAN_DB_FILENAME }
         assertTrue(friendlyArtifactTitle(quran).contains("Quran"))
     }
@@ -301,10 +301,6 @@ class QaUiA11yAndContrastUnitTest {
         assertTrue(modelsSrc.contains("Delete Downloaded Model?"))
         assertTrue(modelsSrc.contains("contentDescription = strings.byomDownloadUrlDesc"))
         assertFalse("ModelsScreen must not retain stale '~21 GB' cellular warning", modelsSrc.contains("\"~21 GB\""))
-
-        val overlaySrc = resolveAppFile("src/sideload/java/com/harmony/app/cua/SideloadPearlCursorOverlay.kt").readText()
-        assertTrue(overlaySrc.contains("Gravity.TOP or Gravity.LEFT"))
-        assertFalse(overlaySrc.contains("Gravity.TOP or Gravity.START"))
     }
 
     @Test
