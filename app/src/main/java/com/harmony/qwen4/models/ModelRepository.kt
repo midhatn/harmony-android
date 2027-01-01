@@ -85,6 +85,8 @@ data class StorageSummary(
  */
 class ModelRepository(private val context: Context) {
 
+    private val startupLicenseCleanupDone = java.util.concurrent.atomic.AtomicBoolean(false)
+
     val modelsDir: File
         get() = File(context.noBackupFilesDir, "models").apply { mkdirs() }
 
@@ -254,6 +256,17 @@ class ModelRepository(private val context: Context) {
     }
 
     fun listLocalFiles(extraExternalDir: String = ""): List<LocalModelFile> {
+        if (startupLicenseCleanupDone.compareAndSet(false, true)) {
+            val report = runCatching { runV5LicenseCleanup() }.getOrNull()
+            if (report != null && report.deletedFilenames.isNotEmpty()) {
+                runCatching {
+                    android.util.Log.i(
+                        "HarmonyV5Upgrade",
+                        "Auto-purged ${report.deletedFilenames.size} legacy forbidden-license artifact(s) (${report.freedBytes} B): ${report.deletedFilenames.joinToString(", ")}",
+                    )
+                }
+            }
+        }
         val imageDir = File(context.noBackupFilesDir, ImageModelCatalog.IMAGE_MODELS_SUBDIR)
         val audioDir = File(context.noBackupFilesDir, AudioModelCatalog.AUDIO_MODELS_SUBDIR)
         val extraDir = if (BuildConfig.ALLOW_SIDELOAD_EXTERNAL_STORAGE && extraExternalDir.isNotBlank()) {
