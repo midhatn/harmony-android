@@ -130,26 +130,22 @@ def verify_and_stage_symbols_zip(src: Path, expected_sha: str, required: bool) -
 raw_artifacts = manifest.get("artifacts", {})
 symbols_art = raw_artifacts.get("native_debug_symbols") or manifest.get("native_debug_symbols")
 arts = [v for k, v in raw_artifacts.items() if k != "native_debug_symbols"]
-seen_stages = {a["stage_relpath"] for a in arts}
-# Day-One bare-metal Waraqa Arabic OCR engine + packed weights (fallback entries when manifest omits them)
-for waraqa_art in (
-    {
-        "filename": "libharmony_ocr_engine.so",
-        "local_relpath": "src_ocr/build/libharmony_ocr_engine.so",
-        "stage_relpath": "app/src/main/jniLibs/arm64-v8a/libharmony_ocr_engine.so",
-        "sha256": "b4bda787fb6e4e9a3f4fcf835b40daa73c3e37205cf506f855bcf7e553e0fd86",
-        "required": True,
-    },
-    {
-        "filename": "waraqa_v1_q8.q4ocr",
-        "local_relpath": "hw_quant/ocr/out/waraqa_v1_q8.q4ocr",
-        "stage_relpath": "app/src/main/assets/waraqa/waraqa_v1_q8.q4ocr",
-        "sha256": "764b34cffdcbf8c542738409bee86b0568e49387a353e13feeae38615b514c7a",
-        "required": True,
-    },
+# Day-One bare-metal Waraqa Arabic OCR engine + packed weights must come strictly from ENGINE_VERSION.json
+# (never hardcode stale fallback SHA-256 digests in build scripts).
+for req_key, req_filename in (
+    ("ocr_jni_arm64", "libharmony_ocr_engine.so"),
+    ("waraqa_ocr_model", "waraqa_v1_q8.q4ocr"),
 ):
-    if waraqa_art["stage_relpath"] not in seen_stages:
-        arts.append(waraqa_art)
+    req_art = raw_artifacts.get(req_key)
+    if not isinstance(req_art, dict) or req_art.get("filename") != req_filename:
+        raise SystemExit(
+            f"Missing required Day-One Waraqa OCR artifact in ENGINE_VERSION.json: "
+            f"artifacts.{req_key} ({req_filename})"
+        )
+    if not bool(req_art.get("required", False)):
+        raise SystemExit(
+            f"ENGINE_VERSION.json must mark artifacts.{req_key} ({req_filename}) as required=true"
+        )
 
 def download_file(url: str, dst: Path) -> None:
     if not url.startswith("https://"):

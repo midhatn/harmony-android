@@ -152,28 +152,20 @@ if ($Manifest.artifacts.PSObject.Properties["native_debug_symbols"]) {
 }
 
 $entries = [System.Collections.ArrayList]@($Manifest.artifacts.PSObject.Properties | Where-Object { $_.Name -ne "native_debug_symbols" } | ForEach-Object { $_.Value })
-$seenStages = @{}
-foreach ($e in $entries) { $seenStages[$e.stage_relpath] = $true }
-# Day-One bare-metal Waraqa Arabic OCR engine + packed weights (fallback entries when manifest omits them)
-$waraqaFallbacks = @(
-    [PSCustomObject]@{
-        filename      = "libharmony_ocr_engine.so"
-        local_relpath = "src_ocr/build/libharmony_ocr_engine.so"
-        stage_relpath = "app/src/main/jniLibs/arm64-v8a/libharmony_ocr_engine.so"
-        sha256        = "b4bda787fb6e4e9a3f4fcf835b40daa73c3e37205cf506f855bcf7e553e0fd86"
-        required      = $true
-    },
-    [PSCustomObject]@{
-        filename      = "waraqa_v1_q8.q4ocr"
-        local_relpath = "hw_quant/ocr/out/waraqa_v1_q8.q4ocr"
-        stage_relpath = "app/src/main/assets/waraqa/waraqa_v1_q8.q4ocr"
-        sha256        = "764b34cffdcbf8c542738409bee86b0568e49387a353e13feeae38615b514c7a"
-        required      = $true
-    }
+# Day-One bare-metal Waraqa Arabic OCR engine + packed weights must come strictly from ENGINE_VERSION.json
+# (never hardcode stale fallback SHA-256 digests in build scripts).
+$requiredWaraqaEntries = @(
+    @{ Key = "ocr_jni_arm64"; Filename = "libharmony_ocr_engine.so" },
+    @{ Key = "waraqa_ocr_model"; Filename = "waraqa_v1_q8.q4ocr" }
 )
-foreach ($w in $waraqaFallbacks) {
-    if (-not $seenStages.ContainsKey($w.stage_relpath)) {
-        [void]$entries.Add($w)
+foreach ($req in $requiredWaraqaEntries) {
+    $prop = $Manifest.artifacts.PSObject.Properties[$req.Key]
+    $art = if ($null -ne $prop) { $prop.Value } else { $null }
+    if ($null -eq $art -or $art.filename -ne $req.Filename) {
+        throw "Missing required Day-One Waraqa OCR artifact in ENGINE_VERSION.json: artifacts.$($req.Key) ($($req.Filename))"
+    }
+    if (-not [bool]$art.required) {
+        throw "ENGINE_VERSION.json must mark artifacts.$($req.Key) ($($req.Filename)) as required=true"
     }
 }
 

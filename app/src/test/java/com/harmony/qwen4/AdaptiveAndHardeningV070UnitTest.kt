@@ -1,15 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4
 
+import com.harmony.qwen4.data.ChatStreamEvent
+import com.harmony.qwen4.data.EndpointConfig
+import com.harmony.qwen4.data.EndpointMode
+import com.harmony.qwen4.data.HarmonyApiClient
+import com.harmony.qwen4.data.MediaEncoder
 import com.harmony.qwen4.data.WebResearchEngine
+import com.harmony.qwen4.data.WireChatMessage
+import com.harmony.qwen4.engine.BoundedWakeLockGracePolicy
 import com.harmony.qwen4.ui.HarmonyWidthClass
 import com.harmony.qwen4.ui.computeAdaptiveSpec
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.Closeable
 import java.io.File
 import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class AdaptiveAndHardeningV070UnitTest {
 
@@ -265,21 +284,216 @@ class AdaptiveAndHardeningV070UnitTest {
         assertTrue(vmSrc.contains("appContext.stopService("))
     }
 
-    @Test
-    fun engineServiceApiClientMediaEncoderAndTileServiceEnforceP0Invariants() {
-        val engSrc = resolveAppFile("src/main/java/com/harmony/qwen4/engine/HarmonyEngineService.kt").readText()
-        assertTrue(engSrc.contains("private fun failAndStop("))
-        assertTrue(engSrc.contains("SystemClock.elapsedRealtime()"))
+    private fun extractKotlinBraceBlock(source: String, anchor: String): String {
+        val anchorIdx = source.indexOf(anchor)
+        assertTrue("Expected declaration '$anchor' not found", anchorIdx >= 0)
+        var i = anchorIdx
+        var braceStart = -1
+        while (i < source.length) {
+            if (source[i] == '{') {
+                braceStart = i
+                break
+            }
+            i++
+        }
+        assertTrue("Expected opening '{' for '$anchor'", braceStart >= 0)
+        var depth = 0
+        var inLineComment = false
+        var inBlockComment = false
+        var inString = false
+        var inChar = false
+        var escaped = false
+        var pos = braceStart
+        while (pos < source.length) {
+            val ch = source[pos]
+            val next = if (pos + 1 < source.length) source[pos + 1] else '\u0000'
+            when {
+                inLineComment -> if (ch == '\n') inLineComment = false
+                inBlockComment -> if (ch == '*' && next == '/') {
+                    inBlockComment = false
+                    pos++
+                }
+                inString -> {
+                    if (escaped) escaped = false
+                    else if (ch == '\\') escaped = true
+                    else if (ch == '"') inString = false
+                }
+                inChar -> {
+                    if (escaped) escaped = false
+                    else if (ch == '\\') escaped = true
+                    else if (ch == '\'') inChar = false
+                }
+                ch == '/' && next == '/' -> {
+                    inLineComment = true
+                    pos++
+                }
+                ch == '/' && next == '*' -> {
+                    inBlockComment = true
+                    pos++
+                }
+                ch == '"' -> inString = true
+                ch == '\'' -> inChar = true
+                ch == '{' -> depth++
+                ch == '}' -> {
+                    depth--
+                    if (depth == 0) return source.substring(anchorIdx, pos + 1)
+                }
+            }
+            pos++
+        }
+        throw AssertionError("Unclosed brace block for '$anchor'")
+    }
 
-        val apiSrc = resolveAppFile("src/main/java/com/harmony/qwen4/data/HarmonyApiClient.kt").readText()
-        assertTrue(apiSrc.contains("invokeOnCompletion"))
-        assertTrue(apiSrc.contains("if (t is CancellationException) throw t"))
+    @Test
+    fun engineServiceApiClientMediaEncoderAndTileServiceEnforceP0Invariants() = runBlocking {
+        // 1. HarmonyEngineService monotonic clock & WakeLock grace behavior + method-scoped audit (#298)
+        val gracePolicy = BoundedWakeLockGracePolicy(graceWindowMs = 6_000L, activeTimeoutMs = 600_000L)
+        assertTrue(gracePolicy.evaluate(engineRunning = true, baseShouldHold = true, explicitStop = false, nowElapsedMs = 1_000L).shouldHold)
+        val graceStart = gracePolicy.evaluate(engineRunning = true, baseShouldHold = false, explicitStop = false, nowElapsedMs = 2_000L)
+        assertTrue(graceStart.shouldHold && graceStart.inGraceWindow && graceStart.acquireTimeoutMs == 6_000L)
+        val graceExpired = gracePolicy.evaluate(engineRunning = true, baseShouldHold = false, explicitStop = false, nowElapsedMs = 8_000L)
+        assertFalse("Grace window must expire strictly on monotonic elapsed time", graceExpired.shouldHold)
+
+        val engSrc = resolveAppFile("src/main/java/com/harmony/qwen4/engine/HarmonyEngineService.kt").readText()
+        val failAndStopBody = extractKotlinBraceBlock(engSrc, "private fun failAndStop(")
+        assertTrue("failAndStop must release WakeLock", failAndStopBody.contains("releaseWakeLock()"))
+        assertTrue("failAndStop must stopSelf()", failAndStopBody.contains("stopSelf()"))
+
+        val monitorBody = extractKotlinBraceBlock(engSrc, "private fun startMonitorLoop(")
+        assertFalse(
+            "startMonitorLoop must NEVER mix wall-clock System.currentTimeMillis() with monotonic idle timing",
+            monitorBody.contains("System.currentTimeMillis"),
+        )
+        val monitorMonoReads = Regex("""SystemClock\.elapsedRealtime\(\)""").findAll(monitorBody).count()
+        assertTrue(
+            "startMonitorLoop must use SystemClock.elapsedRealtime() at init, external/local activity updates, and idle check (found $monitorMonoReads)",
+            monitorMonoReads >= 4,
+        )
+        assertTrue(
+            "startMonitorLoop must compute idle duration via monotonic subtraction",
+            monitorBody.contains("SystemClock.elapsedRealtime() - lastActivityElapsedMs"),
+        )
+
+        val powerLocksBody = extractKotlinBraceBlock(engSrc, "private fun syncPowerLocks(")
+        assertFalse("syncPowerLocks must NEVER read wall-clock System.currentTimeMillis()", powerLocksBody.contains("System.currentTimeMillis"))
+        assertTrue("syncPowerLocks must read SystemClock.elapsedRealtime()", powerLocksBody.contains("SystemClock.elapsedRealtime()"))
+
+        // 2. HarmonyApiClient behavioral SSE cancellation over a real loopback socket (#298)
+        val firstChunkObserved = CountDownLatch(1)
+        val serverSawClientDisconnect = CountDownLatch(1)
+        val server = ServerSocket(0, 4, InetAddress.getLoopbackAddress())
+        val serverThread = Thread {
+            try {
+                server.accept().use { sock ->
+                    sock.soTimeout = 5_000
+                    val inp = sock.getInputStream()
+                    val headerBuf = StringBuilder()
+                    while (!headerBuf.endsWith("\r\n\r\n")) {
+                        val b = inp.read()
+                        if (b < 0) break
+                        headerBuf.append(b.toChar())
+                    }
+                    val out = sock.getOutputStream()
+                    val sseChunk = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ping\"},\"finish_reason\":null}]}\n\n"
+                    val headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                    out.write(headers.toByteArray(Charsets.UTF_8))
+                    out.write(sseChunk.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                    // Continue streaming chunks until the cancelled collector closes the HTTP response
+                    val chunkBytes = sseChunk.toByteArray(Charsets.UTF_8)
+                    repeat(200) {
+                        Thread.sleep(20L)
+                        out.write(chunkBytes)
+                        out.flush()
+                    }
+                }
+            } catch (_: Throwable) {
+                // Socket closed on client cancel
+            } finally {
+                serverSawClientDisconnect.countDown()
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+
+        val emittedEvents = CopyOnWriteArrayList<ChatStreamEvent>()
+        val caughtCancellation = AtomicBoolean(false)
+        try {
+            val apiClient = HarmonyApiClient()
+            val collectJob = launch(Dispatchers.IO) {
+                try {
+                    apiClient.streamChatCompletion(
+                        endpoint = EndpointConfig(mode = EndpointMode.LOCAL_NPU, localPort = server.localPort),
+                        model = "qwen4",
+                        messages = listOf(WireChatMessage(role = "user", content = "cancel check")),
+                        reasoningEffort = "off",
+                    ).collect { ev ->
+                        emittedEvents += ev
+                        if (ev is ChatStreamEvent.ContentDelta) {
+                            firstChunkObserved.countDown()
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    caughtCancellation.set(true)
+                    throw ce
+                }
+            }
+            assertTrue("Expected first SSE token from loopback server", firstChunkObserved.await(5, TimeUnit.SECONDS))
+            collectJob.cancel()
+            withTimeout(5_000L) { collectJob.join() }
+            assertTrue("Coroutine cancellation MUST propagate as CancellationException", caughtCancellation.get())
+            assertFalse(
+                "Cancelled stream must NOT swallow CancellationException into ChatStreamEvent.Error",
+                emittedEvents.any { it is ChatStreamEvent.Error },
+            )
+            assertTrue(
+                "Cancelling streamChatCompletion must promptly cancel/close underlying HTTP socket",
+                serverSawClientDisconnect.await(5, TimeUnit.SECONDS),
+            )
+        } finally {
+            runCatching { server.close() }
+            runCatching { serverThread.join(1_000L) }
+        }
+
+        // 3. MediaEncoder behavioral two-pass bounded streaming decode (#298)
+        val opens = AtomicInteger(0)
+        val closes = AtomicInteger(0)
+        var capturedSampleSize = -1
+        var pass1ClosedBeforePass2Opened = false
+        val twoPassRes = MediaEncoder.decodeTwoPassFromStream(
+            openStream = {
+                val n = opens.incrementAndGet()
+                if (n == 2) pass1ClosedBeforePass2Opened = (closes.get() == 1)
+                Closeable { closes.incrementAndGet() }
+            },
+            readBounds = { 16_384 to 12_288 },
+            maxDim = 1024,
+            decodeWithSampleSize = { _, sampleSize ->
+                capturedSampleSize = sampleSize
+                "decoded-200mp-subsampled-$sampleSize"
+            },
+        )
+        assertTrue("Two-pass streaming decode must succeed", twoPassRes.isSuccess)
+        assertEquals(2, opens.get())
+        assertEquals(2, closes.get())
+        assertTrue("Pass 1 bounds stream must close before Pass 2 decode stream opens", pass1ClosedBeforePass2Opened)
+        assertEquals("200MP 16384x12288 at maxDim=1024 must subsample by 8x", 8, capturedSampleSize)
 
         val encSrc = resolveAppFile("src/main/java/com/harmony/qwen4/data/MediaEncoder.kt").readText()
         assertFalse("MediaEncoder must stream via BitmapFactory without full-file readBytes()", encSrc.contains(".readBytes()"))
+        assertFalse("MediaEncoder must not call readAllBytes()", encSrc.contains("readAllBytes("))
 
+        // 4. HarmonyApiTileService method-scoped main-thread UI dispatch audit (#298)
         val tileSrc = resolveAppFile("src/main/java/com/harmony/qwen4/engine/HarmonyApiTileService.kt").readText()
-        assertTrue(tileSrc.contains("withContext(Dispatchers.Main)"))
+        for (methodAnchor in listOf("override fun onClick()", "private fun refreshTile()")) {
+            val methodBody = extractKotlinBraceBlock(tileSrc, methodAnchor)
+            val mainBlock = extractKotlinBraceBlock(methodBody, "withContext(Dispatchers.Main)")
+            val methodWithoutMain = methodBody.replace(mainBlock, "")
+            assertTrue("$methodAnchor must update tile UI inside withContext(Dispatchers.Main)", mainBlock.contains("updateTileUi("))
+            assertFalse("$methodAnchor must NOT call updateTileUi outside withContext(Dispatchers.Main)", methodWithoutMain.contains("updateTileUi("))
+            assertFalse("$methodAnchor must NOT call launchTileProxy outside withContext(Dispatchers.Main)", methodWithoutMain.contains("launchTileProxy("))
+        }
     }
 
     @Test
