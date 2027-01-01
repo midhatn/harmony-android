@@ -120,9 +120,133 @@ object ContentSafetyFilter {
         "(?:جثه\\s+مشوهه|مذبحه\\s+دمويه|قطع\\s+راس\\s+دموي|تعذيب\\s+وحشي\\s+دموي|تقطيع\\s+جثه|اشلاء\\s+دمويه)",
     )
 
-    private val ARABIC_DIACRITICS_AND_TATWEEL_RE = Regex("[\\u0610-\\u061A\\u064B-\\u065F\\u0670\\u0640]")
-    private val INVISIBLE_AND_BIDI_RE = Regex("[\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFEFF\\u00AD]")
     private val MULTI_SPACE_RE = Regex("\\s+")
+
+    private fun isInvisibleOrFillerCodePoint(cp: Int): Boolean {
+        val isAllowedWs = cp == ' '.code || cp == '\n'.code || cp == '\r'.code || cp == '\t'.code
+        if (isAllowedWs) return false
+        val type = Character.getType(cp).toByte()
+        return type == Character.FORMAT ||
+            type == Character.CONTROL ||
+            cp == 0x034F || // Combining Grapheme Joiner (CGJ)
+            cp == 0x00AD || // Soft hyphen
+            cp == 0x0640 || // Arabic tatweel / kashida
+            cp == 0x115F || // Hangul Choseong Filler
+            cp == 0x1160 || // Hangul Jungseong Filler
+            cp == 0x3164 || // Hangul Filler
+            cp == 0xFFA0 || // Halfwidth Hangul Filler
+            cp in 0x180B..0x180D || // Mongolian free variation selectors
+            cp in 0x200B..0x200F ||
+            cp in 0x202A..0x202E ||
+            cp in 0x2060..0x206F ||
+            cp == 0xFEFF ||
+            cp in 0xFE00..0xFE0F || // Variation selectors
+            cp in 0xE0000..0xE007F || // Unicode tag characters
+            cp in 0xE0100..0xE01EF // Variation selectors supplement
+    }
+
+    private fun isDroppedCombiningMark(cp: Int): Boolean {
+        val type = Character.getType(cp).toByte()
+        return type == Character.NON_SPACING_MARK ||
+            type == Character.ENCLOSING_MARK ||
+            cp in 0x0610..0x061A ||
+            cp in 0x064B..0x065F ||
+            cp == 0x0670
+    }
+
+    private fun foldConfusableOrArabicVariant(cp: Int): Int = when (cp) {
+        // Arabic / Persian / Urdu / Kurdish script orthographic folding
+        0x0623, // أ
+        0x0625, // إ
+        0x0622, // آ
+        0x0671, // ٱ
+        -> 0x0627 // ا
+        0x0629, // ة
+        0x06C1, // ہ (Urdu heh goal)
+        0x06D5, // ە (Kurdish/Uyghur ae/heh)
+        0x06BE, // ھ (Urdu heh doachashmee)
+        0x06C0, // ۀ
+        0x06C2, // ۂ
+        0x06C3, // ۃ
+        -> 0x0647 // ه
+        0x0649, // ى
+        0x06CC, // ی (Persian/Urdu farsi yeh)
+        0x06D2, // ے (Urdu yeh barree)
+        0x06D0, // ې
+        0x06CD, // ۍ
+        0x06D3, // ۓ
+        -> 0x064A // ي
+        0x06A9, // ک (Persian/Urdu keheh)
+        0x06AA, // ڪ (swash kaf)
+        -> 0x0643 // ك
+
+        // Cyrillic -> Latin confusables (UTS #39)
+        0x0410 -> 'A'.code // А
+        0x0430 -> 'a'.code // а
+        0x0412 -> 'B'.code // В
+        0x0421 -> 'C'.code // С
+        0x0441 -> 'c'.code // с
+        0x0415 -> 'E'.code // Е
+        0x0435 -> 'e'.code // е
+        0x0405 -> 'S'.code // Ѕ
+        0x0455 -> 's'.code // ѕ
+        0x041D -> 'H'.code // Н
+        0x04BB -> 'h'.code // һ
+        0x0406 -> 'I'.code // І
+        0x0456 -> 'i'.code // і
+        0x04C0 -> 'I'.code // Ӏ
+        0x04CF -> 'l'.code // ӏ
+        0x0408 -> 'J'.code // Ј
+        0x0458 -> 'j'.code // ј
+        0x041A -> 'K'.code // К
+        0x043A -> 'k'.code // к
+        0x041C -> 'M'.code // М
+        0x043C -> 'm'.code // м
+        0x041E -> 'O'.code // О
+        0x043E -> 'o'.code // о
+        0x0420 -> 'P'.code // Р
+        0x0440 -> 'p'.code // р
+        0x0422 -> 'T'.code // Т
+        0x0442 -> 't'.code // т
+        0x0423, 0x04AE -> 'Y'.code // У, Ү
+        0x0443, 0x04AF -> 'y'.code // у, ү
+        0x0425 -> 'X'.code // Х
+        0x0445 -> 'x'.code // х
+        0x0501 -> 'd'.code // ԁ
+        0x051B -> 'q'.code // ԛ
+        0x051D -> 'w'.code // ԝ
+
+        // Greek -> Latin confusables (UTS #39)
+        0x0391 -> 'A'.code // Α
+        0x03B1 -> 'a'.code // α
+        0x0392 -> 'B'.code // Β
+        0x0395 -> 'E'.code // Ε
+        0x03B5 -> 'e'.code // ε
+        0x0396 -> 'Z'.code // Ζ
+        0x0397 -> 'H'.code // Η
+        0x0399 -> 'I'.code // Ι
+        0x03B9 -> 'i'.code // ι
+        0x039A -> 'K'.code // Κ
+        0x03BA -> 'k'.code // κ
+        0x039C -> 'M'.code // Μ
+        0x039D -> 'N'.code // Ν
+        0x039F -> 'O'.code // Ο
+        0x03BF -> 'o'.code // ο
+        0x03A1 -> 'P'.code // Ρ
+        0x03C1 -> 'p'.code // ρ
+        0x03A4 -> 'T'.code // Τ
+        0x03C4 -> 't'.code // τ
+        0x03A5 -> 'Y'.code // Υ
+        0x03C5 -> 'u'.code // υ
+        0x03BD -> 'v'.code // ν
+        0x03A7 -> 'X'.code // Χ
+        0x03C7 -> 'x'.code // χ
+        0x03F2 -> 'c'.code // ϲ
+        0x03F9 -> 'C'.code // Ϲ
+        0x03F3 -> 'j'.code // ϳ
+
+        else -> cp
+    }
 
     private fun stripInvisibleUnicode(text: String): String {
         if (text.isEmpty()) return ""
@@ -131,34 +255,55 @@ object ContentSafetyFilter {
         while (i < text.length) {
             val cp = text.codePointAt(i)
             val charCount = Character.charCount(cp)
-            val type = Character.getType(cp).toByte()
-            val isAllowedWs = cp == ' '.code || cp == '\n'.code || cp == '\r'.code || cp == '\t'.code
-            val isHidden = !isAllowedWs && (
-                type == Character.FORMAT ||
-                    type == Character.CONTROL ||
-                    cp in 0xE0000..0xE007F
-                )
-            if (!isHidden) {
+            if (!isInvisibleOrFillerCodePoint(cp)) {
                 sb.appendCodePoint(cp)
             }
             i += charCount
         }
-        return INVISIBLE_AND_BIDI_RE.replace(sb.toString(), "")
+        return sb.toString()
     }
 
     internal fun normalizeForSafety(text: String): String {
         if (text.isBlank()) return ""
         val noHidden = stripInvisibleUnicode(text)
         val nfkc = runCatching { Normalizer.normalize(noHidden, Normalizer.Form.NFKC) }.getOrDefault(noHidden)
-        val stripped = ARABIC_DIACRITICS_AND_TATWEEL_RE.replace(nfkc, "")
-        val folded = stripped
-            .replace('أ', 'ا')
-            .replace('إ', 'ا')
-            .replace('آ', 'ا')
-            .replace('ٱ', 'ا')
-            .replace('ة', 'ه')
-            .replace('ى', 'ي')
-        return MULTI_SPACE_RE.replace(folded, " ").trim()
+        val sb = StringBuilder(nfkc.length)
+        var i = 0
+        while (i < nfkc.length) {
+            val cp = nfkc.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            // Preserve composed Arabic hamza carriers ئ (U+0626) & ؤ (U+0624) so Arabic guardrails
+            // such as "كيميائي" and "زائده" remain intact while still NFD-stripping Latin/combining marks.
+            if (cp == 0x0626 || cp == 0x0624) {
+                sb.appendCodePoint(cp)
+                i += charCount
+                continue
+            }
+            val expanded = if (cp < 0x80) {
+                null
+            } else {
+                val raw = String(Character.toChars(cp))
+                val nfd = runCatching { Normalizer.normalize(raw, Normalizer.Form.NFD) }.getOrDefault(raw)
+                if (nfd.length == charCount && nfd.codePointAt(0) == cp) null else nfd
+            }
+            if (expanded == null) {
+                if (!isInvisibleOrFillerCodePoint(cp) && !isDroppedCombiningMark(cp)) {
+                    sb.appendCodePoint(foldConfusableOrArabicVariant(cp))
+                }
+            } else {
+                var j = 0
+                while (j < expanded.length) {
+                    val dcp = expanded.codePointAt(j)
+                    val dCount = Character.charCount(dcp)
+                    if (!isInvisibleOrFillerCodePoint(dcp) && !isDroppedCombiningMark(dcp)) {
+                        sb.appendCodePoint(foldConfusableOrArabicVariant(dcp))
+                    }
+                    j += dCount
+                }
+            }
+            i += charCount
+        }
+        return MULTI_SPACE_RE.replace(sb.toString(), " ").trim()
     }
 
     private fun containsArabicScript(text: String): Boolean =

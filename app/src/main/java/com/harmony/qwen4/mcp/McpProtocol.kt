@@ -6,6 +6,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -43,6 +44,7 @@ import java.util.Base64
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
@@ -623,27 +625,59 @@ object McpStreamableParser {
         maxDepth: Int = MAX_CLIENT_JSON_NESTING_DEPTH,
     ): Boolean {
         if (maxDepth <= 0) return rawJson.isNotBlank()
+        val len = rawJson.length
         var depth = 0
-        var inString = false
-        var escaped = false
-        for (ch in rawJson) {
-            if (inString) {
-                if (escaped) {
-                    escaped = false
-                } else if (ch == '\\') {
-                    escaped = true
-                } else if (ch == '"') {
-                    inString = false
+        var quoteChar = '\u0000'
+        var i = 0
+        while (i < len) {
+            val ch = rawJson[i]
+            if (quoteChar != '\u0000') {
+                if (ch == '\\') {
+                    i += 2
+                    continue
                 }
+                if (ch == quoteChar) {
+                    quoteChar = '\u0000'
+                }
+                i++
                 continue
             }
             when (ch) {
-                '"' -> inString = true
+                '"', '\'' -> {
+                    quoteChar = ch
+                    i++
+                }
+                '/' -> {
+                    if (i + 1 < len && rawJson[i + 1] == '/') {
+                        i += 2
+                        while (i < len && rawJson[i] != '\n' && rawJson[i] != '\r') i++
+                    } else if (i + 1 < len && rawJson[i + 1] == '*') {
+                        i += 2
+                        while (i < len) {
+                            if (rawJson[i] == '*' && i + 1 < len && rawJson[i + 1] == '/') {
+                                i += 2
+                                break
+                            }
+                            i++
+                        }
+                    } else {
+                        i++
+                    }
+                }
+                '#' -> {
+                    i++
+                    while (i < len && rawJson[i] != '\n' && rawJson[i] != '\r') i++
+                }
                 '{', '[' -> {
                     depth++
                     if (depth > maxDepth) return true
+                    i++
                 }
-                '}', ']' -> if (depth > 0) depth--
+                '}', ']' -> {
+                    if (depth > 0) depth--
+                    i++
+                }
+                else -> i++
             }
         }
         return false
@@ -1435,8 +1469,11 @@ class McpStreamableHttpClient(
     }
 
     private val publicHttpsClient: OkHttpClient by lazy {
-        val publicDns = McpTieredDns(tier = McpNetworkTier.PUBLIC_HTTPS, delegate = baseHttpClient.dns)
-        baseHttpClient.newBuilder()
+        val rawDelegate = baseHttpClient.dns.let { if (it is McpTieredDns) it.delegate else it }
+        val publicDns = McpTieredDns(tier = McpNetworkTier.PUBLIC_HTTPS, delegate = rawDelegate)
+        baseHttpClient.newBuilder().apply {
+            interceptors().removeAll { it is McpTransportSecurityInterceptor }
+        }
             .followRedirects(false)
             .followSslRedirects(false)
             .dns(publicDns)
@@ -1459,6 +1496,7 @@ class McpStreamableHttpClient(
                     endpointUrl = endpointUrl,
                     tier = tier,
                     callTimeoutSec = callTimeoutSec,
+                    baseClient = baseHttpClient,
                 )
             } else {
                 baseHttpClient
@@ -1523,43 +1561,92 @@ class McpStreamableHttpClient(
         }
     }
 
-    private class LegacySseChannel(
+    internal class LegacySseChannel(
         val postEndpointUrl: String,
         private val call: okhttp3.Call,
         private val pending: ConcurrentHashMap<Long, CompletableFuture<JSONObject>>,
     ) {
+        private val stateLock = Any()
         private val closed = AtomicBoolean(false)
+
+        @Volatile
+        private var deadCause: Throwable? = null
 
         val isAlive: Boolean
             get() = !closed.get()
 
-        fun awaitResponse(id: Long, timeoutMs: Long = 15_000L): JSONObject {
-            if (closed.get()) {
-                pending.remove(id)
-                throw IOException("Legacy SSE channel is closed")
+        suspend fun awaitResponse(
+            id: Long,
+            timeoutMs: Long = 15_000L,
+            preRegistered: CompletableFuture<JSONObject>? = null,
+        ): JSONObject {
+            if (preRegistered != null && preRegistered.isDone && !preRegistered.isCompletedExceptionally) {
+                synchronized(stateLock) { pending.remove(id, preRegistered) }
+                return preRegistered.getNow(null)
+                    ?: throw IOException("Legacy SSE response was null")
             }
-            val fut = pending.computeIfAbsent(id) { CompletableFuture() }
+            val fut = synchronized(stateLock) {
+                if (closed.get()) {
+                    pending.remove(id)
+                    throw deadCause ?: IOException("Legacy SSE channel is closed")
+                }
+                val existing = pending[id]
+                val candidate = existing ?: preRegistered ?: CompletableFuture()
+                pending[id] = candidate
+                // Re-check closed after insertion under stateLock so markDead() can never orphan a future (#359).
+                if (closed.get()) {
+                    pending.remove(id, candidate)
+                    throw deadCause ?: IOException("Legacy SSE channel is closed")
+                }
+                candidate
+            }
             return try {
-                fut.get(timeoutMs, TimeUnit.MILLISECONDS)
+                awaitCompletableFutureCancellable(fut, timeoutMs) {
+                    synchronized(stateLock) { pending.remove(id, fut) }
+                }
+            } catch (tce: TimeoutCancellationException) {
+                if (!currentCoroutineContext().isActive) throw tce
+                throw SocketTimeoutException("Legacy SSE response timed out after ${timeoutMs}ms")
             } finally {
-                pending.remove(id)
+                synchronized(stateLock) { pending.remove(id, fut) }
             }
         }
 
-        fun registerPending(id: Long): CompletableFuture<JSONObject> =
-            pending.computeIfAbsent(id) { CompletableFuture() }
+        fun registerPending(id: Long): CompletableFuture<JSONObject> = synchronized(stateLock) {
+            if (closed.get()) {
+                return@synchronized CompletableFuture<JSONObject>().apply {
+                    completeExceptionally(deadCause ?: IOException("Legacy SSE channel is closed"))
+                }
+            }
+            val fut = pending.computeIfAbsent(id) { CompletableFuture() }
+            if (closed.get()) {
+                pending.remove(id, fut)
+                return@synchronized CompletableFuture<JSONObject>().apply {
+                    completeExceptionally(deadCause ?: IOException("Legacy SSE channel is closed"))
+                }
+            }
+            fut
+        }
 
         fun unregisterPending(id: Long) {
-            pending.remove(id)
+            synchronized(stateLock) {
+                pending.remove(id)
+            }
         }
 
         fun markDead(cause: Throwable? = null) {
-            closed.set(true)
             val err = cause ?: IOException("Legacy SSE channel closed")
-            for (f in pending.values) {
-                f.completeExceptionally(err)
+            val toFail = synchronized(stateLock) {
+                if (deadCause == null) deadCause = err
+                closed.set(true)
+                val snapshot = ArrayList(pending.values)
+                pending.clear()
+                snapshot
             }
-            pending.clear()
+            val finalErr = deadCause ?: err
+            for (f in toFail) {
+                f.completeExceptionally(finalErr)
+            }
         }
 
         fun close() {
@@ -1892,7 +1979,9 @@ class McpStreamableHttpClient(
                                     else -> null
                                 }
                                 if (idLong != null) {
-                                    pendingMap.computeIfAbsent(idLong) { CompletableFuture() }.complete(obj)
+                                    // Complete only pre-registered in-flight request IDs so unsolicited
+                                    // remote SSE frames cannot grow pendingMap without bound (#360).
+                                    pendingMap[idLong]?.complete(obj)
                                 }
                             }
                         }
@@ -2560,7 +2649,7 @@ class McpStreamableHttpClient(
                 if (params != null) put("params", params)
             }
             val legacyChannel = sessions[sessionKey]?.legacySse
-            legacyChannel?.registerPending(id)
+            val legacyFuture = legacyChannel?.registerPending(id)
 
             try {
                 val httpResp = try {
@@ -2596,7 +2685,7 @@ class McpStreamableHttpClient(
                     }
                     httpResp.streamedRpcResponse
                 } else if (legacyChannel != null && (httpResp.code == 202 || httpResp.body.isBlank())) {
-                    val msg = legacyChannel.awaitResponse(id)
+                    val msg = legacyChannel.awaitResponse(id, preRegistered = legacyFuture)
                     val err = msg.optJSONObject("error")
                     if (err != null) {
                         throw McpProtocolException(
@@ -3195,9 +3284,19 @@ class McpWebSocketRpcClient(
         activeEndpointUrl = wsUrl.trim()
         webSocket = httpClient.newWebSocket(reqBuilder.build(), listener)
         try {
-            openFuture.get(connectTimeoutMs, TimeUnit.MILLISECONDS)
+            awaitCompletableFutureCancellable(openFuture, connectTimeoutMs) {
+                openFuture.cancel(false)
+            }
+        } catch (tce: TimeoutCancellationException) {
+            close()
+            if (!currentCoroutineContext().isActive) throw tce
+            throw McpProtocolException("MCP WebSocket connect timed out after ${connectTimeoutMs}ms", cause = tce)
+        } catch (ce: CancellationException) {
+            close()
+            throw ce
         } catch (t: Throwable) {
             close()
+            if (t is McpProtocolException) throw t
             throw McpProtocolException("MCP WebSocket connect failed: ${t.message ?: t.javaClass.simpleName}", cause = t)
         }
     }
@@ -3338,7 +3437,7 @@ class McpWebSocketRpcClient(
         method: String,
         params: JSONObject? = null,
         timeoutMs: Long = 15_000L,
-    ): JSONObject = withContext(Dispatchers.IO) {
+    ): JSONObject {
         val ws = webSocket ?: throw McpProtocolException("MCP WebSocket is not connected")
         val id = requestIdSeq.getAndIncrement()
         val fut = CompletableFuture<JSONObject>()
@@ -3349,15 +3448,28 @@ class McpWebSocketRpcClient(
             put("method", method)
             if (params != null) put("params", params)
         }
-        if (!ws.send(payload.toString())) {
-            pending.remove(id)
+        val queued = withContext(Dispatchers.IO) { ws.send(payload.toString()) }
+        if (!queued) {
+            pending.remove(id, fut)
             throw McpProtocolException("Failed to queue MCP WebSocket message for '$method'")
         }
         val resp = try {
-            fut.get(timeoutMs, TimeUnit.MILLISECONDS)
+            awaitCompletableFutureCancellable(fut, timeoutMs) {
+                pending.remove(id, fut)
+            }
+        } catch (tce: TimeoutCancellationException) {
+            pending.remove(id, fut)
+            if (!currentCoroutineContext().isActive) throw tce
+            throw McpProtocolException("MCP WebSocket '$method' timed out after ${timeoutMs}ms", cause = tce)
+        } catch (ce: CancellationException) {
+            pending.remove(id, fut)
+            throw ce
         } catch (t: Throwable) {
-            pending.remove(id)
-            throw McpProtocolException("MCP WebSocket '$method' timed out or failed: ${t.message}", cause = t)
+            pending.remove(id, fut)
+            if (t is McpProtocolException) throw t
+            throw McpProtocolException("MCP WebSocket '$method' failed: ${t.message}", cause = t)
+        } finally {
+            pending.remove(id, fut)
         }
         val err = resp.optJSONObject("error")
         if (err != null) {
@@ -3366,7 +3478,7 @@ class McpWebSocketRpcClient(
                 rpcErrorCode = err.optInt("code", -32000),
             )
         }
-        resp
+        return resp
     }
 
     fun sendNotification(method: String, params: JSONObject? = null): Boolean {
@@ -3465,5 +3577,41 @@ class McpWebSocketRpcClient(
                 "http://" + u.substring(5)
             }
         }
+    }
+}
+
+/**
+ * Cooperatively awaits [future] up to [timeoutMs] using `withTimeout` + `suspendCancellableCoroutine`
+ * without blocking any IO thread, invoking [onCancelOrTimeout] on coroutine cancellation or timeout (#361).
+ */
+internal suspend fun <T> awaitCompletableFutureCancellable(
+    future: CompletableFuture<T>,
+    timeoutMs: Long,
+    onCancelOrTimeout: () -> Unit = {},
+): T {
+    return try {
+        withTimeout(timeoutMs.coerceAtLeast(1L)) {
+            suspendCancellableCoroutine<T> { cont ->
+                cont.invokeOnCancellation {
+                    onCancelOrTimeout()
+                }
+                future.whenComplete { value, err ->
+                    if (!cont.isActive) return@whenComplete
+                    if (err != null) {
+                        val unwrapped = if (err is CompletionException && err.cause != null) {
+                            err.cause!!
+                        } else {
+                            err
+                        }
+                        cont.resumeWithException(unwrapped)
+                    } else {
+                        cont.resume(value)
+                    }
+                }
+            }
+        }
+    } catch (ce: CancellationException) {
+        onCancelOrTimeout()
+        throw ce
     }
 }

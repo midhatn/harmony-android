@@ -437,22 +437,33 @@ object HarmonyAppFunctionsRegistry {
                 }
 
                 "integer" -> {
-                    if (rawVal !is Number || rawVal is Double || rawVal is Float) {
+                    if (rawVal is java.math.BigInteger) {
+                        val minBound = (p.minInt ?: Int.MIN_VALUE).toLong()
+                        val maxBound = (p.maxInt ?: Int.MAX_VALUE).toLong()
+                        return HarmonyAppFunctionValidationResult(
+                            valid = false,
+                            errorCode = "out_of_range",
+                            errorMessage = "Parameter '${p.name}' must be within [$minBound, $maxBound].",
+                        )
+                    }
+                    if (rawVal !is Byte && rawVal !is Short && rawVal !is Int && rawVal !is Long) {
                         return HarmonyAppFunctionValidationResult(
                             valid = false,
                             errorCode = "type_mismatch",
                             errorMessage = "Parameter '${p.name}' must be an integer.",
                         )
                     }
-                    val intVal = rawVal.toInt()
-                    if ((p.minInt != null && intVal < p.minInt) || (p.maxInt != null && intVal > p.maxInt)) {
+                    val longVal = rawVal.toLong()
+                    val minBound = (p.minInt ?: Int.MIN_VALUE).toLong()
+                    val maxBound = (p.maxInt ?: Int.MAX_VALUE).toLong()
+                    if (longVal < minBound || longVal > maxBound) {
                         return HarmonyAppFunctionValidationResult(
                             valid = false,
                             errorCode = "out_of_range",
-                            errorMessage = "Parameter '${p.name}' must be within [${p.minInt}, ${p.maxInt}].",
+                            errorMessage = "Parameter '${p.name}' must be within [$minBound, $maxBound].",
                         )
                     }
-                    sanitized.put(p.name, intVal)
+                    sanitized.put(p.name, longVal.toInt())
                 }
 
                 "boolean" -> {

@@ -359,6 +359,10 @@ data class TaskCapabilityEnvelope(
             if (b.size != 16) return true
             val b0 = b[0].toInt() and 0xFF
             val b1 = b[1].toInt() and 0xFF
+            val b2 = b[2].toInt() and 0xFF
+            val b3 = b[3].toInt() and 0xFF
+            val b4 = b[4].toInt() and 0xFF
+            val b5 = b[5].toInt() and 0xFF
             // Unspecified :: and loopback ::1
             val first15Zero = (0 until 15).all { b[it] == 0.toByte() }
             if (first15Zero && (b[15] == 0.toByte() || b[15] == 1.toByte())) return true
@@ -370,6 +374,18 @@ data class TaskCapabilityEnvelope(
             if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return true
             // Site-local deprecated fec0::/10
             if (b0 == 0xFE && (b1 and 0xC0) == 0xC0) return true
+            // Discard-only 100::/64 (RFC 6666)
+            if (b0 == 0x01 && b1 == 0x00 && (2 until 8).all { b[it] == 0.toByte() }) return true
+            // RFC 3056 6to4 2002::/16 (deprecated transition prefix embedding IPv4 in b[2..5])
+            if (b0 == 0x20 && b1 == 0x02) return true
+            // RFC 4380 Teredo 2001:0000::/32 (tunneling prefix embedding obfuscated IPv4 in b[12..15]^0xFF)
+            if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) return true
+            // Benchmarking 2001:2::/48 (RFC 5180)
+            if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x02 && b4 == 0x00 && b5 == 0x00) return true
+            // Documentation 2001:db8::/32 (RFC 3849)
+            if (b0 == 0x20 && b1 == 0x01 && b2 == 0x0D && b3 == 0xB8) return true
+            // NAT64 local-use prefix 64:ff9b:1::/48 (RFC 8215)
+            if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B && b4 == 0x00 && b5 == 0x01) return true
             // IPv4-mapped ::ffff:0:0/96
             val isV4Mapped = (0 until 10).all { b[it] == 0.toByte() } &&
                 (b[10].toInt() and 0xFF) == 0xFF &&
@@ -382,13 +398,20 @@ data class TaskCapabilityEnvelope(
                     b[15].toInt() and 0xFF,
                 )
             }
+            // IPv4-translated ::ffff:0:0:0/96 (RFC 2765 SIIT, non-globally-routable)
+            val isV4Translated = (0 until 8).all { b[it] == 0.toByte() } &&
+                (b[8].toInt() and 0xFF) == 0xFF &&
+                (b[9].toInt() and 0xFF) == 0xFF &&
+                b[10] == 0.toByte() &&
+                b[11] == 0.toByte()
+            if (isV4Translated) return true
             // IPv4-compatible ::/96 (deprecated)
             val isV4Compat = (0 until 12).all { b[it] == 0.toByte() }
             if (isV4Compat) return true
             // NAT64 well-known prefix 64:ff9b::/96 -> check embedded IPv4
             val isNat64 = b0 == 0x00 && b1 == 0x64 &&
-                (b[2].toInt() and 0xFF) == 0xFF &&
-                (b[3].toInt() and 0xFF) == 0x9B &&
+                b2 == 0xFF &&
+                b3 == 0x9B &&
                 (4 until 12).all { b[it] == 0.toByte() }
             if (isNat64) {
                 return isPrivateOrReservedIpv4Octets(

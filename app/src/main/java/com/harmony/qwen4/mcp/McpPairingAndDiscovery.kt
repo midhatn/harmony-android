@@ -658,8 +658,11 @@ class McpPcControlClient(
     }
 
     private val publicHttpsClient: OkHttpClient by lazy {
-        val publicDns = McpTieredDns(tier = McpNetworkTier.PUBLIC_HTTPS, delegate = baseHttpClient.dns)
-        baseHttpClient.newBuilder()
+        val rawDelegate = baseHttpClient.dns.let { if (it is McpTieredDns) it.delegate else it }
+        val publicDns = McpTieredDns(tier = McpNetworkTier.PUBLIC_HTTPS, delegate = rawDelegate)
+        baseHttpClient.newBuilder().apply {
+            interceptors().removeAll { it is McpTransportSecurityInterceptor }
+        }
             .followRedirects(false)
             .followSslRedirects(false)
             .dns(publicDns)
@@ -698,6 +701,7 @@ class McpPcControlClient(
             readTimeoutSec = 15L,
             writeTimeoutSec = 10L,
             callTimeoutSec = 20L,
+            baseClient = baseHttpClient,
         )
     }
 
@@ -772,7 +776,13 @@ class McpPcControlClient(
         val sseClient = buildSseHttpClient(eventsUrl, tlsFingerprintSha256, readTimeoutMs)
 
         var attempt = 0
-        var authHeader = runCatching { authProvider(false) }.getOrNull()
+        var authHeader = try {
+            authProvider(false)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
         while (true) {
             if (!currentCoroutineContext().isActive) {
                 throw CancellationException("PC control SSE open cancelled")
@@ -798,7 +808,13 @@ class McpPcControlClient(
 
             if (resp.code == 401 && attempt == 0) {
                 resp.close()
-                val refreshed = runCatching { authProvider(true) }.getOrNull()
+                val refreshed = try {
+                    authProvider(true)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
                 if (!refreshed.isNullOrBlank() && refreshed != authHeader) {
                     authHeader = refreshed
                     attempt++
