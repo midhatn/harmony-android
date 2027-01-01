@@ -21,13 +21,14 @@ env:
 jobs:
   apk-play:
     name: Play Debug APK, 16 KB Alignment & Audit
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.USE_SELF_HOSTED_CI == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","harmony-ci"]' || '"ubuntu-latest"') }}
     timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 17 with Gradle dependency cache
+        if: ${{ !startsWith(runner.name, 'harmony-') }}
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
@@ -35,6 +36,7 @@ jobs:
           cache: gradle
 
       - name: Restore Gradle build cache
+        if: ${{ !startsWith(runner.name, 'harmony-') }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/gradle-build-cache
@@ -48,13 +50,13 @@ jobs:
 
       - name: Assemble Play debug APK and merge Play Release manifest
         env:
-          HARMONY_GRADLE_BUILD_CACHE_DIR: ${{ runner.temp }}/gradle-build-cache
+          HARMONY_GRADLE_BUILD_CACHE_DIR: ${{ startsWith(runner.name, 'harmony-') && '/cache/gradle-build-cache' || format('{0}/gradle-build-cache', runner.temp) }}
         run: |
           ./gradlew \
             :app:assemblePlayDebug \
             :app:processPlayReleaseMainManifest \
             --no-daemon \
-            --max-workers=4 \
+            --max-workers=${{ startsWith(runner.name, 'harmony-') && '12' || '4' }} \
             --build-cache \
             --console=plain
 
@@ -183,12 +185,18 @@ jobs:
           PY
 
       - name: Bound Gradle build cache size
+        env:
+          HARMONY_GRADLE_BUILD_CACHE_DIR: ${{ startsWith(runner.name, 'harmony-') && '/cache/gradle-build-cache' || format('{0}/gradle-build-cache', runner.temp) }}
         run: |
           set -euo pipefail
-          CACHE_DIR="${RUNNER_TEMP}/gradle-build-cache"
+          CACHE_DIR="${HARMONY_GRADLE_BUILD_CACHE_DIR:-${RUNNER_TEMP}/gradle-build-cache}"
+          LIMIT_KB=358400
+          if [[ "$CACHE_DIR" == "/cache/gradle-build-cache" ]]; then
+            LIMIT_KB=1572864
+          fi
           if [[ -d "$CACHE_DIR" ]]; then
             SIZE_KB="$(du -sk "$CACHE_DIR" | awk '{print $1}')"
-            if (( SIZE_KB > 358400 )); then
+            if (( SIZE_KB > LIMIT_KB )); then
               find "$CACHE_DIR" -maxdepth 1 -type f ! -name 'gc.properties' ! -name '*.lock' -printf '%T@ %p\n' \
                 | sort -n | head -n 100 | awk '{print $2}' | xargs -r rm -f
             fi
@@ -196,13 +204,14 @@ jobs:
 
   apk-sideload:
     name: Sideload Debug APK & 16 KB Alignment
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.USE_SELF_HOSTED_CI == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","harmony-ci"]' || '"ubuntu-latest"') }}
     timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 17 with Gradle dependency cache
+        if: ${{ !startsWith(runner.name, 'harmony-') }}
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
@@ -210,6 +219,7 @@ jobs:
           cache: gradle
 
       - name: Restore Gradle build cache
+        if: ${{ !startsWith(runner.name, 'harmony-') }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/gradle-build-cache
@@ -223,12 +233,12 @@ jobs:
 
       - name: Assemble Sideload debug APK
         env:
-          HARMONY_GRADLE_BUILD_CACHE_DIR: ${{ runner.temp }}/gradle-build-cache
+          HARMONY_GRADLE_BUILD_CACHE_DIR: ${{ startsWith(runner.name, 'harmony-') && '/cache/gradle-build-cache' || format('{0}/gradle-build-cache', runner.temp) }}
         run: |
           ./gradlew \
             :app:assembleSideloadDebug \
             --no-daemon \
-            --max-workers=4 \
+            --max-workers=${{ startsWith(runner.name, 'harmony-') && '12' || '4' }} \
             --build-cache \
             --console=plain
 
@@ -243,19 +253,25 @@ jobs:
           "$ZIPALIGN" -c -P 16 4 "$apk"
 
       - name: Bound Gradle build cache size
+        env:
+          HARMONY_GRADLE_BUILD_CACHE_DIR: ${{ startsWith(runner.name, 'harmony-') && '/cache/gradle-build-cache' || format('{0}/gradle-build-cache', runner.temp) }}
         run: |
           set -euo pipefail
-          CACHE_DIR="${RUNNER_TEMP}/gradle-build-cache"
+          CACHE_DIR="${HARMONY_GRADLE_BUILD_CACHE_DIR:-${RUNNER_TEMP}/gradle-build-cache}"
+          LIMIT_KB=358400
+          if [[ "$CACHE_DIR" == "/cache/gradle-build-cache" ]]; then
+            LIMIT_KB=1572864
+          fi
           if [[ -d "$CACHE_DIR" ]]; then
             SIZE_KB="$(du -sk "$CACHE_DIR" | awk '{print $1}')"
-            if (( SIZE_KB > 358400 )); then
+            if (( SIZE_KB > LIMIT_KB )); then
               find "$CACHE_DIR" -maxdepth 1 -type f ! -name 'gc.properties' ! -name '*.lock' -printf '%T@ %p\n' \
                 | sort -n | head -n 100 | awk '{print $2}' | xargs -r rm -f
             fi
           fi
 
   verify:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.USE_SELF_HOSTED_CI == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","linux","x64","harmony-ci"]' || '"ubuntu-latest"') }}
     timeout-minutes: 5
     needs:
       - apk-play
