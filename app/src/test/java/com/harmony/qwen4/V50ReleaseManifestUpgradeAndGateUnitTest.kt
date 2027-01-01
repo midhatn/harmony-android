@@ -375,6 +375,17 @@ class V50ReleaseManifestUpgradeAndGateUnitTest {
             assertFalse(railTxt.exists())
             assertTrue("Apache-2.0 Cohere Nano must survive cleanup", cohereNano.isFile)
             assertTrue("BSD-2-Clause Smart Turn must survive cleanup", smartTurn.isFile)
+
+            // Verify ModelRepository.listLocalFiles() runs one-shot cold-start auto-purge on v4 -> v5 upgrade
+            val repoSrc = resolveRepoFile("app/src/main/java/com/harmony/qwen4/models/ModelRepository.kt").readText(Charsets.UTF_8)
+            assertTrue(
+                "ModelRepository must guard one-shot startup license cleanup with AtomicBoolean",
+                repoSrc.contains("startupLicenseCleanupDone.compareAndSet(false, true)"),
+            )
+            assertTrue(
+                "ModelRepository.listLocalFiles() must invoke runV5LicenseCleanup() on cold start",
+                repoSrc.contains("runV5LicenseCleanup()") && repoSrc.contains("HarmonyV5Upgrade"),
+            )
         } finally {
             rootDir.deleteRecursively()
         }
