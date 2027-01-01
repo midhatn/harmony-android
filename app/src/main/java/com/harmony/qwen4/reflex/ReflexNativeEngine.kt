@@ -126,8 +126,13 @@ class ReflexNativeEngine(
 ) {
     private val lock = Any()
 
-    @Volatile
+    // Dedicated borrow-refcount monitor guarding `handle` so fast lock-free controls
+    // (`cancel`, `clearCancel`, `applyTpsCap`) never block behind `generate()`, while
+    // `closeLocked()` ALWAYS drains every active borrow before calling `backend.close(h)` (#242.1).
+    @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
+    private val handleLock = Object()
     private var handle: Long = 0L
+    private var activeHandleBorrows: Int = 0
     private var loadedModelPath: String = ""
 
     @Volatile
@@ -138,7 +143,26 @@ class ReflexNativeEngine(
         get() = backend.isAvailable
 
     val isReady: Boolean
-        get() = synchronized(lock) { handle != 0L }
+        get() = synchronized(handleLock) { handle != 0L }
+
+    private inline fun <T> withBorrowedHandle(defaultValue: T, block: (Long) -> T): T {
+        val h = synchronized(handleLock) {
+            val current = handle
+            if (current == 0L) return defaultValue
+            activeHandleBorrows++
+            current
+        }
+        return try {
+            block(h)
+        } finally {
+            synchronized(handleLock) {
+                activeHandleBorrows--
+                if (activeHandleBorrows == 0) {
+                    handleLock.notifyAll()
+                }
+            }
+        }
+    }
 
     fun hasModelFile(q4rfFile: File?): Boolean =
         q4rfFile != null && q4rfFile.isFile && q4rfFile.length() > 0L && q4rfFile.name.endsWith(".q4rf", ignoreCase = true)
@@ -153,15 +177,23 @@ class ReflexNativeEngine(
     ): Boolean = synchronized(lock) {
         if (!backend.isAvailable || !hasModelFile(q4rfFile)) return@synchronized false
         val path = q4rfFile!!.absolutePath
-        if (handle != 0L && loadedModelPath == path) return@synchronized true
+        val alreadyOpen = synchronized(handleLock) { handle != 0L && loadedModelPath == path }
+        if (alreadyOpen) return@synchronized true
         closeLocked()
+        val safePace = if (busPaceMaxTokS.isNaN() || busPaceMaxTokS.isInfinite() || busPaceMaxTokS < 0f) {
+            0.0f
+        } else {
+            busPaceMaxTokS
+        }
         val opened = runCatching {
-            backend.open(path, numThreads.coerceIn(1, 8), maxCtx.coerceIn(256, 8192), coreMask, busPaceMaxTokS, verifySha256)
+            backend.open(path, numThreads.coerceIn(1, 8), maxCtx.coerceIn(256, 8192), coreMask, safePace, verifySha256)
         }.getOrDefault(0L)
         if (opened == 0L) return@synchronized false
-        handle = opened
-        loadedModelPath = path
-        currentTpsCap = busPaceMaxTokS.coerceAtLeast(0.0f)
+        synchronized(handleLock) {
+            handle = opened
+            loadedModelPath = path
+        }
+        currentTpsCap = safePace
         true
     }
 
@@ -180,47 +212,49 @@ class ReflexNativeEngine(
     fun applyTpsCap(maxTps: Float): Boolean {
         val safeCap = if (maxTps.isNaN() || maxTps.isInfinite() || maxTps < 0f) 0f else maxTps
         currentTpsCap = safeCap
-        val h = handle
-        if (h == 0L) return false
-        return runCatching { backend.setTpsCap(h, safeCap) == 0 }.getOrDefault(false)
+        return withBorrowedHandle(false) { h ->
+            runCatching { backend.setTpsCap(h, safeCap) == 0 }.getOrDefault(false)
+        }
     }
 
     fun createSlot(): Int = synchronized(lock) {
-        val h = handle
+        val h = synchronized(handleLock) { handle }
         if (h == 0L) return@synchronized ERR_UNAVAILABLE
         runCatching { backend.slotCreate(h) }.getOrDefault(ERR_UNAVAILABLE)
     }
 
     fun selectSlot(slotId: Int): Boolean = synchronized(lock) {
-        val h = handle
+        val h = synchronized(handleLock) { handle }
         if (h == 0L) return@synchronized false
         runCatching { backend.slotSelect(h, slotId) == 0 }.getOrDefault(false)
     }
 
     fun resetSlot(slotId: Int): Boolean = synchronized(lock) {
-        val h = handle
+        val h = synchronized(handleLock) { handle }
         if (h == 0L) return@synchronized false
         runCatching { backend.slotReset(h, slotId) == 0 }.getOrDefault(false)
     }
 
     fun destroySlot(slotId: Int): Boolean = synchronized(lock) {
-        val h = handle
+        val h = synchronized(handleLock) { handle }
         if (h == 0L) return@synchronized false
         runCatching { backend.slotDestroy(h, slotId) == 0 }.getOrDefault(false)
     }
 
     fun cancel() {
-        val h = handle
-        if (h != 0L) runCatching { backend.cancel(h) }
+        withBorrowedHandle(Unit) { h ->
+            runCatching { backend.cancel(h) }
+        }
     }
 
     fun clearCancel() {
-        val h = handle
-        if (h != 0L) runCatching { backend.clearCancel(h) }
+        withBorrowedHandle(Unit) { h ->
+            runCatching { backend.clearCancel(h) }
+        }
     }
 
     fun prefill(tokenIds: IntArray): Int = synchronized(lock) {
-        val h = handle
+        val h = synchronized(handleLock) { handle }
         if (h == 0L || tokenIds.isEmpty()) return@synchronized ERR_UNAVAILABLE
         runCatching { backend.prefill(h, tokenIds) }.getOrDefault(ERR_UNAVAILABLE)
     }
@@ -232,7 +266,7 @@ class ReflexNativeEngine(
         topP: Float = 1.0f,
         seed: Long = nextEntropySeed(),
     ): Int = synchronized(lock) {
-        val h = handle
+        val h = synchronized(handleLock) { handle }
         if (h == 0L) return@synchronized ERR_UNAVAILABLE
         runCatching { backend.step(h, tokenId, temperature, topK, topP, seed) }.getOrDefault(ERR_UNAVAILABLE)
     }
@@ -245,7 +279,7 @@ class ReflexNativeEngine(
         topP: Float = 1.0f,
         seed: Long = nextEntropySeed(),
     ): IntArray? = synchronized(lock) {
-        val h = handle
+        val h = synchronized(handleLock) { handle }
         if (h == 0L || promptIds.isEmpty() || maxNewTokens <= 0) return@synchronized null
         runCatching {
             backend.generate(h, promptIds, maxNewTokens.coerceIn(1, 512), temperature, topK, topP, seed)
@@ -258,7 +292,7 @@ class ReflexNativeEngine(
         handleTokenIds: IntArray,
         enforceNoneForLocal: Boolean = true,
     ): String? = synchronized(lock) {
-        val h = handle
+        val h = synchronized(handleLock) { handle }
         if (h == 0L || promptIds.isEmpty()) return@synchronized null
         runCatching {
             backend.routeIntentJson(h, promptIds, routeTokenIds, handleTokenIds, enforceNoneForLocal)
@@ -266,16 +300,16 @@ class ReflexNativeEngine(
     }
 
     fun statsJson(): String = synchronized(lock) {
-        val h = handle
+        val h = synchronized(handleLock) { handle }
         if (h == 0L) return@synchronized """{"available":${backend.isAvailable},"ready":false,"tps_cap":$currentTpsCap}"""
         runCatching { backend.getStatsJson(h) }.getOrDefault("{}")
     }
 
     fun close() {
-        // Cooperatively abort any active generate() call BEFORE waiting on lock
-        val activeHandle = handle
-        if (activeHandle != 0L) {
-            runCatching { backend.cancel(activeHandle) }
+        // Cooperatively abort any active generate() call BEFORE waiting on lock, safely borrowing
+        // the native handle so a concurrent close() cannot free it mid-cancel().
+        withBorrowedHandle(Unit) { h ->
+            runCatching { backend.cancel(h) }
         }
         synchronized(lock) {
             closeLocked()
@@ -283,12 +317,25 @@ class ReflexNativeEngine(
     }
 
     private fun closeLocked() {
-        val h = handle
-        handle = 0L
-        loadedModelPath = ""
-        if (h != 0L) {
-            runCatching { backend.close(h) }
+        val handleToClose = synchronized(handleLock) {
+            val h = handle
+            handle = 0L
+            loadedModelPath = ""
+            if (h == 0L) return
+            var interrupted = false
+            while (activeHandleBorrows > 0) {
+                try {
+                    handleLock.wait()
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+            if (interrupted) {
+                Thread.currentThread().interrupt()
+            }
+            h
         }
+        runCatching { backend.close(handleToClose) }
     }
 
     companion object {

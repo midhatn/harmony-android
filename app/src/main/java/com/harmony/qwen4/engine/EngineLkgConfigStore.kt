@@ -4,6 +4,11 @@ package com.harmony.qwen4.engine
 import com.harmony.qwen4.data.HarmonyPreferences
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 /**
  * Classifies how an `:engine` run ended for 2-strike Last-Known-Good (LKG) rollback decisions.
@@ -277,6 +282,7 @@ class EngineLkgConfigStore(
     val healthyUptimeMs: Long = DEFAULT_HEALTHY_UPTIME_MS,
     private val isPinnedModelAvailable: (String) -> Boolean = { path -> path.isNotBlank() },
     private val wallClockMs: () -> Long = { System.currentTimeMillis() },
+    private val onPersistError: (message: String, cause: Throwable?) -> Unit = { _, _ -> },
 ) {
     private val lock = Any()
     private val stateFile = File(storageDir, STATE_FILENAME)
@@ -511,6 +517,17 @@ class EngineLkgConfigStore(
         runCatching {
             val raw = stateFile.readText(Charsets.UTF_8)
             val json = JSONObject(raw)
+            val rawVersion = json.opt("version")
+            val version = when (rawVersion) {
+                is Int -> rawVersion
+                is Long -> if (rawVersion in Int.MIN_VALUE..Int.MAX_VALUE) rawVersion.toInt() else -1
+                else -> -1
+            }
+            if (version != SCHEMA_VERSION) {
+                throw IllegalStateException(
+                    "Unsupported LKG schema version: $rawVersion (expected $SCHEMA_VERSION)",
+                )
+            }
             consecutiveStartupCrashes = json.optInt("consecutiveStartupCrashes", 0).coerceAtLeast(0)
             safeModeActive = json.optBoolean("safeModeActive", false)
             probationActive = json.optBoolean("probationActive", false)
@@ -520,8 +537,9 @@ class EngineLkgConfigStore(
             lastBootStartedAtMs = json.optLong("lastBootStartedAtMs", Long.MIN_VALUE)
             lastBootStartedWallMs = json.optLong("lastBootStartedWallMs", Long.MIN_VALUE)
             lastBootMarkedHealthy = json.optBoolean("lastBootMarkedHealthy", false)
-        }.onFailure {
-            // Corrupt JSON fails closed to clean defaults without crashing startup.
+        }.onFailure { err ->
+            logWarn("Failed to load LKG state from ${stateFile.name}; resetting to clean defaults: ${err.message}", err)
+            // Corrupt JSON or unsupported schema version fails closed to clean defaults without crashing startup.
             consecutiveStartupCrashes = 0
             safeModeActive = false
             probationActive = false
@@ -534,8 +552,8 @@ class EngineLkgConfigStore(
         }
     }
 
-    private fun persistLocked() {
-        runCatching {
+    private fun persistLocked(): Boolean {
+        return try {
             stateFile.parentFile?.mkdirs()
             val obj = JSONObject().apply {
                 put("version", SCHEMA_VERSION)
@@ -549,15 +567,73 @@ class EngineLkgConfigStore(
                 put("lastBootMarkedHealthy", lastBootMarkedHealthy)
                 pinnedLkg?.let { put("pinnedLkg", it.toJson()) }
             }
-            tempFile.writeText(obj.toString(), Charsets.UTF_8)
-            if (!tempFile.renameTo(stateFile)) {
-                stateFile.writeText(obj.toString(), Charsets.UTF_8)
-                tempFile.delete()
+            val payloadBytes = obj.toString().toByteArray(Charsets.UTF_8)
+            FileOutputStream(tempFile).use { fos ->
+                fos.write(payloadBytes)
+                fos.flush()
+                fos.fd.sync()
+            }
+            val moved = try {
+                Files.move(
+                    tempFile.toPath(),
+                    stateFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+                true
+            } catch (_: AtomicMoveNotSupportedException) {
+                try {
+                    Files.move(
+                        tempFile.toPath(),
+                        stateFile.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                    true
+                } catch (moveErr: Throwable) {
+                    logWarn("Atomic move fallback failed for ${stateFile.name}: ${moveErr.message}", moveErr)
+                    false
+                }
+            } catch (moveErr: Throwable) {
+                if (tempFile.renameTo(stateFile)) {
+                    true
+                } else {
+                    logWarn(
+                        "Atomic rename failed for ${stateFile.name}; preserving prior LKG file: ${moveErr.message}",
+                        moveErr,
+                    )
+                    false
+                }
+            }
+            if (!moved) {
+                runCatching { tempFile.delete() }
+                onPersistError(
+                    "Atomic rename failed for ${stateFile.name}",
+                    IOException("Could not atomically replace ${stateFile.name}"),
+                )
+                return false
+            }
+            true
+        } catch (t: Throwable) {
+            runCatching { tempFile.delete() }
+            val msg = "Failed to persist LKG state to ${stateFile.name}: ${t.message ?: t::class.java.simpleName}"
+            logWarn(msg, t)
+            onPersistError(msg, t)
+            false
+        }
+    }
+
+    private fun logWarn(message: String, cause: Throwable? = null) {
+        runCatching {
+            if (cause != null) {
+                android.util.Log.w(LOG_TAG, message, cause)
+            } else {
+                android.util.Log.w(LOG_TAG, message)
             }
         }
     }
 
     companion object {
+        private const val LOG_TAG: String = "EngineLkgConfigStore"
         const val SCHEMA_VERSION: Int = 1
         const val STATE_FILENAME: String = "last_known_good_engine_cfg.json"
         const val DEFAULT_CRASH_STRIKE_LIMIT: Int = 2

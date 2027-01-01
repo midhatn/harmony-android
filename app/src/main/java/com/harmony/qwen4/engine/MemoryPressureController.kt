@@ -371,7 +371,8 @@ class MemoryPressureController(
         fun mapAndroidTrimLevel(level: Int): ElasticTrimLevel = when {
             level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> ElasticTrimLevel.CRITICAL_RELEASE
             level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE -> ElasticTrimLevel.MODERATE_KV
-            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> ElasticTrimLevel.MODERATE_KV
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> ElasticTrimLevel.MODERATE_KV
+            level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> ElasticTrimLevel.MODERATE_KV
             level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> ElasticTrimLevel.CRITICAL_RELEASE
             level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> ElasticTrimLevel.MODERATE_KV
             level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> ElasticTrimLevel.LIGHT_UI

@@ -34,8 +34,11 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Ephemeral `android:process=":image"` bound Service (`exported="false"`).
@@ -56,6 +59,7 @@ class HarmonyImageService : Service() {
     private val nativeOpened = AtomicBoolean(false)
     private val generationCounter = AtomicLong(0L)
     private val activeGenerationId = AtomicLong(0L)
+    private val activeCleanupLatch = AtomicReference<CountDownLatch?>(null)
     private var activeJob: Job? = null
 
     private val incomingHandler = object : Handler(Looper.getMainLooper()) {
@@ -82,16 +86,23 @@ class HarmonyImageService : Service() {
     override fun onUnbind(intent: Intent?): Boolean {
         cancelled.set(true)
         HarmonyImageNative.safeImageCancel()
-        scheduleSelfKill(delayMs = 50L)
+        activeJob?.cancel()
+        val hasActiveGen = activeGenerationId.get() != 0L || activeCleanupLatch.get() != null
+        scheduleSelfKill(
+            delayMs = if (hasActiveGen) POST_CLEANUP_SELF_KILL_DELAY_MS else IDLE_UNBIND_SELF_KILL_DELAY_MS,
+            awaitActiveCleanup = hasActiveGen,
+        )
         return false
     }
 
     override fun onDestroy() {
         cancelled.set(true)
+        HarmonyImageNative.safeImageCancel()
         activeJob?.cancel()
-        // Never block the Main thread in native safeImageClose()!
+        // Never block the Main thread in native safeImageClose(); HarmonyImageNative defers
+        // nativeImageClose() until any in-flight generation call exits cleanly (#240.3).
         Thread(
-            { closeNativeIfOpened() },
+            { closeNativeIfOpened(awaitCompletion = false) },
             "harmony-img-close",
         ).apply {
             isDaemon = true
@@ -101,9 +112,12 @@ class HarmonyImageService : Service() {
         super.onDestroy()
     }
 
-    private fun closeNativeIfOpened() {
+    private fun closeNativeIfOpened(awaitCompletion: Boolean = true) {
         if (nativeOpened.compareAndSet(true, false)) {
             runCatching { HarmonyImageNative.safeImageClose() }
+        }
+        if (awaitCompletion) {
+            HarmonyImageNative.awaitCloseIfInProgress()
         }
     }
 
@@ -123,8 +137,11 @@ class HarmonyImageService : Service() {
         cancelled.set(false)
         val myGenId = generationCounter.incrementAndGet()
         activeGenerationId.set(myGenId)
+        val cleanupLatch = CountDownLatch(1)
+        activeCleanupLatch.set(cleanupLatch)
         activeJob = scope.launch {
             val t0 = SystemClock.elapsedRealtime()
+            val candidateSlotFiles = LinkedHashSet<File>()
             val writtenSlotFiles = mutableListOf<File>()
             val serviceRescaledTempFiles = mutableListOf<File>()
             try {
@@ -359,17 +376,27 @@ class HarmonyImageService : Service() {
                     val genRc: Int,
                 )
                 val rawSlotOutcomes = mutableListOf<RawSlotOutcome>()
+                val slotStepPlan = slots.map { it.steps.coerceAtLeast(1) }.toMutableList()
 
                 for ((slotIdx, slot) in slots.withIndex()) {
                     if (cancelled.get()) break
                     val outFile = File(slot.outPath)
                     outFile.parentFile?.mkdirs()
+                    candidateSlotFiles += outFile
 
                     val progressCb = HarmonyImageNative.ImageProgressCallback { step, total, rgbBytes, pw, ph ->
+                        val safeSlotTotal = total.coerceAtLeast(1)
+                        slotStepPlan[slotIdx] = safeSlotTotal
+                        val (batchStep, batchTotal) = computeBatchProgress(
+                            slotSteps = slotStepPlan,
+                            slotIndex = slotIdx,
+                            currentSlotStep = step,
+                            reportedSlotTotal = safeSlotTotal,
+                        )
                         sendProgress(
                             replyTo = replyTo,
-                            step = slotIdx * slot.steps + step,
-                            totalSteps = (slots.size * total.coerceAtLeast(1)).coerceAtLeast(1),
+                            step = batchStep,
+                            totalSteps = batchTotal,
                             previewRgbBytes = rgbBytes,
                             previewWidth = pw,
                             previewHeight = ph,
@@ -428,8 +455,7 @@ class HarmonyImageService : Service() {
                 closeNativeIfOpened()
 
                 if (cancelled.get()) {
-                    for (raw in rawSlotOutcomes) runCatching { raw.outFile.delete() }
-                    cleanupWrittenSlotFiles(writtenSlotFiles)
+                    cleanupAllSlotFiles(candidateSlotFiles, writtenSlotFiles)
                     sendResult(
                         replyTo = replyTo,
                         success = false,
@@ -443,6 +469,19 @@ class HarmonyImageService : Service() {
                 }
 
                 for (raw in rawSlotOutcomes) {
+                    if (cancelled.get()) {
+                        cleanupAllSlotFiles(candidateSlotFiles, writtenSlotFiles)
+                        sendResult(
+                            replyTo = replyTo,
+                            success = false,
+                            outPngPath = "",
+                            errorMsg = "Cancelled",
+                            elapsedMs = SystemClock.elapsedRealtime() - t0,
+                            cancelled = true,
+                            batchResultsJson = outResults.toString(),
+                        )
+                        return@launch
+                    }
                     val outFile = raw.outFile
                     val hasOutput = raw.genRc == 0 && outFile.isFile && outFile.length() > 8L
                     // Defense-in-depth hard zero-mask Snapback lock ONLY (featherPx = 0 so native
@@ -507,7 +546,7 @@ class HarmonyImageService : Service() {
                 )
             } catch (ce: CancellationException) {
                 closeNativeIfOpened()
-                cleanupWrittenSlotFiles(writtenSlotFiles)
+                cleanupAllSlotFiles(candidateSlotFiles, writtenSlotFiles)
                 sendResult(
                     replyTo = replyTo,
                     success = false,
@@ -519,7 +558,7 @@ class HarmonyImageService : Service() {
                 throw ce
             } catch (t: Throwable) {
                 closeNativeIfOpened()
-                cleanupWrittenSlotFiles(writtenSlotFiles)
+                cleanupAllSlotFiles(candidateSlotFiles, writtenSlotFiles)
                 sendResult(
                     replyTo = replyTo,
                     success = false,
@@ -532,9 +571,11 @@ class HarmonyImageService : Service() {
                 for (f in serviceRescaledTempFiles) {
                     runCatching { if (f.isFile) f.delete() }
                 }
+                cleanupLatch.countDown()
+                activeCleanupLatch.compareAndSet(cleanupLatch, null)
                 // Only self-kill if this job is still the active generation owner!
                 if (activeGenerationId.compareAndSet(myGenId, 0L)) {
-                    scheduleSelfKill(delayMs = 75L)
+                    scheduleSelfKill(delayMs = POST_CLEANUP_SELF_KILL_DELAY_MS, awaitActiveCleanup = false)
                 }
             }
         }
@@ -588,20 +629,27 @@ class HarmonyImageService : Service() {
         runCatching { target.send(msg) }
     }
 
-    private fun scheduleSelfKill(delayMs: Long) {
+    private fun scheduleSelfKill(delayMs: Long, awaitActiveCleanup: Boolean = false) {
         if (!killingSelf.compareAndSet(false, true)) return
-        spawnDetachedSelfKill(delayMs)
+        spawnDetachedSelfKill(delayMs = delayMs, awaitActiveCleanup = awaitActiveCleanup)
     }
 
     /**
      * Runs delayed process self-kill on a detached JVM daemon thread immune to `scope.cancel()`
-     * in `onDestroy()`, guaranteeing `:image` never lingers with leaked native allocations.
+     * in `onDestroy()`, waiting briefly for active cleanup (`rawSlotOutcomes` / Incognito PNGs /
+     * native close) before terminating `:image` so cleanup is never aborted mid-flight (#240.3).
      */
-    private fun spawnDetachedSelfKill(delayMs: Long) {
+    private fun spawnDetachedSelfKill(delayMs: Long, awaitActiveCleanup: Boolean) {
+        val cleanupLatch = if (awaitActiveCleanup) activeCleanupLatch.get() else null
         Thread(
             {
+                if (cleanupLatch != null) {
+                    runCatching { cleanupLatch.await(ACTIVE_CLEANUP_AWAIT_MS, TimeUnit.MILLISECONDS) }
+                }
                 runCatching { Thread.sleep(delayMs.coerceAtLeast(0L)) }
-                closeNativeIfOpened()
+                if (!HarmonyImageNative.hasInFlightNativeCall()) {
+                    closeNativeIfOpened(awaitCompletion = true)
+                }
                 runCatching { stopSelf() }
                 Process.killProcess(Process.myPid())
             },
@@ -620,6 +668,9 @@ class HarmonyImageService : Service() {
 
         private const val MAX_PREVIEW_IPC_BYTES = 196_608 // Keep Binder transaction safely tiny
         const val MAX_BATCH_SLOTS = 2
+        internal const val IDLE_UNBIND_SELF_KILL_DELAY_MS = 50L
+        internal const val POST_CLEANUP_SELF_KILL_DELAY_MS = 75L
+        internal const val ACTIVE_CLEANUP_AWAIT_MS = 1_500L
 
         const val KEY_DIT_PATH = "dit_path"
         const val KEY_TE_PATH = "te_path"
@@ -796,6 +847,39 @@ class HarmonyImageService : Service() {
         const val KEY_CANCELLED = "cancelled"
         const val KEY_ERROR_MSG = "error_msg"
         const val KEY_ELAPSED_MS = "elapsed_ms"
+
+        internal fun computeBatchProgress(
+            slotSteps: List<Int>,
+            slotIndex: Int,
+            currentSlotStep: Int,
+            reportedSlotTotal: Int,
+        ): Pair<Int, Int> {
+            val effectiveSlotTotal = reportedSlotTotal.coerceAtLeast(1)
+            if (slotSteps.isEmpty() || slotIndex !in slotSteps.indices) {
+                return currentSlotStep.coerceIn(0, effectiveSlotTotal) to effectiveSlotTotal
+            }
+            var completedBefore = 0
+            var grandTotal = 0
+            for (i in slotSteps.indices) {
+                val stepsForSlot = if (i == slotIndex) effectiveSlotTotal else slotSteps[i].coerceAtLeast(1)
+                if (i < slotIndex) completedBefore += stepsForSlot
+                grandTotal += stepsForSlot
+            }
+            val safeGrandTotal = grandTotal.coerceAtLeast(1)
+            val safeStep = (completedBefore + currentSlotStep.coerceIn(0, effectiveSlotTotal))
+                .coerceIn(0, safeGrandTotal)
+            return safeStep to safeGrandTotal
+        }
+
+        internal fun cleanupAllSlotFiles(
+            candidateFiles: Collection<File>,
+            writtenFiles: Collection<File>,
+        ) {
+            val all = LinkedHashSet<File>(candidateFiles.size + writtenFiles.size)
+            all.addAll(candidateFiles)
+            all.addAll(writtenFiles)
+            cleanupWrittenSlotFiles(all)
+        }
 
         internal fun cleanupWrittenSlotFiles(files: Collection<File>) {
             for (f in files) {

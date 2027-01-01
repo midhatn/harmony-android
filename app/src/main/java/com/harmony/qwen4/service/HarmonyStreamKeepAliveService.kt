@@ -10,8 +10,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -22,6 +25,7 @@ import com.harmony.qwen4.engine.BackgroundFreezeDetector
 import com.harmony.qwen4.engine.BoundedWakeLockGracePolicy
 import com.harmony.qwen4.engine.ServiceGenerationFence
 import com.harmony.qwen4.engine.TeardownWakeLockGraceGuard
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Pure JVM-testable lifecycle coordinator for [HarmonyStreamKeepAliveService] (`[P1-5]` / Round-2 `[P1-1]`).
@@ -250,10 +254,88 @@ class KeepAliveLifecycleCoordinator {
  * bounded `5 min` partial wake lock only while streaming, and tears down cleanly the instant
  * generation finishes or aborts. Zero additional Play permissions (`PLAY_PERMS = 12`).
  */
+/**
+ * Pure JVM-testable bounded wake-lock renewal controller for [HarmonyStreamKeepAliveService] (#330).
+ *
+ * Ensures streams exceeding the bounded 5-minute `WAKELOCK_TIMEOUT_MS` window (e.g. deep research
+ * or multi-step agent loops) periodically renew the partial wake lock with a bounded timeout both
+ * on emitted stream pieces and on periodic timer ticks, without ever calling unbounded `acquire()`
+ * or hammering PowerManager on every token.
+ */
+internal class StreamWakeLockRenewer(
+    private val clockMs: () -> Long = { SystemClock.elapsedRealtime() },
+    val timeoutMs: Long = HarmonyStreamKeepAliveService.WAKELOCK_TIMEOUT_MS,
+    val renewIntervalMs: Long = HarmonyStreamKeepAliveService.WAKELOCK_RENEW_INTERVAL_MS,
+) {
+    private val lock = Any()
+    private var lastAcquireElapsedMs: Long = Long.MIN_VALUE
+
+    fun renewIfNeeded(
+        activeRefCount: Int,
+        isHeld: Boolean,
+        force: Boolean = false,
+        acquireBounded: (timeoutMs: Long) -> Unit,
+    ): Boolean = synchronized(lock) {
+        if (activeRefCount <= 0) return@synchronized false
+        val nowMs = clockMs()
+        if (!shouldRenew(
+                isHeld = isHeld,
+                activeRefCount = activeRefCount,
+                nowElapsedMs = nowMs,
+                lastAcquireElapsedMs = lastAcquireElapsedMs,
+                force = force,
+                renewIntervalMs = renewIntervalMs,
+            )
+        ) {
+            return@synchronized false
+        }
+        acquireBounded(timeoutMs.coerceAtLeast(1L))
+        lastAcquireElapsedMs = nowMs
+        true
+    }
+
+    fun reset() = synchronized(lock) {
+        lastAcquireElapsedMs = Long.MIN_VALUE
+    }
+
+    companion object {
+        fun shouldRenew(
+            isHeld: Boolean,
+            activeRefCount: Int,
+            nowElapsedMs: Long,
+            lastAcquireElapsedMs: Long,
+            force: Boolean = false,
+            renewIntervalMs: Long = HarmonyStreamKeepAliveService.WAKELOCK_RENEW_INTERVAL_MS,
+        ): Boolean {
+            if (activeRefCount <= 0) return false
+            if (force || !isHeld || lastAcquireElapsedMs == Long.MIN_VALUE) return true
+            if (nowElapsedMs < lastAcquireElapsedMs) return true
+            return (nowElapsedMs - lastAcquireElapsedMs) >= renewIntervalMs.coerceAtLeast(1L)
+        }
+    }
+}
+
 class HarmonyStreamKeepAliveService : Service() {
 
+    private val wakeLockLock = Any()
     private var wakeLock: PowerManager.WakeLock? = null
     private var teardownGraceWakeLock: PowerManager.WakeLock? = null
+    private val wakeLockRenewer = StreamWakeLockRenewer()
+    private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
+    private var wakeLockRenewScheduled: Boolean = false
+
+    private val wakeLockRenewRunnable = object : Runnable {
+        override fun run() {
+            val keepScheduling = synchronized(wakeLockLock) {
+                wakeLockRenewScheduled = false
+                activeServiceRef.get() === this@HarmonyStreamKeepAliveService &&
+                    lifecycleCoordinator.currentRefCount > 0
+            }
+            if (!keepScheduling) return
+            renewBoundedWakeLockIfDue(force = false)
+            scheduleNextWakeLockRenewal()
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -289,6 +371,7 @@ class HarmonyStreamKeepAliveService : Service() {
                     acquireBounded = { timeoutMs -> acquireTeardownGraceWakeLock(timeoutMs) },
                     release = { releaseTeardownGraceWakeLock() },
                 ) {
+                    unregisterActiveWakeLockHooks()
                     releaseWakeLock()
                     runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
                     stopSelfResult(startId)
@@ -296,12 +379,16 @@ class HarmonyStreamKeepAliveService : Service() {
             },
         )
         if (stayedActive) {
+            activeServiceRef.set(this)
+            activeWakeLockRenewHook.set { force -> renewBoundedWakeLockIfDue(force = force) }
             acquireBoundedWakeLock()
+            scheduleNextWakeLockRenewal()
         }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        unregisterActiveWakeLockHooks()
         releaseWakeLock()
         releaseTeardownGraceWakeLock()
         val appCtx = applicationContext
@@ -320,22 +407,66 @@ class HarmonyStreamKeepAliveService : Service() {
         super.onDestroy()
     }
 
+    private fun unregisterActiveWakeLockHooks() {
+        if (activeServiceRef.compareAndSet(this, null)) {
+            activeWakeLockRenewHook.set(null)
+        }
+        cancelScheduledWakeLockRenewal()
+    }
+
+    private fun scheduleNextWakeLockRenewal() {
+        synchronized(wakeLockLock) {
+            if (activeServiceRef.get() !== this || lifecycleCoordinator.currentRefCount <= 0) return
+            if (wakeLockRenewScheduled) {
+                runCatching { mainHandler.removeCallbacks(wakeLockRenewRunnable) }
+            }
+            wakeLockRenewScheduled = runCatching {
+                mainHandler.postDelayed(wakeLockRenewRunnable, WAKELOCK_RENEW_INTERVAL_MS)
+            }.getOrDefault(false)
+        }
+    }
+
+    private fun cancelScheduledWakeLockRenewal() {
+        synchronized(wakeLockLock) {
+            if (wakeLockRenewScheduled) {
+                wakeLockRenewScheduled = false
+                runCatching { mainHandler.removeCallbacks(wakeLockRenewRunnable) }
+            }
+        }
+    }
+
     private fun acquireBoundedWakeLock() {
-        runCatching {
-            val wl = wakeLock ?: (getSystemService(Context.POWER_SERVICE) as? PowerManager)
-                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HarmonyQwen4::ActiveStreamKeepAlive")
-                ?.apply { setReferenceCounted(false) }
-                ?.also { wakeLock = it }
-            if (wl != null) {
-                wl.acquire(WAKELOCK_TIMEOUT_MS)
+        renewBoundedWakeLockIfDue(force = true)
+    }
+
+    private fun renewBoundedWakeLockIfDue(force: Boolean) {
+        synchronized(wakeLockLock) {
+            if (activeServiceRef.get() !== this || lifecycleCoordinator.currentRefCount <= 0) return
+            runCatching {
+                val wl = wakeLock ?: (getSystemService(Context.POWER_SERVICE) as? PowerManager)
+                    ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "HarmonyQwen4::ActiveStreamKeepAlive")
+                    ?.apply { setReferenceCounted(false) }
+                    ?.also { wakeLock = it }
+                if (wl != null) {
+                    wakeLockRenewer.renewIfNeeded(
+                        activeRefCount = lifecycleCoordinator.currentRefCount,
+                        isHeld = wl.isHeld,
+                        force = force,
+                    ) { boundedMs ->
+                        wl.acquire(boundedMs)
+                    }
+                }
             }
         }
     }
 
     private fun releaseWakeLock() {
-        runCatching {
-            if (wakeLock?.isHeld == true) {
-                wakeLock?.release()
+        synchronized(wakeLockLock) {
+            wakeLockRenewer.reset()
+            runCatching {
+                if (wakeLock?.isHeld == true) {
+                    wakeLock?.release()
+                }
             }
         }
     }
@@ -385,6 +516,7 @@ class HarmonyStreamKeepAliveService : Service() {
         const val CHANNEL_ID = "harmony_active_stream_fgs"
         const val NOTIF_ID = 4109
         const val WAKELOCK_TIMEOUT_MS = 5L * 60L * 1000L
+        const val WAKELOCK_RENEW_INTERVAL_MS = 2L * 60L * 1000L
         const val TEARDOWN_WAKELOCK_GRACE_MS = BoundedWakeLockGracePolicy.TEARDOWN_GRACE_MS
 
         const val ACTION_START = "com.harmony.qwen4.action.START_STREAM_KEEPALIVE"
@@ -397,6 +529,8 @@ class HarmonyStreamKeepAliveService : Service() {
         internal val lifecycleCoordinator = KeepAliveLifecycleCoordinator()
         internal val teardownGraceGuard = TeardownWakeLockGraceGuard(TEARDOWN_WAKELOCK_GRACE_MS)
         internal val backgroundFreezeDetector = BackgroundFreezeDetector()
+        private val activeServiceRef = AtomicReference<HarmonyStreamKeepAliveService?>(null)
+        internal val activeWakeLockRenewHook = AtomicReference<((force: Boolean) -> Unit)?>(null)
 
         @Volatile
         private var lastConversationTitle: String = ""
@@ -404,9 +538,16 @@ class HarmonyStreamKeepAliveService : Service() {
         @Volatile
         private var lastIsArabic: Boolean = false
 
-        /** Records an emitted stream token/chunk so [backgroundFreezeDetector] distinguishes healthy background progress from silent OEM pauses. */
+        /**
+         * Records an emitted stream token/chunk so [backgroundFreezeDetector] distinguishes healthy
+         * background progress from silent OEM pauses, and renews the bounded partial wake lock when
+         * active streams exceed [WAKELOCK_RENEW_INTERVAL_MS] (#330).
+         */
         fun recordStreamPiece(pieceCount: Long = 1L) {
             backgroundFreezeDetector.onStreamPiece(pieceCount)
+            if (lifecycleCoordinator.currentRefCount > 0) {
+                activeWakeLockRenewHook.get()?.invoke(false)
+            }
         }
 
         /** Marks the UI as backgrounded for silent OEM background-freeze tracking (`[B4]`). */
@@ -458,7 +599,7 @@ class HarmonyStreamKeepAliveService : Service() {
             lastIsArabic = isArabic
             backgroundFreezeDetector.onStreamStarted()
             val appCtx = context.applicationContext
-            return lifecycleCoordinator.acquire {
+            val ok = lifecycleCoordinator.acquire {
                 ContextCompat.startForegroundService(
                     appCtx,
                     buildStartIntent(
@@ -470,6 +611,11 @@ class HarmonyStreamKeepAliveService : Service() {
                 )
                 true
             }
+            // Refresh the bounded 5-min window when an overlapping stream joins an already-promoted FGS (#330).
+            if (ok && lifecycleCoordinator.isForegroundPromoted) {
+                activeWakeLockRenewHook.get()?.invoke(true)
+            }
+            return ok
         }
 
         fun release(context: Context) {
