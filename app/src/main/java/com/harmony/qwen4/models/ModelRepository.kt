@@ -135,12 +135,20 @@ class ModelRepository(private val context: Context) {
 
     suspend fun fetchRemoteCatalog(): Pair<List<ModelArtifact>, String?> = withContext(Dispatchers.IO) {
         try {
-            val urls = listOf(ModelCatalog.MANIFEST_URL, ModelCatalog.SHA256SUMS_URL)
+            // Dual-repo allowlist resolution: try Harmony v5.0 hub first, seamlessly falling back
+            // to immutable read-only MidhatN/Harmony-v4 (zero lockout for existing v4.2.2 users).
+            val candidates = listOf(
+                ModelCatalog.V5_MANIFEST_URL to ModelCatalog.HF_V5_REPO_ID,
+                ModelCatalog.V5_SHA256SUMS_URL to ModelCatalog.HF_V5_REPO_ID,
+                ModelCatalog.MANIFEST_URL to ModelCatalog.HF_V4_LEGACY_REPO_ID,
+                ModelCatalog.SHA256SUMS_URL to ModelCatalog.HF_V4_LEGACY_REPO_ID,
+            )
             var lastCode = 0
-            for (manifestUrl in urls) {
+            for ((manifestUrl, fallbackRepo) in candidates) {
+                if (!ModelCatalog.isAllowedDownloadUrl(manifestUrl)) continue
                 val req = Request.Builder()
                     .url(manifestUrl)
-                    .header("User-Agent", "HarmonyQwen4-Android/4.0")
+                    .header("User-Agent", "HarmonyQwen4-Android/5.0")
                     .get()
                     .build()
                 val call = httpClient.newCall(req)
@@ -152,7 +160,10 @@ class ModelRepository(private val context: Context) {
                         if (resp.isSuccessful) {
                             val body = HarmonyApiClient.readBoundedBodyString(resp, MAX_MANIFEST_BODY_BYTES).orEmpty()
                             if (body.isNotBlank()) {
-                                return@withContext ModelCatalog.parseManifestJson(body) to null
+                                val parsed = ModelCatalog.parseManifestJson(body, fallbackHfRepoId = fallbackRepo)
+                                if (parsed.isNotEmpty()) {
+                                    return@withContext parsed to null
+                                }
                             }
                         } else {
                             lastCode = resp.code
@@ -163,12 +174,83 @@ class ModelRepository(private val context: Context) {
                 }
             }
             val detail = if (lastCode > 0) "Manifest HTTP $lastCode" else "Empty manifest"
-            ModelCatalog.defaultArtifacts to "$detail; using built-in MidhatN/Harmony-v4 catalog."
+            ModelCatalog.defaultArtifacts to "$detail; using built-in catalog."
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
             ModelCatalog.defaultArtifacts to "Offline or unreachable (${t.message ?: "network"}); using built-in catalog."
         }
+    }
+
+    /**
+     * Fetches and fail-closed validates `MidhatN/Harmony-v5/harmony_v5_core_pack.json`
+     * (`harmony_core_pack_manifest_v2`), returning `null` if offline, 404, or incompatible with
+     * this APK's `min_engine_version` / `format_features` so callers keep the live `v4.1` fallback.
+     */
+    suspend fun fetchV5CorePackManifest(): HarmonyCorePackSpec? = withContext(Dispatchers.IO) {
+        try {
+            val manifestUrl = HarmonyPackCatalog.V5_TARGET_MANIFEST_URL
+            if (!ModelCatalog.isAllowedDownloadUrl(manifestUrl)) return@withContext null
+            val req = Request.Builder()
+                .url(manifestUrl)
+                .header("User-Agent", "HarmonyQwen4-Android/5.0")
+                .get()
+                .build()
+            val call = httpClient.newCall(req)
+            val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
+                if (cause != null) call.cancel()
+            }
+            try {
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) return@withContext null
+                    val body = HarmonyApiClient.readBoundedBodyString(resp, MAX_MANIFEST_BODY_BYTES).orEmpty()
+                    if (body.isBlank()) return@withContext null
+                    HarmonyPackCatalog.parseCorePackManifestJson(body)?.takeIf { it.isLiveDownloadable }
+                }
+            } finally {
+                cancelHandle.dispose()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Auto-removes legacy OpenRAIL-M (`supertonic3_q8.q4aud`, `BIGSCIENCE_OPEN_RAIL_M.txt`) and
+     * WIDER-FACE (`yunet_q8.q4aud`) weights on v5.0 startup and upgrade flows.
+     */
+    fun runV5LicenseCleanup(): LegacyLicenseCleanupReport {
+        val audioDir = File(context.noBackupFilesDir, AudioModelCatalog.AUDIO_MODELS_SUBDIR)
+        return StoragePreflight.purgeLegacyForbiddenLicenseArtifacts(
+            modelsRootDir = modelsDir,
+            audioSubdir = audioDir,
+            extraWritableDirs = listOf(context.filesDir, context.noBackupFilesDir),
+        )
+    }
+
+    fun planV4ToV5Upgrade(
+        targetSpec: HarmonyCorePackSpec,
+        activeFilenames: Set<String> = emptySet(),
+    ): V4ToV5UpgradePlan {
+        val summary = getStorageSummary(activeFilenames)
+        return StoragePreflight.planV4ToV5Upgrade(
+            localFiles = listLocalFiles(),
+            targetV5Artifacts = targetSpec.toModelArtifacts(),
+            availableBytes = summary.freeBytes,
+            replacesLegacyFiles = targetSpec.replacesLegacyFiles,
+        )
+    }
+
+    fun commitAtomicV4ToV5Reclaim(targetSpec: HarmonyCorePackSpec): V4ToV5ReclaimResult {
+        val audioDir = File(context.noBackupFilesDir, AudioModelCatalog.AUDIO_MODELS_SUBDIR)
+        return StoragePreflight.commitAtomicV4ToV5Reclaim(
+            modelsRootDir = modelsDir,
+            audioSubdir = audioDir,
+            targetV5Artifacts = targetSpec.toModelArtifacts(),
+            replacesLegacyFiles = targetSpec.replacesLegacyFiles,
+        )
     }
 
     fun listLocalFiles(extraExternalDir: String = ""): List<LocalModelFile> {
@@ -211,9 +293,10 @@ class ModelRepository(private val context: Context) {
         activeFilenames: Set<String> = emptySet(),
         includePausedResumable: Boolean = false,
     ): Pair<Int, Long> {
+        val licenseCleanup = runV5LicenseCleanup()
         val orphans = listOrphanTempFiles(activeFilenames, includePausedResumable = includePausedResumable)
-        var count = 0
-        var freed = 0L
+        var count = licenseCleanup.deletedFilenames.size
+        var freed = licenseCleanup.freedBytes
         for (f in orphans) {
             val sz = if (f.name.endsWith(".part")) {
                 ResumableHttpDownloader.estimateDownloadedBytes(f)
@@ -1669,9 +1752,12 @@ class ModelRepository(private val context: Context) {
         ): PairedLocalArtifacts {
             val complete = files.filter { !it.isPartial }
             val trunks = complete.filter { it.role == ModelRole.TRUNK }
-            // PR #193 P2-2 polish: deterministically prefer v4.1 Core trunk over legacy V8/V7 trunks
-            // when multiple trunks coexist in models/ without an explicit selectedTrunkFilename.
+            // Prefer Harmony v5.0 trunk when verified on disk, cleanly falling back to runnable v4.1
+            // Core trunk (zero lockout across in-place v4.2.2 -> v5.0 upgrades).
             val trunk = trunks.firstOrNull { it.file.name == selectedTrunkFilename }
+                ?: trunks
+                    .filter { ModelCatalog.isV50GenerationFilename(it.file.name) }
+                    .maxByOrNull { it.file.name.lowercase(Locale.ROOT) }
                 ?: trunks.firstOrNull { it.file.name.equals(ModelCatalog.V8_TRUNK_FILENAME, ignoreCase = true) }
                 ?: trunks
                     .filter { ModelCatalog.isV41GenerationFilename(it.file.name) }
@@ -1693,6 +1779,10 @@ class ModelRepository(private val context: Context) {
 
             val drafters = complete.filter { it.role == ModelRole.DFLASH2 }
             val dflash = when (gen) {
+                ModelGeneration.V50 -> drafters.firstOrNull { ModelCatalog.isV50GenerationFilename(it.file.name) }
+                    ?: drafters.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V50 }
+                    ?: drafters.firstOrNull { it.file.name.equals(ModelCatalog.V8_DFLASH2_FILENAME, ignoreCase = true) }
+                    ?: drafters.firstOrNull()
                 ModelGeneration.V8 -> drafters.firstOrNull { it.file.name.equals(ModelCatalog.V8_DFLASH2_FILENAME, ignoreCase = true) }
                     ?: drafters.firstOrNull { ModelCatalog.isV41GenerationFilename(it.file.name) }
                     ?: drafters.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V8 }
@@ -1715,11 +1805,15 @@ class ModelRepository(private val context: Context) {
 
             val vision = complete.firstOrNull { it.role == ModelRole.VISION }
 
-            // Fail-closed generation matching for .q4sc dense attention overlays (never mix V4/V5-A/V6-B/V7/V8
+            // Fail-closed generation matching for .q4sc dense attention overlays (never mix V4/V5-A/V6-B/V7/V8/V50
             // and never conflate lm_head_2bit_fwht128_v6b.q4sc with Swift attention overlays!)
             val overlays = complete.filter { it.role == ModelRole.OVERLAY }
             val swiftOverlays = overlays.filter { !it.file.name.contains("lm_head", ignoreCase = true) }
             val overlay = when (gen) {
+                ModelGeneration.V50 -> swiftOverlays.firstOrNull {
+                    val og = ModelCatalog.detectGeneration(it.file.name)
+                    og == ModelGeneration.V50 || og == ModelGeneration.SHARED
+                }
                 ModelGeneration.V8 -> swiftOverlays.firstOrNull {
                     val og = ModelCatalog.detectGeneration(it.file.name)
                     og == ModelGeneration.V8 || og == ModelGeneration.SHARED
@@ -1743,6 +1837,11 @@ class ModelRepository(private val context: Context) {
                 ModelGeneration.SHARED -> swiftOverlays.firstOrNull()
             }
             val lmHeadW2Overlay = when (gen) {
+                ModelGeneration.V50 -> overlays.firstOrNull {
+                    val og = ModelCatalog.detectGeneration(it.file.name)
+                    it.file.name.contains("lm_head", ignoreCase = true) &&
+                        (og == ModelGeneration.V50 || og == ModelGeneration.SHARED)
+                }
                 ModelGeneration.V8 -> overlays.firstOrNull {
                     val og = ModelCatalog.detectGeneration(it.file.name)
                     it.file.name.contains("lm_head", ignoreCase = true) &&

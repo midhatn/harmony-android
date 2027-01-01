@@ -36,7 +36,7 @@ enum class ModelRole(val wire: String, val label: String) {
                 "quran", "hqur" -> return QURAN_DB
                 "ple_warmseed", "engram_warmseed" -> return WARMSEED
                 "frspec_vocab", "expert_perm", "vocab_perm", "expert_profile", "routing_profile", "ace_gsp", "q4ac" -> return PROFILE
-                "smart_turn", "voice" -> return AUDIO_PACK
+                "smart_turn", "voice", "tilawa", "tilawa_stream", "tilawa_verifier", "tilawa_ref" -> return AUDIO_PACK
                 "image" -> return IMAGE_PACK
             }
             val lower = filename.trim().lowercase()
@@ -58,7 +58,9 @@ enum class ModelRole(val wire: String, val label: String) {
                 lower.endsWith(".q4aud") ||
                     lower.endsWith(".q4aud.json") ||
                     lower.endsWith(".q4aud.manifest.json") ||
-                    lower.endsWith(".q4st") -> AUDIO_PACK
+                    lower.endsWith(".q4st") ||
+                    lower.endsWith(".tflite") ||
+                    lower == "tilawa_ref_v6_45.json" -> AUDIO_PACK
                 lower.endsWith(".q4rf") -> REFLEX
                 lower.endsWith(".q4vo") || lower.endsWith(".q4vlocr") || lower.endsWith(".q4ocr") -> OCR_PACK
                 lower.endsWith(".q4qr") || lower.endsWith(".q4qr.manifest.json") -> QURAN_DB
@@ -70,6 +72,7 @@ enum class ModelRole(val wire: String, val label: String) {
 }
 
 enum class ModelGeneration(val label: String) {
+    V50("Harmony v5.0"),
     V8("Harmony V8"),
     V7("Harmony V7"),
     V6B("Harmony V6-B"),
@@ -117,11 +120,13 @@ data class ModelArtifact(
     val companionSha256: String = "",
     val generation: ModelGeneration = ModelCatalog.detectGeneration(filename),
     val remoteRelativePath: String = "",
+    val hfRepoId: String = ModelCatalog.HF_REPO_ID,
 ) {
     val downloadUrl: String
         get() {
             val cleanRel = remoteRelativePath.trim().trimStart('/')
-            return "${ModelCatalog.HF_BASE_URL}${cleanRel.ifBlank { filename }}"
+            val baseUrl = ModelCatalog.hfBaseUrlForRepoOrNull(hfRepoId) ?: ModelCatalog.HF_BASE_URL
+            return "$baseUrl${cleanRel.ifBlank { filename }}"
         }
 
     val candidateUrls: List<String>
@@ -149,23 +154,62 @@ data class ModelArtifact(
                     cand.takeIf { ModelCatalog.isAllowedDownloadUrl(it) }
                 },
                 remoteRelativePath = compRel,
+                hfRepoId = hfRepoId,
             )
         }
 }
 
 /**
- * Single source of truth for Harmony v4.0.0 model downloads:
- * exclusively `https://huggingface.co/MidhatN/Harmony-v4/resolve/main/`
- * (plus strictly allowlisted official GitHub Release HTTPS mirrors verifying the exact same SHA-256).
+ * Dual-repo source of truth for Harmony v5.0 model downloads:
+ * - Primary `v5.0` hub: `https://huggingface.co/MidhatN/Harmony-v5/resolve/main/`
+ * - Immutable read-only `v4` legacy hub (zero-lockout `v4.1` trunk fallback):
+ *   `https://huggingface.co/MidhatN/Harmony-v4/resolve/main/`
+ * (plus strictly allowlisted `hf-mirror.com` and official GitHub Release HTTPS mirrors verifying
+ * the exact same 64-hex SHA-256).
  */
 object ModelCatalog {
-    const val HF_REPO_ID = "MidhatN/Harmony-v4"
-    const val HF_BASE_URL = "https://huggingface.co/MidhatN/Harmony-v4/resolve/main/"
-    const val HF_MIRROR_BASE_URL = "https://hf-mirror.com/MidhatN/Harmony-v4/resolve/main/"
+    const val HF_V5_REPO_ID = "MidhatN/Harmony-v5"
+    const val HF_V5_BASE_URL = "https://huggingface.co/MidhatN/Harmony-v5/resolve/main/"
+    const val HF_V5_MIRROR_BASE_URL = "https://hf-mirror.com/MidhatN/Harmony-v5/resolve/main/"
+    const val V5_MANIFEST_URL = "${HF_V5_BASE_URL}manifest.json"
+    const val V5_SHA256SUMS_URL = "${HF_V5_BASE_URL}manifests/SHA256SUMS.json"
+
+    const val HF_V4_LEGACY_REPO_ID = "MidhatN/Harmony-v4"
+    const val HF_V4_LEGACY_BASE_URL = "https://huggingface.co/MidhatN/Harmony-v4/resolve/main/"
+    const val HF_V4_LEGACY_MIRROR_BASE_URL = "https://hf-mirror.com/MidhatN/Harmony-v4/resolve/main/"
+
+    // Built-in verified v4.1 Core fallback pins resolve strictly against immutable MidhatN/Harmony-v4
+    // until Harmony v5.0 Core weights are published on MidhatN/Harmony-v5 (zero dead 404 URLs).
+    const val HF_REPO_ID = HF_V4_LEGACY_REPO_ID
+    const val HF_BASE_URL = HF_V4_LEGACY_BASE_URL
+    const val HF_MIRROR_BASE_URL = HF_V4_LEGACY_MIRROR_BASE_URL
     const val MANIFEST_URL = "${HF_BASE_URL}manifest.json"
     const val SHA256SUMS_URL = "${HF_BASE_URL}manifests/SHA256SUMS.json"
     const val GITHUB_REPO_URL = "https://github.com/midhatn/harmony-hexagon-v81"
     const val ANDROID_REPO_URL = "https://github.com/midhatn/harmony-android"
+
+    val ALLOWED_HF_REPOS: Set<String> = setOf(
+        HF_V5_REPO_ID,
+        HF_V4_LEGACY_REPO_ID,
+    )
+
+    fun isAllowedHfRepo(repoId: String): Boolean = repoId.trim() in ALLOWED_HF_REPOS
+
+    fun hfBaseUrlForRepoOrNull(repoId: String): String? = when (repoId.trim()) {
+        HF_V5_REPO_ID -> HF_V5_BASE_URL
+        HF_V4_LEGACY_REPO_ID -> HF_V4_LEGACY_BASE_URL
+        else -> null
+    }
+
+    fun hfBaseUrlForRepo(repoId: String): String =
+        hfBaseUrlForRepoOrNull(repoId)
+            ?: throw IllegalArgumentException("Untrusted HuggingFace repo rejected: '$repoId'")
+
+    fun hfMirrorBaseUrlForRepoOrNull(repoId: String): String? = when (repoId.trim()) {
+        HF_V5_REPO_ID -> HF_V5_MIRROR_BASE_URL
+        HF_V4_LEGACY_REPO_ID -> HF_V4_LEGACY_MIRROR_BASE_URL
+        else -> null
+    }
 
     // =========================================================================
     // Harmony v4.1.0 Official MidhatN/Harmony-v4 Core Artifacts (Option 1)
@@ -484,6 +528,17 @@ object ModelCatalog {
         else -> ENGRAM_Q4_FILENAME
     }
 
+    fun isV50GenerationFilename(filename: String): Boolean {
+        val f = filename.lowercase(Locale.ROOT)
+        if (f.contains("v5a") || f.contains("v5_ac") || f.contains("v5-ac")) return false
+        return f.contains("_v50") || f.contains("-v50") || f.startsWith("v50_") || f.startsWith("v50-") ||
+            f.contains(".v50") || f.contains("v50.") || f.contains("v5.0") ||
+            f.contains("harmony_v50") || f.contains("harmony-v50") ||
+            f.contains("harmony_v5.") || f.contains("harmony-v5.") ||
+            f.contains("harmony_v5-") || f.contains("harmony-v5-") ||
+            f.contains("harmony_v5_") || f.contains("harmony-v5_")
+    }
+
     fun isV41GenerationFilename(filename: String): Boolean {
         val f = filename.lowercase(Locale.ROOT)
         return f.contains("_v41") || f.contains("-v41") || f.startsWith("v41_") || f.startsWith("v41-") ||
@@ -494,6 +549,7 @@ object ModelCatalog {
     fun detectGeneration(filename: String): ModelGeneration {
         val f = filename.lowercase(Locale.ROOT)
         return when {
+            isV50GenerationFilename(f) -> ModelGeneration.V50
             isV41GenerationFilename(f) -> ModelGeneration.V8
             f.contains("_v8") || f.contains("-v8") || f.startsWith("v8_") || f.startsWith("v8-") ||
                 f.contains(".v8") || f.contains("v8.") || f.contains("harmony_v8") || f.contains("harmony-v8") ->
@@ -509,22 +565,27 @@ object ModelCatalog {
     }
 
     private val ALLOWED_HTTPS_PREFIXES: List<String> = listOf(
-        HF_BASE_URL,
-        HF_MIRROR_BASE_URL,
+        HF_V5_BASE_URL,
+        HF_V5_MIRROR_BASE_URL,
+        HF_V4_LEGACY_BASE_URL,
+        HF_V4_LEGACY_MIRROR_BASE_URL,
         "https://github.com/midhatn/harmony-hexagon-v81/releases/download/",
         "https://github.com/midhatn/harmony-android/releases/download/",
     )
 
     /**
-     * Derives the official `hf-mirror.com` failover URL for an official `MidhatN/Harmony-v4`
-     * Hugging Face download URL (`null` for non-HF or disallowed URLs). All bytes downloaded from
-     * any mirror remain strictly verified against Harmony's pinned 64-hex SHA-256.
+     * Derives the official `hf-mirror.com` failover URL for any allowlisted official Harmony
+     * Hugging Face download URL (`MidhatN/Harmony-v5` or immutable legacy `MidhatN/Harmony-v4`;
+     * returns `null` for non-HF or disallowed URLs). All bytes downloaded from any mirror remain
+     * strictly verified against Harmony's pinned 64-hex SHA-256.
      */
     fun deriveHfMirrorUrl(url: String): String? {
         val trimmed = url.trim()
-        if (!trimmed.startsWith(HF_BASE_URL)) return null
-        val rel = trimmed.removePrefix(HF_BASE_URL)
-        val candidate = "$HF_MIRROR_BASE_URL$rel"
+        val candidate = when {
+            trimmed.startsWith(HF_V5_BASE_URL) -> "$HF_V5_MIRROR_BASE_URL${trimmed.removePrefix(HF_V5_BASE_URL)}"
+            trimmed.startsWith(HF_V4_LEGACY_BASE_URL) -> "$HF_V4_LEGACY_MIRROR_BASE_URL${trimmed.removePrefix(HF_V4_LEGACY_BASE_URL)}"
+            else -> return null
+        }
         return candidate.takeIf { isAllowedDownloadUrl(it) }
     }
 
@@ -784,13 +845,15 @@ object ModelCatalog {
         if (installedTrunks.isEmpty()) return V4MigrationState(showBanner = false)
         val hasModernTrunk = installedTrunks.any {
             val g = detectGeneration(it.file.name)
-            g == ModelGeneration.V8 || g == ModelGeneration.V7 || g == ModelGeneration.V6B
+            g == ModelGeneration.V50 || g == ModelGeneration.V8 || g == ModelGeneration.V7 || g == ModelGeneration.V6B
         }
         if (hasModernTrunk) return V4MigrationState(showBanner = false)
         val legacyTrunk = installedTrunks.firstOrNull { detectGeneration(it.file.name) == ModelGeneration.V5A }
             ?: installedTrunks.firstOrNull { detectGeneration(it.file.name) == ModelGeneration.V4 }
             ?: return V4MigrationState(showBanner = false)
         val targetArt = catalog.firstOrNull {
+            it.role == ModelRole.TRUNK && detectGeneration(it.filename) == ModelGeneration.V50
+        } ?: catalog.firstOrNull {
             it.role == ModelRole.TRUNK && detectGeneration(it.filename) == ModelGeneration.V8
         } ?: catalog.firstOrNull {
             it.role == ModelRole.TRUNK && detectGeneration(it.filename) == ModelGeneration.V7
@@ -802,6 +865,7 @@ object ModelCatalog {
         val targetGen = detectGeneration(targetArt.filename)
         val legacyLabel = if (detectGeneration(legacyTrunk.file.name) == ModelGeneration.V5A) "V5-A" else "V4"
         val targetLabel = when (targetGen) {
+            ModelGeneration.V50 -> "v5.0"
             ModelGeneration.V8 -> "V8"
             ModelGeneration.V7 -> "V7"
             ModelGeneration.V6B -> "V6-B"
@@ -833,6 +897,8 @@ object ModelCatalog {
             it.role == ModelRole.OVERLAY && !it.filename.contains("lm_head", ignoreCase = true)
         }
         return when (gen) {
+            ModelGeneration.V50 -> overlays.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V50 }
+                ?: overlays.firstOrNull { detectGeneration(it.filename) == ModelGeneration.SHARED }
             ModelGeneration.V8 -> overlays.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V8 }
                 ?: overlays.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V7 }
                 ?: overlays.firstOrNull()
@@ -855,6 +921,11 @@ object ModelCatalog {
     fun resolveLmHeadW2OverlayForTrunk(trunkFilename: String, catalog: List<ModelArtifact>): ModelArtifact? {
         val gen = if (trunkFilename.isNotBlank()) detectGeneration(trunkFilename) else ModelGeneration.V8
         return when (gen) {
+            ModelGeneration.V50 -> catalog.firstOrNull {
+                it.role == ModelRole.OVERLAY &&
+                    it.filename.contains("lm_head", ignoreCase = true) &&
+                    (detectGeneration(it.filename) == ModelGeneration.V50 || detectGeneration(it.filename) == ModelGeneration.SHARED)
+            }
             ModelGeneration.V8 -> catalog.firstOrNull {
                 it.role == ModelRole.OVERLAY &&
                     it.filename.contains("lm_head", ignoreCase = true) &&
@@ -881,6 +952,10 @@ object ModelCatalog {
         val gen = if (trunkFilename.isNotBlank()) detectGeneration(trunkFilename) else ModelGeneration.V8
         val drafters = catalog.filter { it.role == ModelRole.DFLASH2 }
         return when (gen) {
+            ModelGeneration.V50 -> drafters.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V50 && it.recommended }
+                ?: drafters.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V50 }
+                ?: drafters.firstOrNull { it.recommended }
+                ?: drafters.firstOrNull()
             ModelGeneration.V8 -> drafters.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V8 && it.recommended }
                 ?: drafters.firstOrNull { detectGeneration(it.filename) == ModelGeneration.V8 }
                 ?: drafters.firstOrNull { it.recommended }
@@ -1023,8 +1098,11 @@ object ModelCatalog {
         }
 
         val trunk = catalog.firstOrNull {
-            it.role == ModelRole.TRUNK && it.recommended && it.filename.equals(V8_TRUNK_FILENAME, ignoreCase = true)
+            it.role == ModelRole.TRUNK && it.recommended && detectGeneration(it.filename) == ModelGeneration.V50
         }
+            ?: catalog.firstOrNull {
+                it.role == ModelRole.TRUNK && it.recommended && it.filename.equals(V8_TRUNK_FILENAME, ignoreCase = true)
+            }
             ?: catalog.firstOrNull { it.role == ModelRole.TRUNK && it.recommended }
             ?: catalog.firstOrNull { it.role == ModelRole.TRUNK }
         val tok = catalog.firstOrNull { it.role == ModelRole.TOKENIZER }
@@ -1098,11 +1176,15 @@ object ModelCatalog {
 
     /**
      * Parses `manifest.json` (array format) OR `manifests/SHA256SUMS.json` (`harmony_v4_sha256sums_v1`
-     * object-map format) from `MidhatN/Harmony-v4`, enforcing that every primary URL and optional
-     * mirror remains strictly on our official allowlist.
+     * / `harmony_v5_sha256sums_v2` object-map format) from `MidhatN/Harmony-v5` or immutable legacy
+     * `MidhatN/Harmony-v4`, enforcing that every primary URL and optional mirror remains strictly on
+     * our dual-repo official allowlist.
      */
-    fun parseManifestJson(json: String): List<ModelArtifact> {
+    fun parseManifestJson(json: String, fallbackHfRepoId: String = HF_REPO_ID): List<ModelArtifact> {
         val root = JSONObject(json)
+        val explicitRepo = root.optString("repository", root.optString("hf_repo", "")).trim()
+        val resolvedRepo = if (explicitRepo.isNotBlank()) explicitRepo else fallbackHfRepoId.trim()
+        val repoBaseUrl = hfBaseUrlForRepoOrNull(resolvedRepo) ?: return defaultArtifacts
         val arr: JSONArray? = root.optJSONArray("files") ?: root.optJSONArray("artifacts")
         val filesObj: JSONObject? = if (arr == null) root.optJSONObject("files") else null
         if (arr == null && filesObj == null) return defaultArtifacts
@@ -1113,7 +1195,7 @@ object ModelCatalog {
         fun ingestEntry(rawPath: String, item: JSONObject) {
             val safeRel = rawPath.trim().trimStart('/')
             if (safeRel.isBlank()) return
-            val url = "${HF_BASE_URL}$safeRel"
+            val url = "$repoBaseUrl$safeRel"
             if (!isAllowedDownloadUrl(url)) return
             val filename = sanitizeFilename(safeRel)
             val size = item.optLong("size_bytes", item.optLong("bytes", item.optLong("size", 0L))).coerceAtLeast(0L)
@@ -1181,6 +1263,7 @@ object ModelCatalog {
                 companionSizeBytes = compSize,
                 companionSha256 = compSha,
                 remoteRelativePath = safeRel,
+                hfRepoId = resolvedRepo,
             )
         }
 

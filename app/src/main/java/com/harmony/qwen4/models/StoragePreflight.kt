@@ -51,6 +51,61 @@ data class SupplementalShaVerifyResult(
     val errorMessage: String = "",
 )
 
+data class LegacyLicenseCleanupReport(
+    val deletedFilenames: List<String>,
+    val freedBytes: Long,
+)
+
+enum class V4ToV5UpgradeStrategy {
+    /** Every required v5.0 artifact is already installed on disk. */
+    ALREADY_ON_V5,
+
+    /**
+     * Sufficient free UFS space for delta download (`free >= delta + 256 MiB`): download &
+     * SHA-256 verify v5.0 alongside runnable v4.1 trunk, then atomically reclaim v4 files.
+     */
+    SHADOW_DOWNLOAD_THEN_ATOMIC_RECLAIM,
+
+    /**
+     * Free space is tight, but reclaiming retired non-trunk files (`Nuqta-0.8B`, `Reflex`,
+     * `Supertonic-3`, orphans) frees enough headroom without touching the runnable `v4.1` trunk.
+     */
+    PRE_RECLAIM_NON_TRUNK_THEN_SHADOW,
+
+    /**
+     * Tight 128 GB UFS device: requires explicit user confirmation to reclaim superseded v4.1
+     * trunk before downloading v5.0 (NEVER silently deletes a runnable trunk).
+     */
+    CONFIRM_TRUNK_RECLAIM_BEFORE_DOWNLOAD,
+
+    /** Not enough free space even after accounting for all reclaimable v4 files. */
+    INSUFFICIENT_STORAGE_EVEN_AFTER_RECLAIM,
+}
+
+data class V4ToV5UpgradePlan(
+    val strategy: V4ToV5UpgradeStrategy,
+    val reusableUnchangedFilenames: List<String>,
+    val reusableBytes: Long,
+    val deltaDownloadArtifacts: List<ModelArtifact>,
+    val deltaDownloadBytes: Long,
+    val reclaimableNonTrunkFiles: List<File>,
+    val reclaimableNonTrunkBytes: Long,
+    val reclaimableLegacyTrunkFiles: List<File>,
+    val reclaimableLegacyTrunkBytes: Long,
+    val availableBytes: Long,
+    val shortfallBytes: Long,
+    val humanMessage: String,
+)
+
+data class V4ToV5ReclaimResult(
+    val committed: Boolean,
+    val reclaimedFilenames: List<String>,
+    val reclaimedBytes: Long,
+    val preservedSharedFilenames: List<String>,
+    val missingOrCorruptTargetFilenames: List<String>,
+    val humanMessage: String,
+)
+
 /**
  * Download reliability & storage hygiene guardrails:
  * 1. **Storage Preflight (`+256 MiB` headroom):** verifies `freeBytes >= remainingBytes + 256 MiB`
@@ -73,6 +128,66 @@ object StoragePreflight {
         "legacy_",
         "v3_deprecated",
         "flux2_klein_legacy",
+    )
+
+    /**
+     * Legacy OpenRAIL-M / non-Apache-firewall model weights & license artifacts auto-removed on
+     * Harmony v5.0 startup and upgrade flows.
+     */
+    val LEGACY_FORBIDDEN_LICENSE_BASENAMES: Set<String> = setOf(
+        "supertonic3_q8.q4aud",
+        "supertonic3_q4.q4aud",
+        "yunet_q8.q4aud",
+        "bigscience_open_rail_m.txt",
+        "audarai_open_license_1_0.txt",
+    )
+
+    /**
+     * Retired non-trunk v4.x files safe to reclaim BEFORE downloading v5.0 without ever breaking
+     * a user's currently runnable `v4.1` Core trunk fallback.
+     */
+    val LEGACY_NON_TRUNK_RETIRED_FILENAMES: Set<String> = setOf(
+        "nuqta_08b_harmony_v8_uthmani_v6_q8.q4vo",
+        "qwen35_0.8b_reflex_v1.q4rf",
+        "supertonic3_q8.q4aud",
+        "supertonic3_q4.q4aud",
+        "yunet_q8.q4aud",
+        "audar_tts_v1_flash_neucodec_q8.q4aud",
+        "silma_tts_v1_vocos_q8.q4aud",
+        "silma_tts_v1_vocos24k_q8.q4aud",
+        "qwen3_asr_06b_q4.q4aud",
+    )
+
+    /**
+     * Superseded v4.x Core / Voice / Image artifacts reclaimed atomically ONLY AFTER replacement
+     * v5.0 artifacts are 100% SHA-256-verified on disk (never reclaiming shared unchanged files).
+     */
+    val LEGACY_V4_SUPERSEDED_CORE_FILENAMES: Set<String> = setOf(
+        ModelCatalog.V8_TRUNK_FILENAME.lowercase(Locale.ROOT),
+        ModelCatalog.V7_TRUNK_FILENAME.lowercase(Locale.ROOT),
+        ModelCatalog.V6B_TRUNK_FILENAME.lowercase(Locale.ROOT),
+        ModelCatalog.V5A_TRUNK_FILENAME.lowercase(Locale.ROOT),
+        ModelCatalog.V4_TRUNK_FILENAME.lowercase(Locale.ROOT),
+        ModelCatalog.V8_EXPERT_PERM_FILENAME.lowercase(Locale.ROOT),
+        ModelCatalog.V8_EXPERT_FREQ_FILENAME.lowercase(Locale.ROOT),
+        ModelCatalog.V8_DFLASH2_FILENAME.lowercase(Locale.ROOT),
+        ModelCatalog.V7_DFLASH2_FILENAME.lowercase(Locale.ROOT),
+        ModelCatalog.V6B_DFLASH2_FILENAME.lowercase(Locale.ROOT),
+        ModelCatalog.V6B_DFLASH2_FITQ_T4_FILENAME.lowercase(Locale.ROOT),
+        ModelCatalog.V5A_DFLASH2_FILENAME.lowercase(Locale.ROOT),
+        ModelCatalog.V4_DFLASH2_FILENAME.lowercase(Locale.ROOT),
+        ModelCatalog.V8_LM_HEAD_OVERLAY_FILENAME.lowercase(Locale.ROOT),
+        ModelCatalog.V8_LM_HEAD_COMPANION_FILENAME.lowercase(Locale.ROOT),
+        ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME.lowercase(Locale.ROOT),
+        "${ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME}.json".lowercase(Locale.ROOT),
+        ModelCatalog.V6B_SWIFT_OVERLAY_FILENAME.lowercase(Locale.ROOT),
+        "${ModelCatalog.V6B_SWIFT_OVERLAY_FILENAME}.json".lowercase(Locale.ROOT),
+        ModelCatalog.V5A_OVERLAY_FILENAME.lowercase(Locale.ROOT),
+        "${ModelCatalog.V5A_OVERLAY_FILENAME}.json".lowercase(Locale.ROOT),
+        ModelCatalog.V4_OVERLAY_FILENAME.lowercase(Locale.ROOT),
+        "${ModelCatalog.V4_OVERLAY_FILENAME}.json".lowercase(Locale.ROOT),
+        "nuqta_08b_harmony_v8_uthmani_v6_q8.q4vo",
+        "qwen35_0.8b_reflex_v1.q4rf",
     )
 
     fun checkDownloadSpace(
@@ -277,6 +392,302 @@ object StoragePreflight {
             actualSha256 = normActual,
             mustDeleteCorruptFile = false,
             blocksSilentDegradation = false,
+        )
+    }
+
+    private fun stripSidecarSuffixes(name: String): String {
+        var cur = name.lowercase(Locale.ROOT)
+        for (suffix in listOf(".part.meta", ".part", ".import.tmp", ".tmp", ".manifest.json", ".json")) {
+            if (cur.endsWith(suffix)) {
+                cur = cur.removeSuffix(suffix)
+            }
+        }
+        return cur
+    }
+
+    /**
+     * Automatically purges legacy OpenRAIL-M (`supertonic3_q8.q4aud`, `supertonic3_q4.q4aud`,
+     * `BIGSCIENCE_OPEN_RAIL_M.txt`) and WIDER-FACE/non-firewall (`yunet_q8.q4aud`,
+     * `AUDARAI_OPEN_LICENSE_1_0.txt`) artifacts & sidecars from app-writable directories while
+     * preserving all Apache-2.0/MIT/BSD/CC-BY-3.0 models untouched.
+     */
+    fun purgeLegacyForbiddenLicenseArtifacts(
+        modelsRootDir: File,
+        audioSubdir: File = File(modelsRootDir, "audio"),
+        extraWritableDirs: List<File> = emptyList(),
+    ): LegacyLicenseCleanupReport {
+        val scanDirs = linkedSetOf<File>()
+        for (dir in listOf(modelsRootDir, audioSubdir) + extraWritableDirs) {
+            if (dir.isDirectory && dir.canRead()) {
+                scanDirs += dir
+            }
+        }
+        val deleted = mutableListOf<String>()
+        var freed = 0L
+        val seenPaths = HashSet<String>()
+        for (dir in scanDirs) {
+            val canonicalDir = runCatching { dir.canonicalFile }.getOrElse { continue }
+            for (child in canonicalDir.listFiles().orEmpty()) {
+                if (!child.isFile) continue
+                val canonicalChild = runCatching { child.canonicalFile }.getOrElse { continue }
+                if (!seenPaths.add(canonicalChild.path)) continue
+                val lowerName = canonicalChild.name.lowercase(Locale.ROOT)
+                val baseName = stripSidecarSuffixes(lowerName)
+                val isForbidden = lowerName in LEGACY_FORBIDDEN_LICENSE_BASENAMES ||
+                    baseName in LEGACY_FORBIDDEN_LICENSE_BASENAMES
+                if (!isForbidden) continue
+                val sz = canonicalChild.length().coerceAtLeast(0L)
+                if (canonicalChild.delete()) {
+                    deleted += canonicalChild.name
+                    freed += sz
+                }
+            }
+        }
+        return LegacyLicenseCleanupReport(
+            deletedFilenames = deleted.sorted(),
+            freedBytes = freed,
+        )
+    }
+
+    /**
+     * Plans an in-place `v4.2.2 -> v5.0` Core upgrade without triggering the `41.2 GiB` UFS cliff:
+     * - Reuses unchanged files (`engram_page4k_q4.q4e2`, `qwen4_vision_q8.q4v`, `tokenizer.q4t`,
+     *   `ple_warmseed_226k.bin`, `hqur_v1.q4qr`, `waraqa_turath_h96_q8.q4ocr`) in-place (`0 B` DL).
+     * - Computes exact delta bytes required for new `v5.0` weights + `256 MiB` safety headroom.
+     * - Prefers Shadow-then-Atomic-Reclaim so `v4.1` trunk remains runnable until `v5.0` verifies;
+     *   reclaims non-trunk retired files first if tight; NEVER silently deletes the runnable `v4.1`
+     *   trunk without explicit user confirmation.
+     */
+    fun planV4ToV5Upgrade(
+        localFiles: List<LocalModelFile>,
+        targetV5Artifacts: List<ModelArtifact>,
+        availableBytes: Long,
+        headroomBytes: Long = DEFAULT_HEADROOM_BYTES,
+        replacesLegacyFiles: List<String> = emptyList(),
+    ): V4ToV5UpgradePlan {
+        val completeByLower = localFiles
+            .filter { !it.isPartial && it.file.isFile }
+            .associateBy { it.file.name.lowercase(Locale.ROOT) }
+        val targetNamesLower = HashSet<String>()
+        val reusable = mutableListOf<String>()
+        var reusableBytes = 0L
+        val deltaArts = mutableListOf<ModelArtifact>()
+        var deltaBytes = 0L
+
+        for (art in targetV5Artifacts) {
+            val key = art.filename.lowercase(Locale.ROOT)
+            targetNamesLower += key
+            val existing = completeByLower[key]
+            val primaryReusable = existing != null &&
+                (art.sizeBytes <= 0L || existing.sizeBytes == art.sizeBytes)
+            val compName = art.companionFilename
+            val compReusable = if (compName.isBlank()) {
+                true
+            } else {
+                val cKey = compName.lowercase(Locale.ROOT)
+                targetNamesLower += cKey
+                val compFile = existing?.file?.parentFile?.let { File(it, compName) }
+                compFile != null && compFile.isFile &&
+                    (art.companionSizeBytes <= 0L || compFile.length() == art.companionSizeBytes)
+            }
+            if (primaryReusable && compReusable) {
+                reusable += art.filename
+                reusableBytes += existing!!.sizeBytes.coerceAtLeast(0L)
+                if (compName.isNotBlank()) {
+                    reusableBytes += art.companionSizeBytes.coerceAtLeast(0L)
+                }
+            } else {
+                deltaArts += art
+                if (!primaryReusable) deltaBytes += art.sizeBytes.coerceAtLeast(0L)
+                if (!compReusable) deltaBytes += art.companionSizeBytes.coerceAtLeast(0L)
+            }
+        }
+
+        val supersededSet = LEGACY_V4_SUPERSEDED_CORE_FILENAMES +
+            LEGACY_NON_TRUNK_RETIRED_FILENAMES +
+            replacesLegacyFiles.map { it.lowercase(Locale.ROOT) }
+
+        val nonTrunkReclaim = mutableListOf<File>()
+        val trunkReclaim = mutableListOf<File>()
+        for ((lower, local) in completeByLower) {
+            if (lower in targetNamesLower) continue // NEVER reclaim a file shared/reused by v5.0!
+            if (lower !in supersededSet) continue
+            if (local.role == ModelRole.TRUNK) {
+                trunkReclaim += local.file
+            } else {
+                nonTrunkReclaim += local.file
+            }
+        }
+        val nonTrunkBytes = nonTrunkReclaim.sumOf { it.length().coerceAtLeast(0L) }
+        val trunkBytes = trunkReclaim.sumOf { it.length().coerceAtLeast(0L) }
+        val safeAvail = availableBytes.coerceAtLeast(0L)
+        val safeHeadroom = headroomBytes.coerceAtLeast(0L)
+
+        if (deltaArts.isEmpty()) {
+            return V4ToV5UpgradePlan(
+                strategy = V4ToV5UpgradeStrategy.ALREADY_ON_V5,
+                reusableUnchangedFilenames = reusable.sorted(),
+                reusableBytes = reusableBytes,
+                deltaDownloadArtifacts = emptyList(),
+                deltaDownloadBytes = 0L,
+                reclaimableNonTrunkFiles = nonTrunkReclaim,
+                reclaimableNonTrunkBytes = nonTrunkBytes,
+                reclaimableLegacyTrunkFiles = trunkReclaim,
+                reclaimableLegacyTrunkBytes = trunkBytes,
+                availableBytes = safeAvail,
+                shortfallBytes = 0L,
+                humanMessage = "Harmony v5.0 Core is already installed (${formatMiB(nonTrunkBytes + trunkBytes)} legacy v4 storage ready to reclaim).",
+            )
+        }
+
+        val neededTotal = deltaBytes + safeHeadroom
+        val strategy: V4ToV5UpgradeStrategy
+        val shortfall: Long
+        val msg: String
+        when {
+            safeAvail >= neededTotal -> {
+                strategy = V4ToV5UpgradeStrategy.SHADOW_DOWNLOAD_THEN_ATOMIC_RECLAIM
+                shortfall = 0L
+                msg = "Ready to upgrade to Harmony v5.0: reusing ${formatMiB(reusableBytes)} in-place, downloading ${formatMiB(deltaBytes)} delta, then reclaiming ${formatMiB(nonTrunkBytes + trunkBytes)} v4 storage."
+            }
+            safeAvail + nonTrunkBytes >= neededTotal -> {
+                strategy = V4ToV5UpgradeStrategy.PRE_RECLAIM_NON_TRUNK_THEN_SHADOW
+                shortfall = 0L
+                msg = "Reclaiming ${formatMiB(nonTrunkBytes)} retired non-trunk files first keeps v4.1 runnable while downloading ${formatMiB(deltaBytes)} Harmony v5.0 delta."
+            }
+            safeAvail + nonTrunkBytes + trunkBytes >= neededTotal -> {
+                strategy = V4ToV5UpgradeStrategy.CONFIRM_TRUNK_RECLAIM_BEFORE_DOWNLOAD
+                shortfall = (neededTotal - safeAvail - nonTrunkBytes).coerceAtLeast(0L)
+                msg = "Tight storage: confirm reclaiming ${formatMiB(nonTrunkBytes + trunkBytes)} v4 storage before downloading ${formatMiB(deltaBytes)} Harmony v5.0 delta."
+            }
+            else -> {
+                strategy = V4ToV5UpgradeStrategy.INSUFFICIENT_STORAGE_EVEN_AFTER_RECLAIM
+                shortfall = (neededTotal - safeAvail - nonTrunkBytes - trunkBytes).coerceAtLeast(0L)
+                msg = "Need ${formatMiB(shortfall)} more free storage even after reclaiming ${formatMiB(nonTrunkBytes + trunkBytes)} legacy v4 files."
+            }
+        }
+        return V4ToV5UpgradePlan(
+            strategy = strategy,
+            reusableUnchangedFilenames = reusable.sorted(),
+            reusableBytes = reusableBytes,
+            deltaDownloadArtifacts = deltaArts,
+            deltaDownloadBytes = deltaBytes,
+            reclaimableNonTrunkFiles = nonTrunkReclaim,
+            reclaimableNonTrunkBytes = nonTrunkBytes,
+            reclaimableLegacyTrunkFiles = trunkReclaim,
+            reclaimableLegacyTrunkBytes = trunkBytes,
+            availableBytes = safeAvail,
+            shortfallBytes = shortfall,
+            humanMessage = msg,
+        )
+    }
+
+    /**
+     * Fail-closed atomic post-upgrade storage reclaim:
+     * 1. Verifies EVERY required target v5.0 artifact (and companion) exists on disk with exact
+     *    size AND passing SHA-256 via [verifyFileSha256].
+     * 2. If ANY target file is missing or fails SHA-256, deletes **ZERO** legacy v4 trunk/core
+     *    files (preserving runnable `v4.1` trunk fallback 100%) and returns `committed = false`.
+     * 3. Once 100% verified, deletes superseded v4 files + forbidden OpenRAIL-M assets while
+     *    STRICTLY preserving every file shared/reused by [targetV5Artifacts].
+     */
+    fun commitAtomicV4ToV5Reclaim(
+        modelsRootDir: File,
+        audioSubdir: File = File(modelsRootDir, "audio"),
+        targetV5Artifacts: List<ModelArtifact>,
+        replacesLegacyFiles: List<String> = emptyList(),
+        verifyFileSha256: (File, String) -> Boolean = { file, expected ->
+            ModelRepository.verifyFileSha256Sync(file, expected).first
+        },
+    ): V4ToV5ReclaimResult {
+        if (targetV5Artifacts.isEmpty()) {
+            return V4ToV5ReclaimResult(
+                committed = false,
+                reclaimedFilenames = emptyList(),
+                reclaimedBytes = 0L,
+                preservedSharedFilenames = emptyList(),
+                missingOrCorruptTargetFilenames = listOf("<empty_target_manifest>"),
+                humanMessage = "Refusing atomic v4->v5 reclaim: empty v5.0 target artifact list.",
+            )
+        }
+
+        val protectedTargetLower = HashSet<String>()
+        val missingOrCorrupt = mutableListOf<String>()
+
+        fun dirForRole(role: ModelRole): File = when (role) {
+            ModelRole.AUDIO_PACK -> audioSubdir
+            ModelRole.IMAGE_PACK -> File(modelsRootDir, "image")
+            else -> modelsRootDir
+        }
+
+        for (art in targetV5Artifacts) {
+            val safeName = ModelCatalog.sanitizeFilename(art.filename)
+            protectedTargetLower += safeName.lowercase(Locale.ROOT)
+            val f = File(dirForRole(art.role), safeName)
+            val sizeOk = f.isFile && (art.sizeBytes <= 0L || f.length() == art.sizeBytes)
+            val shaOk = sizeOk && SHA256_HEX_RE.matches(art.sha256.trim().lowercase(Locale.ROOT)) &&
+                verifyFileSha256(f, art.sha256)
+            if (art.required && !shaOk) {
+                missingOrCorrupt += safeName
+            }
+            if (art.companionFilename.isNotBlank()) {
+                val safeComp = ModelCatalog.sanitizeFilename(art.companionFilename)
+                protectedTargetLower += safeComp.lowercase(Locale.ROOT)
+                val cf = File(dirForRole(art.role), safeComp)
+                val cSizeOk = cf.isFile && (art.companionSizeBytes <= 0L || cf.length() == art.companionSizeBytes)
+                val cShaOk = cSizeOk &&
+                    (art.companionSha256.isBlank() || verifyFileSha256(cf, art.companionSha256))
+                if (art.required && !cShaOk) {
+                    missingOrCorrupt += safeComp
+                }
+            }
+        }
+
+        if (missingOrCorrupt.isNotEmpty()) {
+            return V4ToV5ReclaimResult(
+                committed = false,
+                reclaimedFilenames = emptyList(),
+                reclaimedBytes = 0L,
+                preservedSharedFilenames = protectedTargetLower.sorted(),
+                missingOrCorruptTargetFilenames = missingOrCorrupt.sorted(),
+                humanMessage = "Aborted v4->v5 reclaim (kept v4.1 runnable): ${missingOrCorrupt.size} v5.0 target file(s) missing or failed SHA-256.",
+            )
+        }
+
+        val reclaimSet = (
+            LEGACY_V4_SUPERSEDED_CORE_FILENAMES +
+                LEGACY_NON_TRUNK_RETIRED_FILENAMES +
+                LEGACY_FORBIDDEN_LICENSE_BASENAMES +
+                replacesLegacyFiles.map { ModelCatalog.sanitizeFilename(it).lowercase(Locale.ROOT) }
+            ) - protectedTargetLower
+
+        val reclaimed = mutableListOf<String>()
+        var freed = 0L
+        val scanDirs = listOf(modelsRootDir, audioSubdir, File(modelsRootDir, "image"))
+            .filter { it.isDirectory && it.canRead() }
+        for (dir in scanDirs) {
+            for (child in dir.listFiles().orEmpty()) {
+                if (!child.isFile) continue
+                val lower = child.name.lowercase(Locale.ROOT)
+                val base = stripSidecarSuffixes(lower)
+                if (lower in protectedTargetLower || base in protectedTargetLower) continue
+                if (lower in reclaimSet || base in reclaimSet) {
+                    val sz = child.length().coerceAtLeast(0L)
+                    if (child.delete()) {
+                        reclaimed += child.name
+                        freed += sz
+                    }
+                }
+            }
+        }
+
+        return V4ToV5ReclaimResult(
+            committed = true,
+            reclaimedFilenames = reclaimed.sorted(),
+            reclaimedBytes = freed,
+            preservedSharedFilenames = protectedTargetLower.sorted(),
+            missingOrCorruptTargetFilenames = emptyList(),
+            humanMessage = "Upgraded to Harmony v5.0 and reclaimed ${reclaimed.size} legacy v4 file(s) (${formatMiB(freed)} freed).",
         )
     }
 
