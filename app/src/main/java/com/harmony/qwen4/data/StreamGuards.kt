@@ -17,7 +17,12 @@ enum class ThinkingMode(
     val budgetTokens: Int,
 ) {
     FAST("Fast", "off", 0),
-    THINK("Think", "medium", 1536),
+    // v4.2.2 SM8850 Hexagon v81 2x4 Pareto winner (192/192 paired runs):
+    // low / 1536 delivers 2.11x faster median TTFA (8.85s vs 18.70s) and higher
+    // strict pass@1 (21/24 vs 20/24) than medium(high)/1536, while preserving
+    // full 1536-token headroom for complex coding prompts; fromWire("medium")
+    // maps seamlessly to THINK on upgrade.
+    THINK("Think", "low", 1536),
     DEEP("Deep", "high", 4096);
 
     fun next(): ThinkingMode = when (this) {

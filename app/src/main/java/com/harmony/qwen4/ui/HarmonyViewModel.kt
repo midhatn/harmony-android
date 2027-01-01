@@ -604,7 +604,7 @@ data class HarmonyUiState(
     val waraqaOcrRunning: Boolean = false,
     val waraqaOcrProgressLabel: String = "",
     val waraqaOcrPreview: WaraqaOcrPreviewState? = null,
-    val reasoningEffort: String = "medium",
+    val reasoningEffort: String = ThinkingMode.THINK.wireEffort,
     val thinkingMode: ThinkingMode = ThinkingMode.THINK,
     val rsiPreset: RsiPreset = RsiPreset.OFF,
     val visionPreset: VisionPreset = VisionPreset.BALANCED,

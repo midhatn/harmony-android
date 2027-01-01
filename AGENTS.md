@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# AGENTS.md — Harmony Android Engineering & AI Agent Rules (`v4.2.1`)
+# AGENTS.md — Harmony Android Engineering & AI Agent Rules (`v4.2.2`)
 
-Canonical Single Source of Truth for human contributors and AI coding agents working on **`midhatn/harmony-android`** (`v4.2.1`, `versionCode = 22`, Apache-2.0). See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full contributor guide.
+Canonical Single Source of Truth for human contributors and AI coding agents working on **`midhatn/harmony-android`** (`v4.2.2`, `versionCode = 23`, Apache-2.0). See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full contributor guide.
 
 ## Commands First (Run Before Opening Any PR)
 
@@ -18,10 +18,10 @@ Canonical Single Source of Truth for human contributors and AI coding agents wor
 ./build_apk.sh --cpu-ui-only       # Windows PowerShell: .\build_apk.ps1 -CpuUiOnly
 ```
 
-## Architecture & Connected 4-Repo Ecosystem (`v4.2.1`)
+## Architecture & Connected 4-Repo Ecosystem (`v4.2.2`)
 
 1. **`midhatn/harmony-android`** *(this repo)*: Pure Kotlin / Jetpack Compose Material 3 (`app/src/{main,play,sideload,test,testSideload,androidTest}`). Packages under `com.harmony.qwen4`: `agent`, `appfunctions`, `arabic`, `data`, `engine`, `image`, `mcp`, `models`, `ocr`, `office`, `quran`, `reflex`, `service`, `studio`, `ui`, `video`.
-2. **`midhatn/harmony-hexagon-v81`** (`v4.2.1`, `4c37a2a`, Apache-2.0): Produces all `12` hardened native `.so` binaries (`6` ARM64 JNI: `libharmony_engine.so`, `libharmony_image_engine.so`, `libharmony_ocr_engine.so`, `libharmony_reflex_engine.so`, `libharmony_audio_engine.so`, `libharmony_av_video_engine.so`; `6` Hexagon `v81`/`v79`/`v85` DSP skeletons: `libq4_dsp_skel*.so` + `libq4_img_skel*.so`), bundled `waraqa_v1_q8.q4ocr`, and `6/6` native debug symbols — `14` SHA-256 pinned entries in `ENGINE_VERSION.json` (mirrored verbatim to `app/src/main/assets/ENGINE_VERSION.json`).
+2. **`midhatn/harmony-hexagon-v81`** (`v4.2.2`, `80d322e`, Apache-2.0): Produces all `12` hardened native `.so` binaries (`6` ARM64 JNI: `libharmony_engine.so`, `libharmony_image_engine.so`, `libharmony_ocr_engine.so`, `libharmony_reflex_engine.so`, `libharmony_audio_engine.so`, `libharmony_av_video_engine.so`; `6` Hexagon `v81`/`v79`/`v85` DSP skeletons: `libq4_dsp_skel*.so` + `libq4_img_skel*.so`), bundled `waraqa_v1_q8.q4ocr`, and `6/6` native debug symbols — `14` SHA-256 pinned entries in `ENGINE_VERSION.json` (mirrored verbatim to `app/src/main/assets/ENGINE_VERSION.json`).
 3. **`MidhatN/Harmony-v4`** (Hugging Face): Official 3-Option model hub (`core/`, `voice/` + AV video, `image/`).
 4. **`midhatn/harmony_mcp`** (`MIT`): Zero-CGo Go desktop companion (TLS TOFU `cert_sha256` + 128-bit Bearer) pairing with Android's local `@me` 11-tool MCP server.
 

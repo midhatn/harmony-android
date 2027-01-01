@@ -915,9 +915,12 @@ class HarmonyAppUnitTest {
         assertEquals("The answer is 391.", cOut.toString())
         assertEquals(3000L, tracker.elapsedThinkingMs(5000L))
 
-        // Verify ThinkingMode budgets and payload serialization
+        // Verify ThinkingMode budgets, wire effort (v4.2.2 BAL_low_1536), and payload serialization
         assertEquals(0, ThinkingMode.FAST.budgetTokens)
+        assertEquals("low", ThinkingMode.THINK.wireEffort)
         assertEquals(1536, ThinkingMode.THINK.budgetTokens)
+        assertEquals(ThinkingMode.THINK, ThinkingMode.fromWire("medium"))
+        assertEquals(ThinkingMode.THINK, ThinkingMode.fromWire("low"))
         assertEquals(4096, ThinkingMode.DEEP.budgetTokens)
         assertEquals(64, VisionPreset.FAST.maxTokens)
         assertEquals(128, VisionPreset.BALANCED.maxTokens)
