@@ -387,6 +387,9 @@ class V50ReleaseManifestUpgradeAndGateUnitTest {
         assertTrue(aarLibs.has("androidx_graphics_path"))
         assertTrue(aarLibs.has("litert_runtime"))
         assertTrue(aarLibs.has("litert_jni"))
+        assertTrue(aarLibs.getJSONObject("androidx_graphics_path").getBoolean("required"))
+        assertTrue(aarLibs.getJSONObject("litert_runtime").getBoolean("required"))
+        assertTrue(aarLibs.getJSONObject("litert_jni").getBoolean("required"))
         assertEquals(
             "95c3d829dfa8ce0a64761f939129cbb348b5ec32e242c2f0eaaa4d432a96e2fa",
             aarLibs.getJSONObject("litert_runtime").getString("sha256"),
@@ -397,6 +400,19 @@ class V50ReleaseManifestUpgradeAndGateUnitTest {
         )
         val cmakeLibs = evJson.getJSONObject("cmake_native_libs")
         assertEquals("libtilawa.so", cmakeLibs.getJSONObject("tilawa_jni").getString("filename"))
+        assertTrue(cmakeLibs.getJSONObject("tilawa_jni").getBoolean("required"))
+
+        val buildGradle = resolveRepoFile("app/build.gradle.kts").readText()
+        assertTrue("app/build.gradle.kts must register verifyPackagedNativeLibs", buildGradle.contains("tasks.register(\"verifyPackagedNativeLibs\")"))
+        assertTrue("app/build.gradle.kts must verify 16 KB PT_LOAD alignment (0x4000)", buildGradle.contains("0x4000L"))
+        assertTrue("app/build.gradle.kts must audit DT_NEEDED & ban libc++_shared", buildGradle.contains("libc++_shared"))
+        assertTrue("app/build.gradle.kts must enforce License Firewall in packaged archives", buildGradle.contains("AUDARAI_OPEN_LICENSE_1_0.txt") && buildGradle.contains("BIGSCIENCE_OPEN_RAIL_M.txt"))
+        assertTrue("app/build.gradle.kts must wire per-variant APK native lib verification", buildGradle.contains("PackagedApkNativeLibs"))
+        assertTrue("app/build.gradle.kts must wire per-variant AAB native lib verification", buildGradle.contains("PackagedBundleNativeLibs"))
+
+        val androidCi = resolveRepoFile(".github/workflows/android-ci.yml").readText()
+        assertTrue("android-ci.yml must invoke verify_packaged_apk_elf.py on Play Debug APK", androidCi.contains("app-play-debug.apk") && androidCi.contains("verify_packaged_apk_elf.py"))
+        assertTrue("android-ci.yml must invoke verify_packaged_apk_elf.py on Sideload Debug APK", androidCi.contains("app-sideload-debug.apk"))
 
         val buildSh = resolveRepoFile("build_apk.sh").readText()
         assertTrue("build_apk.sh must fail-closed on missing zipalign (#313)", buildSh.contains("zipalign not found"))
@@ -405,6 +421,18 @@ class V50ReleaseManifestUpgradeAndGateUnitTest {
         val buildPs1 = resolveRepoFile("build_apk.ps1").readText()
         assertTrue("build_apk.ps1 must fail-closed on missing zipalign", buildPs1.contains("zipalign.exe not found"))
         assertTrue("build_apk.ps1 must invoke verify_packaged_apk_elf.py", buildPs1.contains("verify_packaged_apk_elf.py"))
+
+        val notice = resolveRepoFile("NOTICE").readText(Charsets.UTF_8)
+        assertTrue("NOTICE must credit midhatn/harmony_mcp v1.2.1", notice.contains("v1.2.1") && notice.contains("9dbde23277edada09d013ad698a284b303c70ace"))
+        assertTrue("NOTICE must credit LiteRT 2.5.0", notice.contains("com.google.ai.edge.litert:litert:2.5.0"))
+        assertTrue("NOTICE must credit QuickJS", notice.contains("bellard/quickjs"))
+        assertFalse("NOTICE must not reference removed libharmony_reflex_engine.so", notice.contains("libharmony_reflex_engine.so"))
+        assertFalse("NOTICE must not reference removed AppFunctions", notice.contains("AppFunctions"))
+        assertFalse("NOTICE must not reference removed local @me MCP server", notice.contains("local `@me` MCP"))
+        assertFalse("NOTICE must not reference dropped Nuqta-Arabic-OCR-0.8B", notice.contains("Nuqta-Arabic-OCR-0.8B"))
+        assertFalse("NOTICE must not reference dropped Qwen/Qwen3.5-0.8B", notice.contains("Qwen/Qwen3.5-0.8B"))
+        assertFalse("NOTICE must not reference dropped Shisuiki v2", notice.contains("Shisuiki v2"))
+        assertFalse("NOTICE must not claim bundled Day-One waraqa_v1_q8.q4ocr", notice.contains("Bundled Day-One"))
 
         assertTrue(resolveRepoFile("scripts/verify_packaged_apk_elf.py").isFile)
         assertTrue(resolveRepoFile("scripts/generate_harmony_v5_hub_manifests.py").isFile)

@@ -168,21 +168,21 @@
       "filename": "libLiteRt.so",
       "size_bytes": 6181944,
       "sha256": "95c3d829dfa8ce0a64761f939129cbb348b5ec32e242c2f0eaaa4d432a96e2fa",
-      "required": false
+      "required": true
     },
     "litert_jni": {
       "maven_coordinate": "com.google.ai.edge.litert:litert-api:2.5.0",
       "filename": "liblitert_jni.so",
       "size_bytes": 237240,
       "sha256": "62ec6fa2d7128e4d8e3e1c5c5e71f15c329af8268052ecd1500027b067df3ca0",
-      "required": false
+      "required": true
     }
   },
   "cmake_native_libs": {
     "tilawa_jni": {
       "filename": "libtilawa.so",
       "source_dir": "app/src/main/cpp/tilawa",
-      "required": false
+      "required": true
     }
   }
 }

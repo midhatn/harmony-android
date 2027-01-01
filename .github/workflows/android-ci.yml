@@ -70,6 +70,20 @@ jobs:
           echo "Checking 16 KB alignment: $apk"
           "$ZIPALIGN" -c -P 16 4 "$apk"
 
+      - name: Verify all packaged native .so ELFs (16 KB, DT_NEEDED, SHA-256 & License Firewall — Play)
+        run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          READELF_BIN="$(ls -1d "$SDK_DIR"/ndk/*/toolchains/llvm/prebuilt/*/bin/llvm-readelf 2>/dev/null | sort -V | tail -n 1 || true)"
+          ELF_ARGS=(--manifest ENGINE_VERSION.json --allow-missing-required --enforce-v5-purge)
+          if [[ -n "$READELF_BIN" && -x "$READELF_BIN" ]]; then
+            ELF_ARGS+=(--readelf "$READELF_BIN")
+          fi
+          if [[ -d "app/build/intermediates/stripped_native_libs/playDebug" ]]; then
+            ELF_ARGS+=(--cmake-lib-dir "app/build/intermediates/stripped_native_libs/playDebug")
+          fi
+          python3 -B scripts/verify_packaged_apk_elf.py "${ELF_ARGS[@]}" app/build/outputs/apk/play/debug/app-play-debug.apk
+
       - name: Audit Play Release manifest, ENGINE_VERSION.json, SPDX headers, binary hygiene, and PII safety
         run: |
           python3 -B - <<'PY'
@@ -251,6 +265,20 @@ jobs:
           apk="app/build/outputs/apk/sideload/debug/app-sideload-debug.apk"
           echo "Checking 16 KB alignment: $apk"
           "$ZIPALIGN" -c -P 16 4 "$apk"
+
+      - name: Verify all packaged native .so ELFs (16 KB, DT_NEEDED, SHA-256 & License Firewall — Sideload)
+        run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          READELF_BIN="$(ls -1d "$SDK_DIR"/ndk/*/toolchains/llvm/prebuilt/*/bin/llvm-readelf 2>/dev/null | sort -V | tail -n 1 || true)"
+          ELF_ARGS=(--manifest ENGINE_VERSION.json --allow-missing-required --enforce-v5-purge)
+          if [[ -n "$READELF_BIN" && -x "$READELF_BIN" ]]; then
+            ELF_ARGS+=(--readelf "$READELF_BIN")
+          fi
+          if [[ -d "app/build/intermediates/stripped_native_libs/sideloadDebug" ]]; then
+            ELF_ARGS+=(--cmake-lib-dir "app/build/intermediates/stripped_native_libs/sideloadDebug")
+          fi
+          python3 -B scripts/verify_packaged_apk_elf.py "${ELF_ARGS[@]}" app/build/outputs/apk/sideload/debug/app-sideload-debug.apk
 
       - name: Bound Gradle build cache size
         env:

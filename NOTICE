@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ================================================================================
-CONNECTED HARMONY REPOSITORIES & THIRD-PARTY ATTRIBUTIONS (v4.2.2)
+CONNECTED HARMONY REPOSITORIES & THIRD-PARTY ATTRIBUTIONS (v5.0 / v4.2.2)
 ================================================================================
 
 This Android application repository is clean-room Apache-2.0 software with ZERO
@@ -22,17 +22,16 @@ GPL, LGPL, AGPL, BUSL, or proprietary tracking/ad/analytics SDKs.
 
 1. Harmony Bare-Metal Hexagon Engine (midhatn/harmony-hexagon-v81)
    - Source:   https://github.com/midhatn/harmony-hexagon-v81
-   - Release:  v4.2.2 (`80d322e0614e7d5310ae198e5f7c044722a016af`)
+   - Release:  v4.2.2 (`80d322e0614e7d5310ae198e5f7c044722a016af`; v5.0 staging)
    - License:  Apache License, Version 2.0
-   - Role:     Produces ARM64 JNI engines (`libharmony_engine.so`,
-               `libharmony_image_engine.so`, `libharmony_ocr_engine.so`,
-               `libharmony_reflex_engine.so`, `libharmony_audio_engine.so`,
+   - Role:     Produces 16 KB page-aligned ARM64 JNI engines
+               (`libharmony_engine.so`, `libharmony_image_engine.so`,
+               `libharmony_ocr_engine.so`, `libharmony_audio_engine.so`,
                `libharmony_av_video_engine.so`),
                Hexagon DSP skeletons (`libq4_dsp_skel.so` v81,
                `libq4_dsp_skel_v79.so` v79, `libq4_dsp_skel_v85.so` v85,
                `libq4_img_skel.so` v81, `libq4_img_skel_v79.so` v79,
-               `libq4_img_skel_v85.so` v85), Play native debug symbols, and
-               bundled Day-One `waraqa_v1_q8.q4ocr`.
+               `libq4_img_skel_v85.so` v85), and Play native debug symbols.
 
 2. Harmony Official Model Weights Hub (MidhatN/Harmony-v5 & Immutable Legacy MidhatN/Harmony-v4)
    - Source:   https://huggingface.co/MidhatN/Harmony-v5
@@ -48,11 +47,12 @@ GPL, LGPL, AGPL, BUSL, or proprietary tracking/ad/analytics SDKs.
 
 3. Harmony Desktop / Server MCP Companion (midhatn/harmony_mcp)
    - Source:   https://github.com/midhatn/harmony_mcp
+   - Release:  v1.2.1 (`9dbde23277edada09d013ad698a284b303c70ace`)
    - License:  MIT License (derived from Waddah0-0/gemini-pc-mcp)
    - Role:     Standalone zero-CGo Go desktop/server MCP companion (not bundled
                in Android `jniLibs`) pairing over LAN/Tailscale (128-bit Bearer +
-               TLS TOFU `cert_sha256`) with Harmony Android's local `@me` MCP
-               server for resumable cross-device workflows.
+               TLS TOFU `cert_sha256`) with Harmony Android's MCP client and
+               local loopback OpenAI-compatible API for cross-device workflows.
 
 3b. Pure-Kotlin OOXML Office Document Engine (`com.harmony.qwen4.office`)
    - Design inspiration: iOfficeAI/OfficeCLI (Apache License, Version 2.0,
@@ -83,8 +83,6 @@ GPL, LGPL, AGPL, BUSL, or proprietary tracking/ad/analytics SDKs.
        (`core/oceanz_dflash2_v41_gu64.q4d`, `275,714,048 B`,
        SHA-256 `a783a778cdd03400963f01e26417c84f2876486be606f7f33406d4d1820e0a30`),
        plus local compatibility for v4.0.0 `dflash2_harmony_v7_bilingual.q4d`.
-   - Qwen/Qwen3.5-0.8B (optional BYOM Tier-0 Reflex router — Apache License, Version 2.0)
-   - Shisuiki v2 (`R2-Lean-445M`) (optional BYOM `DFly2` `Q4DY` drafter — Apache License, Version 2.0)
    - FITQ (Morrowmake/fitq — Apache-2.0 / CC-BY-4.0)
 
 5. Upstream Open-Weight Image Generation Checkpoints (Option 3 — Image Generation Pack)
@@ -109,9 +107,14 @@ GPL, LGPL, AGPL, BUSL, or proprietary tracking/ad/analytics SDKs.
 
 6. Android Open-Source Libraries & System Services
    - AndroidX Core / Lifecycle / Activity / WorkManager / Jetpack Compose M3 /
-     AppFunctions (Apache License, Version 2.0)
+     AndroidX Graphics Path (`androidx.graphics:graphics-path:1.0.1`)
+     (Apache License, Version 2.0)
    - Kotlin Standard Library & Coroutines (Apache License, Version 2.0)
    - Square OkHttp 4 (Apache License, Version 2.0)
+   - Google AI Edge LiteRT 2.5.0 (`com.google.ai.edge.litert:litert:2.5.0` &
+     `litert-api:2.5.0` — Apache License, Version 2.0)
+     * Role: 16 KB page-aligned ARM64 runtime (`libLiteRt.so`, `liblitert_jni.so`),
+       strictly scoped as the sole external ML runtime for Tilawa v3.2.0 Quran Hifz.
    - Google Play Services Code Scanner
      (`com.google.android.gms:play-services-code-scanner:16.1.0`, Play flavor only)
      * Role: IPC-only, zero-`CAMERA`-permission system QR code scanner for LAN
@@ -150,30 +153,20 @@ GPL, LGPL, AGPL, BUSL, or proprietary tracking/ad/analytics SDKs.
                   with strict Sacred Quran exclusion preserving canonical `hqur_v1.q4qr` and
                   Tajweed v2 rendering untouched.
 
-8. Offline Arabic OCR (Waraqa v1 Day-One + Nuqta-Arabic-OCR-0.8B V8 Core)
-   - Nuqta-Arabic-OCR-0.8B (`SalahALHaismawi/Nuqta-Arabic-OCR-0.8B`)
-     * License:  Apache License, Version 2.0
-     * Source:   https://huggingface.co/SalahALHaismawi/Nuqta-Arabic-OCR-0.8B
-     * Role:     Official Option 1 Harmony V8 Core `Q4VO` vision-language Arabic &
-                 Uthmani Mushaf OCR pack (`core/nuqta_08b_harmony_v8_uthmani_v6_q8.q4vo`,
-                 `952,755,712 B`, SHA-256 `a0b2195a3eb35f5b50f52afdc470750443907d562249c9483b98bb88cd745cc1`)
-                 supporting 15-line vertical strip-tiling (`height > 1.35 * width`),
-                 preserving full Uthmani Harakat, Dagger Alif (`U+0670`), Alif Wasla
-                 (`U+0671`), and Hafs Waqf marks (`U+06D6..U+06DC`) via `libharmony_ocr_engine.so`.
-   - Waraqa v1 & Waraqa Turath H=96 (Day-One bundled + optional on-demand Pro pack)
+8. Offline Arabic OCR (Waraqa Turath H=96 & Waraqa v1 Pure-C11 `Q4OCR`)
+   - Waraqa Turath H=96 & Waraqa v1 (on-demand pure-C11 `Q4OCR` pack, zero APK bloat)
      * Copyright 2026 iEasyBooks / Manny8777 / Waraqa Contributors
      * License:  Apache License, Version 2.0
-     * Source:   https://huggingface.co/ieasybooks-org/waraqa
-                 https://huggingface.co/Manny8777/waraqa-turath-h96
+     * Source:   https://huggingface.co/Manny8777/waraqa-turath-h96
+                 https://huggingface.co/ieasybooks-org/waraqa
      * Upstream notices:
        - Derived from and adapted for Arabic from Ketab OCR
          (https://github.com/iw4p/ketab-ocr), Apache License, Version 2.0
        - Text line detector: PaddleOCR PP-OCRv5 mobile detector (DBNet),
          Apache License, Version 2.0
-       - Bundled Day-One `assets/waraqa/waraqa_v1_q8.q4ocr` (`13,498,272 B`)
-         executed locally on ARM64 CPU via bare-metal `libharmony_ocr_engine.so`.
-   - OvisOCR3 (AIDC-AI — Apache License, Version 2.0)
-     * Role: Optional BYOM `Q4VO` document OCR compatibility via `libharmony_ocr_engine.so`.
+       - Executed locally on ARM64 CPU via bare-metal `libharmony_ocr_engine.so`
+         (`core/waraqa_turath_h96_q8.q4ocr` in Option 1 Core Pack; zero `.q4ocr`
+         weights bundled inside the APK).
    - Ordinary Arabic Script Converter (`com.harmony.qwen4.ocr.OrdinaryArabicScriptConverter`)
      * License:  Apache License, Version 2.0 (clean-room Kotlin `H2` specification inspired by
                  `SalahAlHaismawi/nuqta-ocr#6`)
@@ -283,7 +276,7 @@ GPL, LGPL, AGPL, BUSL, or proprietary tracking/ad/analytics SDKs.
      guardrail code is 100% clean-room Apache-2.0 software with ZERO GPL-3.0,
      QFGPL-1.0, or CC BY-NC-ND code or databases bundled.
 
-12. v4.2.0 Algorithmic & Technical Inspirations (Clean-Room Apache-2.0)
+12. v4.2.x / v5.0 Algorithmic & Technical Inspirations (Clean-Room Apache-2.0)
    All algorithmic and systems references below are 100% clean-room Apache-2.0
    re-implementations across `harmony-hexagon-v81` and `harmony-android` with
    zero copied third-party code and zero GPL/AGPL/LGPL/BUSL/CC-BY-NC code:
@@ -320,8 +313,8 @@ GPL, LGPL, AGPL, BUSL, or proprietary tracking/ad/analytics SDKs.
    - SalahAlHaismawi/nuqta-ocr (Apache-2.0) — ordinary Arabic Imla'i script
      normalization (`H2`, strictly disabled on Sacred Quran Mushaf flows)
    - Model Context Protocol (`2026-07-28` specification) & Ollama local API
-     interoperability — clean-room Android `@me` MCP discovery & loopback API
-     compatibility with fail-closed auth and JSON depth/token hardening
+     interoperability — clean-room Android MCP client & loopback OpenAI-compatible
+     API with fail-closed auth and JSON depth/token hardening
 
 ================================================================================
 COMMUNITY CONTRIBUTORS
