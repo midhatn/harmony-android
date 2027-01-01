@@ -32,13 +32,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.thread
+import kotlin.concurrent.withLock
 
 /**
  * Neural TTS ODE sampling quality preset for `SILMA TTS v1 + Vocos`.
@@ -1461,35 +1462,55 @@ internal class BoundedEpochPcmQueue(
         val pcm: ShortArray,
     )
 
-    private val queue = LinkedBlockingQueue<Chunk>(capacity.coerceAtLeast(1))
-    private val flushGeneration = AtomicLong(0L)
-    private val activeEpoch = AtomicLong(Long.MIN_VALUE)
+    private val boundedCap = capacity.coerceAtLeast(1)
+    private val lock = ReentrantLock()
+    private val notEmpty = lock.newCondition()
+    private val notFull = lock.newCondition()
+    private val deque = ArrayDeque<Chunk>(boundedCap)
+    private var flushGeneration: Long = 0L
+    private var activeEpoch: Long = Long.MIN_VALUE
+    private var consumerBusy: Boolean = false
 
     val size: Int
-        get() = queue.size
+        get() = lock.withLock { deque.size }
 
     val isEmpty: Boolean
-        get() = queue.isEmpty()
+        get() = lock.withLock { deque.isEmpty() }
+
+    /**
+     * Atomically checks that both the queue is empty AND no dequeued chunk is currently in-flight
+     * on the playback writer thread (`#354`).
+     */
+    val isDrained: Boolean
+        get() = lock.withLock { deque.isEmpty() && !consumerBusy }
 
     val currentFlushGeneration: Long
-        get() = flushGeneration.get()
+        get() = lock.withLock { flushGeneration }
 
     val currentActiveEpoch: Long
-        get() = activeEpoch.get()
+        get() = lock.withLock { activeEpoch }
 
     fun reset() {
-        flushGeneration.incrementAndGet()
-        activeEpoch.set(Long.MIN_VALUE)
-        queue.clear()
+        lock.withLock {
+            flushGeneration++
+            activeEpoch = Long.MIN_VALUE
+            deque.clear()
+            consumerBusy = false
+            notFull.signalAll()
+            notEmpty.signalAll()
+        }
     }
 
     fun flush() {
-        flushGeneration.incrementAndGet()
-        queue.clear()
+        lock.withLock {
+            flushGeneration++
+            deque.clear()
+            notFull.signalAll()
+        }
     }
 
     fun isChunkCurrent(chunk: Chunk): Boolean =
-        chunk.flushGen == flushGeneration.get() && chunk.epoch >= activeEpoch.get()
+        lock.withLock { chunk.flushGen == flushGeneration && chunk.epoch >= activeEpoch }
 
     fun offerBlocking(
         epoch: Long,
@@ -1497,59 +1518,185 @@ internal class BoundedEpochPcmQueue(
         isRunning: () -> Boolean,
     ): Boolean {
         if (!isRunning() || pcm.isEmpty()) return false
-        var observed = activeEpoch.get()
-        while (epoch > observed) {
-            if (activeEpoch.compareAndSet(observed, epoch)) {
-                observed = epoch
-                break
-            }
-            observed = activeEpoch.get()
-        }
-        if (epoch < observed) return false
-
-        val gen = flushGeneration.get()
-        val item = Chunk(flushGen = gen, epoch = epoch, pcm = pcm)
-        if (queue.offer(item)) {
-            if (!isRunning() || flushGeneration.get() != gen || epoch < activeEpoch.get()) {
-                queue.remove(item)
-                return false
-            }
-            return true
-        }
-
         val deadlineNs = System.nanoTime() + maxOfferWaitMs.coerceAtLeast(1L) * 1_000_000L
-        while (isRunning() &&
-            flushGeneration.get() == gen &&
-            epoch >= activeEpoch.get() &&
-            !Thread.currentThread().isInterrupted
-        ) {
-            val remainingMs = (deadlineNs - System.nanoTime()) / 1_000_000L
-            if (remainingMs <= 0L) break
-            val sliceMs = minOf(offerSliceMs.coerceAtLeast(1L), remainingMs)
-            val offered = try {
-                queue.offer(item, sliceMs, TimeUnit.MILLISECONDS)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return false
+        val sliceNs = offerSliceMs.coerceAtLeast(1L) * 1_000_000L
+        return lock.withLock {
+            if (!isRunning()) return@withLock false
+            if (epoch > activeEpoch) {
+                activeEpoch = epoch
+            } else if (epoch < activeEpoch) {
+                return@withLock false
             }
-            if (offered) {
-                if (!isRunning() || flushGeneration.get() != gen || epoch < activeEpoch.get()) {
-                    queue.remove(item)
-                    return false
+            val gen = flushGeneration
+            val item = Chunk(flushGen = gen, epoch = epoch, pcm = pcm)
+            while (isRunning() &&
+                flushGeneration == gen &&
+                epoch >= activeEpoch &&
+                !Thread.currentThread().isInterrupted
+            ) {
+                if (deque.size < boundedCap) {
+                    deque.addLast(item)
+                    notEmpty.signal()
+                    return@withLock true
                 }
-                return true
+                val remainingNs = deadlineNs - System.nanoTime()
+                if (remainingNs <= 0L) break
+                val waitNs = minOf(sliceNs, remainingNs)
+                try {
+                    notFull.awaitNanos(waitNs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return@withLock false
+                }
             }
+            false
         }
-        return false
     }
 
-    fun poll(timeoutMs: Long): Chunk? =
-        runCatching { queue.poll(timeoutMs, TimeUnit.MILLISECONDS) }.getOrNull()
+    fun poll(timeoutMs: Long): Chunk? = pollInternal(timeoutMs, markBusy = false, onDequeued = null)
+
+    /**
+     * Atomically dequeues the next chunk AND marks the consumer busy BEFORE releasing the queue
+     * lock (`#354`), eliminating the gap where `isEmpty == true && !playbackBusy` lets `awaitDrain()`
+     * return before the final TTS chunk is written to `AudioTrack`.
+     */
+    fun pollForPlayback(timeoutMs: Long, onDequeued: () -> Unit): Chunk? =
+        pollInternal(timeoutMs, markBusy = true, onDequeued = onDequeued)
+
+    fun finishPlaybackChunk(onIdle: () -> Unit) {
+        lock.withLock {
+            consumerBusy = false
+            onIdle()
+        }
+    }
+
+    private fun pollInternal(
+        timeoutMs: Long,
+        markBusy: Boolean,
+        onDequeued: (() -> Unit)?,
+    ): Chunk? {
+        var remainingNs = timeoutMs.coerceAtLeast(0L) * 1_000_000L
+        return lock.withLock {
+            while (deque.isEmpty() && remainingNs > 0L) {
+                remainingNs = try {
+                    notEmpty.awaitNanos(remainingNs)
+                } catch (_: InterruptedException) {
+                    return@withLock null
+                }
+            }
+            if (deque.isEmpty()) return@withLock null
+            val item = deque.removeFirst()
+            notFull.signal()
+            if (markBusy) {
+                consumerBusy = true
+                onDequeued?.invoke()
+            }
+            item
+        }
+    }
 
     companion object {
         const val DEFAULT_CAPACITY: Int = 256 // ~5.1 s @ 20 ms/chunk
         const val DEFAULT_MAX_OFFER_WAIT_MS: Long = 2_000L
         const val DEFAULT_OFFER_SLICE_MS: Long = 20L
+    }
+}
+
+/**
+ * Lock-serialized barge-in frame counter (`#242.11`) ensuring that `flushImmediately()` stopping
+ * & resetting `AudioTrack` + zeroing `totalFramesWritten` can never race with a blocked
+ * `playbackThread` unblocking from `AudioTrack.write()` and adding stale pre-flush frames.
+ */
+internal class BargeInFrameCounter {
+    private val lock = Any()
+    private var flushGen: Long = 0L
+    private var framesWritten: Long = 0L
+
+    val currentFlushGeneration: Long
+        get() = synchronized(lock) { flushGen }
+
+    val totalFramesWritten: Long
+        get() = synchronized(lock) { framesWritten }
+
+    fun resetFrames() {
+        synchronized(lock) {
+            framesWritten = 0L
+        }
+    }
+
+    fun recordWrittenIfCurrent(
+        writtenFrames: Int,
+        expectedFlushGen: Long,
+        isStillCurrent: () -> Boolean = { true },
+    ): Boolean {
+        if (writtenFrames <= 0) return false
+        return synchronized(lock) {
+            if (flushGen != expectedFlushGen || !isStillCurrent()) {
+                false
+            } else {
+                framesWritten += writtenFrames.toLong()
+                true
+            }
+        }
+    }
+
+    fun flushAndReset(onFlushUnderLock: () -> Unit): Long = synchronized(lock) {
+        flushGen++
+        onFlushUnderLock()
+        framesWritten = 0L
+        flushGen
+    }
+}
+
+/**
+ * Exact-once native audio handle releaser (`#356`): releases on the teardown thread after `join`
+ * ONLY when the worker thread has actually exited (`!worker.isAlive`); otherwise defers release
+ * safely into the worker thread's `finally` block so native handles are never released concurrently
+ * while `AudioRecord.read()` or `AudioTrack.write()` is still stalled in HAL IPC.
+ */
+internal class SafeThreadResourceReleaser(
+    private val onRelease: () -> Unit,
+) {
+    private val lock = Any()
+    private var workerExited: Boolean = false
+    private var deferToWorker: Boolean = false
+    private var released: Boolean = false
+
+    val isReleased: Boolean
+        get() = synchronized(lock) { released }
+
+    fun onWorkerFinally() {
+        val runNow = synchronized(lock) {
+            workerExited = true
+            if (deferToWorker && !released) {
+                released = true
+                true
+            } else {
+                false
+            }
+        }
+        if (runNow) {
+            runCatching { onRelease() }
+        }
+    }
+
+    fun releaseAfterJoin(worker: Thread?): Boolean {
+        val runNow = synchronized(lock) {
+            if (released) return true
+            val stillAlive = worker != null && worker.isAlive
+            if (workerExited || !stillAlive) {
+                released = true
+                true
+            } else {
+                deferToWorker = true
+                false
+            }
+        }
+        if (runNow) {
+            runCatching { onRelease() }
+            return true
+        }
+        return false
     }
 }
 
@@ -1577,12 +1724,13 @@ class AndroidFullDuplexAudioDriver(
     private val sessionGeneration = AtomicLong(0L)
     private val softPaused = AtomicBoolean(false)
     private val playbackBusy = AtomicBoolean(false)
-    private val totalFramesWritten = AtomicLong(0L)
-    private val flushGenerationCounter = AtomicLong(0L)
+    private val frameCounter = BargeInFrameCounter()
     private val recordRef = AtomicReference<AudioRecord?>(null)
     private val aecRef = AtomicReference<AcousticEchoCanceler?>(null)
     private val nsRef = AtomicReference<NoiseSuppressor?>(null)
     private val trackRef = AtomicReference<AudioTrack?>(null)
+    private val captureReleaserRef = AtomicReference<SafeThreadResourceReleaser?>(null)
+    private val playbackReleaserRef = AtomicReference<SafeThreadResourceReleaser?>(null)
     private val playbackQueue = BoundedEpochPcmQueue(PLAYBACK_QUEUE_CAPACITY)
 
     @Volatile
@@ -1634,7 +1782,7 @@ class AndroidFullDuplexAudioDriver(
         val myGen = sessionGeneration.incrementAndGet()
         softPaused.set(false)
         micPausedForTts = false
-        totalFramesWritten.set(0L)
+        frameCounter.resetFrames()
         activeMediaFriendlyMode = mediaFriendlyMode
         playbackQueue.reset()
         return try {
@@ -1692,6 +1840,21 @@ class AndroidFullDuplexAudioDriver(
                 stopAndRelease()
                 return false
             }
+            val sessionAec = aecRef.get()
+            val sessionNs = nsRef.get()
+            val capReleaser = SafeThreadResourceReleaser {
+                runCatching { record.release() }
+                sessionAec?.let { runCatching { it.release() } }
+                sessionNs?.let { runCatching { it.release() } }
+                isAecEnabled = false
+                isNoiseSuppressorEnabled = false
+            }
+            val playReleaser = SafeThreadResourceReleaser {
+                runCatching { playbackTrack.release() }
+            }
+            captureReleaserRef.set(capReleaser)
+            playbackReleaserRef.set(playReleaser)
+
             record.startRecording()
 
             // Dedicated THREAD_PRIORITY_AUDIO capture thread with preallocated reusable 320-sample buffer
@@ -1700,32 +1863,36 @@ class AndroidFullDuplexAudioDriver(
                 isDaemon = true,
                 name = "harmony-fd-mic",
             ) {
-                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
-                val reusableFrame = ShortArray(FullDuplexVoiceSession.FRAME_SAMPLES_20MS)
-                while (running.get() && sessionGeneration.get() == myGen) {
-                    val read = runCatching {
-                        record.read(reusableFrame, 0, reusableFrame.size, AudioRecord.READ_BLOCKING)
-                    }.getOrDefault(-1)
-                    if (activeMediaFriendlyMode && micPausedForTts) {
-                        continue
+                try {
+                    runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
+                    val reusableFrame = ShortArray(FullDuplexVoiceSession.FRAME_SAMPLES_20MS)
+                    while (running.get() && sessionGeneration.get() == myGen) {
+                        val read = runCatching {
+                            record.read(reusableFrame, 0, reusableFrame.size, AudioRecord.READ_BLOCKING)
+                        }.getOrDefault(-1)
+                        if (activeMediaFriendlyMode && micPausedForTts) {
+                            continue
+                        }
+                        val keepLooping = dispatchAudioReadResult(
+                            read = read,
+                            stillRunning = running.get() && sessionGeneration.get() == myGen,
+                            onValidSamples = { count ->
+                                if (count == reusableFrame.size) {
+                                    runCatching { onFrame(reusableFrame) }
+                                } else {
+                                    runCatching { onFrame(reusableFrame.copyOf(count)) }
+                                }
+                            },
+                            onFatalError = { errCode ->
+                                runCatching { onCaptureError(errCode) }
+                            },
+                        )
+                        if (!keepLooping) {
+                            break
+                        }
                     }
-                    val keepLooping = dispatchAudioReadResult(
-                        read = read,
-                        stillRunning = running.get() && sessionGeneration.get() == myGen,
-                        onValidSamples = { count ->
-                            if (count == reusableFrame.size) {
-                                runCatching { onFrame(reusableFrame) }
-                            } else {
-                                runCatching { onFrame(reusableFrame.copyOf(count)) }
-                            }
-                        },
-                        onFatalError = { errCode ->
-                            runCatching { onCaptureError(errCode) }
-                        },
-                    )
-                    if (!keepLooping) {
-                        break
-                    }
+                } finally {
+                    capReleaser.onWorkerFinally()
                 }
             }
 
@@ -1735,46 +1902,66 @@ class AndroidFullDuplexAudioDriver(
                 isDaemon = true,
                 name = "harmony-fd-spk",
             ) {
-                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
-                while (running.get() && sessionGeneration.get() == myGen) {
-                    val item = playbackQueue.poll(40L) ?: continue
-                    if (!playbackQueue.isChunkCurrent(item)) continue
-                    val track = trackRef.get() ?: continue
-                    playbackBusy.set(true)
-                    try {
-                        if (activeMediaFriendlyMode) micPausedForTts = true
-                        var pos = 0
-                        val maxWriteChunkFrames = LowLatencyAudioTrackPolicy.resolveLowLatencyWriteChunkFrames(
-                            activeSampleRateHz,
-                        )
-                        while (pos < item.pcm.size && running.get() && sessionGeneration.get() == myGen && playbackQueue.isChunkCurrent(item)) {
-                            if (softPaused.get()) {
-                                runCatching { Thread.sleep(10L) }
-                                continue
+                try {
+                    runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
+                    while (running.get() && sessionGeneration.get() == myGen) {
+                        val item = playbackQueue.pollForPlayback(40L) {
+                            playbackBusy.set(true)
+                        } ?: continue
+                        val track = if (playbackQueue.isChunkCurrent(item)) trackRef.get() else null
+                        if (track == null) {
+                            playbackQueue.finishPlaybackChunk { playbackBusy.set(false) }
+                            continue
+                        }
+                        try {
+                            if (activeMediaFriendlyMode) micPausedForTts = true
+                            val writeFlushGen = frameCounter.currentFlushGeneration
+                            var pos = 0
+                            val maxWriteChunkFrames = LowLatencyAudioTrackPolicy.resolveLowLatencyWriteChunkFrames(
+                                activeSampleRateHz,
+                            )
+                            while (pos < item.pcm.size &&
+                                running.get() &&
+                                sessionGeneration.get() == myGen &&
+                                frameCounter.currentFlushGeneration == writeFlushGen &&
+                                playbackQueue.isChunkCurrent(item)
+                            ) {
+                                if (softPaused.get()) {
+                                    runCatching { Thread.sleep(10L) }
+                                    continue
+                                }
+                                val chunk = minOf(maxWriteChunkFrames, item.pcm.size - pos)
+                                val written = runCatching {
+                                    track.write(item.pcm, pos, chunk, AudioTrack.WRITE_BLOCKING)
+                                }.getOrDefault(-1)
+                                if (written <= 0) break
+                                val accounted = frameCounter.recordWrittenIfCurrent(
+                                    writtenFrames = written,
+                                    expectedFlushGen = writeFlushGen,
+                                    isStillCurrent = { playbackQueue.isChunkCurrent(item) },
+                                )
+                                if (!accounted) break
+                                pos += written
                             }
-                            val chunk = minOf(maxWriteChunkFrames, item.pcm.size - pos)
-                            val written = runCatching {
-                                track.write(item.pcm, pos, chunk, AudioTrack.WRITE_BLOCKING)
-                            }.getOrDefault(-1)
-                            if (written <= 0) break
-                            totalFramesWritten.addAndGet(written.toLong())
-                            pos += written
+                        } finally {
+                            playbackQueue.finishPlaybackChunk { playbackBusy.set(false) }
                         }
-                    } finally {
-                        playbackBusy.set(false)
-                    }
-                    if (activeMediaFriendlyMode && playbackQueue.isEmpty) {
-                        val drainFlushGen = flushGenerationCounter.get()
-                        waitForTrackHardwareDrain(track) {
-                            !running.get() ||
-                                sessionGeneration.get() != myGen ||
-                                !playbackQueue.isEmpty ||
-                                flushGenerationCounter.get() != drainFlushGen
-                        }
-                        if (playbackQueue.isEmpty) {
-                            micPausedForTts = false
+                        if (activeMediaFriendlyMode && playbackQueue.isDrained) {
+                            val drainFlushGen = frameCounter.currentFlushGeneration
+                            waitForTrackHardwareDrain(track) {
+                                !running.get() ||
+                                    sessionGeneration.get() != myGen ||
+                                    !playbackQueue.isDrained ||
+                                    frameCounter.currentFlushGeneration != drainFlushGen
+                            }
+                            if (playbackQueue.isDrained) {
+                                micPausedForTts = false
+                            }
                         }
                     }
+                } finally {
+                    playbackQueue.finishPlaybackChunk { playbackBusy.set(false) }
+                    playReleaser.onWorkerFinally()
                 }
             }
             true
@@ -1931,22 +2118,22 @@ class AndroidFullDuplexAudioDriver(
 
     override fun awaitDrain(epoch: Long, isCancelled: () -> Boolean) {
         if (!running.get() || isCancelled()) return
-        val startFlushGen = flushGenerationCounter.get()
+        val startFlushGen = frameCounter.currentFlushGeneration
         val queueDeadline = System.nanoTime() + 8_000L * 1_000_000L
-        while (running.get() && !isCancelled() && flushGenerationCounter.get() == startFlushGen) {
-            if (playbackQueue.isEmpty && !playbackBusy.get()) break
+        while (running.get() && !isCancelled() && frameCounter.currentFlushGeneration == startFlushGen) {
+            if (playbackQueue.isDrained && !playbackBusy.get()) break
             if (System.nanoTime() >= queueDeadline) break
             runCatching { Thread.sleep(12L) }
         }
-        if (!running.get() || isCancelled() || flushGenerationCounter.get() != startFlushGen) return
+        if (!running.get() || isCancelled() || frameCounter.currentFlushGeneration != startFlushGen) return
         val track = trackRef.get() ?: return
         waitForTrackHardwareDrain(track) {
-            !running.get() || isCancelled() || flushGenerationCounter.get() != startFlushGen
+            !running.get() || isCancelled() || frameCounter.currentFlushGeneration != startFlushGen
         }
     }
 
     private fun waitForTrackHardwareDrain(track: AudioTrack, shouldAbort: () -> Boolean) {
-        val targetFrames = totalFramesWritten.get()
+        val targetFrames = frameCounter.totalFramesWritten
         if (targetFrames <= 0L) return
         val rate = activeSampleRateHz.coerceAtLeast(8_000)
         val effectiveSpeed = LowLatencyAudioTrackPolicy.resolveEffectivePlaybackSpeed(playbackSpeed, playbackRateApplied)
@@ -1967,15 +2154,15 @@ class AndroidFullDuplexAudioDriver(
     }
 
     override fun flushImmediately() {
-        flushGenerationCounter.incrementAndGet()
-        playbackQueue.flush()
-        totalFramesWritten.set(0L)
-        softPaused.set(false)
-        micPausedForTts = false
-        LowLatencyAudioTrackPolicy.stopForBargeInImmediate(
-            track = trackRef.get(),
-            resumeIfRunning = running.get(),
-        )
+        frameCounter.flushAndReset {
+            playbackQueue.flush()
+            softPaused.set(false)
+            micPausedForTts = false
+            LowLatencyAudioTrackPolicy.stopForBargeInImmediate(
+                track = trackRef.get(),
+                resumeIfRunning = running.get(),
+            )
+        }
     }
 
     fun stopAndRelease() {
@@ -2011,13 +2198,28 @@ class AndroidFullDuplexAudioDriver(
             runCatching { play.join(THREAD_JOIN_TIMEOUT_MS) }
         }
 
-        // Step 3: Release native AudioRecord, effects, and AudioTrack after threads have exited.
-        rec?.let { runCatching { it.release() } }
-        aecRef.getAndSet(null)?.let { runCatching { it.release() } }
-        nsRef.getAndSet(null)?.let { runCatching { it.release() } }
-        isAecEnabled = false
-        isNoiseSuppressorEnabled = false
-        track?.let { runCatching { it.release() } }
+        // Step 3: Release native AudioRecord, effects, and AudioTrack ONLY when their worker
+        // threads have actually exited (`!isAlive`), deferring release into the worker `finally`
+        // block if a HAL call stalled past the join timeout (`#356`).
+        val capReleaser = captureReleaserRef.getAndSet(null)
+        if (capReleaser != null) {
+            aecRef.set(null)
+            nsRef.set(null)
+            capReleaser.releaseAfterJoin(cap)
+        } else if (cap == null || !cap.isAlive) {
+            rec?.let { runCatching { it.release() } }
+            aecRef.getAndSet(null)?.let { runCatching { it.release() } }
+            nsRef.getAndSet(null)?.let { runCatching { it.release() } }
+            isAecEnabled = false
+            isNoiseSuppressorEnabled = false
+        }
+
+        val playReleaser = playbackReleaserRef.getAndSet(null)
+        if (playReleaser != null) {
+            playReleaser.releaseAfterJoin(play)
+        } else if (play == null || !play.isAlive) {
+            track?.let { runCatching { it.release() } }
+        }
         release()
         restoreCommunicationRouting()
     }

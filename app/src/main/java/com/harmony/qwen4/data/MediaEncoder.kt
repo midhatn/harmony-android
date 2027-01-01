@@ -246,7 +246,7 @@ object MediaEncoder {
         durationMs: Long,
         preset: VisionPreset = VisionPreset.BALANCED,
     ): VideoSamplingPlan {
-        val safeDurMs = durationMs.coerceAtLeast(500L)
+        val safeDurMs = durationMs.coerceIn(500L, AdaptiveVideoKeyframeSelector.MAX_SAFE_DURATION_MS)
         val presetTarget = when (preset) {
             VisionPreset.FAST -> VIDEO_FRAMES_FAST
             VisionPreset.BALANCED -> VIDEO_FRAMES_BALANCED
@@ -259,7 +259,7 @@ object MediaEncoder {
             else -> presetTarget
         }
         val evenFrames = ((rawFrames / 2) * 2).coerceIn(MIN_VIDEO_FRAMES, MAX_VIDEO_FRAMES)
-        val durUs = safeDurMs * 1_000L
+        val durUs = AdaptiveVideoKeyframeSelector.safeDurationMsToUs(safeDurMs)
         val timestampsUs = List(evenFrames) { idx ->
             val frac = (idx + 0.5) / evenFrames.toDouble()
             (durUs.toDouble() * frac).toLong().coerceIn(0L, durUs)
@@ -347,20 +347,34 @@ object MediaEncoder {
         return h
     }
 
-    private fun computeBitmapFingerprint(bmp: Bitmap): Long {
-        val w = bmp.width.coerceAtLeast(1)
-        val h = bmp.height.coerceAtLeast(1)
+    internal fun computeFrameFingerprintFromDimensions(
+        width: Int,
+        height: Int,
+        pixelAt: (x: Int, y: Int) -> Int,
+    ): Long {
+        if (width <= 0 || height <= 0) {
+            return computeFrameFingerprintFromSamples(0, 0, IntArray(0))
+        }
         val grid = 8
         val samples = IntArray(grid * grid)
         var idx = 0
         for (gy in 0 until grid) {
-            val y = ((gy + 0.5) * h / grid).toInt().coerceIn(0, h - 1)
+            val y = ((gy + 0.5) * height / grid).toInt().coerceIn(0, height - 1)
             for (gx in 0 until grid) {
-                val x = ((gx + 0.5) * w / grid).toInt().coerceIn(0, w - 1)
-                samples[idx++] = bmp.getPixel(x, y)
+                val x = ((gx + 0.5) * width / grid).toInt().coerceIn(0, width - 1)
+                samples[idx++] = pixelAt(x, y)
             }
         }
-        return computeFrameFingerprintFromSamples(w, h, samples)
+        return computeFrameFingerprintFromSamples(width, height, samples)
+    }
+
+    private fun computeBitmapFingerprint(bmp: Bitmap): Long {
+        if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) {
+            return computeFrameFingerprintFromSamples(0, 0, IntArray(0))
+        }
+        return computeFrameFingerprintFromDimensions(bmp.width, bmp.height) { x, y ->
+            bmp.getPixel(x, y)
+        }
     }
 
     internal data class FinalizedVideoOutput(
@@ -596,7 +610,7 @@ object MediaEncoder {
                 }
                 val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                     ?.toLongOrNull()
-                    ?.coerceAtLeast(500L)
+                    ?.coerceIn(500L, AdaptiveVideoKeyframeSelector.MAX_SAFE_DURATION_MS)
                     ?: 4000L
                 val safeMaxDim = maxDim.coerceIn(64, 2048)
                 val plan = computeAdaptiveVideoSamplingPlan(durMs, preset)
@@ -622,13 +636,22 @@ object MediaEncoder {
                     }.getOrNull()
                     if (thumb != null) {
                         scanMisses = 0
-                        val sig = AdaptiveVideoKeyframeSelector.computeSignatureFromBitmap(thumb)
-                        thumb.recycle()
-                        candidates += CandidateVideoFrame(
-                            index = idx,
-                            timestampUs = candTsUs,
-                            signature = sig,
-                        )
+                        val sig = try {
+                            if (!thumb.isRecycled && thumb.width > 0 && thumb.height > 0) {
+                                AdaptiveVideoKeyframeSelector.computeSignatureFromBitmap(thumb)
+                            } else {
+                                null
+                            }
+                        } finally {
+                            runCatching { if (!thumb.isRecycled) thumb.recycle() }
+                        }
+                        if (sig != null) {
+                            candidates += CandidateVideoFrame(
+                                index = idx,
+                                timestampUs = candTsUs,
+                                signature = sig,
+                            )
+                        }
                     } else {
                         scanMisses++
                         if ((candidates.isEmpty() && scanMisses >= 4) || scanMisses >= 6) {

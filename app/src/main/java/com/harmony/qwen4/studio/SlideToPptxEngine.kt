@@ -7,7 +7,10 @@ import android.content.Context
 import android.graphics.Bitmap
 import com.harmony.qwen4.image.MingPromptEnhancer
 import com.harmony.qwen4.ocr.WaraqaOcrService
+import kotlinx.coroutines.CancellationException
 import java.io.File
+import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 data class SlideToPptxResult(
@@ -38,6 +41,22 @@ data class SlideToPptxResult(
 object SlideToPptxEngine {
 
     const val CLEAN_BG_REL_PATH: String = "assets/clean_background.png"
+    const val MAX_SLIDE_BITMAP_SIDE_PX: Int = 2048
+
+    internal fun computeBoundedSlideDimensions(
+        width: Int,
+        height: Int,
+        maxSidePx: Int = MAX_SLIDE_BITMAP_SIDE_PX,
+    ): Pair<Int, Int> {
+        if (width <= 0 || height <= 0) return 0 to 0
+        val cap = maxSidePx.coerceAtLeast(1)
+        val longest = max(width, height)
+        if (longest <= cap) return width to height
+        val scale = cap.toDouble() / longest.toDouble()
+        val targetW = (width * scale).roundToInt().coerceIn(1, cap)
+        val targetH = (height * scale).roundToInt().coerceIn(1, cap)
+        return targetW to targetH
+    }
 
     /**
      * Builds the structured `scene.json` extraction prompt for local `Q4V1` Vision + `Qwen4`,
@@ -96,7 +115,9 @@ object SlideToPptxEngine {
         requireShapes: Int = 0,
         requireImages: Int = 0,
     ): SlideToPptxResult {
-        if (width <= 0 || height <= 0 || sourcePixels.size < width * height) {
+        val expectedPixels = SlideAssetAndBgProcessor.computeCheckedPixelCount(width, height)
+        val checkedRawPngBytes = SlideAssetAndBgProcessor.computeCheckedRawPngBytes(width, height)
+        if (expectedPixels == null || checkedRawPngBytes == null || sourcePixels.size.toLong() < expectedPixels) {
             return SlideToPptxResult(
                 ok = false,
                 scene = scene,
@@ -106,8 +127,31 @@ object SlideToPptxEngine {
                 validationReport = null,
                 cleanBackgroundUsed = false,
                 croppedAssetCount = 0,
-                error = "Invalid source slide pixel buffer (${width}x$height)",
+                error = "Invalid or oversized source slide pixel buffer (${width}x$height)",
             )
+        }
+
+        val srcCanvasW = scene.canvas.width.takeIf { it.isFinite() && it > 0.0 } ?: width.toDouble()
+        val srcCanvasH = scene.canvas.height.takeIf { it.isFinite() && it > 0.0 } ?: height.toDouble()
+        val scaleX = width.toDouble() / srcCanvasW
+        val scaleY = height.toDouble() / srcCanvasH
+        val needsRescale = abs(scaleX - 1.0) > 1e-6 || abs(scaleY - 1.0) > 1e-6
+
+        fun rescaleBbox(box: SlideBboxPx): SlideBboxPx {
+            val safeX = if (box.x.isFinite()) box.x else 0.0
+            val safeY = if (box.y.isFinite()) box.y else 0.0
+            val safeW = if (box.width.isFinite()) box.width.coerceAtLeast(1.0) else 1.0
+            val safeH = if (box.height.isFinite()) box.height.coerceAtLeast(1.0) else 1.0
+            return if (!needsRescale) {
+                SlideBboxPx(safeX, safeY, safeW, safeH)
+            } else {
+                SlideBboxPx(
+                    x = safeX * scaleX,
+                    y = safeY * scaleY,
+                    width = (safeW * scaleX).coerceAtLeast(1.0),
+                    height = (safeH * scaleY).coerceAtLeast(1.0),
+                )
+            }
         }
 
         val assetBytes = linkedMapOf<String, ByteArray>()
@@ -118,15 +162,23 @@ object SlideToPptxEngine {
         fun processNode(node: SlideNode): SlideNode = when (node) {
             is SlideGroupNode -> node.copy(children = node.children.map(::processNode))
             is SlideTextNode -> {
-                eraseBoxes += bboxToPixelRect(node.bbox, width, height, pad = 4)
-                node
+                val scaledBox = rescaleBbox(node.bbox)
+                eraseBoxes += bboxToPixelRect(scaledBox, width, height, pad = 4)
+                val scaledStyle = if (needsRescale && node.style.fontSizePx != null && node.style.fontSizePx.isFinite()) {
+                    node.style.copy(fontSizePx = (node.style.fontSizePx * scaleY).coerceIn(6.0, 240.0))
+                } else {
+                    node.style
+                }
+                node.copy(bbox = scaledBox, style = scaledStyle)
             }
             is SlideShapeNode -> {
-                eraseBoxes += bboxToPixelRect(node.bbox, width, height, pad = 2)
-                node
+                val scaledBox = rescaleBbox(node.bbox)
+                eraseBoxes += bboxToPixelRect(scaledBox, width, height, pad = 2)
+                node.copy(bbox = scaledBox)
             }
             is SlideImageNode -> {
-                val rawRect = bboxToPixelRect(node.bbox, width, height, pad = 0)
+                val scaledBox = rescaleBbox(node.bbox)
+                val rawRect = bboxToPixelRect(scaledBox, width, height, pad = 0)
                 val uniqueBaseName = "${node.id}_${cropCount + 1}"
                 val cropped = SlideAssetAndBgProcessor.cropTightForegroundAsset(
                     sourcePixels = sourcePixels,
@@ -188,18 +240,29 @@ object SlideToPptxEngine {
                 requireImages = requireImages,
                 rejectFullCanvasForegroundBitmap = true,
             )
+            if (!valReport.ok && outputFile != null) {
+                runCatching { if (outputFile.exists()) outputFile.delete() }
+            }
             SlideToPptxResult(
                 ok = valReport.ok,
                 scene = finalScene,
-                pptxBytes = compileReport.pptxBytes,
-                outputFile = outputFile,
+                pptxBytes = if (valReport.ok) compileReport.pptxBytes else null,
+                outputFile = if (valReport.ok) outputFile else null,
                 compileReport = compileReport,
                 validationReport = valReport,
                 cleanBackgroundUsed = true,
                 croppedAssetCount = cropCount,
                 error = if (valReport.ok) "" else valReport.errors.joinToString("; "),
             )
+        } catch (ce: CancellationException) {
+            if (outputFile != null) {
+                runCatching { if (outputFile.exists()) outputFile.delete() }
+            }
+            throw ce
         } catch (t: Throwable) {
+            if (outputFile != null) {
+                runCatching { if (outputFile.exists()) outputFile.delete() }
+            }
             SlideToPptxResult(
                 ok = false,
                 scene = finalScene,
@@ -265,10 +328,14 @@ object SlideToPptxEngine {
         if (bodyLines.isNotEmpty()) {
             val bodyText = bodyLines.joinToString("\n")
             val isArBody = NativePptxCompiler.containsArabicScript(bodyText)
+            // Mirror RTL fallback geometry so Arabic body sits on the right and visual sits on the left.
+            val bodyCardX = if (isArBody) w * 0.39 else w * 0.05
+            val bodyTextX = if (isArBody) w * 0.42 else w * 0.08
+            val visualX = if (isArBody) w * 0.05 else w * 0.64
             nodes += SlideShapeNode(
                 id = "body-card",
                 shape = "roundRect",
-                bbox = SlideBboxPx(w * 0.05, h * 0.28, w * 0.56, h * 0.62),
+                bbox = SlideBboxPx(bodyCardX, h * 0.28, w * 0.56, h * 0.62),
                 z = 12.0,
                 style = SlideShapeStyle(
                     fillHex = "FFFFFF",
@@ -280,7 +347,7 @@ object SlideToPptxEngine {
             )
             nodes += SlideTextNode(
                 id = "slide-body",
-                bbox = SlideBboxPx(w * 0.08, h * 0.31, w * 0.50, h * 0.56),
+                bbox = SlideBboxPx(bodyTextX, h * 0.31, w * 0.50, h * 0.56),
                 z = 105.0,
                 text = bodyText,
                 style = SlideTextStyle(
@@ -297,7 +364,7 @@ object SlideToPptxEngine {
             nodes += SlideImageNode(
                 id = "slide-visual",
                 asset = "assets/foreground/slide-visual.png",
-                bbox = SlideBboxPx(w * 0.64, h * 0.28, w * 0.31, h * 0.60),
+                bbox = SlideBboxPx(visualX, h * 0.28, w * 0.31, h * 0.60),
                 z = 50.0,
                 shape = "roundRect",
                 radiusIn = 0.10,
@@ -334,40 +401,98 @@ object SlideToPptxEngine {
         title: String = "Harmony Editable Slide",
         sceneJsonProvider: (suspend (extractionPrompt: String) -> String?)? = null,
     ): SlideToPptxResult {
-        val w = sourceBitmap.width
-        val h = sourceBitmap.height
-        val pixels = IntArray(w * h)
-        sourceBitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-
-        val ocrText = if (WaraqaOcrService.isAvailable(context)) {
-            runCatching { WaraqaOcrService.recognizeBitmap(context, sourceBitmap, autoOrient = true).text }.getOrDefault("")
-        } else {
-            ""
+        if (sourceBitmap.isRecycled || sourceBitmap.width <= 0 || sourceBitmap.height <= 0) {
+            return SlideToPptxResult(
+                ok = false,
+                scene = null,
+                pptxBytes = null,
+                outputFile = null,
+                compileReport = null,
+                validationReport = null,
+                cleanBackgroundUsed = false,
+                croppedAssetCount = 0,
+                error = "Source slide bitmap is empty or recycled",
+            )
         }
+        val (targetW, targetH) = computeBoundedSlideDimensions(
+            width = sourceBitmap.width,
+            height = sourceBitmap.height,
+            maxSidePx = MAX_SLIDE_BITMAP_SIDE_PX,
+        )
+        val workingBitmap = if (targetW != sourceBitmap.width || targetH != sourceBitmap.height) {
+            Bitmap.createScaledBitmap(sourceBitmap, targetW, targetH, true)
+        } else {
+            sourceBitmap
+        }
+        return try {
+            val w = workingBitmap.width
+            val h = workingBitmap.height
+            val expectedPixels = SlideAssetAndBgProcessor.computeCheckedPixelCount(w, h)
+                ?: return SlideToPptxResult(
+                    ok = false,
+                    scene = null,
+                    pptxBytes = null,
+                    outputFile = null,
+                    compileReport = null,
+                    validationReport = null,
+                    cleanBackgroundUsed = false,
+                    croppedAssetCount = 0,
+                    error = "Invalid bounded slide bitmap dimensions (${w}x$h)",
+                )
+            val pixels = IntArray(expectedPixels.toInt())
+            workingBitmap.getPixels(pixels, 0, w, 0, 0, w, h)
 
-        val prompt = buildSceneExtractionPrompt(w, h, ocrText)
-        val parsedScene = sceneJsonProvider?.invoke(prompt)?.let { raw ->
-            extractFirstJsonObject(raw)?.let { json ->
-                runCatching { SlideSceneDom.parseSceneJson(json) }.getOrNull()
+            val ocrText = if (WaraqaOcrService.isAvailable(context)) {
+                try {
+                    WaraqaOcrService.recognizeBitmap(context, workingBitmap, autoOrient = true).text
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    ""
+                }
+            } else {
+                ""
             }
-        } ?: buildDeterministicFallbackScene(w, h, title, ocrText)
 
-        return reconstructFromPixels(
-            sourcePixels = pixels,
-            width = w,
-            height = h,
-            scene = parsedScene,
-            outputFile = outputFile,
-            strictReview = false,
-            requireText = 1,
-        ).copy(ocrGroundedText = ocrText)
+            val prompt = buildSceneExtractionPrompt(w, h, ocrText)
+            val parsedScene = sceneJsonProvider?.invoke(prompt)?.let { raw ->
+                extractFirstJsonObject(raw)?.let { json ->
+                    runCatching { SlideSceneDom.parseSceneJson(json) }.getOrNull()
+                }
+            } ?: buildDeterministicFallbackScene(w, h, title, ocrText)
+
+            reconstructFromPixels(
+                sourcePixels = pixels,
+                width = w,
+                height = h,
+                scene = parsedScene,
+                outputFile = outputFile,
+                strictReview = false,
+                requireText = 1,
+            ).copy(ocrGroundedText = ocrText)
+        } finally {
+            if (workingBitmap !== sourceBitmap && !workingBitmap.isRecycled) {
+                workingBitmap.recycle()
+            }
+        }
     }
 
-    private fun bboxToPixelRect(box: SlideBboxPx, w: Int, h: Int, pad: Int): PixelRect {
-        val l = (box.x.roundToInt() - pad).coerceIn(0, (w - 1).coerceAtLeast(0))
-        val t = (box.y.roundToInt() - pad).coerceIn(0, (h - 1).coerceAtLeast(0))
-        val r = ((box.x + box.width).roundToInt() + pad).coerceIn(l + 1, w)
-        val b = ((box.y + box.height).roundToInt() + pad).coerceIn(t + 1, h)
+    internal fun bboxToPixelRect(box: SlideBboxPx, w: Int, h: Int, pad: Int): PixelRect {
+        val safeWLimit = w.coerceAtLeast(1)
+        val safeHLimit = h.coerceAtLeast(1)
+        val safeX = if (box.x.isFinite()) box.x else 0.0
+        val safeY = if (box.y.isFinite()) box.y else 0.0
+        val safeBoxW = if (box.width.isFinite()) box.width.coerceAtLeast(1.0) else 1.0
+        val safeBoxH = if (box.height.isFinite()) box.height.coerceAtLeast(1.0) else 1.0
+        val rawX2 = safeX + safeBoxW
+        val rawY2 = safeY + safeBoxH
+        val safeX2 = if (rawX2.isFinite()) rawX2 else safeWLimit.toDouble()
+        val safeY2 = if (rawY2.isFinite()) rawY2 else safeHLimit.toDouble()
+        val safePad = pad.coerceAtLeast(0)
+        val l = (safeX.coerceIn(0.0, safeWLimit.toDouble()).roundToInt() - safePad).coerceIn(0, safeWLimit - 1)
+        val t = (safeY.coerceIn(0.0, safeHLimit.toDouble()).roundToInt() - safePad).coerceIn(0, safeHLimit - 1)
+        val r = (safeX2.coerceIn(0.0, safeWLimit.toDouble()).roundToInt() + safePad).coerceIn(l + 1, safeWLimit)
+        val b = (safeY2.coerceIn(0.0, safeHLimit.toDouble()).roundToInt() + safePad).coerceIn(t + 1, safeHLimit)
         return PixelRect(l, t, r, b)
     }
 

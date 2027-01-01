@@ -59,6 +59,37 @@ object SlideAssetAndBgProcessor {
 
     const val DEFAULT_CROP_MARGIN_PX: Int = 4
     const val DEFAULT_ALPHA_THRESHOLD: Int = 8
+    const val MAX_RASTER_PNG_RAW_BYTES: Long = 64L * 1024L * 1024L
+
+    /**
+     * Overflow-safe 64-bit pixel count validation preventing 32-bit `width * height` wraparound.
+     */
+    internal fun computeCheckedPixelCount(width: Int, height: Int): Long? {
+        if (width <= 0 || height <= 0) return null
+        val w = width.toLong()
+        val h = height.toLong()
+        if (w > Long.MAX_VALUE / h) return null
+        val pixels = w * h
+        if (pixels <= 0L || pixels > Int.MAX_VALUE.toLong()) return null
+        return pixels
+    }
+
+    /**
+     * Overflow-safe 64-bit raw RGBA PNG scanline byte count capped strictly at [maxBytes] (`<= 64 MiB`).
+     */
+    internal fun computeCheckedRawPngBytes(
+        width: Int,
+        height: Int,
+        maxBytes: Long = MAX_RASTER_PNG_RAW_BYTES,
+    ): Long? {
+        if (computeCheckedPixelCount(width, height) == null) return null
+        val safeMax = maxBytes.coerceIn(1L, Int.MAX_VALUE.toLong())
+        val rowBytes = 1L + width.toLong() * 4L
+        if (height.toLong() > safeMax / rowBytes) return null
+        val total = height.toLong() * rowBytes
+        if (total <= 0L || total > safeMax) return null
+        return total
+    }
 
     /**
      * Reconstructs a clean text-free background pixel buffer by erasing every box in [eraseBoxes]
@@ -72,7 +103,8 @@ object SlideAssetAndBgProcessor {
         eraseBoxes: List<PixelRect>,
     ): IntArray {
         val out = sourcePixels.copyOf()
-        if (width <= 0 || height <= 0 || out.size < width * height) return out
+        val expectedPixels = computeCheckedPixelCount(width, height) ?: return out
+        if (out.size.toLong() < expectedPixels) return out
 
         for (rawBox in eraseBoxes) {
             val l = rawBox.left.coerceIn(0, width - 1)
@@ -137,6 +169,11 @@ object SlideAssetAndBgProcessor {
         relDir: String = "assets/foreground",
         marginPx: Int = DEFAULT_CROP_MARGIN_PX,
     ): CroppedRasterAsset {
+        val expectedPixels = computeCheckedPixelCount(width, height)
+            ?: throw IllegalArgumentException("Invalid source dimensions (${width}x$height)")
+        require(sourcePixels.size.toLong() >= expectedPixels) {
+            "Source pixel buffer (${sourcePixels.size}) smaller than ${width}x$height"
+        }
         val m = marginPx.coerceAtLeast(0)
         val left = (box.left - m).coerceIn(0, (width - 1).coerceAtLeast(0))
         val top = (box.top - m).coerceIn(0, (height - 1).coerceAtLeast(0))
@@ -144,7 +181,12 @@ object SlideAssetAndBgProcessor {
         val bottom = (box.bottom + m).coerceIn(top + 1, height)
         val cw = right - left
         val ch = bottom - top
-        val cropPixels = IntArray(cw * ch)
+        val cropPixelCount = computeCheckedPixelCount(cw, ch)
+            ?: throw IllegalArgumentException("Invalid crop dimensions (${cw}x$ch)")
+        require(computeCheckedRawPngBytes(cw, ch) != null) {
+            "Cropped RGBA PNG exceeds ${MAX_RASTER_PNG_RAW_BYTES / (1024L * 1024L)} MiB safety cap (${cw}x$ch)"
+        }
+        val cropPixels = IntArray(cropPixelCount.toInt())
         for (y in 0 until ch) {
             System.arraycopy(sourcePixels, (top + y) * width + left, cropPixels, y * cw, cw)
         }
@@ -172,6 +214,8 @@ object SlideAssetAndBgProcessor {
         marginPx: Int = DEFAULT_CROP_MARGIN_PX,
         xBounds: Pair<Int, Int>? = null,
     ): PixelRect? {
+        val expectedPixels = computeCheckedPixelCount(width, height) ?: return null
+        if (rgbaPixels.size.toLong() < expectedPixels) return null
         val x0 = (xBounds?.first ?: 0).coerceIn(0, width)
         val x1 = (xBounds?.second ?: width).coerceIn(x0, width)
         var minX = Int.MAX_VALUE
@@ -212,6 +256,8 @@ object SlideAssetAndBgProcessor {
         maxGap: Int = 8,
         minAlphaPixels: Int = 20,
     ): List<Pair<Int, Int>> {
+        val expectedPixels = computeCheckedPixelCount(width, height) ?: return emptyList()
+        if (rgbaPixels.size.toLong() < expectedPixels) return emptyList()
         val colCounts = IntArray(width)
         for (y in 0 until height) {
             val rowOff = y * width
@@ -248,7 +294,14 @@ object SlideAssetAndBgProcessor {
      * zlib-compressed IDAT + IEND with valid IEEE CRC32). Works identically on JVM tests & Android!
      */
     fun encodeRgbaPng(argbPixels: IntArray, width: Int, height: Int): ByteArray {
-        val raw = ByteArray(height * (1 + width * 4))
+        val expectedPixels = computeCheckedPixelCount(width, height)
+            ?: throw IllegalArgumentException("Invalid PNG dimensions (${width}x$height)")
+        require(argbPixels.size.toLong() >= expectedPixels) {
+            "ARGB pixel buffer (${argbPixels.size}) smaller than ${width}x$height"
+        }
+        val rawBytesLong = computeCheckedRawPngBytes(width, height)
+            ?: throw IllegalArgumentException("RGBA PNG exceeds ${MAX_RASTER_PNG_RAW_BYTES / (1024L * 1024L)} MiB safety cap (${width}x$height)")
+        val raw = ByteArray(rawBytesLong.toInt())
         var dst = 0
         for (y in 0 until height) {
             raw[dst++] = 0 // Filter type 0 (None)

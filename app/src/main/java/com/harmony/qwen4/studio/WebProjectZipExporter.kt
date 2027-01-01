@@ -73,10 +73,14 @@ object WebProjectZipExporter {
             "<script>\n$safeJs\n</script>"
         }
 
-        for ((relPath, bytes) in bundle.assets) {
+        for ((relPath, bytes) in bundle.assets.entries.sortedByDescending { it.key.length }) {
+            val cleanRel = relPath.removePrefix("./")
             val b64 = Base64.getEncoder().encodeToString(bytes)
             val dataUri = "data:image/png;base64,$b64"
-            html = html.replace(relPath, dataUri)
+            // Replace `./assets/...` before `assets/...` so `src="./assets/hero.png"` never becomes
+            // broken `src="./data:image/png;base64,..."`.
+            html = html.replace("./$cleanRel", dataUri)
+            html = html.replace(cleanRel, dataUri)
         }
         if (!html.contains(ArtifactExtractor.STRICT_OFFLINE_CSP)) {
             html = ArtifactExtractor.injectStrictOfflineCsp(html)
@@ -84,8 +88,8 @@ object WebProjectZipExporter {
         return html
     }
 
-    private val STYLES_LINK_RE = Regex("""<link[^>]+href=["']styles\.css["'][^>]*>""", RegexOption.IGNORE_CASE)
-    private val APP_SCRIPT_RE = Regex("""<script[^>]+src=["']app\.js["'][^>]*>\s*</script>""", RegexOption.IGNORE_CASE)
+    private val STYLES_LINK_RE = Regex("""<link[^>]+href=["'](?:\./)?styles\.css["'][^>]*>""", RegexOption.IGNORE_CASE)
+    private val APP_SCRIPT_RE = Regex("""<script[^>]+src=["'](?:\./)?app\.js["'][^>]*>\s*</script>""", RegexOption.IGNORE_CASE)
     private val CLOSE_STYLE_TAG_RE = Regex("""</style""", RegexOption.IGNORE_CASE)
     private val CLOSE_SCRIPT_TAG_RE = Regex("""</script""", RegexOption.IGNORE_CASE)
 }

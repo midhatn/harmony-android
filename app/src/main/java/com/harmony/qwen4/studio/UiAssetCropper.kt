@@ -207,10 +207,29 @@ object UiAssetCropper {
     }
 
     fun sanitizeSlotName(raw: String): String {
-        val cleaned = raw.trim()
+        val trimmed = raw.trim()
+        val cleaned = trimmed
             .lowercase(Locale.ROOT)
             .replace(Regex("[^a-z0-9_-]+"), "-")
             .trim('-', '_')
-        return cleaned.ifEmpty { "asset" }
+        val hasNonAsciiAlnum = trimmed.any { ch -> ch.code > 0x7F && Character.isLetterOrDigit(ch) }
+        if (!hasNonAsciiAlnum) {
+            return cleaned.ifEmpty { "asset" }
+        }
+        val suffix = stableSlotHashHex8(trimmed)
+        return if (cleaned.isEmpty()) {
+            "asset-$suffix"
+        } else {
+            "$cleaned-$suffix"
+        }
+    }
+
+    private fun stableSlotHashHex8(value: String): String {
+        var h = 0x811C9DC5L // FNV-1a 32-bit offset basis
+        for (b in value.toByteArray(Charsets.UTF_8)) {
+            h = (h xor (b.toLong() and 0xFFL)) * 0x01000193L
+            h = h and 0xFFFFFFFFL
+        }
+        return String.format(Locale.ROOT, "%08x", h)
     }
 }

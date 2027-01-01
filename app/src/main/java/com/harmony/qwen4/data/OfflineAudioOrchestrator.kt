@@ -2033,22 +2033,26 @@ class OfflineAudioOrchestrator(
             if (bytes.size < 44) return null
             if (String(bytes, 0, 4, Charsets.US_ASCII) != "RIFF") return null
             if (String(bytes, 8, 4, Charsets.US_ASCII) != "WAVE") return null
-            var offset = 12
+            val totalSize = bytes.size.toLong()
+            var offset = 12L
             var audioFormat = -1
             var channels = 0
             var sampleRate = 0
             var bitsPerSample = 0
-            var dataOffset = -1
-            var dataLength = 0
-            while (offset + 8 <= bytes.size) {
-                val chunkId = String(bytes, offset, 4, Charsets.US_ASCII)
-                val chunkSize = ByteBuffer.wrap(bytes, offset + 4, 4).order(ByteOrder.LITTLE_ENDIAN).int
-                if (chunkSize < 0) return null
-                val bodyStart = offset + 8
+            var dataOffset = -1L
+            var dataLength = 0L
+            while (offset + 8L <= totalSize) {
+                val offInt = offset.toInt()
+                val chunkId = String(bytes, offInt, 4, Charsets.US_ASCII)
+                val chunkSize = ByteBuffer.wrap(bytes, offInt + 4, 4)
+                    .order(ByteOrder.LITTLE_ENDIAN)
+                    .int
+                    .toLong() and 0xFFFFFFFFL
+                val bodyStart = offset + 8L
                 val bodyEnd = bodyStart + chunkSize
-                if (bodyEnd > bytes.size) return null
-                if (chunkId == "fmt " && chunkSize >= 16) {
-                    val bb = ByteBuffer.wrap(bytes, bodyStart, 16).order(ByteOrder.LITTLE_ENDIAN)
+                if (bodyEnd > totalSize) return null
+                if (chunkId == "fmt " && chunkSize >= 16L) {
+                    val bb = ByteBuffer.wrap(bytes, bodyStart.toInt(), 16).order(ByteOrder.LITTLE_ENDIAN)
                     audioFormat = bb.short.toInt() and 0xFFFF
                     channels = bb.short.toInt() and 0xFFFF
                     sampleRate = bb.int
@@ -2060,20 +2064,25 @@ class OfflineAudioOrchestrator(
                     dataLength = chunkSize
                     break
                 }
-                offset = bodyEnd + (chunkSize and 1)
+                val nextOffset = bodyEnd + (chunkSize and 1L)
+                if (nextOffset <= offset || nextOffset > totalSize) break
+                offset = nextOffset
             }
             if (audioFormat != 1 || bitsPerSample != 16 || channels !in 1..2 || sampleRate !in 8_000..48_000) {
                 return null
             }
-            if (dataOffset < 0 || dataLength <= 0 || dataOffset + dataLength > bytes.size) {
+            if (dataOffset < 0L || dataLength <= 0L || dataOffset + dataLength > totalSize) {
+                return null
+            }
+            if (dataOffset > Int.MAX_VALUE.toLong() || dataLength > Int.MAX_VALUE.toLong()) {
                 return null
             }
             return ParsedWavPcm16(
                 sampleRateHz = sampleRate,
                 channels = channels,
                 bitsPerSample = bitsPerSample,
-                dataOffset = dataOffset,
-                dataLength = dataLength,
+                dataOffset = dataOffset.toInt(),
+                dataLength = dataLength.toInt(),
             )
         }
 

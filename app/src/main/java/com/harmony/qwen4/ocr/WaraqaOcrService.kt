@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import com.harmony.qwen4.data.MediaEncoder
 import com.harmony.qwen4.engine.DspSkelExtractor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
@@ -1492,7 +1493,13 @@ object WaraqaOcrService {
             )
         }
         val leaseToken = if (!session.isVlocrWarmFor(vlocrModelFile.absolutePath)) {
-            runCatching { ocrLeasePrepareHook?.invoke("vlocr_nuqta_bitmap") }.getOrNull()
+            try {
+                ocrLeasePrepareHook?.invoke("vlocr_nuqta_bitmap")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }
         } else {
             null
         }
@@ -1535,7 +1542,13 @@ object WaraqaOcrService {
         leaseReason: String = "vlocr_nuqta_rgba",
     ): WaraqaPageResult = withContext(Dispatchers.Default) {
         val leaseToken = if (!session.isVlocrWarmFor(vlocrModelPath)) {
-            runCatching { ocrLeasePrepareHook?.invoke(leaseReason) }.getOrNull()
+            try {
+                ocrLeasePrepareHook?.invoke(leaseReason)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }
         } else {
             null
         }
@@ -1790,6 +1803,8 @@ object WaraqaOcrService {
                     }
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (se: SecurityException) {
             WaraqaDocumentResult(
                 pages = emptyList(),
@@ -1851,6 +1866,8 @@ object WaraqaOcrService {
                     onPageProgress = onPageProgress,
                 )
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             WaraqaDocumentResult(
                 pages = emptyList(),

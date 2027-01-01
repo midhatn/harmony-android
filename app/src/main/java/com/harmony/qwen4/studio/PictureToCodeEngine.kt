@@ -91,6 +91,7 @@ object PictureToCodeEngine {
 
     const val MAX_VALIDATION_CYCLES: Int = 5
     const val MIN_REAL_CANVAS_SIDE_PX: Int = 16
+    const val MAX_ASSET_REGIONS: Int = 32
 
     /**
      * Builds the `ling-ui-design` Pre-Implementation Analysis + code generation prompt for live
@@ -169,11 +170,11 @@ object PictureToCodeEngine {
         fallbackTitle: String = "",
         preferRtlArabic: Boolean = false,
     ): GeneratedWebCodePayload? {
-        val trimmed = rawModelOutput.trim()
-        if (trimmed.isEmpty()) return null
+        val cleanedOutput = THINK_BLOCK_RE.replace(rawModelOutput, " ").trim()
+        if (cleanedOutput.isEmpty()) return null
 
-        // 1) Try structured JSON object (stripping optional ```json ... ``` wrapper or outer prose)
-        val jsonObj = extractJsonObject(trimmed)
+        // 1) Try structured JSON object (stripping <think> preamble, optional ```json ... ``` wrapper, or outer prose)
+        val jsonObj = extractJsonObject(cleanedOutput)
         if (jsonObj != null) {
             val rawHtml = jsonObj.optString("index_html").ifBlank { jsonObj.optString("html") }.trim()
             if (isGenuineHtmlMarkup(rawHtml)) {
@@ -202,17 +203,17 @@ object PictureToCodeEngine {
         }
 
         // 2) Fallback: extract markdown fenced ```html / ```css / ```js blocks from live Qwen4 output
-        val htmlFence = extractFencedBlock(trimmed, listOf("html", "htm"))
-            ?: if (isGenuineHtmlMarkup(trimmed) && (trimmed.contains("<!doctype", ignoreCase = true) || trimmed.contains("<html", ignoreCase = true))) {
-                trimmed
+        val htmlFence = extractFencedBlock(cleanedOutput, listOf("html", "htm"))
+            ?: if (isGenuineHtmlMarkup(cleanedOutput) && (cleanedOutput.contains("<!doctype", ignoreCase = true) || cleanedOutput.contains("<html", ignoreCase = true))) {
+                cleanedOutput
             } else {
                 null
             }
         if (htmlFence == null || !isGenuineHtmlMarkup(htmlFence)) return null
 
-        val cssFence = extractFencedBlock(trimmed, listOf("css")).orEmpty()
-        val jsFence = extractFencedBlock(trimmed, listOf("js", "javascript")).orEmpty()
-        val regionsFromJsonFence = extractFencedBlock(trimmed, listOf("json"))
+        val cssFence = extractFencedBlock(cleanedOutput, listOf("css")).orEmpty()
+        val jsFence = extractFencedBlock(cleanedOutput, listOf("js", "javascript")).orEmpty()
+        val regionsFromJsonFence = extractFencedBlock(cleanedOutput, listOf("json"))
             ?.let(::extractJsonObject)
             ?.let { parseAssetRegions(it, canvasWidth, canvasHeight) }
             .orEmpty()
@@ -448,17 +449,72 @@ object PictureToCodeEngine {
     }
 
     private fun extractJsonObject(raw: String): JSONObject? {
-        val fenced = extractFencedBlock(raw, listOf("json"))
-        val candidates = listOfNotNull(fenced, raw)
+        val cleaned = THINK_BLOCK_RE.replace(raw, " ")
+        val fenced = extractFencedBlock(cleaned, listOf("json"))
+        val candidates = listOfNotNull(fenced, cleaned)
+        var firstValid: JSONObject? = null
         for (cand in candidates) {
-            val start = cand.indexOf('{')
-            val end = cand.lastIndexOf('}')
-            if (start >= 0 && end > start) {
-                val parsed = runCatching { JSONObject(cand.substring(start, end + 1)) }.getOrNull()
-                if (parsed != null) return parsed
+            for (slice in extractBalancedJsonObjects(cand)) {
+                val parsed = runCatching { JSONObject(slice) }.getOrNull() ?: continue
+                if (parsed.has("index_html") || parsed.has("html")) {
+                    return parsed
+                }
+                if (firstValid == null) {
+                    firstValid = parsed
+                }
             }
         }
-        return null
+        return firstValid
+    }
+
+    private fun extractBalancedJsonObjects(text: String): List<String> {
+        val results = mutableListOf<String>()
+        var i = 0
+        val n = text.length
+        while (i < n) {
+            if (text[i] != '{') {
+                i++
+                continue
+            }
+            val start = i
+            var depth = 0
+            var inString = false
+            var escaped = false
+            var end = -1
+            var j = start
+            while (j < n) {
+                val c = text[j]
+                if (inString) {
+                    if (escaped) {
+                        escaped = false
+                    } else if (c == '\\') {
+                        escaped = true
+                    } else if (c == '"') {
+                        inString = false
+                    }
+                } else {
+                    when (c) {
+                        '"' -> inString = true
+                        '{' -> depth++
+                        '}' -> {
+                            depth--
+                            if (depth == 0) {
+                                end = j
+                                break
+                            }
+                        }
+                    }
+                }
+                j++
+            }
+            if (end > start) {
+                results += text.substring(start, end + 1)
+                i = end + 1
+            } else {
+                i = start + 1
+            }
+        }
+        return results
     }
 
     private fun extractFencedBlock(raw: String, languages: List<String>): String? {
@@ -478,7 +534,8 @@ object PictureToCodeEngine {
         val arr = root.optJSONArray("asset_regions") ?: return emptyList()
         if (canvasWidth < MIN_REAL_CANVAS_SIDE_PX || canvasHeight < MIN_REAL_CANVAS_SIDE_PX) return emptyList()
         val out = mutableListOf<MaterialRasterRegion>()
-        for (i in 0 until arr.length()) {
+        val limit = minOf(arr.length(), MAX_ASSET_REGIONS)
+        for (i in 0 until limit) {
             val obj = arr.optJSONObject(i) ?: continue
             val slot = obj.optString("slot_name", obj.optString("slot", "")).trim()
             if (slot.isBlank()) continue
@@ -505,6 +562,7 @@ object PictureToCodeEngine {
                 preferredFit = fit,
                 outcome = AssetGateOutcome.ACCEPTED,
             )
+            if (out.size >= MAX_ASSET_REGIONS) break
         }
         return out
     }
@@ -520,16 +578,30 @@ object PictureToCodeEngine {
             val dirAttr = if (isRtl) " dir=\"rtl\" lang=\"ar\"" else " dir=\"ltr\" lang=\"en\""
             html = "<!DOCTYPE html>\n<html$dirAttr>\n<head>\n<meta charset=\"UTF-8\" />\n" +
                 "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />\n</head>\n<body>\n$html\n</body>\n</html>"
-        } else if (isRtl && !html.contains("dir=\"rtl\"", ignoreCase = true)) {
+        } else if (isRtl) {
             HTML_OPEN_TAG_RE.find(html)?.let { m ->
                 val tag = m.value
-                val injected = buildString {
-                    append(tag.dropLast(1))
-                    append(" dir=\"rtl\"")
-                    if (!tag.contains("lang=", ignoreCase = true)) append(" lang=\"ar\"")
-                    append('>')
+                val dirMatch = HTML_DIR_ATTR_RE.find(tag)
+                val withDir = if (dirMatch != null) {
+                    val existingVal = dirMatch.groupValues[1]
+                        .ifEmpty { dirMatch.groupValues[2] }
+                        .ifEmpty { dirMatch.groupValues[3] }
+                    if (existingVal.equals("rtl", ignoreCase = true)) {
+                        tag
+                    } else {
+                        tag.replaceRange(dirMatch.range, "dir=\"rtl\"")
+                    }
+                } else {
+                    "${tag.dropLast(1)} dir=\"rtl\">"
                 }
-                html = html.replaceRange(m.range, injected)
+                val withLang = if (!HTML_LANG_ATTR_RE.containsMatchIn(withDir)) {
+                    "${withDir.dropLast(1)} lang=\"ar\">"
+                } else {
+                    withDir
+                }
+                if (withLang != tag) {
+                    html = html.replaceRange(m.range, withLang)
+                }
             }
         }
         if (css.isNotBlank() && !html.contains("styles.css", ignoreCase = true)) {
@@ -553,13 +625,16 @@ object PictureToCodeEngine {
         return html
     }
 
+    private val THINK_BLOCK_RE = Regex("""(?is)<think>.*?</think>""")
     private val HTML_STRUCTURAL_TAG_RE = Regex(
         """<(?:!doctype\s+html|html|head|body|main|section|header|nav|article|div|form|table|canvas|svg|h1|p|button)\b""",
         RegexOption.IGNORE_CASE,
     )
     private val HTML_TITLE_RE = Regex("""<title[^>]*>([\s\S]*?)</title>""", RegexOption.IGNORE_CASE)
     private val HTML_OPEN_TAG_RE = Regex("""<html\b[^>]*>""", RegexOption.IGNORE_CASE)
+    private val HTML_DIR_ATTR_RE = Regex("""\bdir\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", RegexOption.IGNORE_CASE)
+    private val HTML_LANG_ATTR_RE = Regex("""\blang\s*=""", RegexOption.IGNORE_CASE)
     private val HEAD_CLOSE_RE = Regex("""</head>""", RegexOption.IGNORE_CASE)
     private val BODY_CLOSE_RE = Regex("""</body>""", RegexOption.IGNORE_CASE)
-    private val ASSET_SRC_RE = Regex("""(assets/[a-zA-Z0-9._-]+\.png)""")
+    private val ASSET_SRC_RE = Regex("""(?:\./)?(assets/[a-zA-Z0-9._-]+\.png)""")
 }
