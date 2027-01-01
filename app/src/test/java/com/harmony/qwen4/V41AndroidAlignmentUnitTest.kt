@@ -380,9 +380,17 @@ class V41AndroidAlignmentUnitTest {
         """.trimIndent()
         val remoteCatalog = ModelCatalog.parseManifestJson(flux433Manifest)
         val resolvedImg = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.IMAGE_GENERATION, remoteCatalog)
-        assertEquals(4, resolvedImg.size)
-        val totalFluxBytes = resolvedImg.sumOf { it.sizeBytes }
-        assertEquals(4_657_355_198L, totalFluxBytes) // ~4.3375 GiB
+        // 3 unchanged v4 artifacts (DiT, TE, Tok) pick up remote overrides while v5.0 Harmony-v5 artifacts
+        // (small-decoder VAE, TAEF2 live preview, QuickSRNetLarge 4x) stay pinned to MidhatN/Harmony-v5!
+        assertEquals(6, resolvedImg.size)
+        val expectedBytes =
+            2_147_483_648L +
+                2_329_714_176L +
+                ImageModelCatalog.FLUX2_VAE_SIZE_BYTES +
+                11_422_654L +
+                ImageModelCatalog.V5_TAEF2_PREVIEW_SIZE_BYTES +
+                ImageModelCatalog.V5_UPSCALER_QUICKSRNET_SIZE_BYTES
+        assertEquals(expectedBytes, resolvedImg.sumOf { it.sizeBytes })
     }
 
     // =========================================================================

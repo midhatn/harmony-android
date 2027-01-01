@@ -313,9 +313,7 @@ class OfflineAudioOrchestrator(
     private val nThreads: Int = defaultAdaptiveAudioThreads(),
     private val memTotalMbProvider: () -> Long = { 0L },
     private val arabicPreDiacritizer: (String) -> String = TashkeelKitabPreDiacritizer::preDiacritizeForSpeech,
-    private val packInspector: (File) -> InstalledAudioPacksStatus = { dir ->
-        AudioModelCatalog.inspectInstalledPacks(dir)
-    },
+    private val packInspector: ((File) -> InstalledAudioPacksStatus)? = null,
     private val npuLease: NdGuardNpuLease = NdGuardNpuLease.shared,
     private val envSetter: (String, String) -> Unit = { key, value ->
         runCatching { Os.setenv(key, value, true) }
@@ -372,6 +370,76 @@ class OfflineAudioOrchestrator(
 
     @Volatile
     private var voiceForceCpuFallback: Boolean = false
+
+    @Volatile
+    private var preferredAsrEngine: OfflineAsrEnginePreference = OfflineAsrEnginePreference.DEFAULT
+
+    @Volatile
+    private var asrWordTimestampsEnabled: Boolean = HarmonyPreferences.DEFAULT_ASR_WORD_TIMESTAMPS
+
+    @Volatile
+    private var asrHotwords: List<String> = emptyList()
+
+    @Volatile
+    private var asrHotwordScore: Float = AsrHotwordPolicy.DEFAULT_HOTWORD_SCORE
+
+    fun setPreferredAsrEngine(pref: OfflineAsrEnginePreference) {
+        if (preferredAsrEngine == pref) return
+        preferredAsrEngine = pref
+        invalidatePackCache()
+        releaseNativeWeightsOnly()
+    }
+
+    fun getPreferredAsrEngine(): OfflineAsrEnginePreference = preferredAsrEngine
+
+    fun setAsrWordTimestampsEnabled(enabled: Boolean) {
+        asrWordTimestampsEnabled = enabled
+        envSetter(AsrHotwordPolicy.ENV_ASR_WORD_TIMESTAMPS, if (enabled) "1" else "0")
+    }
+
+    fun setAsrHotwords(
+        hotwords: List<String>,
+        score: Float = AsrHotwordPolicy.DEFAULT_HOTWORD_SCORE,
+    ) {
+        val clean = AsrHotwordPolicy.sanitizeCustomHotwords(hotwords.joinToString(","))
+        val safeScore = if (score.isFinite()) score.coerceIn(0.5f, 8.0f) else AsrHotwordPolicy.DEFAULT_HOTWORD_SCORE
+        asrHotwords = clean
+        asrHotwordScore = safeScore
+        val wire = AsrHotwordPolicy.encodeHotwordsWire(clean)
+        envSetter(AsrHotwordPolicy.ENV_ASR_HOTWORDS, wire)
+        envSetter(
+            AsrHotwordPolicy.ENV_ASR_HOTWORDS_SCORE,
+            String.format(Locale.US, "%.1f", safeScore),
+        )
+    }
+
+    fun buildConfiguredAsrLangHint(
+        explicitLangHint: String = "auto",
+        isArabicUi: Boolean = false,
+        lastTurnWasArabic: Boolean = false,
+        verbatim: Boolean = false,
+        partialIntervalMs: Int = 0,
+    ): String {
+        val base = buildDurationAwareLangHint(
+            explicitLangHint = explicitLangHint,
+            isArabicUi = isArabicUi,
+            lastTurnWasArabic = lastTurnWasArabic,
+            verbatim = verbatim,
+        )
+        return if (asrHotwords.isNotEmpty() || partialIntervalMs > 0) {
+            AsrHotwordPolicy.buildEnhancedAsrLangHint(
+                baseLangHint = base,
+                wordTimestampsEnabled = asrWordTimestampsEnabled,
+                partialIntervalMs = partialIntervalMs,
+                hotwords = asrHotwords,
+                hotwordScore = asrHotwordScore,
+            )
+        } else if (!asrWordTimestampsEnabled) {
+            "$base;timestamps=0"
+        } else {
+            base
+        }
+    }
 
     private val voiceNpuLeaseLock = Any()
     private var voiceNpuLeaseToken: NpuLeaseToken? = null
@@ -762,7 +830,11 @@ class OfflineAudioOrchestrator(
                 return cached
             }
         }
-        val inspected = packInspector(audioModelsDir)
+        val inspected = packInspector?.invoke(audioModelsDir)
+            ?: AudioModelCatalog.inspectInstalledPacks(
+                audioDir = audioModelsDir,
+                preferredAsrEngine = preferredAsrEngine,
+            )
         val fpAfter = computePackDirFingerprint(audioModelsDir)
         synchronized(packCacheLock) {
             if (fpAfter == fpBefore &&
@@ -1211,7 +1283,7 @@ class OfflineAudioOrchestrator(
         }
         val turnTaking = isTurnTakingSingleComponentMode
         val ttsPath = if (turnTaking) "" else packs.ttsPackFile?.absolutePath.orEmpty()
-        val langHint = buildDurationAwareLangHint(
+        val langHint = buildConfiguredAsrLangHint(
             explicitLangHint = explicitLangHint,
             isArabicUi = isArabicUi,
             lastTurnWasArabic = lastTurnWasArabic,

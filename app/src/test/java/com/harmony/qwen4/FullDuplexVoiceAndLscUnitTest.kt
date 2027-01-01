@@ -322,7 +322,11 @@ class FullDuplexVoiceAndLscUnitTest {
             actualNames.containsAll(expectedFrozenNames),
         )
         assertEquals(
-            expectedFrozenNames + "nativeSynthesizePcm16Streaming" + "nativeTtsAbort" + expectedV8SmartTurnNames,
+            expectedFrozenNames +
+                "nativeSynthesizePcm16Streaming" +
+                "nativeTtsAbort" +
+                "nativeTranscribePcm16Streaming" +
+                expectedV8SmartTurnNames,
             actualNames,
         )
 

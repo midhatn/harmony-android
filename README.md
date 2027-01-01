@@ -99,10 +99,16 @@ Binary `.so` and `.q4*` blobs are **never committed to git** (`TRACKED_BINARIES 
 .\gradlew.bat :app:testPlayDebugUnitTest :app:testSideloadDebugUnitTest --no-daemon
 ```
 
+## Research & References
+
+Harmony's on-device systems architecture draws clean-room inspiration from peer-reviewed edge AI research (zero third-party code copied):
+
+- **NDGuard:** Shubham Gupta, Gagan Adithya Reddy, Aarav Muni, Pranav Gangwal, Aryama V Murthy, Priyesh Shukla. *NDGuard: Detecting and Fixing LLM Inference Nondeterminism on Edge NPUs.* [`arXiv:2612.40881`](https://arxiv.org/abs/2612.40881) (2026). [`https://github.com/Shub-amG-upta/ndguard`](https://github.com/Shub-amG-upta/ndguard) (`MIT`) — cited for Harmony's clean-room single-owner Hexagon NPU lease guard (`NdGuardNpuLease.kt`) and thermal/contention isolation.
+
 ## Community Acknowledgments
 
 Harmony thanks [**Hashem Alamoudi (`@abualhesh`)**](https://github.com/abualhesh), Harmony's founding community security, concurrency, DSP, JNI, and quantization auditor, whose deep audits across **61 community issues** (**32** in `harmony-hexagon-v81`, including the P0 Tier-2 FITQ fix `#205`, v4.2 Gate-Zero audits `#294–#305`, and Round-2 DSP/AEAD/spec/audio audits `#325–#328`, plus **29** in `harmony-android`, including v4.2 Gate-Zero audits `#198–#211` and Round-2 UIDT/Studio/KV-AEAD/ADPF audits `#223, #225, #226`) dramatically strengthened the safety, correctness, and real-device reliability of the entire Harmony ecosystem. See [**`CONTRIBUTORS.md`**](CONTRIBUTORS.md) for the full contributor roll and issue ledger.
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for connected repositories, open-weight model attributions (including Apache-2.0, MIT, BSD-2-Clause, CC BY 3.0, [BigScience Open RAIL-M 1.0](app/src/main/assets/licenses/BIGSCIENCE_OPEN_RAIL_M.txt), and legacy BYOM [AudarAI Open License v1.0](app/src/main/assets/licenses/AUDARAI_OPEN_LICENSE_1_0.txt)), and third-party libraries.
+Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for connected repositories, open-weight model attributions (strictly permissive Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, CC BY 3.0, and SIL OFL 1.1), and third-party libraries.

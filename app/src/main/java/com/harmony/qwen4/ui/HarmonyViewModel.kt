@@ -447,6 +447,16 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
 
+            override fun onPartialUserTranscript(epoch: Long, partialText: String) {
+                val clean = partialText.trim()
+                if (clean.isEmpty()) return
+                viewModelScope.launch(Dispatchers.Main) {
+                    if (_ui.value.isLiveVoiceActive) {
+                        _ui.update { it.copy(liveVoiceCaptionUser = clean) }
+                    }
+                }
+            }
+
             override fun onUtteranceTranscribed(epoch: Long, transcript: String, language: String) {
                 viewModelScope.launch(Dispatchers.Main) {
                     if (!_ui.value.isIncognito) {
@@ -462,11 +472,12 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     val heardArabic = language.equals("ar", ignoreCase = true) ||
                         OfflineTtsController.containsArabicScript(transcript)
                     fullDuplexSession.setLanguageHint(
-                        OfflineAudioOrchestrator.buildDurationAwareLangHint(
+                        offlineAudioOrchestrator.buildConfiguredAsrLangHint(
                             explicitLangHint = "auto",
                             isArabicUi = _ui.value.appLanguage == AppLanguage.ARABIC,
                             lastTurnWasArabic = heardArabic,
                             verbatim = false,
+                            partialIntervalMs = com.harmony.qwen4.data.AsrHotwordPolicy.DEFAULT_PARTIAL_INTERVAL_MS,
                         ),
                     )
                     val priorInterrupt = _ui.value.fullDuplexSnapshot.lastInterruptedContext
@@ -565,6 +576,9 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 flux2VaeTiledBpbEnabled = prefs.flux2VaeTiledBpbEnabled,
                 flux2VaeTilePx = prefs.flux2VaeTilePx,
                 flux2DiffDiffusionEnabled = prefs.flux2DiffDiffusionEnabled,
+                flux2Taef2PreviewEnabled = prefs.flux2Taef2PreviewEnabled,
+                flux2UpscalerChoice = prefs.flux2UpscalerChoice,
+                flux2AutoUpscale4xEnabled = prefs.flux2AutoUpscale4xEnabled,
                 contextMaxTokens = prefs.maxContext,
                 port = prefs.port,
                 localApiServerEnabled = prefs.localApiServerEnabled,
@@ -624,6 +638,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 safWorkspace = SafWorkspaceInfo(),
                 agentRestartRecoveryEnabled = prefs.agentRestartRecoveryEnabled,
                 neuralVoiceTtsEnabled = prefs.neuralVoiceTtsEnabled,
+                preferredAsrEngine = prefs.preferredAsrEngine,
+                asrWordTimestampsEnabled = prefs.asrWordTimestampsEnabled,
+                asrHotwordPreset = prefs.asrHotwordPreset,
+                asrCustomHotwords = prefs.asrCustomHotwords,
                 audioNoteVerbatimMode = prefs.audioNoteVerbatimMode,
                 ttsVoiceQualityMode = TtsVoiceQualityMode.fromWire(prefs.ttsVoiceQualityModeWire),
                 neuralVoicePreset = NeuralVoicePreset.fromId(prefs.neuralVoicePresetId),
@@ -998,7 +1016,23 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             val wantRgba = (blackboard.extras["transparentRgba"] as? Boolean)
                 ?: _ui.value.imageTransparentRgbaEnabled
             val uiSnap = _ui.value
-            val effectiveFlux2Config = (firstJob.flux2StudioConfig
+            val imageModelsDir = ImageModelCatalog.imageModelsDir(appContext)
+            val resolvedTaef2Path = if (uiSnap.flux2Taef2PreviewEnabled) {
+                ImageModelCatalog.findInstalledTaef2PreviewFile(imageModelsDir)?.absolutePath.orEmpty()
+            } else {
+                ""
+            }
+            val resolvedUpscalerPath = if (uiSnap.flux2AutoUpscale4xEnabled) {
+                ImageModelCatalog.findInstalledUpscalerFile(imageModelsDir, uiSnap.flux2UpscalerChoice)?.absolutePath.orEmpty()
+            } else {
+                ""
+            }
+            val resolvedUpscaleFactor = if (resolvedUpscalerPath.isNotBlank()) {
+                com.harmony.qwen4.image.ImagePreviewAndUpscalePolicy.UPSCALE_FACTOR_4X
+            } else {
+                com.harmony.qwen4.image.ImagePreviewAndUpscalePolicy.UPSCALE_FACTOR_NONE
+            }
+            val baseFlux2Config = (firstJob.flux2StudioConfig
                 ?: (blackboard.extras["flux2StudioConfig"] as? com.harmony.qwen4.image.Flux2StudioConfig))
                 ?: com.harmony.qwen4.image.Flux2StudioConfig(
                     snapbackBackgroundLock = uiSnap.flux2SnapbackLockEnabled,
@@ -1011,6 +1045,15 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     vaeTiledBpbEnabled = uiSnap.flux2VaeTiledBpbEnabled,
                     vaeTilePx = uiSnap.flux2VaeTilePx,
                 )
+            val effectiveFlux2Config = baseFlux2Config.copy(
+                taef2PreviewPath = baseFlux2Config.taef2PreviewPath.ifBlank { resolvedTaef2Path },
+                upscalerModelPath = baseFlux2Config.upscalerModelPath.ifBlank { resolvedUpscalerPath },
+                upscaleFactor = if (baseFlux2Config.upscalerModelPath.isNotBlank()) {
+                    baseFlux2Config.upscaleFactor
+                } else {
+                    resolvedUpscaleFactor
+                },
+            )
             val imgProfile = DeviceMemoryTierPolicy.resolveImageGenExecutionProfile(readLiveMemorySnapshot())
             val baseDitCacheMb = (blackboard.extras[HardwareLeaseScheduler.EXTRA_IMAGE_DIT_CACHE_MB] as? Int)
                 ?: imgProfile.ditCacheMb
@@ -1254,6 +1297,15 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             File(repo.modelsDir, ModelCatalog.OCR_WARAQA_TURATH_H96_FILENAME)
                 .takeIf { it.isFile && it.length() >= 8L }
         }
+        // Harmony v5.0 PR-3: sync offline ASR engine selector, 10 ms CTC timestamps & Aho-Corasick hotwords
+        offlineAudioOrchestrator.setPreferredAsrEngine(prefs.preferredAsrEngine)
+        offlineAudioOrchestrator.setAsrWordTimestampsEnabled(prefs.asrWordTimestampsEnabled)
+        offlineAudioOrchestrator.setAsrHotwords(
+            com.harmony.qwen4.data.AsrHotwordPolicy.resolveEffectiveHotwords(
+                prefs.asrHotwordPreset,
+                prefs.asrCustomHotwords,
+            ),
+        )
         // Unblock Frame 1: hydrate KeyStore-encrypted secrets, MCP servers, SAF workspace,
         // battery opt status, and incognito disk sweeps strictly on Dispatchers.IO.
         startupHydrationJob = hydrateDeferredStartupState()
@@ -1876,6 +1928,18 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun setAudioNoteVerbatimMode(enabled: Boolean) = voiceSessionController.setAudioNoteVerbatimMode(enabled)
 
+    fun setPreferredAsrEngine(pref: com.harmony.qwen4.data.OfflineAsrEnginePreference) =
+        voiceSessionController.setPreferredAsrEngine(pref)
+
+    fun setAsrWordTimestampsEnabled(enabled: Boolean) =
+        voiceSessionController.setAsrWordTimestampsEnabled(enabled)
+
+    fun setAsrHotwordPreset(preset: com.harmony.qwen4.data.AsrHotwordPreset) =
+        voiceSessionController.setAsrHotwordPreset(preset)
+
+    fun setAsrCustomHotwords(raw: String) =
+        voiceSessionController.setAsrCustomHotwords(raw)
+
     fun setNeuralVoicePreset(preset: NeuralVoicePreset) = voiceSessionController.setNeuralVoicePreset(preset)
 
     fun setMediaFriendlyMicMode(enabled: Boolean) = voiceSessionController.setMediaFriendlyMicMode(enabled)
@@ -2293,6 +2357,21 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     fun setFlux2VaeTilePx(tilePx: Int) = creativeMediaController.setFlux2VaeTilePx(tilePx)
 
     fun setFlux2DiffDiffusionEnabled(enabled: Boolean) = creativeMediaController.setFlux2DiffDiffusionEnabled(enabled)
+
+    fun setFlux2Taef2PreviewEnabled(enabled: Boolean) =
+        creativeMediaController.setFlux2Taef2PreviewEnabled(enabled)
+
+    fun setFlux2UpscalerChoice(choice: com.harmony.qwen4.image.ImageUpscalerModelChoice) =
+        creativeMediaController.setFlux2UpscalerChoice(choice)
+
+    fun setFlux2AutoUpscale4xEnabled(enabled: Boolean) =
+        creativeMediaController.setFlux2AutoUpscale4xEnabled(enabled)
+
+    fun upscaleGeneratedImage4x(
+        messageId: String,
+        mediaRef: String,
+        onResult: (Boolean, String) -> Unit = { _, _ -> },
+    ) = creativeMediaController.upscaleGeneratedImage4x(messageId, mediaRef, onResult)
 
     internal fun cleanupStagedFlux2TempFiles(cfg: com.harmony.qwen4.image.Flux2StudioConfig?) = creativeMediaController.cleanupStagedFlux2TempFiles(cfg)
 

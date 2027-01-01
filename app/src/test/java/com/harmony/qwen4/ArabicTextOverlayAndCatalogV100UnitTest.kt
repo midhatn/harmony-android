@@ -297,7 +297,7 @@ class ArabicTextOverlayAndCatalogV100UnitTest {
         assertEquals("Apache-2.0", defaultPack.licenseSpdx)
         assertTrue(defaultPack.commercialAllowed)
         assertTrue(defaultPack.isDefault)
-        assertEquals(4_625_501_118L, defaultPack.totalDiskBytes)
+        assertEquals(4_629_285_822L, defaultPack.totalDiskBytes)
         assertEquals("flux2_qwen3_tokenizer.json", defaultPack.tokenizerFilename)
         assertEquals("4.3 GB", ImageModelCatalog.formatPackSizeGb(defaultPack.totalDiskBytes))
 

@@ -320,6 +320,44 @@ class HarmonyPreferences(context: Context) {
         get() = getBoolFlag("v42_flux2_diff_diffusion", DEFAULT_FLUX2_DIFF_DIFFUSION)
         set(value) = writeFlag("v42_flux2_diff_diffusion", value)
 
+    // Harmony v5.0 PR-3: TAEF2 live step preview + 4x Image Studio upscaler (stored inside KEY_FEATURE_FLAGS_JSON)
+    var flux2Taef2PreviewEnabled: Boolean
+        get() = getBoolFlag("v5_flux2_taef2_preview", DEFAULT_FLUX2_TAEF2_PREVIEW)
+        set(value) = writeFlag("v5_flux2_taef2_preview", value)
+
+    var flux2UpscalerChoice: com.harmony.qwen4.image.ImageUpscalerModelChoice
+        get() = com.harmony.qwen4.image.ImageUpscalerModelChoice.fromWire(
+            getStringFlag("v5_flux2_upscaler_choice", DEFAULT_FLUX2_UPSCALER_CHOICE.wire),
+        )
+        set(value) = writeFlag("v5_flux2_upscaler_choice", value.wire)
+
+    var flux2AutoUpscale4xEnabled: Boolean
+        get() = getBoolFlag("v5_flux2_auto_upscale_4x", DEFAULT_FLUX2_AUTO_UPSCALE_4X)
+        set(value) = writeFlag("v5_flux2_auto_upscale_4x", value)
+
+    // Harmony v5.0 PR-3: Offline ASR selector (TinyASR 12-dialect AR / Cohere 2.0 Nano) + 10ms CTC timestamps + hotwords
+    var preferredAsrEngine: OfflineAsrEnginePreference
+        get() = OfflineAsrEnginePreference.fromWire(
+            getStringFlag("v5_preferred_asr_engine", DEFAULT_PREFERRED_ASR_ENGINE.wire),
+        )
+        set(value) = writeFlag("v5_preferred_asr_engine", value.wire)
+
+    var asrWordTimestampsEnabled: Boolean
+        get() = getBoolFlag("v5_asr_word_timestamps", DEFAULT_ASR_WORD_TIMESTAMPS)
+        set(value) = writeFlag("v5_asr_word_timestamps", value)
+
+    var asrHotwordPreset: AsrHotwordPreset
+        get() = AsrHotwordPreset.fromWire(
+            getStringFlag("v5_asr_hotword_preset", DEFAULT_ASR_HOTWORD_PRESET.wire),
+        )
+        set(value) = writeFlag("v5_asr_hotword_preset", value.wire)
+
+    var asrCustomHotwords: String
+        get() = AsrHotwordPolicy.clampCustomHotwordsInput(
+            getStringFlag("v5_asr_custom_hotwords", ""),
+        )
+        set(value) = writeFlag("v5_asr_custom_hotwords", AsrHotwordPolicy.clampCustomHotwordsInput(value))
+
     var agentRestartRecoveryEnabled: Boolean
         get() = getBoolFlag(
             AgentRecoverySettings.PREF_KEY_AGENT_RESTART_RECOVERY,
@@ -614,6 +652,13 @@ class HarmonyPreferences(context: Context) {
         const val DEFAULT_FLUX2_VAE_TILED_BPB = false
         const val DEFAULT_FLUX2_VAE_TILE_PX = 0
         const val DEFAULT_FLUX2_DIFF_DIFFUSION = false
+        const val DEFAULT_FLUX2_TAEF2_PREVIEW = true
+        val DEFAULT_FLUX2_UPSCALER_CHOICE: com.harmony.qwen4.image.ImageUpscalerModelChoice =
+            com.harmony.qwen4.image.ImageUpscalerModelChoice.DEFAULT
+        const val DEFAULT_FLUX2_AUTO_UPSCALE_4X = false
+        val DEFAULT_PREFERRED_ASR_ENGINE: OfflineAsrEnginePreference = OfflineAsrEnginePreference.DEFAULT
+        const val DEFAULT_ASR_WORD_TIMESTAMPS = true
+        val DEFAULT_ASR_HOTWORD_PRESET: AsrHotwordPreset = AsrHotwordPreset.DEFAULT
         const val DEFAULT_V8_AUTO_EFFORT = true
         const val DEFAULT_V8_NOISE_GATE = true
         val DEFAULT_MOE_CACHE_MODE: MoeCacheMode = MoeCacheMode.LOSSLESS

@@ -69,10 +69,14 @@ object HarmonyBinaryValidator {
     const val Q4IMG_ARCH_VAE_FLUX1: Int = 21
     const val Q4IMG_ARCH_VAE_QWEN21_RGBA: Int = 22
     const val Q4IMG_ARCH_VAE_QWEN_WAN: Int = 23
+    const val Q4IMG_ARCH_VAE_TAEF2: Int = 24
+    const val Q4IMG_ARCH_SR_QUICKSRNET_L: Int = 30
     const val Q4IMG_COMP_DIT: Int = 1
     const val Q4IMG_COMP_TE: Int = 2
     const val Q4IMG_COMP_VAE: Int = 3
     const val Q4IMG_COMP_BUNDLE: Int = 4
+    const val Q4IMG_COMP_UPSCALER: Int = 5
+    const val Q4IMG_ROLE_SR_GENERIC: Int = 85
     private const val Q4IMG_OFFSET_VERSION = 4
     private const val Q4IMG_OFFSET_HEADER_BYTES = 8
     private const val Q4IMG_OFFSET_ARCH_ID = 12
@@ -82,7 +86,7 @@ object HarmonyBinaryValidator {
     private const val Q4IMG_LEN_LICENSE_SPDX = 32
     private const val Q4IMG_OFFSET_QUANT_PROFILE = 240
     private const val Q4IMG_LEN_QUANT_PROFILE = 64
-    private val COMMERCIAL_ALLOWED_LICENSES = setOf("Apache-2.0", "MIT")
+    private val COMMERCIAL_ALLOWED_LICENSES = setOf("Apache-2.0", "MIT", "BSD-3-Clause", "BSD-2-Clause")
 
     // Exact q4_qtype_t enum IDs from include/q4_format.h
     const val QTYPE_BF16: Int = 2
@@ -252,6 +256,8 @@ object HarmonyBinaryValidator {
         Q4IMG_ARCH_VAE_FLUX1 -> "FLUX.1 VAE"
         Q4IMG_ARCH_VAE_QWEN21_RGBA -> "Qwen2.1 RGBA VAE (BYOM)"
         Q4IMG_ARCH_VAE_QWEN_WAN -> "WanVAE (BF16)"
+        Q4IMG_ARCH_VAE_TAEF2 -> "TAEF2 Live Preview"
+        Q4IMG_ARCH_SR_QUICKSRNET_L -> "QuickSRNetLarge 4×"
         else -> "Custom Image Pack"
     }
 

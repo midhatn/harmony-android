@@ -213,8 +213,9 @@ class V400V8SuperAppIntegrationUnitTest {
         val nativeMethods = cls.declaredMethods.filter { Modifier.isNative(it.modifiers) }
         assertEquals(11, HarmonyAudioNative.LEGACY_JNI_EXPORT_COUNT)
         assertEquals(3, HarmonyAudioNative.ADDITIVE_SMART_TURN_JNI_EXPORT_COUNT)
-        assertEquals(14, HarmonyAudioNative.TOTAL_JNI_EXPORT_COUNT)
-        assertEquals(14, nativeMethods.size)
+        assertEquals(1, HarmonyAudioNative.ADDITIVE_V5_STREAMING_ASR_JNI_EXPORT_COUNT)
+        assertEquals(15, HarmonyAudioNative.TOTAL_JNI_EXPORT_COUNT)
+        assertEquals(15, nativeMethods.size)
 
         val mLoad = cls.getDeclaredMethod("nativeSmartTurnLoad", String::class.java, Int::class.javaPrimitiveType)
         assertTrue(Modifier.isStatic(mLoad.modifiers) && Modifier.isNative(mLoad.modifiers))

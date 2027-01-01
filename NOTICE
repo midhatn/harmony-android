@@ -183,6 +183,13 @@ GPL, LGPL, AGPL, BUSL, or proprietary tracking/ad/analytics SDKs.
                  SHA-256 `9ecae1abe10dc36f623bed8d510c00c9d9cdde2d5e862e7585ee050844c1d392`,
                  `model_kind = 3`, `16 kHz`). Optional local BYOM compatibility retained for
                  `CohereLabs/cohere-transcribe-2.0` 2B (Apache-2.0).
+   - TinyASR 12-Dialect Arabic ASR (`TelegramMessenger/TinyASR` — optional local BYOM compatibility)
+     * License:  Apache License, Version 2.0
+     * Source:   https://github.com/dkaraush/tinyasr
+                 https://huggingface.co/TelegramMessenger/TinyASR
+     * Role:     Optional silent local BYOM compatibility (`model_kind = 11`,
+                 `voice/tinyasr_ar_q8.q4aud`, `16 kHz`; not downloaded by Option 2 Voice Pack,
+                 which ships a single bilingual `Cohere Transcribe 2.0 Nano` ASR).
    - Offline Voice Synthesis (Android Native `TextToSpeech`)
      * Role:     Primary offline Voice Mouth using Android's built-in on-device `TextToSpeech`
                  with strict offline voice preference and 100% Sacred Quran bypass (`0 B` download,
@@ -227,6 +234,21 @@ GPL, LGPL, AGPL, BUSL, or proprietary tracking/ad/analytics SDKs.
    - Image Studio Small-Decoder VAE (`black-forest-labs/FLUX.2-small-decoder` — Apache License, Version 2.0):
      * `image/vae_flux2_v5_small_dec_bf16.q4img` (`125,419,520 B`, SHA-256 `0e928e473b26360feb729dccdfc67cfc5bf3a3542846a6dda28bf9158067cef0`,
        full `[128,256,512,512]` inpaint encoder + fast `[96,192,384,384]` decoder).
+   - Image Studio Live Step-by-Step Preview Decoder (`madebyollin/taef2` — MIT License):
+     * `image/taef2_flux2_dec_bf16.q4img` (`2,842,624 B`, SHA-256 `f36392488d3c3d15c6732f688476add76c4fdeb32d9508afb65f5a1d33034aaf`,
+       `Q4_IMG_ARCH_VAE_TAEF2 = 24`, pure-C11 latent preview decoder).
+   - Image Studio 4x Super-Resolution Upscaler (`qualcomm/ai-hub-models` QuickSRNetLarge — BSD 3-Clause License):
+     * Copyright (c) 2024-2026 Qualcomm Technologies, Inc. and/or its subsidiaries.
+     * Source:   https://github.com/qualcomm/ai-hub-models
+                 https://github.com/quic/aimet-model-zoo
+     * `image/upscaler_quicksrnet_large_4x_bf16.q4img` (`942,080 B`, SHA-256 `3b97b79b187654ef08ddcf41befa8359ced8d8ca5eb7b89e7b31ad2b4a11162a`,
+       `Q4_IMG_ARCH_SR_QUICKSRNET_L = 30`, `Q4_IMG_COMP_UPSCALER = 5`).
+     * BSD 3-Clause Notice: Redistribution and use in source and binary forms, with or without
+       modification, are permitted provided that the copyright notice, list of conditions, non-endorsement
+       clause, and disclaimer of the BSD 3-Clause License are retained. THIS SOFTWARE IS PROVIDED BY THE
+       COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING,
+       BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+       PURPOSE ARE DISCLAIMED.
 
 10. Classical Arabic Prosody Engine (`علم العروض`, `com.harmony.qwen4.arabic`)
    - Ported from `ieasybooks/poetry-kitab` (`scripts/arud_engine.py`, commit `6327c2c`)
@@ -315,6 +337,12 @@ GPL, LGPL, AGPL, BUSL, or proprietary tracking/ad/analytics SDKs.
    - Model Context Protocol (`2026-07-28` specification) & Ollama local API
      interoperability — clean-room Android MCP client & loopback OpenAI-compatible
      API with fail-closed auth and JSON depth/token hardening
+   - NDGuard (`arXiv:2612.40881`, 2026, https://github.com/Shub-amG-upta/ndguard,
+     MIT) — Shubham Gupta, Gagan Adithya Reddy, Aarav Muni, Pranav Gangwal,
+     Aryama V Murthy, Priyesh Shukla, *NDGuard: Detecting and Fixing LLM Inference
+     Nondeterminism on Edge NPUs* — clean-room research inspiration for Harmony's
+     single-owner Hexagon NPU lease guard (`NdGuardNpuLease.kt`) and
+     thermal/contention isolation (zero vendored code)
 
 ================================================================================
 COMMUNITY CONTRIBUTORS

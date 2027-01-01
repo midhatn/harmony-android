@@ -117,8 +117,8 @@ class V301EngineDataPipelineUnitTest {
         assertTrue("Core AI bundle live bytes should be >= 10 GiB (got $totalGiB)", totalGiB >= 10.0)
 
         val optIn = ModelCatalog.resolveOnboardingBundle(ModelCatalog.defaultArtifacts, includeImagePack = true)
-        assertEquals(expectedCoreCount + 4, optIn.size)
-        assertEquals(4, optIn.count { it.role == ModelRole.IMAGE_PACK })
+        assertEquals(expectedCoreCount + 6, optIn.size)
+        assertEquals(6, optIn.count { it.role == ModelRole.IMAGE_PACK })
         assertEquals(ModelCatalog.FLAGSHIP_IMAGE_MODEL_ID, ModelCatalog.flagshipImagePack().id)
     }
 

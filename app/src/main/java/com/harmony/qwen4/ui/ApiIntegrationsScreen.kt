@@ -111,6 +111,7 @@ import com.harmony.qwen4.arabic.AutoTashkeelMode
 import com.harmony.qwen4.arabic.TashkeelPaletteChoice
 import com.harmony.qwen4.ocr.WaraqaOcrPackChoice
 import com.harmony.qwen4.data.AppLanguage
+import com.harmony.qwen4.data.AsrHotwordPreset
 import com.harmony.qwen4.data.DiagnosticsReportBuilder
 import com.harmony.qwen4.data.MarkdownShareDeliveryMode
 import com.harmony.qwen4.data.ContextMeter
@@ -1366,6 +1367,104 @@ fun DeveloperOptionsScreen(
                                 checked = state.audioNoteVerbatimMode,
                                 onCheckedChange = null,
                             )
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        // v5.0 PR-3: Cohere 2.0 Nano 10 ms CTC Word Timestamps (+0 B RAM)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .toggleable(
+                                    value = state.asrWordTimestampsEnabled,
+                                    role = Role.Switch,
+                                    onValueChange = { enabled ->
+                                        vm.setAsrWordTimestampsEnabled(enabled)
+                                    },
+                                ),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Text(
+                                    text = strings.devV5WordTimestampsTitle,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = strings.devV5WordTimestampsSubtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = state.asrWordTimestampsEnabled,
+                                onCheckedChange = null,
+                            )
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        // v5.0 PR-3: Cohere 2.0 Nano Aho-Corasick Custom Arabic & Quranic Hotword Biasing
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = strings.devV5HotwordsTitle,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = strings.devV5HotwordsSubtitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                AsrHotwordPreset.entries.forEach { preset ->
+                                    FilterChip(
+                                        selected = state.asrHotwordPreset == preset,
+                                        onClick = {
+                                            vm.setAsrHotwordPreset(preset)
+                                            onToast(strings.asrHotwordPresetLabel(preset))
+                                        },
+                                        label = {
+                                            Text(
+                                                text = strings.asrHotwordPresetLabel(preset),
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                            if (state.asrHotwordPreset != AsrHotwordPreset.OFF) {
+                                OutlinedTextField(
+                                    value = state.asrCustomHotwords,
+                                    onValueChange = { vm.setAsrCustomHotwords(it) },
+                                    placeholder = {
+                                        Text(
+                                            text = strings.devV5HotwordsPlaceholder,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    },
+                                    textStyle = MaterialTheme.typography.bodySmall.copy(
+                                        textDirection = TextDirection.Content,
+                                    ),
+                                    minLines = 1,
+                                    maxLines = 3,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
                         }
                     }
                 }
@@ -2819,6 +2918,67 @@ fun DeveloperOptionsScreen(
                                 }
                                 Switch(
                                     checked = state.flux2DiffDiffusionEnabled,
+                                    onCheckedChange = null,
+                                )
+                            }
+
+                            // v5.0 PR-3: TAEF2 Live Step-by-Step Preview (madebyollin/taef2 · MIT)
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.flux2Taef2PreviewEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { vm.setFlux2Taef2PreviewEnabled(it) },
+                                    ),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = strings.devV5Taef2PreviewTitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = strings.devV5Taef2PreviewSubtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = state.flux2Taef2PreviewEnabled,
+                                    onCheckedChange = null,
+                                )
+                            }
+
+                            // v5.0 PR-3: 4x In-App Image Studio Upscaler (QuickSRNetLarge · 0.90 MiB · BSD-3-Clause)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.flux2AutoUpscale4xEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { vm.setFlux2AutoUpscale4xEnabled(it) },
+                                    ),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = strings.devV5AutoUpscaleTitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = strings.devV5AutoUpscaleSubtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = state.flux2AutoUpscale4xEnabled,
                                     onCheckedChange = null,
                                 )
                             }

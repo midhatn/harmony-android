@@ -302,6 +302,13 @@ internal class HarmonyDownloadStorageController(private val vm: HarmonyViewModel
                 val audioStatus = runCatching { offlineAudioOrchestrator.inspectPacks() }.getOrNull()
                 val audioNativeReady = offlineAudioOrchestrator.isNativeEngineAvailable
                 val audioCaps = runCatching { offlineAudioOrchestrator.queryCapabilities() }.getOrNull()
+                val imgAddonsDir = ImageModelCatalog.imageModelsDir(appContext)
+                val taef2Installed = runCatching {
+                    ImageModelCatalog.findInstalledTaef2PreviewFile(imgAddonsDir) != null
+                }.getOrDefault(false)
+                val upscalerInstalled = runCatching {
+                    ImageModelCatalog.findInstalledUpscalerFile(imgAddonsDir, prefs.flux2UpscalerChoice) != null
+                }.getOrDefault(false)
                 val aceRes = runCatching { repo.verifyAceGspArtifact(prefs.customExternalModelDir) }.getOrNull()
                 val persistedSafUris = SafZeroCopyByomMount.listPersistedReadUriStrings(appContext)
                 _ui.update { cur ->
@@ -321,8 +328,12 @@ internal class HarmonyDownloadStorageController(private val vm: HarmonyViewModel
                             installedImagePackName = activeImgPack?.displayName,
                             activeImagePackLicense = activeImgPack?.licenseSpdx
                                 ?: ImageModelCatalog.defaultOfficialPack().licenseSpdx,
+                            flux2Taef2Installed = taef2Installed,
+                            flux2UpscalerInstalled = upscalerInstalled,
                             turathOcrPackInstalled = turathOcrInstalled,
                             audioAsrPackInstalled = audioStatus?.asrValid ?: cur.audioAsrPackInstalled,
+                            cohereAsrPackInstalled = audioStatus?.cohereAsrValid ?: cur.cohereAsrPackInstalled,
+                            tinyAsrPackInstalled = audioStatus?.tinyAsrValid ?: cur.tinyAsrPackInstalled,
                             audioTtsPackInstalled = audioStatus?.ttsValid ?: cur.audioTtsPackInstalled,
                             audioSmartTurnInstalled = audioStatus?.smartTurnValid ?: cur.audioSmartTurnInstalled,
                             audioTilawaPackInstalled = audioStatus?.tilawaPack?.isCompletePackReady ?: cur.audioTilawaPackInstalled,

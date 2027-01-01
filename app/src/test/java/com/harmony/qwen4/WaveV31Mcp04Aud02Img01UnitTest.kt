@@ -668,9 +668,9 @@ class WaveV31Mcp04Aud02Img01UnitTest {
         assertEquals("d39a355175913171b0e1de5438c249aaa33051437b763429b43668256bfe0024", smartTurn.sha256)
         assertTrue(hex64.matches(smartTurn.sha256))
 
-        // 2. Option 3 Image Generation Pack (FLUX.2-klein-4B + FLUX.2-small-decoder v5 VAE) exact sizes & SHA-256s
+        // 2. Option 3 Image Generation Pack (FLUX.2-klein-4B + FLUX.2-small-decoder v5 VAE + TAEF2 + QuickSRNetLarge 4x)
         val fluxArts = ImageModelCatalog.builtInVerifiedArtifactsForPack(ImageModelCatalog.FLUX2_KLEIN_4B_PACK)
-        assertEquals(4, fluxArts.size)
+        assertEquals(6, fluxArts.size)
         val fluxDit = fluxArts.first { it.filename == "flux2_klein_4b_dit_v8_universal_8gb_etn2.q4img" }
         assertEquals(2_553_364_480L, fluxDit.sizeBytes)
         assertEquals("483d1c908137ade70a25aaccca96604f067dec2a319cbfed6d3d7b43604e861c", fluxDit.sha256)
@@ -689,6 +689,16 @@ class WaveV31Mcp04Aud02Img01UnitTest {
         val fluxTok = fluxArts.first { it.filename == "flux2_qwen3_tokenizer.json" }
         assertEquals(11_422_654L, fluxTok.sizeBytes)
         assertEquals("aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4", fluxTok.sha256)
+
+        val taef2 = fluxArts.first { it.filename == "taef2_flux2_dec_bf16.q4img" }
+        assertEquals(2_842_624L, taef2.sizeBytes)
+        assertEquals("f36392488d3c3d15c6732f688476add76c4fdeb32d9508afb65f5a1d33034aaf", taef2.sha256)
+        assertEquals("MidhatN/Harmony-v5", taef2.hfRepoId)
+
+        val quickSr = fluxArts.first { it.filename == "upscaler_quicksrnet_large_4x_bf16.q4img" }
+        assertEquals(942_080L, quickSr.sizeBytes)
+        assertEquals("3b97b79b187654ef08ddcf41befa8359ced8d8ca5eb7b89e7b31ad2b4a11162a", quickSr.sha256)
+        assertEquals("MidhatN/Harmony-v5", quickSr.hfRepoId)
 
         // 3. Optional packs are NEVER pulled silently into Option 1 Core AI bundle
         val defaultBundleFilenames = ModelCatalog.defaultBundleArtifacts().map { it.filename }.toSet()

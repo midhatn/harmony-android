@@ -90,7 +90,7 @@ class SimplifiedThreePackUxUnitTest {
         assertFalse("Core AI must NOT include Voice files", core.any { it.role == ModelRole.AUDIO_PACK })
 
         // Voice, AV-Video & Quran Hifz Pack (9 files, 344.27 MiB, 100% Apache-2.0/MIT/BSD/CC-BY-3.0):
-        // Cohere 2.0 Nano + Smart Turn v3.2 + 4 AV-Video (FaceDetector-small) + 3 Tilawa v3.2.0
+        // Single bilingual Cohere 2.0 Nano + Smart Turn v3.2 + 4 AV-Video (FaceDetector-small) + 3 Tilawa v3.2.0
         assertEquals(9, voice.size)
         assertTrue(voice.all { it.role == ModelRole.AUDIO_PACK })
         assertEquals(
@@ -112,8 +112,9 @@ class SimplifiedThreePackUxUnitTest {
             voice.sumOf { it.sizeBytes },
         )
 
-        // Image Generation Pack (4 self-contained Q4IM v1 files, 0 .q4img.json companions): FLUX.2-klein-4B Universal ET_N/2
-        assertEquals(4, image.size)
+        // Image Generation Pack (6 self-contained files, 0 .q4img.json companions):
+        // FLUX.2-klein-4B Universal ET_N/2 + v5 small-decoder VAE + TAEF2 live preview + QuickSRNetLarge 4x upscaler
+        assertEquals(6, image.size)
         assertTrue(image.all { it.role == ModelRole.IMAGE_PACK })
         assertEquals(
             setOf(
@@ -121,6 +122,8 @@ class SimplifiedThreePackUxUnitTest {
                 ImageModelCatalog.FLUX2_TE_FILENAME,
                 ImageModelCatalog.FLUX2_VAE_FILENAME,
                 ImageModelCatalog.FLUX2_TOK_FILENAME,
+                ImageModelCatalog.V5_TAEF2_PREVIEW_FILENAME,
+                ImageModelCatalog.V5_UPSCALER_QUICKSRNET_FILENAME,
             ),
             image.map { it.filename }.toSet(),
         )

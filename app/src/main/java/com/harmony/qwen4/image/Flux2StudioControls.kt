@@ -47,6 +47,9 @@ data class Flux2StudioConfig(
     val stream2SlotEnabled: Boolean = false,
     val vaeTiledBpbEnabled: Boolean = false,
     val vaeTilePx: Int = DEFAULT_VAE_TILE_PX,
+    val taef2PreviewPath: String = "",
+    val upscalerModelPath: String = "",
+    val upscaleFactor: Int = ImagePreviewAndUpscalePolicy.UPSCALE_FACTOR_NONE,
 ) {
     val hasInpaintMask: Boolean
         get() = canvasImagePath.isNotBlank() && maskImagePath.isNotBlank()
@@ -86,6 +89,12 @@ data class Flux2StudioConfig(
         }
         if (maskImagePath.isNotBlank() && canvasImagePath.isBlank()) {
             return "Cannot apply --mask without --canvas base image."
+        }
+        if (upscaleFactor !in ImagePreviewAndUpscalePolicy.ALLOWED_UPSCALE_FACTORS) {
+            return "Invalid --upscale-factor: expected 1 (off) or 4."
+        }
+        if (upscaleFactor > ImagePreviewAndUpscalePolicy.UPSCALE_FACTOR_NONE && upscalerModelPath.isBlank()) {
+            return "Cannot apply ${upscaleFactor}x upscale without a verified upscaler model path."
         }
         return null
     }
@@ -175,6 +184,12 @@ data class Flux2StudioConfig(
         } else {
             null
         }
+        val cleanTaef2 = taef2PreviewPath.trim().takeIf { it.isNotEmpty() }
+        val cleanUpscaler = if (upscaleFactor == ImagePreviewAndUpscalePolicy.UPSCALE_FACTOR_4X) {
+            upscalerModelPath.trim().takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
         return linkedMapOf(
             ENV_IMG_CANVAS_PATH to cleanCanvas,
             ENV_IMG_MASK_PATH to cleanMask,
@@ -191,6 +206,13 @@ data class Flux2StudioConfig(
             ENV_IMG_STREAM_2SLOT to if (stream2SlotEnabled) "1" else null,
             ENV_IMG_VAE_TILED_BPB to if (effectiveVaeTiledBpb) "1" else null,
             ENV_IMG_VAE_TILE_PX to effTilePx,
+            ImagePreviewAndUpscalePolicy.ENV_IMG_TAEF2_PATH to cleanTaef2,
+            ImagePreviewAndUpscalePolicy.ENV_IMG_UPSCALE_PATH to cleanUpscaler,
+            ImagePreviewAndUpscalePolicy.ENV_IMG_UPSCALE_FACTOR to if (cleanUpscaler != null) {
+                ImagePreviewAndUpscalePolicy.UPSCALE_FACTOR_4X.toString()
+            } else {
+                null
+            },
         )
     }
 

@@ -453,10 +453,10 @@ class V41DeveloperOptionsControlsUnitTest {
 
     @Test
     fun voiceHexagonNpuOffloadEnvLiveCapabilitiesAndStatusResolutionWorkEndToEnd() {
-        // Frozen JNI export count unchanged (14 total: 11 legacy + 3 Smart Turn v3)
+        // Frozen JNI export count unchanged (15 total: 11 legacy + 3 Smart Turn v3 + 1 v5.0 streaming ASR)
         val nativeMethods = HarmonyAudioNative::class.java.declaredMethods.filter { Modifier.isNative(it.modifiers) }
         assertEquals(HarmonyAudioNative.TOTAL_JNI_EXPORT_COUNT, nativeMethods.size)
-        assertEquals(14, nativeMethods.size)
+        assertEquals(15, nativeMethods.size)
 
         // Capabilities JSON parsing for additive "npu_audio_hmx"
         val capsNpu = HarmonyAudioNative.parseCapabilitiesJson(
