@@ -92,6 +92,25 @@ else
   echo "[build_apk] 16 KB zipalign verification PASSED for all $APK_COUNT APK(s)!"
 fi
 
+if [[ "${SKIP_SHA:-0}" != "1" && -f "$REPO_ROOT/scripts/verify_packaged_apk_elf.py" ]]; then
+  READELF_BIN="$(ls -1d "$SDK_DIR"/ndk/*/toolchains/llvm/prebuilt/*/bin/llvm-readelf 2>/dev/null | sort -V | tail -n 1 || true)"
+  ELF_ARGS=(--manifest "$REPO_ROOT/ENGINE_VERSION.json")
+  if [[ "$CPU_UI_ONLY" == "1" || "$DEBUG_ONLY" == "1" ]]; then
+    ELF_ARGS+=(--allow-missing-required)
+  fi
+  if [[ -n "$READELF_BIN" && -x "$READELF_BIN" ]]; then
+    ELF_ARGS+=(--readelf "$READELF_BIN")
+  fi
+  if [[ -d "$REPO_ROOT/app/build/intermediates/stripped_native_libs" ]]; then
+    ELF_ARGS+=(--cmake-lib-dir "$REPO_ROOT/app/build/intermediates/stripped_native_libs")
+  fi
+  mapfile -t PKG_LIST < <(find "$REPO_ROOT/app/build/outputs/apk" "$REPO_ROOT/app/build/outputs/bundle" \( -name '*.apk' -o -name '*.aab' \) ! -name '*-androidTest.apk' 2>/dev/null | sort)
+  if [[ "${#PKG_LIST[@]}" -gt 0 ]]; then
+    echo "[build_apk] Running full-APK/AAB 16 KB ELF, DT_NEEDED & SHA-256 gate across ${#PKG_LIST[@]} artifact(s)..."
+    python3 -B "$REPO_ROOT/scripts/verify_packaged_apk_elf.py" "${ELF_ARGS[@]}" "${PKG_LIST[@]}"
+  fi
+fi
+
 echo "[build_apk] Built artifacts:"
 find "$REPO_ROOT/app/build/outputs/apk" "$REPO_ROOT/app/build/outputs/bundle" \( -name '*.apk' -o -name '*.aab' \) 2>/dev/null | sort | while IFS= read -r f; do
   sz="$(stat -c%s "$f" 2>/dev/null || wc -c < "$f")"

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+﻿# SPDX-License-Identifier: Apache-2.0
 <#
 .SYNOPSIS
     Standalone builder for "Harmony: Offline Private AI" (midhatn/harmony-android).
@@ -111,8 +111,14 @@ $zipalign = Get-ChildItem (Join-Path $sdkDir "build-tools\*\zipalign.exe") -Erro
         Expression = { $_.Directory.Name -notmatch '-' }
     }, FullName |
     Select-Object -First 1 -ExpandProperty FullName
-$apks = Get-ChildItem (Join-Path $RepoRoot "app\build\outputs\apk") -Recurse -Filter "*.apk" -ErrorAction SilentlyContinue | Sort-Object FullName
-if ($zipalign -and $apks) {
+$apks = @(Get-ChildItem (Join-Path $RepoRoot "app\build\outputs\apk") -Recurse -Filter "*.apk" -ErrorAction SilentlyContinue | Sort-Object FullName)
+if ($env:SKIP_ALIGN -eq "1") {
+    Write-Warning "[build_apk] SKIP_ALIGN=1 set — 16 KB zipalign verification explicitly SKIPPED."
+} elseif (-not $zipalign -or -not (Test-Path $zipalign)) {
+    throw "zipalign.exe not found under $sdkDir\build-tools — 16 KB gate cannot run. Install Android build-tools or set SKIP_ALIGN=1 to skip deliberately."
+} elseif ($apks.Count -eq 0) {
+    throw "No built APKs found under $RepoRoot\app\build\outputs\apk for 16 KB verification."
+} else {
     Write-Host "[build_apk] Verifying 16 KB page alignment ($zipalign -c -P 16 4):"
     foreach ($apk in $apks) {
         Write-Host "  -> Checking $($apk.FullName)"
@@ -121,7 +127,34 @@ if ($zipalign -and $apks) {
             throw "16 KB zipalign check FAILED for $($apk.FullName)"
         }
     }
-    Write-Host "[build_apk] 16 KB zipalign verification PASSED for all APKs!"
+    Write-Host "[build_apk] 16 KB zipalign verification PASSED for all $($apks.Count) APK(s)!"
+}
+
+$elfGateScript = Join-Path $RepoRoot "scripts\verify_packaged_apk_elf.py"
+if (-not $SkipShaCheck -and (Test-Path $elfGateScript)) {
+    $pythonCmd = Get-Command python -ErrorAction SilentlyContinue
+    if (-not $pythonCmd) { $pythonCmd = Get-Command python3 -ErrorAction SilentlyContinue }
+    if (-not $pythonCmd) {
+        throw "python/python3 not found on PATH — full-APK 16 KB ELF & SHA-256 gate cannot run."
+    }
+    $pkgTargets = @(
+        Get-ChildItem (Join-Path $RepoRoot "app\build\outputs\apk") -Recurse -Filter "*.apk" -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike "*-androidTest.apk" }
+        Get-ChildItem (Join-Path $RepoRoot "app\build\outputs\bundle") -Recurse -Filter "*.aab" -ErrorAction SilentlyContinue
+    ) | Sort-Object FullName | Select-Object -ExpandProperty FullName
+    if ($pkgTargets.Count -gt 0) {
+        $elfArgs = @("-B", $elfGateScript, "--manifest", (Join-Path $RepoRoot "ENGINE_VERSION.json"))
+        if ($CpuUiOnly -or $DebugOnly) { $elfArgs += "--allow-missing-required" }
+        $readelf = Get-ChildItem (Join-Path $sdkDir "ndk\*\toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-readelf.exe") -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+        if ($readelf) { $elfArgs += @("--readelf", $readelf) }
+        $strippedDir = Join-Path $RepoRoot "app\build\intermediates\stripped_native_libs"
+        if (Test-Path $strippedDir) { $elfArgs += @("--cmake-lib-dir", $strippedDir) }
+        $elfArgs += $pkgTargets
+        Write-Host "[build_apk] Running full-APK/AAB 16 KB ELF, DT_NEEDED & SHA-256 gate across $($pkgTargets.Count) artifact(s)..."
+        & $pythonCmd.Source @elfArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "Full-APK/AAB 16 KB ELF & SHA-256 gate FAILED (exit=$LASTEXITCODE)"
+        }
+    }
 }
 
 Write-Host "[build_apk] Built artifacts:"

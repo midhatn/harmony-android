@@ -154,5 +154,35 @@
     "local_relpath": "src_audio/build/q4-av-video",
     "size_bytes": 232056,
     "sha256": "22d9c550fa3663df6cd080615c4872316696a1fe53790a6b6d546aa2a88b9c68"
+  },
+  "aar_native_libs": {
+    "androidx_graphics_path": {
+      "maven_coordinate": "androidx.graphics:graphics-path:1.0.1",
+      "filename": "libandroidx.graphics.path.so",
+      "size_bytes": 10096,
+      "sha256": "41e9a793c43a0f4fddb19e33f346bace464f30f888ba7b9eaf96294ea115bfb6",
+      "required": true
+    },
+    "litert_runtime": {
+      "maven_coordinate": "com.google.ai.edge.litert:litert:2.5.0",
+      "filename": "libLiteRt.so",
+      "size_bytes": 6181944,
+      "sha256": "95c3d829dfa8ce0a64761f939129cbb348b5ec32e242c2f0eaaa4d432a96e2fa",
+      "required": false
+    },
+    "litert_jni": {
+      "maven_coordinate": "com.google.ai.edge.litert:litert-api:2.5.0",
+      "filename": "liblitert_jni.so",
+      "size_bytes": 237240,
+      "sha256": "62ec6fa2d7128e4d8e3e1c5c5e71f15c329af8268052ecd1500027b067df3ca0",
+      "required": false
+    }
+  },
+  "cmake_native_libs": {
+    "tilawa_jni": {
+      "filename": "libtilawa.so",
+      "source_dir": "app/src/main/cpp/tilawa",
+      "required": false
+    }
   }
 }

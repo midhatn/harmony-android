@@ -50,12 +50,14 @@ data class HarmonyCorePackArtifactEntry(
 )
 
 /**
- * Structured Core AI manifest spec matching `harmony_v7_core_pack.json`
- * (`schema = "harmony_core_pack_manifest_v1"`).
+ * Structured Core AI manifest spec supporting BOTH:
+ * - Legacy `harmony_core_pack_manifest_v1` (`MidhatN/Harmony-v4` immutable fallback)
+ * - Harmony v5.0 `harmony_core_pack_manifest_v2` (`MidhatN/Harmony-v5` default, with fail-closed
+ *   `min_engine_version`, `format_features`, and `replaces_legacy_files` atomic upgrade metadata).
  *
- * Keeps a single centralized Core AI definition so upgrading from today's live Harmony V6-B
- * weights to Harmony V7 (`FITQ 2.0`) is a 1-block manifest swap once V7 weights are published on
- * HuggingFace (zero dead 404 URLs on `main`, fail-closed SHA-256 + allowlist verification).
+ * Keeps a single centralized Core AI definition so upgrading from `v4.1` (`MidhatN/Harmony-v4`)
+ * to `v5.0` (`MidhatN/Harmony-v5`) is a clean fail-closed manifest swap with zero dead 404 URLs
+ * and zero lockout for existing `v4.2.2` users.
  */
 data class HarmonyCorePackSpec(
     val schema: String = HarmonyPackCatalog.CORE_PACK_MANIFEST_SCHEMA,
@@ -72,11 +74,24 @@ data class HarmonyCorePackSpec(
     val missingRequiredRoles: List<String> = emptyList(),
     val readyFor1ClickDownload: Boolean,
     val artifacts: List<HarmonyCorePackArtifactEntry>,
+    val minEngineVersion: String = "",
+    val formatFeatures: List<String> = emptyList(),
+    val replacesLegacyFiles: List<String> = emptyList(),
 ) {
     val isLiveDownloadable: Boolean
         get() {
-            if (schema != HarmonyPackCatalog.CORE_PACK_MANIFEST_SCHEMA) return false
+            if (schema !in HarmonyPackCatalog.SUPPORTED_CORE_PACK_MANIFEST_SCHEMAS) return false
             if (packTier != HarmonyPackCatalog.MANDATORY_CORE_TIER) return false
+            if (!ModelCatalog.isAllowedHfRepo(hfRepo) || hfRevision != "main") return false
+            val repoBaseUrl = ModelCatalog.hfBaseUrlForRepoOrNull(hfRepo) ?: return false
+            if (schema == HarmonyPackCatalog.CORE_PACK_MANIFEST_SCHEMA_V2) {
+                if (!HarmonyPackCatalog.isEngineVersionCompatible(minEngineVersion)) return false
+                if (formatFeatures.isEmpty() || !HarmonyPackCatalog.areFormatFeaturesSupported(formatFeatures)) {
+                    return false
+                }
+            } else if (minEngineVersion.isNotBlank() && !HarmonyPackCatalog.isEngineVersionCompatible(minEngineVersion)) {
+                return false
+            }
             if (!readyFor1ClickDownload || missingRequiredRoles.isNotEmpty()) return false
             if (artifacts.isEmpty()) return false
             val presentRoles = artifacts.map { it.role.lowercase(Locale.ROOT) }.toSet()
@@ -87,7 +102,7 @@ data class HarmonyCorePackSpec(
                     cleanRel.isNotBlank() &&
                     entry.bytes > 0L &&
                     HarmonyPackCatalog.isValidSha256Hex(entry.sha256) &&
-                    ModelCatalog.isAllowedDownloadUrl("${ModelCatalog.HF_BASE_URL}$cleanRel")
+                    ModelCatalog.isAllowedDownloadUrl("$repoBaseUrl$cleanRel")
                 if (!primaryOk) return@all false
                 if (entry.companionFilename.isBlank()) {
                     true
@@ -95,7 +110,7 @@ data class HarmonyCorePackSpec(
                     val compRel = HarmonyPackCatalog.resolveCompanionRelativePath(cleanRel, entry.companionFilename)
                     entry.companionSizeBytes > 0L &&
                         HarmonyPackCatalog.isValidSha256Hex(entry.companionSha256) &&
-                        ModelCatalog.isAllowedDownloadUrl("${ModelCatalog.HF_BASE_URL}$compRel")
+                        ModelCatalog.isAllowedDownloadUrl("$repoBaseUrl$compRel")
                 }
             }
         }
@@ -118,6 +133,7 @@ data class HarmonyCorePackSpec(
             companionSizeBytes = entry.companionSizeBytes,
             companionSha256 = entry.companionSha256,
             remoteRelativePath = cleanRel,
+            hfRepoId = hfRepo,
         )
     }
 }
@@ -167,10 +183,80 @@ data class HarmonyPackProgress(
  */
 object HarmonyPackCatalog {
     const val CORE_PACK_MANIFEST_SCHEMA: String = "harmony_core_pack_manifest_v1"
+    const val CORE_PACK_MANIFEST_SCHEMA_V2: String = "harmony_core_pack_manifest_v2"
+    val SUPPORTED_CORE_PACK_MANIFEST_SCHEMAS: Set<String> = setOf(
+        CORE_PACK_MANIFEST_SCHEMA,
+        CORE_PACK_MANIFEST_SCHEMA_V2,
+    )
     const val MANDATORY_CORE_TIER: String = "mandatory_core"
     const val V7_TARGET_MANIFEST_FILENAME: String = "harmony_v7_core_pack.json"
     const val V7_TARGET_MANIFEST_URL: String = "${ModelCatalog.HF_BASE_URL}$V7_TARGET_MANIFEST_FILENAME"
+    const val V5_TARGET_MANIFEST_FILENAME: String = "harmony_v5_core_pack.json"
+    const val V5_TARGET_MANIFEST_URL: String = "${ModelCatalog.HF_V5_BASE_URL}$V5_TARGET_MANIFEST_FILENAME"
+    const val CURRENT_ENGINE_VERSION: String = "5.0.0"
     const val EXPECTED_USER_VISIBLE_PACK_COUNT: Int = 3
+
+    /**
+     * Format features supported by Harmony v5.0 native engines (`FORMAT.md v2.0.7` + pure-C11
+     * multimodal containers). Any unknown feature requested in `harmony_core_pack_manifest_v2`
+     * `format_features` fails closed so older APKs never download incompatible weight formats.
+     */
+    val SUPPORTED_FORMAT_FEATURES: Set<String> = setOf(
+        "fitq_2.0",
+        "fitq_2.0.7",
+        "exact_block_float",
+        "q4ep_v1",
+        "q4pr_v1",
+        "dflash2_gu64",
+        "q4ws_v1",
+        "hqur_v1",
+        "q4ocr_v1",
+        "q4sc_w2_fwht128",
+        "q4vp_frspec",
+        "q4ac_v1",
+        "q4v_27l",
+        "q4e2_page4k_q4",
+    )
+
+    private val SEMVER_TRIPLE_RE = Regex("""^(\d+)\.(\d+)\.(\d+)$""")
+
+    fun parseSemverTriple(raw: String): Triple<Int, Int, Int>? {
+        val m = SEMVER_TRIPLE_RE.matchEntire(raw.trim().removePrefix("v").removePrefix("V")) ?: return null
+        val major = m.groupValues[1].toIntOrNull() ?: return null
+        val minor = m.groupValues[2].toIntOrNull() ?: return null
+        val patch = m.groupValues[3].toIntOrNull() ?: return null
+        return Triple(major, minor, patch)
+    }
+
+    /**
+     * Fail-closed engine semver compatibility gate: returns `true` iff both [minEngineVersion] and
+     * [currentEngineVersion] are valid `major.minor.patch` triples and `current >= min`.
+     */
+    fun isEngineVersionCompatible(
+        minEngineVersion: String,
+        currentEngineVersion: String = CURRENT_ENGINE_VERSION,
+    ): Boolean {
+        val min = parseSemverTriple(minEngineVersion) ?: return false
+        val cur = parseSemverTriple(currentEngineVersion) ?: return false
+        if (cur.first != min.first) return cur.first > min.first
+        if (cur.second != min.second) return cur.second > min.second
+        return cur.third >= min.third
+    }
+
+    /**
+     * Fail-closed format feature gate: returns `true` iff every non-blank required feature token is
+     * in [supportedFeatures] (rejecting unknown or blank entries).
+     */
+    fun areFormatFeaturesSupported(
+        requiredFeatures: List<String>,
+        supportedFeatures: Set<String> = SUPPORTED_FORMAT_FEATURES,
+    ): Boolean {
+        if (requiredFeatures.isEmpty()) return true
+        return requiredFeatures.all { feat ->
+            val norm = feat.trim().lowercase(Locale.ROOT)
+            norm.isNotEmpty() && norm in supportedFeatures
+        }
+    }
     /**
      * Physical RAM threshold required for optional Pack #2 (`Image Generation`, Ming-Image-0.2-Design
      * FP8). Live SM8850 Gate 2 verified Path-A-strict (`--dit-cache-mb -1`) + Adreno OpenCL `WanVAE`
@@ -474,25 +560,63 @@ object HarmonyPackCatalog {
         if (isNull(key)) fallback else optString(key, fallback).trim()
 
     /**
-     * Parses `harmony_v7_core_pack.json` (`schema = "harmony_core_pack_manifest_v1"`).
-     * Fail-closed: returns `null` on malformed JSON, wrong schema, or unsafe/unallowlisted URLs.
-     * Callers must check `spec.isLiveDownloadable` before switching live downloads away from [CORE_PACK].
+     * Parses `harmony_v5_core_pack.json` (`schema = "harmony_core_pack_manifest_v2"`,
+     * `hf_repo = "MidhatN/Harmony-v5"`, `min_engine_version`, `format_features`) OR legacy
+     * `harmony_v7_core_pack.json` (`schema = "harmony_core_pack_manifest_v1"`,
+     * `hf_repo = "MidhatN/Harmony-v4"`).
+     *
+     * Fail-closed: returns `null` on malformed JSON, unknown schema, untrusted `hf_repo`, or
+     * unsafe/unallowlisted URLs. Callers must check `spec.isLiveDownloadable` (which additionally
+     * enforces `min_engine_version` & `format_features`) before switching live downloads away
+     * from [CORE_PACK].
      */
     fun parseCorePackManifestJson(json: String): HarmonyCorePackSpec? {
         return runCatching {
             val root = JSONObject(json)
             val schema = root.optNonNullString("schema", "")
-            if (schema != CORE_PACK_MANIFEST_SCHEMA) return null
+            if (schema !in SUPPORTED_CORE_PACK_MANIFEST_SCHEMAS) return null
             val packId = root.optNonNullString("pack_id", "")
             if (packId.isBlank()) return null
             val packTier = root.optNonNullString("pack_tier", MANDATORY_CORE_TIER)
-            val displayName = root.optNonNullString("display_name", "Core AI (Harmony V7)")
+            val displayName = root.optNonNullString(
+                "display_name",
+                if (schema == CORE_PACK_MANIFEST_SCHEMA_V2) "Harmony v5.0 Core" else "Core AI (Harmony V7)",
+            )
             val version = root.optNonNullString("version", "")
             val fitqVersion = root.optNonNullString("fitq_version", "")
-            val hfRepo = root.optNonNullString("hf_repo", ModelCatalog.HF_REPO_ID)
+            val defaultRepo = if (schema == CORE_PACK_MANIFEST_SCHEMA_V2) {
+                ModelCatalog.HF_V5_REPO_ID
+            } else {
+                ModelCatalog.HF_REPO_ID
+            }
+            val hfRepo = root.optNonNullString("hf_repo", defaultRepo)
             val hfRevision = root.optNonNullString("hf_revision", "main")
-            if (hfRepo != ModelCatalog.HF_REPO_ID || hfRevision != "main") {
+            if (!ModelCatalog.isAllowedHfRepo(hfRepo) || hfRevision != "main") {
                 return null
+            }
+            val repoBaseUrl = ModelCatalog.hfBaseUrlForRepoOrNull(hfRepo) ?: return null
+            val minEngineVersion = root.optNonNullString("min_engine_version", "")
+            val featuresArr: JSONArray? = root.optJSONArray("format_features")
+            val formatFeatures = buildList {
+                if (featuresArr != null) {
+                    for (i in 0 until featuresArr.length()) {
+                        if (featuresArr.isNull(i)) continue
+                        val feat = featuresArr.optString(i, "").trim()
+                        if (feat.isNotBlank()) add(feat)
+                    }
+                }
+            }
+            val replacesArr: JSONArray? = root.optJSONArray("replaces_legacy_files")
+            val replacesLegacy = buildList {
+                if (replacesArr != null) {
+                    for (i in 0 until replacesArr.length()) {
+                        if (replacesArr.isNull(i)) continue
+                        val legacy = replacesArr.optString(i, "").trim()
+                        if (legacy.isNotBlank() && !legacy.contains("..") && !legacy.contains("/") && !legacy.contains("\\")) {
+                            add(ModelCatalog.sanitizeFilename(legacy))
+                        }
+                    }
+                }
             }
             val maxTrunk = root.optLong("max_trunk_q4rm_bytes", ModelCatalog.V5A_TRUNK_SIZE_BYTES).coerceAtLeast(0L)
             val totalBytes = root.optLong("total_bytes", 0L).coerceAtLeast(0L)
@@ -517,7 +641,7 @@ object HarmonyPackCatalog {
                 val rawRel = obj.optNonNullString("relative_path", fallbackFile).trimStart('/')
                 val rawFilename = fallbackFile.ifBlank { rawRel }
                 if (rawFilename.isBlank() || rawRel.isBlank()) continue
-                val url = "${ModelCatalog.HF_BASE_URL}$rawRel"
+                val url = "$repoBaseUrl$rawRel"
                 if (!ModelCatalog.isAllowedDownloadUrl(url)) return null
                 val safeFilename = ModelCatalog.sanitizeFilename(rawFilename)
                 if (!seen.add(safeFilename.lowercase(Locale.ROOT))) continue
@@ -536,7 +660,7 @@ object HarmonyPackCatalog {
                     ModelCatalog.sanitizeFilename(rawCompName)
                 }
                 if (compName.isNotBlank()) {
-                    val compUrl = "${ModelCatalog.HF_BASE_URL}${resolveCompanionRelativePath(rawRel, compName)}"
+                    val compUrl = "$repoBaseUrl${resolveCompanionRelativePath(rawRel, compName)}"
                     if (!ModelCatalog.isAllowedDownloadUrl(compUrl)) return null
                 }
                 val compBytes = obj.optLong("companion_size_bytes", 0L).coerceAtLeast(0L)
@@ -569,6 +693,9 @@ object HarmonyPackCatalog {
                 missingRequiredRoles = missingRoles,
                 readyFor1ClickDownload = ready,
                 artifacts = parsedArtifacts,
+                minEngineVersion = minEngineVersion,
+                formatFeatures = formatFeatures,
+                replacesLegacyFiles = replacesLegacy,
             )
         }.getOrNull()
     }
@@ -604,6 +731,7 @@ object HarmonyPackCatalog {
                             companionFilename = remote.companionFilename.ifBlank { builtIn.companionFilename },
                             companionSizeBytes = if (remote.companionSizeBytes > 0L) remote.companionSizeBytes else builtIn.companionSizeBytes,
                             companionSha256 = remote.companionSha256.ifBlank { builtIn.companionSha256 },
+                            hfRepoId = remote.hfRepoId,
                         )
                     } else {
                         builtIn
@@ -635,6 +763,7 @@ object HarmonyPackCatalog {
                         sha256 = remote.sha256,
                         mirrors = remote.mirrors,
                         remoteRelativePath = remote.remoteRelativePath.ifBlank { builtIn.remoteRelativePath },
+                        hfRepoId = remote.hfRepoId,
                     )
                 } else {
                     builtIn

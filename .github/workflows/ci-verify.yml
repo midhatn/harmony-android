@@ -126,9 +126,32 @@ jobs:
                   print(f"ERROR: '{ref_key}' invalid sha256", file=sys.stderr)
                   sys.exit(1)
 
+          aar_libs = ev.get("aar_native_libs")
+          if aar_libs is not None:
+              if not isinstance(aar_libs, dict) or not aar_libs:
+                  print("ERROR: ENGINE_VERSION.json 'aar_native_libs' must be a non-empty object", file=sys.stderr)
+                  sys.exit(1)
+              for k, art in aar_libs.items():
+                  if not isinstance(art, dict):
+                      print(f"ERROR: aar_native_libs '{k}' must be an object", file=sys.stderr)
+                      sys.exit(1)
+                  if not isinstance(art.get("filename"), str) or not art["filename"].endswith(".so"):
+                      print(f"ERROR: aar_native_libs '{k}' invalid filename", file=sys.stderr)
+                      sys.exit(1)
+                  if not isinstance(art.get("size_bytes"), int) or art["size_bytes"] <= 0:
+                      print(f"ERROR: aar_native_libs '{k}' invalid size_bytes", file=sys.stderr)
+                      sys.exit(1)
+                  if not re.fullmatch(r"[0-9a-f]{64}", str(art.get("sha256", "")).lower()):
+                      print(f"ERROR: aar_native_libs '{k}' invalid sha256", file=sys.stderr)
+                      sys.exit(1)
+                  if not isinstance(art.get("required"), bool):
+                      print(f"ERROR: aar_native_libs '{k}' missing boolean 'required'", file=sys.stderr)
+                      sys.exit(1)
+
           print(
               f"ENGINE_VERSION_OK: tag={ev['engine_release_tag']} "
-              f"commit={commit[:12]} artifacts={len(artifacts)}"
+              f"commit={commit[:12]} artifacts={len(artifacts)} "
+              f"aar_native_libs={len(aar_libs or {})}"
           )
 
           # 2. Collect git-tracked files (plus untracked non-ignored files)
@@ -216,6 +239,12 @@ jobs:
               sys.exit(1)
           print("STATIC_HYGIENE_GATE_PASS")
           PYEOF
+
+      - name: Run full-APK 16 KB ELF gate & Harmony-v5 Manifest v2 generator self-tests
+        run: |
+          set -euo pipefail
+          python3 -B scripts/verify_packaged_apk_elf.py --self-test
+          python3 -B scripts/generate_harmony_v5_hub_manifests.py --self-test
 
   unit-play:
     name: Play Flavor JVM Unit Tests

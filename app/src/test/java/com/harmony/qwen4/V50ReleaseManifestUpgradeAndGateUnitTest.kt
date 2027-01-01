@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.harmony.qwen4
+
+import com.harmony.qwen4.models.HarmonyPackCatalog
+import com.harmony.qwen4.models.HarmonyPackId
+import com.harmony.qwen4.models.LocalModelFile
+import com.harmony.qwen4.models.ModelArtifact
+import com.harmony.qwen4.models.ModelCatalog
+import com.harmony.qwen4.models.ModelGeneration
+import com.harmony.qwen4.models.ModelRepository
+import com.harmony.qwen4.models.ModelRole
+import com.harmony.qwen4.models.StoragePreflight
+import com.harmony.qwen4.models.V4ToV5UpgradeStrategy
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+import java.security.MessageDigest
+
+class V50ReleaseManifestUpgradeAndGateUnitTest {
+
+    private fun resolveRepoFile(relativePath: String): File {
+        val direct = File(relativePath)
+        if (direct.exists()) return direct
+        val parent = File("..", relativePath)
+        if (parent.exists()) return parent
+        throw AssertionError("Could not locate $relativePath from cwd=${File(".").absolutePath}")
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+
+    @Test
+    fun dualRepoAllowlistAcceptsHarmonyV5AndImmutableV4AndRejectsUntrustedOrLegacyV3() {
+        assertEquals("MidhatN/Harmony-v5", ModelCatalog.HF_V5_REPO_ID)
+        assertEquals("MidhatN/Harmony-v4", ModelCatalog.HF_V4_LEGACY_REPO_ID)
+        assertTrue(ModelCatalog.isAllowedHfRepo("MidhatN/Harmony-v5"))
+        assertTrue(ModelCatalog.isAllowedHfRepo("MidhatN/Harmony-v4"))
+        assertFalse(ModelCatalog.isAllowedHfRepo("MidhatN/Qwen4-35B-A3B-HexagonV81"))
+        assertFalse(ModelCatalog.isAllowedHfRepo("EvilOrg/Harmony-v5"))
+
+        val v5Url = "${ModelCatalog.HF_V5_BASE_URL}core/Qwen4-35B-A3B-Harmony-V50-2.02bpw.q4rm"
+        val v4Url = "${ModelCatalog.HF_V4_LEGACY_BASE_URL}core/${ModelCatalog.V8_TRUNK_FILENAME}"
+        assertTrue(ModelCatalog.isAllowedDownloadUrl(v5Url))
+        assertTrue(ModelCatalog.isAllowedDownloadUrl(v4Url))
+        assertTrue(ModelCatalog.isAllowedDownloadUrl("${ModelCatalog.HF_V5_MIRROR_BASE_URL}voice/cohere_transcribe_2_nano_q4q8.q4aud"))
+        assertTrue(ModelCatalog.isAllowedDownloadUrl("${ModelCatalog.HF_V4_LEGACY_MIRROR_BASE_URL}core/tokenizer.q4t"))
+
+        assertEquals(
+            "${ModelCatalog.HF_V5_MIRROR_BASE_URL}core/Qwen4-35B-A3B-Harmony-V50-2.02bpw.q4rm",
+            ModelCatalog.deriveHfMirrorUrl(v5Url),
+        )
+        assertEquals(
+            "${ModelCatalog.HF_V4_LEGACY_MIRROR_BASE_URL}core/${ModelCatalog.V8_TRUNK_FILENAME}",
+            ModelCatalog.deriveHfMirrorUrl(v4Url),
+        )
+        assertNull(ModelCatalog.deriveHfMirrorUrl("https://evil.example.com/core/model.q4rm"))
+
+        assertFalse(ModelCatalog.isAllowedDownloadUrl("https://huggingface.co/MidhatN/Qwen4-35B-A3B-HexagonV81/resolve/main/a.q4rm"))
+        assertFalse(ModelCatalog.isAllowedDownloadUrl("https://huggingface.co/MidhatN/Harmony-v5/resolve/main/../escape.q4rm"))
+        assertFalse(ModelCatalog.isAllowedDownloadUrl("http://huggingface.co/MidhatN/Harmony-v5/resolve/main/a.q4rm"))
+
+        // Tilawa v3.2.0 audio pack recognition in ModelRole.fromWire
+        assertEquals(ModelRole.AUDIO_PACK, ModelRole.fromWire("tilawa_stream", "tilawa_v6_stream_int8.tflite"))
+        assertEquals(ModelRole.AUDIO_PACK, ModelRole.fromWire("", "tilawa_v6_verifier_multi_int8.tflite"))
+        assertEquals(ModelRole.AUDIO_PACK, ModelRole.fromWire("", "tilawa_ref_v6_45.json"))
+    }
+
+    @Test
+    fun harmonyCorePackManifestV2EnforcesMinEngineVersionFormatFeaturesAndDualRepo() {
+        val sha = "c".repeat(64)
+        val validV2Json = """
+            {
+              "schema": "harmony_core_pack_manifest_v2",
+              "pack_id": "core_ai_v5_harmony",
+              "pack_tier": "mandatory_core",
+              "display_name": "Harmony v5.0 Core",
+              "version": "v5.0.0",
+              "fitq_version": "2.0.7-feed-heal",
+              "hf_repo": "MidhatN/Harmony-v5",
+              "hf_revision": "main",
+              "min_engine_version": "5.0.0",
+              "format_features": ["fitq_2.0.7", "exact_block_float", "q4ep_v1", "q4pr_v1", "dflash2_gu64", "q4ocr_v1"],
+              "replaces_legacy_files": [
+                "Qwen4-35B-A3B-Harmony-V41-2.02bpw-srow180.q4rm",
+                "oceanz_dflash2_v41_gu64.q4d",
+                "supertonic3_q8.q4aud"
+              ],
+              "total_bytes": 21100000000,
+              "missing_required_roles": [],
+              "ready_for_1click_download": true,
+              "artifacts": [
+                {"id": "trunk_v50", "role": "llm_trunk", "required": true, "filename": "Qwen4-35B-A3B-Harmony-V50-2.02bpw.q4rm", "bytes": 9683927040, "sha256": "$sha", "relative_path": "core/Qwen4-35B-A3B-Harmony-V50-2.02bpw.q4rm"},
+                {"id": "engram_q4", "role": "engram_table", "required": true, "filename": "engram_page4k_q4.q4e2", "bytes": 10570530816, "sha256": "$sha", "relative_path": "core/engram_page4k_q4.q4e2"},
+                {"id": "vision_27l", "role": "vision_vit", "required": true, "filename": "qwen4_vision_q8.q4v", "bytes": 480382976, "sha256": "$sha", "relative_path": "core/qwen4_vision_q8.q4v"},
+                {"id": "waraqa_turath", "role": "arabic_ocr", "required": true, "filename": "waraqa_turath_h96_q8.q4ocr", "bytes": 35021728, "sha256": "$sha", "relative_path": "core/waraqa_turath_h96_q8.q4ocr"},
+                {"id": "dflash2_v50", "role": "speculative_drafter", "required": true, "filename": "dflash2_v50_arabic_gu64.q4d", "bytes": 275714048, "sha256": "$sha", "relative_path": "core/dflash2_v50_arabic_gu64.q4d"},
+                {"id": "tokenizer", "role": "tokenizer", "required": true, "filename": "tokenizer.q4t", "bytes": 6074368, "sha256": "$sha", "relative_path": "core/tokenizer.q4t"}
+              ]
+            }
+        """.trimIndent()
+
+        val spec = HarmonyPackCatalog.parseCorePackManifestJson(validV2Json)
+        assertNotNull(spec)
+        assertEquals(HarmonyPackCatalog.CORE_PACK_MANIFEST_SCHEMA_V2, spec!!.schema)
+        assertEquals("MidhatN/Harmony-v5", spec.hfRepo)
+        assertEquals("5.0.0", spec.minEngineVersion)
+        assertTrue(spec.isLiveDownloadable)
+        assertEquals(3, spec.replacesLegacyFiles.size)
+
+        val resolved = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.CORE_AI, v7CorePackOverride = spec)
+        assertEquals(6, resolved.size)
+        val trunk = resolved.first { it.role == ModelRole.TRUNK }
+        assertEquals(ModelGeneration.V50, ModelCatalog.detectGeneration(trunk.filename))
+        assertEquals(
+            "${ModelCatalog.HF_V5_BASE_URL}core/Qwen4-35B-A3B-Harmony-V50-2.02bpw.q4rm",
+            trunk.downloadUrl,
+        )
+        // Legacy V5A filename MUST still classify as V5A (never misclassified as V50!)
+        assertEquals(ModelGeneration.V5A, ModelCatalog.detectGeneration(ModelCatalog.V5A_TRUNK_FILENAME))
+        assertEquals(ModelGeneration.V5A, ModelCatalog.detectGeneration(ModelCatalog.V5A_DFLASH2_FILENAME))
+
+        // Fail-closed: future min_engine_version ("5.1.0") disables live download & falls back to v4.1 CORE_PACK
+        val futureEngine = HarmonyPackCatalog.parseCorePackManifestJson(
+            validV2Json.replace("\"min_engine_version\": \"5.0.0\"", "\"min_engine_version\": \"5.1.0\""),
+        )
+        assertNotNull(futureEngine)
+        assertFalse("Manifest requiring engine 5.1.0 must fail closed on 5.0.0", futureEngine!!.isLiveDownloadable)
+        val fallback = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.CORE_AI, v7CorePackOverride = futureEngine)
+        assertTrue("Fallback must preserve live v4.1 trunk", fallback.any { it.filename == ModelCatalog.V8_TRUNK_FILENAME })
+
+        // Fail-closed: unknown format_feature rejects live download
+        val unknownFeat = HarmonyPackCatalog.parseCorePackManifestJson(
+            validV2Json.replace("\"q4ocr_v1\"", "\"unknown_quant_v99\""),
+        )
+        assertNotNull(unknownFeat)
+        assertFalse("Unknown format_feature must fail closed", unknownFeat!!.isLiveDownloadable)
+
+        // Fail-closed: missing format_features on v2 fails closed
+        val emptyFeat = HarmonyPackCatalog.parseCorePackManifestJson(
+            validV2Json.replace(
+                "\"format_features\": [\"fitq_2.0.7\", \"exact_block_float\", \"q4ep_v1\", \"q4pr_v1\", \"dflash2_gu64\", \"q4ocr_v1\"]",
+                "\"format_features\": []",
+            ),
+        )
+        assertNotNull(emptyFeat)
+        assertFalse("Empty format_features on v2 must fail closed", emptyFeat!!.isLiveDownloadable)
+
+        // Fail-closed: untrusted repo rejected outright
+        assertNull(HarmonyPackCatalog.parseCorePackManifestJson(validV2Json.replace("MidhatN/Harmony-v5", "Attacker/Harmony-v5")))
+    }
+
+    @Test
+    fun v41TrunkFallbackRemainsRunnableAndV50TrunkTakesPriorityWhenInstalled() {
+        val dir = Files.createTempDirectory("harmony-v5-fallback-").toFile()
+        try {
+            val v41Trunk = File(dir, ModelCatalog.V8_TRUNK_FILENAME).apply { writeBytes(ByteArray(32)) }
+            val v41Drafter = File(dir, ModelCatalog.V8_DFLASH2_FILENAME).apply { writeBytes(ByteArray(16)) }
+            val tok = File(dir, ModelCatalog.TOKENIZER_FILENAME).apply { writeBytes(ByteArray(8)) }
+            val engram = File(dir, ModelCatalog.ENGRAM_Q4_FILENAME).apply { writeBytes(ByteArray(16)) }
+
+            val v41Only = listOf(
+                LocalModelFile(v41Trunk, ModelRole.TRUNK, v41Trunk.length()),
+                LocalModelFile(v41Drafter, ModelRole.DFLASH2, v41Drafter.length()),
+                LocalModelFile(tok, ModelRole.TOKENIZER, tok.length()),
+                LocalModelFile(engram, ModelRole.ENGRAM, engram.length()),
+            )
+            val pairedV41 = ModelRepository.resolvePairedLocalArtifacts(v41Only)
+            assertEquals(ModelCatalog.V8_TRUNK_FILENAME, pairedV41.trunk?.file?.name)
+            assertEquals(ModelGeneration.V8, pairedV41.trunkGeneration)
+            assertEquals(ModelCatalog.V8_DFLASH2_FILENAME, pairedV41.dflash2?.file?.name)
+
+            // Once v5.0 trunk + drafter are verified on disk alongside v4.1, v5.0 takes priority
+            val v50Trunk = File(dir, "Qwen4-35B-A3B-Harmony-V50-2.02bpw.q4rm").apply { writeBytes(ByteArray(32)) }
+            val v50Drafter = File(dir, "dflash2_v50_arabic_gu64.q4d").apply { writeBytes(ByteArray(16)) }
+            val dual = v41Only + listOf(
+                LocalModelFile(v50Trunk, ModelRole.TRUNK, v50Trunk.length()),
+                LocalModelFile(v50Drafter, ModelRole.DFLASH2, v50Drafter.length()),
+            )
+            val pairedV50 = ModelRepository.resolvePairedLocalArtifacts(dual)
+            assertEquals("Qwen4-35B-A3B-Harmony-V50-2.02bpw.q4rm", pairedV50.trunk?.file?.name)
+            assertEquals(ModelGeneration.V50, pairedV50.trunkGeneration)
+            assertEquals("dflash2_v50_arabic_gu64.q4d", pairedV50.dflash2?.file?.name)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun atomicV4ToV5UpgradeReusesSharedFilesAvoids41GibCliffAndFailsClosedBeforeReclaim() {
+        val modelsDir = Files.createTempDirectory("harmony-v5-upgrade-").toFile()
+        val audioDir = File(modelsDir, "audio").apply { mkdirs() }
+        try {
+            // Seed existing v4.2.2 installation (shared unchanged files + superseded v4.1 files + forbidden OpenRAIL-M)
+            val engramBytes = "ENGRAM_SHARED_Q4".toByteArray()
+            val visionBytes = "VISION_27L_SHARED".toByteArray()
+            val tokBytes = "TOKENIZER_SHARED".toByteArray()
+            val v41TrunkBytes = ByteArray(1024) { 0x41 }
+            val nuqtaBytes = ByteArray(400) { 0x4E }
+            val supertonicBytes = ByteArray(200) { 0x53 }
+
+            val fEngram = File(modelsDir, ModelCatalog.ENGRAM_Q4_FILENAME).apply { writeBytes(engramBytes) }
+            val fVision = File(modelsDir, ModelCatalog.VISION_FILENAME).apply { writeBytes(visionBytes) }
+            val fTok = File(modelsDir, ModelCatalog.TOKENIZER_FILENAME).apply { writeBytes(tokBytes) }
+            val fV41Trunk = File(modelsDir, ModelCatalog.V8_TRUNK_FILENAME).apply { writeBytes(v41TrunkBytes) }
+            val fNuqta = File(modelsDir, "nuqta_08b_harmony_v8_uthmani_v6_q8.q4vo").apply { writeBytes(nuqtaBytes) }
+            val fSupertonic = File(audioDir, "supertonic3_q8.q4aud").apply { writeBytes(supertonicBytes) }
+            val fCohereNano = File(audioDir, "cohere_transcribe_2_nano_q4q8.q4aud").apply { writeBytes("NANO_OK".toByteArray()) }
+
+            val v5TrunkBytes = ByteArray(1000) { 0x50 }
+            val targetV5 = listOf(
+                ModelArtifact(
+                    id = "trunk_v50",
+                    name = "V5.0 Trunk",
+                    filename = "Qwen4-35B-A3B-Harmony-V50-2.02bpw.q4rm",
+                    role = ModelRole.TRUNK,
+                    sizeBytes = v5TrunkBytes.size.toLong(),
+                    sha256 = sha256Hex(v5TrunkBytes),
+                    description = "v5.0 trunk",
+                    required = true,
+                    hfRepoId = ModelCatalog.HF_V5_REPO_ID,
+                ),
+                ModelArtifact(
+                    id = "engram_q4",
+                    name = "Shared Engram",
+                    filename = ModelCatalog.ENGRAM_Q4_FILENAME,
+                    role = ModelRole.ENGRAM,
+                    sizeBytes = engramBytes.size.toLong(),
+                    sha256 = sha256Hex(engramBytes),
+                    description = "shared engram",
+                    required = true,
+                    hfRepoId = ModelCatalog.HF_V5_REPO_ID,
+                ),
+                ModelArtifact(
+                    id = "vision_27l",
+                    name = "Shared Vision",
+                    filename = ModelCatalog.VISION_FILENAME,
+                    role = ModelRole.VISION,
+                    sizeBytes = visionBytes.size.toLong(),
+                    sha256 = sha256Hex(visionBytes),
+                    description = "shared vision",
+                    required = true,
+                    hfRepoId = ModelCatalog.HF_V5_REPO_ID,
+                ),
+                ModelArtifact(
+                    id = "tokenizer",
+                    name = "Shared Tokenizer",
+                    filename = ModelCatalog.TOKENIZER_FILENAME,
+                    role = ModelRole.TOKENIZER,
+                    sizeBytes = tokBytes.size.toLong(),
+                    sha256 = sha256Hex(tokBytes),
+                    description = "shared tokenizer",
+                    required = true,
+                    hfRepoId = ModelCatalog.HF_V5_REPO_ID,
+                ),
+            )
+
+            val localFiles = listOf(
+                LocalModelFile(fEngram, ModelRole.ENGRAM, fEngram.length()),
+                LocalModelFile(fVision, ModelRole.VISION, fVision.length()),
+                LocalModelFile(fTok, ModelRole.TOKENIZER, fTok.length()),
+                LocalModelFile(fV41Trunk, ModelRole.TRUNK, fV41Trunk.length()),
+                LocalModelFile(fNuqta, ModelRole.OCR_PACK, fNuqta.length()),
+                LocalModelFile(fSupertonic, ModelRole.AUDIO_PACK, fSupertonic.length()),
+                LocalModelFile(fCohereNano, ModelRole.AUDIO_PACK, fCohereNano.length()),
+            )
+
+            // 1. Plenty of free space -> SHADOW_DOWNLOAD_THEN_ATOMIC_RECLAIM (reuses 3 shared files, downloads only v5 trunk!)
+            val shadowPlan = StoragePreflight.planV4ToV5Upgrade(
+                localFiles = localFiles,
+                targetV5Artifacts = targetV5,
+                availableBytes = 5_000L,
+                headroomBytes = 256L,
+            )
+            assertEquals(V4ToV5UpgradeStrategy.SHADOW_DOWNLOAD_THEN_ATOMIC_RECLAIM, shadowPlan.strategy)
+            assertEquals(3, shadowPlan.reusableUnchangedFilenames.size)
+            assertEquals(1, shadowPlan.deltaDownloadArtifacts.size)
+            assertEquals(1000L, shadowPlan.deltaDownloadBytes)
+            assertEquals(600L, shadowPlan.reclaimableNonTrunkBytes)
+            assertEquals(1024L, shadowPlan.reclaimableLegacyTrunkBytes)
+
+            // 2. Tight space where reclaiming retired non-trunk (Nuqta + Supertonic = 600 B) covers delta -> PRE_RECLAIM_NON_TRUNK_THEN_SHADOW
+            val preReclaimPlan = StoragePreflight.planV4ToV5Upgrade(
+                localFiles = localFiles,
+                targetV5Artifacts = targetV5,
+                availableBytes = 800L,
+                headroomBytes = 256L,
+            )
+            assertEquals(V4ToV5UpgradeStrategy.PRE_RECLAIM_NON_TRUNK_THEN_SHADOW, preReclaimPlan.strategy)
+
+            // 3. Very tight space needing v4.1 trunk reclaim -> CONFIRM_TRUNK_RECLAIM_BEFORE_DOWNLOAD (never silent!)
+            val confirmTrunkPlan = StoragePreflight.planV4ToV5Upgrade(
+                localFiles = localFiles,
+                targetV5Artifacts = targetV5,
+                availableBytes = 200L,
+                headroomBytes = 256L,
+            )
+            assertEquals(V4ToV5UpgradeStrategy.CONFIRM_TRUNK_RECLAIM_BEFORE_DOWNLOAD, confirmTrunkPlan.strategy)
+
+            // 4. Fail-closed atomic commit BEFORE v5 trunk is present -> 0 legacy files deleted!
+            val aborted = StoragePreflight.commitAtomicV4ToV5Reclaim(
+                modelsRootDir = modelsDir,
+                audioSubdir = audioDir,
+                targetV5Artifacts = targetV5,
+            )
+            assertFalse("Commit MUST abort while v5 trunk is missing", aborted.committed)
+            assertTrue("v4.1 trunk MUST survive aborted upgrade", fV41Trunk.isFile)
+            assertTrue(aborted.missingOrCorruptTargetFilenames.contains("Qwen4-35B-A3B-Harmony-V50-2.02bpw.q4rm"))
+
+            // 5. Fail-closed atomic commit with CORRUPT v5 trunk SHA-256 -> 0 legacy files deleted!
+            val fV5Trunk = File(modelsDir, "Qwen4-35B-A3B-Harmony-V50-2.02bpw.q4rm").apply {
+                writeBytes(ByteArray(1000) { 0x00 })
+            }
+            val corruptAbort = StoragePreflight.commitAtomicV4ToV5Reclaim(
+                modelsRootDir = modelsDir,
+                audioSubdir = audioDir,
+                targetV5Artifacts = targetV5,
+            )
+            assertFalse("Commit MUST abort on SHA-256 mismatch", corruptAbort.committed)
+            assertTrue("v4.1 trunk MUST survive SHA-256 mismatch", fV41Trunk.isFile)
+
+            // 6. Write verified v5 trunk -> atomic commit deletes superseded v4 + OpenRAIL-M while preserving ALL shared files & Cohere Nano!
+            fV5Trunk.writeBytes(v5TrunkBytes)
+            val committed = StoragePreflight.commitAtomicV4ToV5Reclaim(
+                modelsRootDir = modelsDir,
+                audioSubdir = audioDir,
+                targetV5Artifacts = targetV5,
+            )
+            assertTrue("Verified v5.0 upgrade MUST commit", committed.committed)
+            assertFalse("Superseded v4.1 trunk must be reclaimed", fV41Trunk.isFile)
+            assertFalse("Dropped Nuqta-0.8B must be reclaimed", fNuqta.isFile)
+            assertFalse("Legacy OpenRAIL-M Supertonic-3 must be reclaimed", fSupertonic.isFile)
+            assertTrue("Verified v5.0 trunk must remain", fV5Trunk.isFile)
+            assertTrue("Shared Q4 Engram must be preserved", fEngram.isFile)
+            assertTrue("Shared Vision must be preserved", fVision.isFile)
+            assertTrue("Shared Tokenizer must be preserved", fTok.isFile)
+            assertTrue("Apache-2.0 Cohere Nano must be preserved", fCohereNano.isFile)
+            assertEquals(1024L + 400L + 200L, committed.reclaimedBytes)
+        } finally {
+            modelsDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun legacyForbiddenLicenseAutoCleanupRemovesSupertonic3AndOpenRailMAndPreservesApacheModels() {
+        val rootDir = Files.createTempDirectory("harmony-v5-lic-clean-").toFile()
+        val modelsDir = File(rootDir, "models").apply { mkdirs() }
+        val audioDir = File(modelsDir, "audio").apply { mkdirs() }
+        try {
+            val st3 = File(audioDir, "supertonic3_q8.q4aud").apply { writeBytes(ByteArray(128)) }
+            val st3Part = File(audioDir, "supertonic3_q8.q4aud.part").apply { writeBytes(ByteArray(64)) }
+            val st3Meta = File(audioDir, "supertonic3_q8.q4aud.part.meta").apply { writeBytes(ByteArray(32)) }
+            val st3Json = File(audioDir, "supertonic3_q8.q4aud.json").apply { writeBytes(ByteArray(16)) }
+            val yunet = File(audioDir, "yunet_q8.q4aud").apply { writeBytes(ByteArray(48)) }
+            val railTxt = File(rootDir, "BIGSCIENCE_OPEN_RAIL_M.txt").apply { writeText("OpenRAIL-M") }
+            val cohereNano = File(audioDir, "cohere_transcribe_2_nano_q4q8.q4aud").apply { writeBytes(ByteArray(256)) }
+            val smartTurn = File(audioDir, "smart_turn_v32_i8.q4st").apply { writeBytes(ByteArray(256)) }
+
+            val report = StoragePreflight.purgeLegacyForbiddenLicenseArtifacts(
+                modelsRootDir = modelsDir,
+                audioSubdir = audioDir,
+                extraWritableDirs = listOf(rootDir),
+            )
+            assertEquals(6, report.deletedFilenames.size)
+            assertFalse(st3.exists())
+            assertFalse(st3Part.exists())
+            assertFalse(st3Meta.exists())
+            assertFalse(st3Json.exists())
+            assertFalse(yunet.exists())
+            assertFalse(railTxt.exists())
+            assertTrue("Apache-2.0 Cohere Nano must survive cleanup", cohereNano.isFile)
+            assertTrue("BSD-2-Clause Smart Turn must survive cleanup", smartTurn.isFile)
+        } finally {
+            rootDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun packagingGatesAndEngineVersionAarPinsAreWiredFailClosed() {
+        val evJson = JSONObject(resolveRepoFile("ENGINE_VERSION.json").readText())
+        val aarLibs = evJson.getJSONObject("aar_native_libs")
+        assertTrue(aarLibs.has("androidx_graphics_path"))
+        assertTrue(aarLibs.has("litert_runtime"))
+        assertTrue(aarLibs.has("litert_jni"))
+        assertEquals(
+            "95c3d829dfa8ce0a64761f939129cbb348b5ec32e242c2f0eaaa4d432a96e2fa",
+            aarLibs.getJSONObject("litert_runtime").getString("sha256"),
+        )
+        assertEquals(
+            "62ec6fa2d7128e4d8e3e1c5c5e71f15c329af8268052ecd1500027b067df3ca0",
+            aarLibs.getJSONObject("litert_jni").getString("sha256"),
+        )
+        val cmakeLibs = evJson.getJSONObject("cmake_native_libs")
+        assertEquals("libtilawa.so", cmakeLibs.getJSONObject("tilawa_jni").getString("filename"))
+
+        val buildSh = resolveRepoFile("build_apk.sh").readText()
+        assertTrue("build_apk.sh must fail-closed on missing zipalign (#313)", buildSh.contains("zipalign not found"))
+        assertTrue("build_apk.sh must invoke verify_packaged_apk_elf.py", buildSh.contains("verify_packaged_apk_elf.py"))
+
+        val buildPs1 = resolveRepoFile("build_apk.ps1").readText()
+        assertTrue("build_apk.ps1 must fail-closed on missing zipalign", buildPs1.contains("zipalign.exe not found"))
+        assertTrue("build_apk.ps1 must invoke verify_packaged_apk_elf.py", buildPs1.contains("verify_packaged_apk_elf.py"))
+
+        assertTrue(resolveRepoFile("scripts/verify_packaged_apk_elf.py").isFile)
+        assertTrue(resolveRepoFile("scripts/generate_harmony_v5_hub_manifests.py").isFile)
+    }
+}
