@@ -240,9 +240,13 @@ fun ModelsScreen(
         }
     }
 
-    val packArtifactsMap = remember(state.catalog) {
+    val packArtifactsMap = remember(state.catalog, state.activeCorePackSpec) {
         HarmonyPackCatalog.USER_VISIBLE_PACKS.associate { desc ->
-            desc.id to HarmonyPackCatalog.resolvePackArtifacts(desc.id, state.catalog)
+            desc.id to HarmonyPackCatalog.resolvePackArtifacts(
+                desc.id,
+                state.catalog,
+                v7CorePackOverride = state.activeCorePackSpec,
+            )
         }
     }
     val packProgressMap = remember(

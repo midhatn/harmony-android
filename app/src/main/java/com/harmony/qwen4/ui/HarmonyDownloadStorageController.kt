@@ -538,8 +538,15 @@ internal class HarmonyDownloadStorageController(private val vm: HarmonyViewModel
                 if (v5Spec != null && v5Spec.isLiveDownloadable) {
                     activeV5CorePackSpec = v5Spec
                 }
+                val liveSpec = activeV5CorePackSpec?.takeIf { it.isLiveDownloadable }
                 _ui.update { cur ->
-                    withDerivedEngineState(cur.copy(catalog = items, manifestNotice = notice))
+                    withDerivedEngineState(
+                        cur.copy(
+                            catalog = items,
+                            activeCorePackSpec = liveSpec,
+                            manifestNotice = notice,
+                        ),
+                    )
                 }
             }
         }
@@ -824,7 +831,13 @@ internal class HarmonyDownloadStorageController(private val vm: HarmonyViewModel
                     appContext.startService(HarmonyEngineService.buildCancelImageGenerationIntent(appContext))
                 }
                 if (activeImgJob != null) {
-                    runCatching { kotlinx.coroutines.withTimeoutOrNull(4_000L) { activeImgJob.join() } }
+                    try {
+                        kotlinx.coroutines.withTimeoutOrNull(4_000L) { activeImgJob.join() }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        // Best-effort join before deleting pack files
+                    }
                 }
                 val otherIds = _ui.value.installedImagePackIds - pack.id
                 repo.deleteImagePackFiles(pack, otherIds)
@@ -958,7 +971,24 @@ internal class HarmonyDownloadStorageController(private val vm: HarmonyViewModel
     internal fun pausePackDownload(packId: HarmonyPackId) {
         with(vm) {
             val cur = _ui.value
-            val targets = HarmonyPackCatalog.packTransferFilenames(packId, cur.catalog)
+            val baseTargets = HarmonyPackCatalog.packTransferFilenames(packId, cur.catalog)
+            val v5Targets = if (packId == HarmonyPackId.CORE_AI) {
+                activeV5CorePackSpec?.takeIf { it.isLiveDownloadable }?.let { spec ->
+                    HarmonyPackCatalog.resolvePackArtifacts(
+                        packId,
+                        cur.catalog,
+                        v7CorePackOverride = spec,
+                    ).flatMap { art ->
+                        buildList {
+                            add(art.filename)
+                            if (art.companionFilename.isNotBlank()) add(art.companionFilename)
+                        }
+                    }
+                }.orEmpty()
+            } else {
+                emptyList()
+            }
+            val targets = (baseTargets + v5Targets).distinct()
             targets.forEach { repo.cancelDownload(it) }
             _ui.update { state ->
                 state.copy(
@@ -1006,7 +1036,10 @@ internal class HarmonyDownloadStorageController(private val vm: HarmonyViewModel
                     engineLifecycleController.awaitEngineStopped()
                 }
                 runCatching { WaraqaOcrService.close() }
-                repo.deleteCorePackFiles(cur.catalog)
+                repo.deleteCorePackFiles(
+                    catalog = cur.catalog,
+                    v7CorePackOverride = activeV5CorePackSpec?.takeIf { it.isLiveDownloadable },
+                )
                 prefs.selectedModelFile = ""
                 prefs.selectedEngramFile = ""
                 refreshLocalModels()

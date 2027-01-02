@@ -372,6 +372,7 @@ data class HarmonyUiState(
     val lastTtftMs: Long? = null,
     val lastCompletedImageGenNonce: Long = 0L,
     val catalog: List<ModelArtifact> = ModelCatalog.defaultArtifacts,
+    val activeCorePackSpec: com.harmony.qwen4.models.HarmonyCorePackSpec? = null,
     val localFiles: List<LocalModelFile> = emptyList(),
     val storageSummary: StorageSummary = StorageSummary("", 0L, 0L, 0L),
     val prefixCacheSummary: PrefixCacheSummary = PrefixCacheSummary("", 0, 0L),

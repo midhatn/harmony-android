@@ -721,8 +721,8 @@ fun FirstTimeModelSetupContent(
     }
     // Pack #1 — Core AI (Mandatory, 1 click): LLM + Engram + Vision/ViT + Arabic OCR + DFlash2 + tokenizer/companions.
     // Pack #2 (Image Generation) and Pack #3 (Voice) are optional 1-click packs in Models & Storage.
-    val dayOneCoreBundle = remember(mergedCatalog) {
-        HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.CORE_AI, mergedCatalog)
+    val dayOneCoreBundle = remember(mergedCatalog, state.activeCorePackSpec) {
+        HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.CORE_AI, mergedCatalog, v7CorePackOverride = state.activeCorePackSpec)
     }
     val installedSizesByName = remember(state.localFiles) {
         state.localFiles.filter { !it.isPartial }.associate { it.file.name to it.sizeBytes }

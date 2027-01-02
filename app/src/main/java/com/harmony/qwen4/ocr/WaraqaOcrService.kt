@@ -183,7 +183,20 @@ class WaraqaOcrSessionManager(
             val acq = npuLease.tryAcquire(
                 tenant = com.harmony.qwen4.engine.NpuTenant.OCR_HMX,
                 allowSameTenantReacquire = true,
-                onRevoke = { releaseHmxIfActive() },
+                onRevoke = {
+                    val onMainThread = runCatching {
+                        val main = android.os.Looper.getMainLooper()
+                        main != null && android.os.Looper.myLooper() == main
+                    }.getOrDefault(false)
+                    if (onMainThread) {
+                        Thread({ releaseHmxIfActive() }, "harmony-ocr-hmx-revoke").apply {
+                            isDaemon = true
+                            start()
+                        }
+                    } else {
+                        releaseHmxIfActive()
+                    }
+                },
             )
             if (acq.granted && acq.token != null && npuLease.isTokenActive(acq.token)) {
                 ocrHmxLeaseToken = acq.token

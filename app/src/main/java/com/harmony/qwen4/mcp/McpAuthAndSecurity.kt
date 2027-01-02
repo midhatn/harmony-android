@@ -1005,6 +1005,18 @@ class McpOAuthPkceClient(
         }
         val parsed = candidateUrl.trim().toHttpUrlOrNull()
             ?: throw IOException("Invalid OAuth endpoint URL: $candidateUrl")
+        val originParsed = originUrl.trim().toHttpUrlOrNull()
+        if (originParsed != null) {
+            val originHost = McpNetworkSecurityGuard.normalizeHostname(originParsed.host)
+            val candHost = McpNetworkSecurityGuard.normalizeHostname(parsed.host)
+            if (!McpNetworkSecurityGuard.isLoopbackHostname(originHost) &&
+                McpNetworkSecurityGuard.isLoopbackHostname(candHost)
+            ) {
+                throw IOException(
+                    "Blocked cross-boundary OAuth pivot from non-loopback origin '$originHost' to loopback endpoint '$candHost'",
+                )
+            }
+        }
         if (requireSameOrigin && !McpNetworkSecurityGuard.isSameOriginUrl(originUrl, candidateUrl)) {
             throw IOException(
                 "Blocked cross-origin OAuth endpoint '${parsed.host}' (must match origin of '$originUrl')",
@@ -1538,6 +1550,11 @@ class McpOAuthPkceClient(
             t
         }
 
+        val initialTier = McpNetworkSecurityGuard.inferNetworkTierForEndpoint(initialEndpoint)
+        if (initialTier != McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE) {
+            throw firstError
+        }
+
         val rawTokenPath = initialEndpoint.toHttpUrlOrNull()?.encodedPath?.trimEnd('/').orEmpty()
         val oauthIdx = rawTokenPath.lowercase(Locale.ROOT).indexOf("/oauth/")
         val tokenPath = if (oauthIdx >= 0) rawTokenPath.substring(oauthIdx) else "/oauth/token"
@@ -1547,11 +1564,15 @@ class McpOAuthPkceClient(
             val cleanCand = rawCandidate.trim()
             if (cleanCand.isEmpty()) continue
             if (McpPolicyFirewall.validateEndpointUrl(cleanCand) != null) continue
+            if (!McpNetworkSecurityGuard.isAllowedTailscaleOrLanFallbackUrl(cleanCand)) continue
             val altTokenUrl = "${McpPcControlClient.deriveControlBaseUrl(cleanCand)}$tokenPath"
             val normKey = altTokenUrl.trimEnd('/').lowercase(Locale.ROOT)
             if (!tried.add(normKey)) continue
             try {
-                return refreshAccessToken(current.copy(tokenEndpoint = altTokenUrl))
+                return refreshAccessToken(
+                    current = current.copy(tokenEndpoint = altTokenUrl),
+                    networkTier = initialTier,
+                )
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {

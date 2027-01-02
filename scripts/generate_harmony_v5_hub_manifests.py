@@ -25,6 +25,7 @@ import pathlib
 import re
 import sys
 import tempfile
+import urllib.parse
 from typing import Any, Dict, List, Optional, Sequence, Set
 
 TARGET_HF_REPO = "MidhatN/Harmony-v5"
@@ -101,8 +102,6 @@ DEFAULT_REPLACES_LEGACY_FILES: List[str] = [
     "supertonic3_q8.q4aud",
     "supertonic3_q4.q4aud",
     "yunet_q8.q4aud",
-    "cohere_2b_uniform_q4_decq8.q4aud",
-    "vae_flux2_v8_bf16.q4img",
 ]
 
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
@@ -119,8 +118,20 @@ def sha256_file(path: pathlib.Path) -> str:
 
 def validate_entry_hygiene(entry: Dict[str, Any]) -> None:
     rel = str(entry.get("relative_path") or entry.get("filename") or "").strip().lstrip("/")
-    if not rel or ".." in rel or "\\" in rel or "://" in rel:
-        raise ValueError(f"Unsafe relative_path: {rel!r}")
+    rel_unquoted = urllib.parse.unquote(rel)
+    rel_unquoted2 = urllib.parse.unquote(rel_unquoted)
+    for candidate in (rel, rel_unquoted, rel_unquoted2):
+        if (
+            not candidate
+            or ".." in candidate
+            or "\\" in candidate
+            or "://" in candidate
+            or "?" in candidate
+            or "#" in candidate
+            or candidate.startswith("/")
+            or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in candidate)
+        ):
+            raise ValueError(f"Unsafe relative_path: {rel!r}")
     lower_rel = rel.lower()
     for bad in BANNED_FILENAME_SUBSTRINGS:
         if bad in lower_rel:

@@ -403,7 +403,9 @@ class ThermalTelemetryCache(
         const val FORECAST_SECONDS: Int = 30
         const val HEADROOM_CACHE_TTL_MS: Long = 11_000L
         const val MAX_HEADROOM_STALENESS_MS: Long = 45_000L
-        const val STATUS_CACHE_TTL_MS: Long = 1_500L
+        // Keep strictly below EarnedRecoveryThermalGate.MAX_SAMPLE_AGE_MS (1,500 ms) so Binder IPC
+        // latency during battery/headroom reads cannot push a cached status past 1,500 ms on cold phones.
+        const val STATUS_CACHE_TTL_MS: Long = 750L
         const val COOLING_HYSTERESIS_MS: Long = ThermalCoolingHysteresis.DEFAULT_COOLING_HYSTERESIS_MS
         const val MODERATE_FALLBACK_HEADROOM: Float = 0.85f
         const val SEVERE_FALLBACK_HEADROOM: Float = 1.0f

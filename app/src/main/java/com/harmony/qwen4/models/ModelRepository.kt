@@ -601,9 +601,24 @@ class ModelRepository(private val context: Context) {
      * DFlash2 drafter, tokenizer & runtime companions) from `noBackupFilesDir/models/`,
      * leaving optional Image Generation (`models/image/`) and Voice (`models/audio/`) untouched.
      */
-    fun deleteCorePackFiles(catalog: List<ModelArtifact> = ModelCatalog.defaultArtifacts): Pair<Int, Long> {
+    fun deleteCorePackFiles(
+        catalog: List<ModelArtifact> = ModelCatalog.defaultArtifacts,
+        v7CorePackOverride: HarmonyCorePackSpec? = null,
+    ): Pair<Int, Long> {
         val dir = modelsDir
-        val coreArtifacts = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.CORE_AI, catalog)
+        val baseCoreArtifacts = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.CORE_AI, catalog)
+        val overrideCoreArtifacts = if (v7CorePackOverride != null) {
+            HarmonyPackCatalog.resolvePackArtifacts(
+                HarmonyPackId.CORE_AI,
+                catalog,
+                v7CorePackOverride = v7CorePackOverride,
+            )
+        } else {
+            emptyList()
+        }
+        val coreArtifacts = (baseCoreArtifacts + overrideCoreArtifacts).distinctBy {
+            "${it.filename.lowercase(Locale.ROOT)}|${it.companionFilename.lowercase(Locale.ROOT)}"
+        }
         var removed = 0
         var freed = 0L
         for (art in coreArtifacts) {

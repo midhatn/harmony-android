@@ -262,8 +262,12 @@ class OkHttpQuranVerifyClient(
         if (apiKey.isNotBlank()) {
             reqBuilder.header("Authorization", "Bearer ${apiKey.trim()}")
         }
+        val call = httpClient.newCall(reqBuilder.build())
+        val cancelHandle = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
         try {
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            call.execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     val (errCode, _, errMsg) = extractErrorInfo(raw)
@@ -282,6 +286,8 @@ class OkHttpQuranVerifyClient(
                 }
                 QuranMushafPipeline.parseVerifyEndpointJson(raw)
             }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             QuranVerifyResult(
                 status = QuranVerifyStatus.UNAVAILABLE,
@@ -289,6 +295,8 @@ class OkHttpQuranVerifyClient(
                 dbLoaded = false,
                 error = t.message ?: t.javaClass.simpleName,
             )
+        } finally {
+            cancelHandle?.dispose()
         }
     }
 
@@ -347,16 +355,30 @@ class OkHttpQuranVerifyClient(
         }
 
         val initialReq = if (useGetFirst) buildGetRequest() else buildPostRequest()
+        val initialCall = httpClient.newCall(initialReq)
+        val initialCancel = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
+            if (cause != null) initialCall.cancel()
+        }
         try {
-            httpClient.newCall(initialReq).execute().use { resp ->
+            initialCall.execute().use { resp ->
                 if (useGetFirst && resp.code == 405) {
                     // Clean fallback to POST when endpoint only accepts POST
-                    httpClient.newCall(buildPostRequest()).execute().use { postResp ->
-                        return@withContext handleLookupHttpResponse(postResp.code, postResp.isSuccessful, postResp.body?.string().orEmpty(), cleanRef.ifEmpty { cleanQuery })
+                    val postCall = httpClient.newCall(buildPostRequest())
+                    val postCancel = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
+                        if (cause != null) postCall.cancel()
+                    }
+                    try {
+                        postCall.execute().use { postResp ->
+                            return@withContext handleLookupHttpResponse(postResp.code, postResp.isSuccessful, postResp.body?.string().orEmpty(), cleanRef.ifEmpty { cleanQuery })
+                        }
+                    } finally {
+                        postCancel?.dispose()
                     }
                 }
                 handleLookupHttpResponse(resp.code, resp.isSuccessful, resp.body?.string().orEmpty(), cleanRef.ifEmpty { cleanQuery })
             }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             QuranLookupResult(
                 ok = false,
@@ -365,6 +387,8 @@ class OkHttpQuranVerifyClient(
                 dbLoaded = false,
                 error = t.message ?: t.javaClass.simpleName,
             )
+        } finally {
+            initialCancel?.dispose()
         }
     }
 
@@ -548,8 +572,12 @@ class OkHttpQuranTajweedClient(
         if (apiKey.isNotBlank()) {
             reqBuilder.header("Authorization", "Bearer ${apiKey.trim()}")
         }
+        val call = httpClient.newCall(reqBuilder.build())
+        val cancelHandle = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
         try {
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            call.execute().use { resp ->
                 if (!resp.isSuccessful) {
                     return@withContext QuranTajweedAnnotationResult(
                         ok = false,
@@ -560,12 +588,16 @@ class OkHttpQuranTajweedClient(
                 val raw = resp.body?.string().orEmpty()
                 QuranMushafPipeline.parseTajweedEndpointJson(raw)
             }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             QuranTajweedAnnotationResult(
                 ok = false,
                 endpointAvailable = false,
                 error = t.message ?: t.javaClass.simpleName,
             )
+        } finally {
+            cancelHandle?.dispose()
         }
     }
 

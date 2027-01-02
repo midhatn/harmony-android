@@ -98,15 +98,23 @@ data class HarmonyCorePackSpec(
             if (!HarmonyPackCatalog.REQUIRED_CORE_MANIFEST_ROLES.all { it in presentRoles }) return false
             return artifacts.all { entry ->
                 val cleanRel = entry.relativePath.trim().trimStart('/')
+                val safeName = ModelCatalog.sanitizeFilename(entry.filename)
                 val primaryOk = entry.filename.isNotBlank() &&
                     cleanRel.isNotBlank() &&
                     entry.bytes > 0L &&
                     HarmonyPackCatalog.isValidSha256Hex(entry.sha256) &&
                     ModelCatalog.isAllowedDownloadUrl("$repoBaseUrl$cleanRel")
                 if (!primaryOk) return@all false
+                val requiresQ4scCompanion = schema == HarmonyPackCatalog.CORE_PACK_MANIFEST_SCHEMA_V2 &&
+                    safeName.endsWith(".q4sc", ignoreCase = true)
                 if (entry.companionFilename.isBlank()) {
-                    true
+                    !requiresQ4scCompanion
                 } else {
+                    if (requiresQ4scCompanion &&
+                        !entry.companionFilename.trim().equals("$safeName.json", ignoreCase = true)
+                    ) {
+                        return@all false
+                    }
                     val compRel = HarmonyPackCatalog.resolveCompanionRelativePath(cleanRel, entry.companionFilename)
                     entry.companionSizeBytes > 0L &&
                         HarmonyPackCatalog.isValidSha256Hex(entry.companionSha256) &&

@@ -686,7 +686,13 @@ object AudioModelCatalog {
             it.kind == actualKind && it.filename.equals(file.name, ignoreCase = true)
         }?.expectedSha256 ?: AV_VIDEO_PACK_ARTIFACTS.firstOrNull {
             it.filename.equals(file.name, ignoreCase = true)
-        }?.sha256
+        }?.sha256 ?: if (actualKind == AudioModelKind.TINYASR_AR &&
+            file.name.equals(V5_TINYASR_AR_FILENAME, ignoreCase = true)
+        ) {
+            TINYASR_AR_VERIFIED_SHA256
+        } else {
+            null
+        }
         val pinnedSha = expectedSha256Override.trim()
             .ifBlank { exactOfficialPackSha?.trim().orEmpty() }
             .lowercase(Locale.ROOT)

@@ -206,13 +206,23 @@ class HarmonyPreferences(context: Context) {
         get() = readProtectedSecret(vaultKey = VAULT_KEY_CUSTOM_ENDPOINT_KEY, legacyPrefKey = "custom_endpoint_api_key")
         set(value) = writeProtectedSecret(vaultKey = VAULT_KEY_CUSTOM_ENDPOINT_KEY, legacyPrefKey = "custom_endpoint_api_key", rawValue = value)
 
+    private val inMemoryFallbackSecrets = java.util.concurrent.ConcurrentHashMap<String, String>()
+
     private fun readProtectedSecret(vaultKey: String, legacyPrefKey: String): String {
         val vaulted = runCatching { secretVault.getSecret(vaultKey) }.getOrDefault("")
         if (vaulted.isNotBlank()) {
+            inMemoryFallbackSecrets.remove(vaultKey)
             if (prefs.contains(legacyPrefKey)) {
                 prefs.edit().remove(legacyPrefKey).apply()
             }
             return vaulted
+        }
+        val inMem = inMemoryFallbackSecrets[vaultKey]
+        if (!inMem.isNullOrBlank()) {
+            if (prefs.contains(legacyPrefKey)) {
+                prefs.edit().remove(legacyPrefKey).apply()
+            }
+            return inMem
         }
         val legacy = prefs.getString(legacyPrefKey, "")?.trim().orEmpty()
         if (legacy.isNotEmpty()) {
@@ -227,15 +237,19 @@ class HarmonyPreferences(context: Context) {
     private fun writeProtectedSecret(vaultKey: String, legacyPrefKey: String, rawValue: String) {
         val clean = rawValue.trim()
         if (clean.isEmpty()) {
+            inMemoryFallbackSecrets.remove(vaultKey)
             runCatching { secretVault.clearSecret(vaultKey) }
             prefs.edit().remove(legacyPrefKey).apply()
             return
         }
         val storedInVault = runCatching { secretVault.putSecret(vaultKey, clean) }.getOrDefault(false)
+        // Never persist plaintext secrets into SharedPreferences XML on Keystore failure;
+        // retain only in volatile process memory if hardware vault is transiently unavailable.
+        prefs.edit().remove(legacyPrefKey).apply()
         if (storedInVault) {
-            prefs.edit().remove(legacyPrefKey).apply()
+            inMemoryFallbackSecrets.remove(vaultKey)
         } else {
-            prefs.edit().putString(legacyPrefKey, clean).apply()
+            inMemoryFallbackSecrets[vaultKey] = clean
         }
     }
 
@@ -570,6 +584,7 @@ class HarmonyPreferences(context: Context) {
         get() = getBoolFlag("memory_auto_learn", DEFAULT_MEMORY_AUTO_LEARN)
         set(value) = writeFlag("memory_auto_learn", value)
 
+    @Synchronized
     fun resetFeatureConsents() {
         val obj = readFlagsObj()
         obj.put("camera_consent_accepted", DEFAULT_CAMERA_CONSENT)

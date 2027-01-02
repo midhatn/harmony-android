@@ -2107,6 +2107,7 @@ internal class HarmonyChatGenerationController(private val vm: HarmonyViewModel)
                                                     bitmap = bmp,
                                                     compositeAlphaOnWhite = true,
                                                 )
+                                                val state = _ui.value
                                                 val localTajweedClient = if (state.telemetry.running) {
                                                     quranTajweedClient
                                                 } else {
@@ -2243,7 +2244,9 @@ internal class HarmonyChatGenerationController(private val vm: HarmonyViewModel)
                     }
                     val turnHasAttachedDocs = hasAttachedDocuments || attachedDocContext.isNotBlank()
                     val latestUserAttachments = latestUserMsg?.attachments.orEmpty()
-                    val modelId = state.telemetry.modelProfile.ifBlank { "qwen4-35b-a3b" }
+                    val modelId = _ui.value.telemetry.modelProfile.ifBlank {
+                        state.telemetry.modelProfile.ifBlank { "qwen4-35b-a3b" }
+                    }
 
                     fun publishAgentProgress(steps: List<AgentStep>, sources: List<WebSource>? = null) {
                         if (activeTurnId.get() != turnId) return
@@ -2566,6 +2569,7 @@ internal class HarmonyChatGenerationController(private val vm: HarmonyViewModel)
                         val now = SystemClock.elapsedRealtime()
                         when (ev) {
                             is ChatStreamEvent.ReasoningDelta -> {
+                                com.harmony.qwen4.service.HarmonyStreamKeepAliveService.recordStreamPiece()
                                 if (firstTokMs == null) firstTokMs = now - startedMs
                                 val rAdded = thinkTracker.onExplicitReasoning(ev.text, now)
                                 if (rAdded.isNotEmpty()) {
@@ -2592,6 +2596,7 @@ internal class HarmonyChatGenerationController(private val vm: HarmonyViewModel)
                                 }
                             }
                             is ChatStreamEvent.ContentDelta -> {
+                                com.harmony.qwen4.service.HarmonyStreamKeepAliveService.recordStreamPiece()
                                 if (firstTokMs == null) firstTokMs = now - startedMs
                                 val wasAnsStarted = thinkTracker.hasFirstAnswerToken
                                 val split = thinkTracker.onContentDelta(ev.text, now)
@@ -2993,6 +2998,7 @@ internal class HarmonyChatGenerationController(private val vm: HarmonyViewModel)
                                     val now2 = SystemClock.elapsedRealtime()
                                     when (ev) {
                                         is ChatStreamEvent.ReasoningDelta -> {
+                                            com.harmony.qwen4.service.HarmonyStreamKeepAliveService.recordStreamPiece()
                                             val rAdded = thinkTracker.onExplicitReasoning(ev.text, now2)
                                             if (rAdded.isNotEmpty()) {
                                                 coalescer.append(reasoningDelta = rAdded)
@@ -3018,6 +3024,7 @@ internal class HarmonyChatGenerationController(private val vm: HarmonyViewModel)
                                             }
                                         }
                                         is ChatStreamEvent.ContentDelta -> {
+                                            com.harmony.qwen4.service.HarmonyStreamKeepAliveService.recordStreamPiece()
                                             val split = thinkTracker.onContentDelta(ev.text, now2)
                                             if (split.contentDelta.isNotEmpty() && _ui.value.isLiveVoiceActive) {
                                                 if (_ui.value.fullDuplexSnapshot.usingFullDuplex) {

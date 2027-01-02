@@ -1565,11 +1565,33 @@ class HardwareLeaseScheduler(
                     AdpfWorkDurationController.shared.setPreferPowerEfficiency(serenoDecision.preferPowerEfficiency)
                 }
 
-                val gateDecision = if (stage.leaseReq == LeaseRequirement.EXCLUSIVE_EPHEMERAL) {
+                var gateDecision = if (stage.leaseReq == LeaseRequirement.EXCLUSIVE_EPHEMERAL) {
                     val sample = executor.resolveThermalGateSample(nowMs, thermalSnap)
                     thermalGate.evaluate(sample, nowMs = nowMs)
                 } else {
                     ThermalGateDecision(allowHeavyStage = true)
+                }
+                // Cooperatively complete the 5 s earned-recovery verification window when the device is
+                // already cool instead of aborting immediately and resetting on every retry gap.
+                if (stage.leaseReq == LeaseRequirement.EXCLUSIVE_EPHEMERAL &&
+                    !gateDecision.allowHeavyStage &&
+                    gateDecision.blockedReason == "earned_recovery_pending" &&
+                    thermalPolicy != ThermalRetryPolicy.DEFER_OVERHEATED &&
+                    !serenoDecision.deferHeavyStage
+                ) {
+                    val maxRecoveryPolls = 6
+                    for (pollIdx in 0 until maxRecoveryPolls) {
+                        if (activeCancelled.get() || budget.isExhausted()) break
+                        kotlinx.coroutines.delay(1_000L)
+                        if (activeCancelled.get() || budget.isExhausted()) break
+                        val freshSnap = executor.readThermalAndBattery()
+                        val freshNowMs = clockNs() / 1_000_000L
+                        val freshSample = executor.resolveThermalGateSample(freshNowMs, freshSnap)
+                        gateDecision = thermalGate.evaluate(freshSample, nowMs = freshNowMs)
+                        if (gateDecision.allowHeavyStage || gateDecision.blockedReason != "earned_recovery_pending") {
+                            break
+                        }
+                    }
                 }
 
                 if (thermalPolicy == ThermalRetryPolicy.DEFER_OVERHEATED ||
