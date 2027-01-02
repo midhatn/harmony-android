@@ -334,7 +334,10 @@ internal class HarmonyDownloadStorageController(private val vm: HarmonyViewModel
                 val files = repo.listLocalFiles(prefs.customExternalModelDir)
                 val activeNames = _ui.value.downloads.keys
                 val pausedDownloads = repo.listPausedResumableDownloads(
-                    catalog = ModelCatalog.mergeBuiltInDayOneDefaults(_ui.value.catalog),
+                    catalog = HarmonyPackCatalog.buildResumableDownloadCatalog(
+                        coreSpec = resolveEffectiveCorePackSpec(),
+                        catalog = _ui.value.catalog,
+                    ),
                     activeFilenames = activeNames,
                 ).map { it.filename }
                 val storage = repo.getStorageSummary(activeNames)
@@ -424,7 +427,10 @@ internal class HarmonyDownloadStorageController(private val vm: HarmonyViewModel
     internal fun resumePausedDownloads(): Int {
         return with(vm) {
             val cur = _ui.value
-            val effectiveCatalog = ModelCatalog.mergeBuiltInDayOneDefaults(cur.catalog)
+            val effectiveCatalog = HarmonyPackCatalog.buildResumableDownloadCatalog(
+                coreSpec = resolveEffectiveCorePackSpec(),
+                catalog = cur.catalog,
+            )
             val paused = repo.listPausedResumableDownloads(
                 catalog = effectiveCatalog,
                 activeFilenames = cur.downloads.keys,
@@ -867,8 +873,7 @@ internal class HarmonyDownloadStorageController(private val vm: HarmonyViewModel
             if (!ImageModelCatalog.isEligibleForOfficialDownload(pack)) {
                 return "Selected image pack is not eligible for official download."
             }
-            val arts = ImageModelCatalog.catalogArtifactsForPack(pack, cur.catalog)
-                .ifEmpty { ImageModelCatalog.builtInVerifiedArtifactsForPack(pack) }
+            val arts = ImageModelCatalog.resolveMergedArtifactsForPack(pack, cur.catalog)
             if (arts.isEmpty()) {
                 refreshRemoteManifest()
                 _ui.update { it.copy(manifestNotice = ig.modelsImageStudioPendingNotice) }

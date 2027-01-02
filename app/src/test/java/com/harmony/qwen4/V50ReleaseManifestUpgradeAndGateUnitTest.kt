@@ -8,12 +8,14 @@ import com.harmony.qwen4.engine.MoeCacheMode
 import com.harmony.qwen4.models.HarmonyBinaryValidator
 import com.harmony.qwen4.models.HarmonyPackCatalog
 import com.harmony.qwen4.models.HarmonyPackId
+import com.harmony.qwen4.models.ImageModelCatalog
 import com.harmony.qwen4.models.LocalModelFile
 import com.harmony.qwen4.models.ModelArtifact
 import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelGeneration
 import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
+import com.harmony.qwen4.models.ModelTransferJobService
 import com.harmony.qwen4.models.StoragePreflight
 import com.harmony.qwen4.models.V4ToV5UpgradeStrategy
 import org.json.JSONObject
@@ -691,6 +693,7 @@ class V50ReleaseManifestUpgradeAndGateUnitTest {
         assertEquals("5.0.0", spec.minEngineVersion)
         assertEquals(13, spec.artifacts.size)
         assertEquals(ModelCatalog.V50_CORE_TOTAL_BYTES, spec.totalBytes)
+        assertTrue(spec.formatFeatures.containsAll(listOf("q4v_27l", "q4e2_page4k_q4", "q4sc_w2_fwht128", "q4vp_frspec", "q4ac_v1")))
 
         val resolved = HarmonyPackCatalog.resolvePackArtifacts(
             HarmonyPackId.CORE_AI,
@@ -749,6 +752,120 @@ class V50ReleaseManifestUpgradeAndGateUnitTest {
                 ),
             )
             assertEquals(ModelCatalog.V50_DFLASH2_FILENAME, paired.dflash2?.file?.name)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun v50PartialImageManifestMergesAll6Flux2ArtifactsAcrossV5AndV4() {
+        val v5ManifestJson = """
+            {
+              "schema": "harmony_v5_manifest_v2",
+              "repository": "MidhatN/Harmony-v5",
+              "files": [
+                {
+                  "id": "img_vae_flux2_v5_small_dec_bf16",
+                  "filename": "${ImageModelCatalog.FLUX2_VAE_RELPATH}",
+                  "role": "image_pack",
+                  "pack": "image",
+                  "size_bytes": ${ImageModelCatalog.FLUX2_VAE_SIZE_BYTES},
+                  "sha256": "${ImageModelCatalog.FLUX2_VAE_SHA256}"
+                },
+                {
+                  "id": "img_taef2_flux2_dec_bf16",
+                  "filename": "${ImageModelCatalog.V5_TAEF2_PREVIEW_RELPATH}",
+                  "role": "image_pack",
+                  "pack": "image",
+                  "size_bytes": ${ImageModelCatalog.V5_TAEF2_PREVIEW_SIZE_BYTES},
+                  "sha256": "${ImageModelCatalog.V5_TAEF2_PREVIEW_SHA256}"
+                },
+                {
+                  "id": "img_upscaler_quicksrnet_large_4x_bf16",
+                  "filename": "${ImageModelCatalog.V5_UPSCALER_QUICKSRNET_RELPATH}",
+                  "role": "image_pack",
+                  "pack": "image",
+                  "size_bytes": ${ImageModelCatalog.V5_UPSCALER_QUICKSRNET_SIZE_BYTES},
+                  "sha256": "${ImageModelCatalog.V5_UPSCALER_QUICKSRNET_SHA256}"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = ModelCatalog.parseManifestJson(v5ManifestJson, fallbackHfRepoId = ModelCatalog.HF_V5_REPO_ID)
+        assertEquals(3, parsed.size)
+
+        val pack = ImageModelCatalog.defaultOfficialPack()
+        val merged = ImageModelCatalog.resolveMergedArtifactsForPack(pack, parsed)
+        val viaPackCatalog = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.IMAGE_GENERATION, parsed)
+        val viaOnboarding = ModelCatalog.defaultBundleArtifacts(catalog = parsed, includeImagePack = true)
+            .filter { it.role == ModelRole.IMAGE_PACK }
+
+        for (list in listOf(merged, viaPackCatalog, viaOnboarding)) {
+            assertEquals("Must resolve all 6/6 FLUX.2 image pack files", 6, list.size)
+            val byName = list.associateBy { it.filename }
+            assertEquals(ModelCatalog.HF_V5_REPO_ID, byName[ImageModelCatalog.FLUX2_VAE_FILENAME]?.hfRepoId)
+            assertEquals(ModelCatalog.HF_V5_REPO_ID, byName[ImageModelCatalog.V5_TAEF2_PREVIEW_FILENAME]?.hfRepoId)
+            assertEquals(ModelCatalog.HF_V5_REPO_ID, byName[ImageModelCatalog.V5_UPSCALER_QUICKSRNET_FILENAME]?.hfRepoId)
+            assertEquals(ModelCatalog.HF_V4_LEGACY_REPO_ID, byName[ImageModelCatalog.FLUX2_DIT_FILENAME]?.hfRepoId)
+            assertEquals(ModelCatalog.HF_V4_LEGACY_REPO_ID, byName[ImageModelCatalog.FLUX2_TE_FILENAME]?.hfRepoId)
+            assertEquals(ModelCatalog.HF_V4_LEGACY_REPO_ID, byName[ImageModelCatalog.FLUX2_TOK_FILENAME]?.hfRepoId)
+            assertTrue(list.all { ModelCatalog.isAllowedDownloadUrl(it.downloadUrl) && it.sha256.length == 64 })
+        }
+    }
+
+    @Test
+    fun v50CorePackFilenamesAndJobIdsCoverAll14ArtifactsIncludingArm2Dflash2() {
+        val v50Names = HarmonyPackCatalog.V50_CORE_PACK.artifacts.flatMap { art ->
+            buildList {
+                add(ModelCatalog.sanitizeFilename(art.filename))
+                if (art.companionFilename.isNotBlank()) add(ModelCatalog.sanitizeFilename(art.companionFilename))
+            }
+        }
+        assertEquals(14, v50Names.size)
+        assertTrue(ModelCatalog.V50_DFLASH2_FILENAME in v50Names)
+        assertTrue(ModelCatalog.V50_LM_HEAD_COMPANION_FILENAME in v50Names)
+
+        val assignedIds = HashSet<Int>()
+        for (fname in v50Names) {
+            assertTrue("corePackFilenames missing $fname", fname in ModelTransferJobService.corePackFilenames)
+            val id = ModelTransferJobService.catalogJobIds[fname]
+            assertNotNull("catalogJobIds missing $fname", id)
+            assertTrue("Duplicate JobId for $fname", assignedIds.add(id!!))
+        }
+    }
+
+    @Test
+    fun resumableDownloadCatalogIncludesV50CorePackAndCompanionsOffline() {
+        // Offline / pre-manifest catalog still resolves paused v5.0 Core .part downloads (incl. companion)
+        val resumableCatalog = HarmonyPackCatalog.buildResumableDownloadCatalog(
+            coreSpec = HarmonyPackCatalog.V50_CORE_PACK,
+            catalog = ModelCatalog.defaultArtifacts,
+        )
+        val tmpDir = Files.createTempDirectory("harmony-v50-resume-").toFile()
+        try {
+            val pausedFiles = listOf(
+                ModelCatalog.V50_TRUNK_FILENAME,
+                ModelCatalog.V50_DFLASH2_FILENAME,
+                ModelCatalog.V50_LM_HEAD_COMPANION_FILENAME,
+            )
+            for (fname in pausedFiles) {
+                File(tmpDir, "$fname.part").writeBytes(ByteArray(128) { 0x42 })
+            }
+            val found = ModelRepository.scanPausedResumableDownloads(
+                dirs = listOf(tmpDir),
+                catalog = resumableCatalog,
+                activeFilenames = emptySet(),
+            )
+            assertEquals(3, found.size)
+            val byName = found.associateBy { it.filename }
+            for (fname in pausedFiles) {
+                val entry = byName[fname]
+                assertNotNull("Paused entry missing for $fname", entry)
+                val art = entry!!.artifact
+                assertNotNull("Resolved artifact missing for paused v5.0 file $fname", art)
+                assertEquals(ModelCatalog.HF_V5_REPO_ID, art!!.hfRepoId)
+            }
         } finally {
             tmpDir.deleteRecursively()
         }

@@ -1275,8 +1275,7 @@ object ModelCatalog {
             }
         }
         if (includeImagePack) {
-            val flagship = ImageModelCatalog.catalogArtifactsForPack(flagshipImagePack(), catalog)
-                .ifEmpty { ImageModelCatalog.builtInVerifiedArtifactsForPack(flagshipImagePack()) }
+            val flagship = ImageModelCatalog.resolveMergedArtifactsForPack(flagshipImagePack(), catalog)
             flagship.forEach { addUnique(it) }
         }
         if (includeVoicePack) {
@@ -1382,7 +1381,7 @@ object ModelCatalog {
         if (arr != null) {
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
-                val rawPath = item.optString("filename", item.optString("path", "")).trim()
+                val rawPath = item.optString("filename", item.optString("relative_path", item.optString("path", ""))).trim()
                 ingestEntry(rawPath, item)
             }
         } else if (filesObj != null) {

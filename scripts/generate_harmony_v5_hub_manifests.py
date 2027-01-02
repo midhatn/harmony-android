@@ -87,6 +87,8 @@ DEFAULT_FORMAT_FEATURES: List[str] = [
     "q4sc_w2_fwht128",
     "q4vp_frspec",
     "q4ac_v1",
+    "q4v_27l",
+    "q4e2_page4k_q4",
 ]
 
 DEFAULT_REPLACES_LEGACY_FILES: List[str] = [

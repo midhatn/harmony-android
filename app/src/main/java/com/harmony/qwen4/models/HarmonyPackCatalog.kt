@@ -660,6 +660,8 @@ object HarmonyPackCatalog {
             "q4sc_w2_fwht128",
             "q4vp_frspec",
             "q4ac_v1",
+            "q4v_27l",
+            "q4e2_page4k_q4",
         ),
         replacesLegacyFiles = listOf(
             ModelCatalog.V8_TRUNK_FILENAME,
@@ -939,22 +941,10 @@ object HarmonyPackCatalog {
         }
 
         HarmonyPackId.IMAGE_GENERATION -> {
-            val pack = ImageModelCatalog.defaultOfficialPack()
-            val builtIns = ImageModelCatalog.builtInVerifiedArtifactsForPack(pack)
-            val fromCatalogByName = ImageModelCatalog.catalogArtifactsForPack(pack, catalog)
-                .associateBy { it.filename.lowercase(Locale.ROOT) }
-            builtIns.map { builtIn ->
-                val remote = fromCatalogByName[builtIn.filename.lowercase(Locale.ROOT)]
-                if (remote != null &&
-                    remote.sha256.length == 64 &&
-                    ModelCatalog.isAllowedDownloadUrl(remote.downloadUrl) &&
-                    remote.hfRepoId.equals(builtIn.hfRepoId, ignoreCase = true)
-                ) {
-                    remote
-                } else {
-                    builtIn
-                }
-            }
+            ImageModelCatalog.resolveMergedArtifactsForPack(
+                ImageModelCatalog.defaultOfficialPack(),
+                catalog,
+            )
         }
 
         HarmonyPackId.VOICE -> {
@@ -977,6 +967,30 @@ object HarmonyPackCatalog {
                 }
             }
         }
+    }
+
+    /**
+     * Builds the complete resumable-download lookup catalog covering the active [coreSpec]
+     * (including `V50_CORE_PACK` primary + `.q4sc.json` companions), all 6/6 cross-repo Image Pack
+     * files, all 9/9 Voice Pack files, and legacy Day-1 defaults so paused `.part` downloads always
+     * resolve cleanly even offline before a remote manifest refresh completes.
+     */
+    fun buildResumableDownloadCatalog(
+        coreSpec: HarmonyCorePackSpec,
+        catalog: List<ModelArtifact>,
+    ): List<ModelArtifact> {
+        val byName = LinkedHashMap<String, ModelArtifact>()
+        fun addWithCompanion(art: ModelArtifact) {
+            byName.putIfAbsent(art.filename.lowercase(Locale.ROOT), art)
+            art.companionArtifact?.let { comp ->
+                byName.putIfAbsent(comp.filename.lowercase(Locale.ROOT), comp)
+            }
+        }
+        coreSpec.toModelArtifacts().forEach(::addWithCompanion)
+        resolvePackArtifacts(HarmonyPackId.IMAGE_GENERATION, catalog).forEach(::addWithCompanion)
+        resolvePackArtifacts(HarmonyPackId.VOICE, catalog).forEach(::addWithCompanion)
+        ModelCatalog.mergeBuiltInDayOneDefaults(catalog).forEach(::addWithCompanion)
+        return byName.values.toList()
     }
 
     /**
