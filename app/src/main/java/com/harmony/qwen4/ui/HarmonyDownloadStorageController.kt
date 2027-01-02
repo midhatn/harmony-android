@@ -373,7 +373,12 @@ internal class HarmonyDownloadStorageController(private val vm: HarmonyViewModel
                 val upscalerInstalled = runCatching {
                     ImageModelCatalog.findInstalledUpscalerFile(imgAddonsDir, prefs.flux2UpscalerChoice) != null
                 }.getOrDefault(false)
-                val aceRes = runCatching { repo.verifyAceGspArtifact(prefs.customExternalModelDir) }.getOrNull()
+                val activeTrunkGen = ModelRepository.resolvePairedLocalArtifacts(files, sel, selEngram).trunk?.let {
+                    ModelCatalog.detectGeneration(it.file.name)
+                } ?: sel.takeIf { it.isNotBlank() }?.let(ModelCatalog::detectGeneration)
+                val aceRes = runCatching {
+                    repo.verifyAceGspArtifact(prefs.customExternalModelDir, trunkGeneration = activeTrunkGen)
+                }.getOrNull()
                 val persistedSafUris = SafZeroCopyByomMount.listPersistedReadUriStrings(appContext)
                 _ui.update { cur ->
                     withDerivedEngineState(
@@ -1071,6 +1076,7 @@ internal class HarmonyDownloadStorageController(private val vm: HarmonyViewModel
             _ui.update { cur ->
                 withDerivedEngineState(cur.copy(selectedModelFile = filename, activeCustomProfileId = ""))
             }
+            refreshAceGspVerificationStatus()
         }
     }
 

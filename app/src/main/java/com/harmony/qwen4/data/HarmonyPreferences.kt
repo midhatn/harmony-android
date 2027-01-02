@@ -661,7 +661,10 @@ class HarmonyPreferences(context: Context) {
         const val DEFAULT_V8_AUTO_EFFORT = true
         const val DEFAULT_V8_NOISE_GATE = true
         val DEFAULT_MOE_CACHE_MODE: MoeCacheMode = MoeCacheMode.LOSSLESS
-        const val DEFAULT_ACE_COLD_MISS_SKIP = false
+        // Harmony v5.0 Rule-1 Silicon Default: Q4AC-GSP + Auto PD-LRU (native q4_engine_attach_ace_gsp
+        // auto-enables PD-LRU kappa=2.5 when Q4_ACE_GSP_PATH is verified & Q4_CECAR_MODE is unset;
+        // fail-closed OFF when no verified GSP table is on disk, AR ACE hard-off, Sacred Quran b=0 locked).
+        const val DEFAULT_ACE_COLD_MISS_SKIP = true
         const val DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD =
             VoiceNpuStatusResolver.DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD
         val DEFAULT_HORIZON_KV_REFRESH_MODE: HorizonKvRefreshMode = HorizonKvRefreshMode.DEFAULT

@@ -94,6 +94,8 @@ DEFAULT_REPLACES_LEGACY_FILES: List[str] = [
     "dflash2_harmony_v7_bilingual.q4d",
     "lm_head_2bit_fwht128_v41_bpw225_canonical.q4sc",
     "lm_head_2bit_fwht128_v41_bpw225_canonical.q4sc.json",
+    "q4ac_v7_gsp.bin",
+    "frspec_vocab_perm_65536.q4vp",
     "nuqta_08b_harmony_v8_uthmani_v6_q8.q4vo",
     "qwen35_0.8b_reflex_v1.q4rf",
     "supertonic3_q8.q4aud",
@@ -193,6 +195,30 @@ def build_manifests(
         role = str(merged.get("role") or "").strip()
         lic = str(merged["license"]).strip()
 
+        comp_name = str(merged.get("companion_filename") or "").strip()
+        comp_sz = int(merged.get("companion_size_bytes") or 0)
+        comp_sha = str(merged.get("companion_sha256") or "").strip().lower()
+        comp_rel = ""
+        if fname.lower().endswith(".q4sc") and not comp_name:
+            raise ValueError(
+                f"FAIL-CLOSED: .q4sc overlay '{rel}' MUST declare companion_filename '<name>.q4sc.json' "
+                "(native q4-npu aborts rc=-2 without sibling .q4sc.json)"
+            )
+        if comp_name:
+            if "/" in comp_name or "\\" in comp_name or ".." in comp_name or "://" in comp_name:
+                raise ValueError(f"Unsafe companion_filename for {rel}: {comp_name!r}")
+            comp_rel = f"{pathlib.PurePosixPath(rel).parent.as_posix()}/{comp_name}" if "/" in rel else comp_name
+            if stage_dir is not None:
+                comp_fp = stage_dir / comp_rel
+                if not comp_fp.is_file():
+                    raise ValueError(f"Missing companion file on disk: {comp_fp}")
+                comp_sz = comp_fp.stat().st_size
+                comp_sha = sha256_file(comp_fp)
+            if comp_sz <= 0 or not HEX64_RE.match(comp_sha):
+                raise ValueError(
+                    f"Invalid companion metadata for {rel}: {comp_name} ({comp_sz} B, {comp_sha})"
+                )
+
         hub_entry: Dict[str, Any] = {
             "id": str(merged.get("id") or fname.rsplit(".", 1)[0]),
             "name": str(merged.get("name") or fname),
@@ -207,10 +233,10 @@ def build_manifests(
             "required": bool(merged.get("required", pack == "core")),
             "recommended": bool(merged.get("recommended", pack == "core")),
         }
-        if merged.get("companion_filename"):
-            hub_entry["companion_filename"] = str(merged["companion_filename"])
-            hub_entry["companion_size_bytes"] = int(merged.get("companion_size_bytes") or 0)
-            hub_entry["companion_sha256"] = str(merged.get("companion_sha256") or "").lower()
+        if comp_name:
+            hub_entry["companion_filename"] = comp_name
+            hub_entry["companion_size_bytes"] = comp_sz
+            hub_entry["companion_sha256"] = comp_sha
         hub_files.append(hub_entry)
 
         sha_map[rel] = {
@@ -220,6 +246,14 @@ def build_manifests(
             "sha256": sha,
             "license": lic,
         }
+        if comp_name and comp_rel:
+            sha_map[comp_rel] = {
+                "pack": pack,
+                "role": role,
+                "size_bytes": comp_sz,
+                "sha256": comp_sha,
+                "license": lic,
+            }
 
         if pack == "core" and merged.get("include_in_core_pack", True):
             core_role = str(merged.get("core_manifest_role") or role)
@@ -237,19 +271,7 @@ def build_manifests(
                 "license": lic,
                 "description": hub_entry["description"],
             }
-            if merged.get("companion_filename"):
-                comp_name = str(merged["companion_filename"]).strip()
-                comp_sz = int(merged.get("companion_size_bytes") or 0)
-                comp_sha = str(merged.get("companion_sha256") or "").strip().lower()
-                if stage_dir is not None:
-                    comp_rel = f"{pathlib.PurePosixPath(rel).parent.as_posix()}/{comp_name}" if "/" in rel else comp_name
-                    comp_fp = stage_dir / comp_rel
-                    if not comp_fp.is_file():
-                        raise ValueError(f"Missing companion file on disk: {comp_fp}")
-                    comp_sz = comp_fp.stat().st_size
-                    comp_sha = sha256_file(comp_fp)
-                if comp_sz <= 0 or not HEX64_RE.match(comp_sha):
-                    raise ValueError(f"Invalid companion metadata for {rel}: {comp_name} ({comp_sz} B, {comp_sha})")
+            if comp_name:
                 core_art["companion_filename"] = comp_name
                 core_art["companion_size_bytes"] = comp_sz
                 core_art["companion_sha256"] = comp_sha
@@ -315,6 +337,8 @@ def run_self_test() -> None:
             {"id": "dflash2_v5", "relative_path": "core/dflash2_v5_arabic_gu64.q4d", "role": "dflash2", "core_manifest_role": "speculative_drafter", "pack": "core", "size_bytes": 275_714_048, "sha256": sha, "license": "Apache-2.0"},
             {"id": "tokenizer", "relative_path": "core/tokenizer.q4t", "role": "tokenizer", "core_manifest_role": "tokenizer", "pack": "core", "size_bytes": 6_074_368, "sha256": sha, "license": "Apache-2.0"},
             {"id": "hqur_v1", "relative_path": "core/hqur_v1.q4qr", "role": "quran_db", "core_manifest_role": "quran_db", "pack": "core", "size_bytes": 321_532, "sha256": sha, "license": "CC-BY-3.0"},
+            {"id": "lm_head_w2_v50", "relative_path": "core/lm_head_2bit_fwht128_v50.q4sc", "role": "overlay", "core_manifest_role": "lm_head_overlay", "pack": "core", "size_bytes": 127_636_480, "sha256": sha, "companion_filename": "lm_head_2bit_fwht128_v50.q4sc.json", "companion_size_bytes": 1_152, "companion_sha256": "b" * 64, "license": "Apache-2.0"},
+            {"id": "ace_gsp_v50", "relative_path": "core/q4ac_v50_gsp.bin", "role": "profile", "core_manifest_role": "ace_gsp", "pack": "core", "size_bytes": 20_736, "sha256": sha, "license": "Apache-2.0"},
             {"id": "cohere_nano", "relative_path": "voice/cohere_transcribe_2_nano_q4q8.q4aud", "role": "audio_pack", "pack": "voice", "size_bytes": 294_189_952, "sha256": sha, "license": "Apache-2.0"},
             {"id": "smart_turn_v32", "relative_path": "voice/smart_turn_v32_i8.q4st", "role": "audio_pack", "pack": "voice", "size_bytes": 8_289_280, "sha256": sha, "license": "BSD-2-Clause"},
             {"id": "facedet_openimages", "relative_path": "voice/facedet_openimages_q8.q4aud", "role": "audio_pack", "pack": "voice", "size_bytes": 120_000, "sha256": sha, "license": "Apache-2.0"},
@@ -327,10 +351,30 @@ def run_self_test() -> None:
     assert core_m["min_engine_version"] == "5.0.0"
     assert core_m["ready_for_1click_download"] is True
     assert core_m["missing_required_roles"] == []
-    assert len(core_m["artifacts"]) == 7
+    assert len(core_m["artifacts"]) == 9
     assert hub_m["schema"] == HUB_MANIFEST_SCHEMA_V2
-    assert len(hub_m["files"]) == 10
-    assert len(sum_m["files"]) == 10
+    assert len(hub_m["files"]) == 12
+    # 12 primary files + 1 sibling .q4sc.json companion explicitly pinned in SHA256SUMS.json
+    assert len(sum_m["files"]) == 13
+    assert "core/lm_head_2bit_fwht128_v50.q4sc.json" in sum_m["files"]
+    assert sum_m["files"]["core/lm_head_2bit_fwht128_v50.q4sc.json"]["sha256"] == "b" * 64
+    assert "core/q4ac_v50_gsp.bin" in sum_m["files"]
+
+    # Fail closed if a .q4sc overlay omits its sibling .q4sc.json companion
+    no_comp_spec = dict(
+        base_spec,
+        files=[
+            {k: v for k, v in f.items() if not k.startswith("companion_")}
+            if f["id"] == "lm_head_w2_v50"
+            else f
+            for f in base_spec["files"]
+        ],
+    )
+    try:
+        build_manifests(no_comp_spec)
+        raise AssertionError("Expected .q4sc without companion_filename to fail closed")
+    except ValueError as exc:
+        assert "companion_filename" in str(exc)
 
     # Refuse immutable MidhatN/Harmony-v4
     bad_repo = dict(base_spec, hf_repo=IMMUTABLE_V4_REPO)

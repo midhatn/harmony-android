@@ -74,6 +74,7 @@ enum class MoeCacheMode(
  */
 object AceGspVerifier {
     const val FILENAME: String = "q4ac_v7_gsp.bin"
+    const val V50_FILENAME: String = "q4ac_v50_gsp.bin"
     const val MAGIC_Q4AC: Int = 0x43413451 // "Q4AC" little-endian
     const val MAGIC_ELF: Int = 0x464C457F  // "\x7fELF"
     const val VERSION_V1: Int = 0x00010000
@@ -90,6 +91,19 @@ object AceGspVerifier {
     const val MAX_ALLOWED_SKIPS: Int = 4
     const val EXPECTED_SHA256: String =
         "4de25983f9978b960b3ef49cf3f93680f4a65d8bc9eaa45ebed11eff2ef37672"
+    const val V50_EXPECTED_SHA256: String =
+        "8d675b59084c27fddf6f25b16592985a1601cab4bb129f9239f4ac81cf33ac79"
+
+    val OFFICIAL_CANDIDATES_V50_FIRST: List<Pair<String, String>> = listOf(
+        V50_FILENAME to V50_EXPECTED_SHA256,
+        FILENAME to EXPECTED_SHA256,
+    )
+
+    fun expectedSha256ForFilename(filename: String): String? = when (filename.trim().lowercase(Locale.ROOT)) {
+        V50_FILENAME -> V50_EXPECTED_SHA256
+        FILENAME -> EXPECTED_SHA256
+        else -> null
+    }
 
     @Immutable
     data class VerificationResult(
@@ -269,23 +283,69 @@ object AceGspVerifier {
         dirs: List<File>,
         expectedSha256: String? = EXPECTED_SHA256,
     ): VerificationResult {
+        val candidateNames = if (expectedSha256.equals(V50_EXPECTED_SHA256, ignoreCase = true)) {
+            listOf(V50_FILENAME, FILENAME)
+        } else {
+            listOf(FILENAME)
+        }
         var firstFailure: VerificationResult? = null
         for (dir in dirs) {
             if (!dir.isDirectory || !dir.canRead()) continue
-            val candidate = File(dir, FILENAME)
-            if (!candidate.isFile) continue
-            val res = verifyFile(candidate, expectedSha256)
-            if (res.verified) return res
-            if (firstFailure == null) firstFailure = res
+            for (name in candidateNames) {
+                val candidate = File(dir, name)
+                if (!candidate.isFile) continue
+                val res = verifyFile(candidate, expectedSha256)
+                if (res.verified) return res
+                if (firstFailure == null) firstFailure = res
+            }
         }
         return firstFailure ?: VerificationResult(verified = false, reason = "missing")
     }
 
-    fun formatRedactedStatus(enabled: Boolean, verified: Boolean, reason: String = "missing"): String = when {
-        enabled && verified -> "ACTIVE (q4ac_v7_gsp.bin verified, Eq. 4 variance-preserving)"
-        enabled && !verified -> "REQUESTED_INACTIVE (q4ac_v7_gsp.bin $reason — fail-closed OFF)"
-        !enabled && verified -> "OFF (default; q4ac_v7_gsp.bin verified & ready)"
-        else -> "OFF (default; q4ac_v7_gsp.bin not installed)"
+    /**
+     * Generation-aware fail-closed discovery for official Harmony `Q4AC` v1 GSP tables:
+     * - When [requireGenerationMatch] is `true` and [preferV50] is `true`, strictly accepts
+     *   `q4ac_v50_gsp.bin` pinned to [V50_EXPECTED_SHA256] (never cross-applying v4.1 onto v5.0).
+     * - When [requireGenerationMatch] is `true` and [preferV50] is `false`, strictly accepts
+     *   `q4ac_v7_gsp.bin` pinned to [EXPECTED_SHA256].
+     * - When [requireGenerationMatch] is `false`, checks `q4ac_v50_gsp.bin` first and cleanly
+     *   falls back to legacy `q4ac_v7_gsp.bin`.
+     */
+    fun locateVerifiedOfficialInDirs(
+        dirs: List<File>,
+        preferV50: Boolean = true,
+        requireGenerationMatch: Boolean = false,
+    ): VerificationResult {
+        val candidates = when {
+            requireGenerationMatch && preferV50 -> listOf(V50_FILENAME to V50_EXPECTED_SHA256)
+            requireGenerationMatch && !preferV50 -> listOf(FILENAME to EXPECTED_SHA256)
+            preferV50 -> OFFICIAL_CANDIDATES_V50_FIRST
+            else -> listOf(FILENAME to EXPECTED_SHA256, V50_FILENAME to V50_EXPECTED_SHA256)
+        }
+        var firstFailure: VerificationResult? = null
+        for ((name, pinnedSha) in candidates) {
+            for (dir in dirs) {
+                if (!dir.isDirectory || !dir.canRead()) continue
+                val candidate = File(dir, name)
+                if (!candidate.isFile) continue
+                val res = verifyFile(candidate, expectedSha256 = pinnedSha)
+                if (res.verified) return res
+                if (firstFailure == null) firstFailure = res
+            }
+        }
+        return firstFailure ?: VerificationResult(verified = false, reason = "missing")
+    }
+
+    fun formatRedactedStatus(
+        enabled: Boolean,
+        verified: Boolean,
+        reason: String = "missing",
+        filename: String = FILENAME,
+    ): String = when {
+        enabled && verified -> "ACTIVE ($filename verified, Eq. 4 variance-preserving)"
+        enabled && !verified -> "REQUESTED_INACTIVE ($filename $reason — fail-closed OFF)"
+        !enabled && verified -> "OFF ($filename verified & ready)"
+        else -> "OFF ($filename not installed)"
     }
 }
 

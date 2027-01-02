@@ -284,6 +284,40 @@ object ModelCatalog {
     const val V8_FRSPEC_VOCAB_SIZE_BYTES = 1_986_624L
     const val V8_FRSPEC_VOCAB_SHA256 = "a2369e7830c09116c8481cee3cb9bcc7e81cb34dfddb4d71569a2beaeaf8e338"
 
+    // Harmony v5.0 (FITQ 2.0.7 + Dual-Regime Heal) Core trunk & trunk-matched sidecars (MidhatN/Harmony-v5)
+    const val V50_TRUNK_FILENAME = "Qwen4-35B-A3B-Harmony-V50-2.02bpw.q4rm"
+    const val V50_TRUNK_RELPATH = "core/Qwen4-35B-A3B-Harmony-V50-2.02bpw.q4rm"
+    const val V50_TRUNK_SIZE_BYTES = 9_687_793_664L
+    const val V50_TRUNK_SHA256 = "532415b56da61f0ddf7d67f842eead210c21692726ea796b1ac2b8a379e9c1be"
+
+    const val V50_EXPERT_PERM_FILENAME = "expert_perm_v50.q4ep"
+    const val V50_EXPERT_PERM_RELPATH = "core/expert_perm_v50.q4ep"
+    const val V50_EXPERT_PERM_SIZE_BYTES = 81_984L
+    const val V50_EXPERT_PERM_SHA256 = "c9abddfa31fa6682d2670e51f43c75841516ca203159c70817cb366699514238"
+
+    const val V50_EXPERT_FREQ_FILENAME = "expert_freq_v50.q4p"
+    const val V50_EXPERT_FREQ_RELPATH = "core/expert_freq_v50.q4p"
+    const val V50_EXPERT_FREQ_SIZE_BYTES = 123_136L
+    const val V50_EXPERT_FREQ_SHA256 = "9fd9b0c35e5e13e91fb6229249e52d46428aca3ecf8a849f805b4de40d8e760e"
+
+    const val V50_LM_HEAD_OVERLAY_FILENAME = "lm_head_2bit_fwht128_v50.q4sc"
+    const val V50_LM_HEAD_OVERLAY_RELPATH = "core/lm_head_2bit_fwht128_v50.q4sc"
+    const val V50_LM_HEAD_OVERLAY_SIZE_BYTES = 127_636_480L
+    const val V50_LM_HEAD_OVERLAY_SHA256 = "0ca136f529cb7afb7a897c8eb6f9efd2d52e4be22a912132a329d7ce4d61dd2e"
+    const val V50_LM_HEAD_COMPANION_FILENAME = "lm_head_2bit_fwht128_v50.q4sc.json"
+    const val V50_LM_HEAD_COMPANION_SIZE_BYTES = 1_152L
+    const val V50_LM_HEAD_COMPANION_SHA256 = "83387b612c6dbefb9b3510251d05ffdbc7abb321018131fc7ef4fb1fce69b99a"
+
+    const val V50_ACE_GSP_FILENAME = "q4ac_v50_gsp.bin"
+    const val V50_ACE_GSP_RELPATH = "core/q4ac_v50_gsp.bin"
+    const val V50_ACE_GSP_SIZE_BYTES = 20_736L
+    const val V50_ACE_GSP_SHA256 = "8d675b59084c27fddf6f25b16592985a1601cab4bb129f9239f4ac81cf33ac79"
+
+    const val V50_FRSPEC_VOCAB_FILENAME = "frspec_vocab_perm_65536_v50.q4vp"
+    const val V50_FRSPEC_VOCAB_RELPATH = "core/frspec_vocab_perm_65536_v50.q4vp"
+    const val V50_FRSPEC_VOCAB_SIZE_BYTES = 1_986_624L
+    const val V50_FRSPEC_VOCAB_SHA256 = "a2369e7830c09116c8481cee3cb9bcc7e81cb34dfddb4d71569a2beaeaf8e338"
+
     // Preserved Harmony v4.0.0 / V7 local compatibility constants so existing users keep local models
     const val V7_TRUNK_FILENAME = "Qwen4-35B-A3B-Harmony-V7-FITQ2.q4rm"
     const val V7_TRUNK_RELPATH = "core/Qwen4-35B-A3B-Harmony-V7-FITQ2.q4rm"
@@ -401,27 +435,38 @@ object ModelCatalog {
 
     /**
      * Resolves validated sibling `.q4ep` (Q4EP expert permutation) and `.q4p` (Q4PR expert routing
-     * frequency profile) sidecars alongside [modelFile] using the exact priority order implemented
-     * in `harmony-hexagon-v81/src/fastrpc_bridge.c`:
-     * - `.q4ep`: `<stem>.q4ep` -> `expert_perm_v7.q4ep` -> `expert_perm.q4ep` (min 64 B, magic `Q4EP`)
-     * - `.q4p`:  `<stem>.q4p` -> `expert_freq_v7_40x256.q4p` -> `expert_freq_40x256.q4p` -> `expert_freq.q4p` (min 256 B, magic `Q4PR`)
+     * frequency profile) sidecars alongside [modelFile], strictly generation-isolated so Harmony
+     * v5.0 trunks never cross-load legacy v4.1/V7 routing tables:
+     * - v5.0 `.q4ep`: `<stem>.q4ep` -> `expert_perm_v50.q4ep` (min 64 B, magic `Q4EP`)
+     * - v5.0 `.q4p`:  `<stem>.q4p` -> `expert_freq_v50.q4p` (min 256 B, magic `Q4PR`)
+     * - legacy `.q4ep`: `<stem>.q4ep` -> `expert_perm_v7.q4ep` -> `expert_perm.q4ep`
+     * - legacy `.q4p`:  `<stem>.q4p` -> `expert_freq_v7_40x256.q4p` -> `expert_freq_40x256.q4p` -> `expert_freq.q4p`
      */
     fun resolveTrunkSidecarPaths(modelFile: File): TrunkSidecarPaths {
         val dir = modelFile.parentFile ?: return TrunkSidecarPaths()
         if (!dir.isDirectory) return TrunkSidecarPaths()
         val stem = modelFile.name.removeSuffix(".q4rm").removeSuffix(".Q4RM")
+        val isV50 = isV50GenerationFilename(modelFile.name)
         val permCandidates = buildList {
             if (stem.isNotBlank() && stem != modelFile.name) add("$stem.q4ep")
-            if (isV41GenerationFilename(modelFile.name)) add(V8_EXPERT_PERM_FILENAME)
-            add("expert_perm_v7.q4ep")
-            add("expert_perm.q4ep")
+            if (isV50) {
+                add(V50_EXPERT_PERM_FILENAME)
+            } else {
+                if (isV41GenerationFilename(modelFile.name)) add(V8_EXPERT_PERM_FILENAME)
+                add("expert_perm_v7.q4ep")
+                add("expert_perm.q4ep")
+            }
         }
         val profileCandidates = buildList {
             if (stem.isNotBlank() && stem != modelFile.name) add("$stem.q4p")
-            if (isV41GenerationFilename(modelFile.name)) add(V8_EXPERT_FREQ_FILENAME)
-            add("expert_freq_v7_40x256.q4p")
-            add("expert_freq_40x256.q4p")
-            add("expert_freq.q4p")
+            if (isV50) {
+                add(V50_EXPERT_FREQ_FILENAME)
+            } else {
+                if (isV41GenerationFilename(modelFile.name)) add(V8_EXPERT_FREQ_FILENAME)
+                add("expert_freq_v7_40x256.q4p")
+                add("expert_freq_40x256.q4p")
+                add("expert_freq.q4p")
+            }
         }
         val permPath = permCandidates
             .firstNotNullOfOrNull { name ->
@@ -444,6 +489,18 @@ object ModelCatalog {
      * preferring live Harmony v4.1 / V8 Core filenames with clean compatibility fallback to legacy generations.
      */
     fun resolveDefaultLocalPaths(baseDir: File): DefaultLocalArtifactPaths {
+        val discoveredV50Trunk = baseDir.listFiles()
+            .orEmpty()
+            .filter {
+                it.isFile &&
+                    it.length() > 0L &&
+                    it.name.endsWith(".q4rm", ignoreCase = true) &&
+                    isV50GenerationFilename(it.name)
+            }
+            .sortedByDescending { it.name.lowercase(Locale.ROOT) }
+            .firstOrNull()
+            ?.absolutePath
+
         val discoveredV41Trunk = baseDir.listFiles()
             .orEmpty()
             .filter {
@@ -457,13 +514,16 @@ object ModelCatalog {
             ?.absolutePath
 
         val trunkCandidates = listOf(
+            V50_TRUNK_FILENAME,
             V8_TRUNK_FILENAME,
             V7_TRUNK_FILENAME,
             V6B_TRUNK_FILENAME,
             V5A_TRUNK_FILENAME,
             V4_TRUNK_FILENAME,
         )
-        val modelPath = File(baseDir, V8_TRUNK_FILENAME).takeIf { it.isFile && it.length() > 0L }?.absolutePath
+        val modelPath = File(baseDir, V50_TRUNK_FILENAME).takeIf { it.isFile && it.length() > 0L }?.absolutePath
+            ?: discoveredV50Trunk
+            ?: File(baseDir, V8_TRUNK_FILENAME).takeIf { it.isFile && it.length() > 0L }?.absolutePath
             ?: discoveredV41Trunk
             ?: trunkCandidates
                 .firstNotNullOfOrNull { name -> File(baseDir, name).takeIf { it.isFile }?.absolutePath }

@@ -1428,6 +1428,13 @@ class ModelTransferJobService : JobService() {
                 "flux1_vae_bf16.q4img",
                 "lm_head_2bit_fwht128_v41_bpw225_canonical.q4sc",
                 "lm_head_2bit_fwht128_v41_bpw225_canonical.q4sc.json",
+                ModelCatalog.V50_TRUNK_FILENAME,
+                ModelCatalog.V50_EXPERT_PERM_FILENAME,
+                ModelCatalog.V50_EXPERT_FREQ_FILENAME,
+                ModelCatalog.V50_LM_HEAD_OVERLAY_FILENAME,
+                ModelCatalog.V50_LM_HEAD_COMPANION_FILENAME,
+                ModelCatalog.V50_ACE_GSP_FILENAME,
+                ModelCatalog.V50_FRSPEC_VOCAB_FILENAME,
                 AudioModelCatalog.LEGACY_SMART_TURN_V3_FILENAME,
             ).forEach { addName(it) }
             names.withIndex().associate { (idx, name) -> name to (7100 + idx) }

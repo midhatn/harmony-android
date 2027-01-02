@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4
 
+import com.harmony.qwen4.data.HarmonyPreferences
+import com.harmony.qwen4.engine.AceGspVerifier
+import com.harmony.qwen4.engine.HarmonyEngineService
+import com.harmony.qwen4.engine.MoeCacheMode
+import com.harmony.qwen4.models.HarmonyBinaryValidator
 import com.harmony.qwen4.models.HarmonyPackCatalog
 import com.harmony.qwen4.models.HarmonyPackId
 import com.harmony.qwen4.models.LocalModelFile
@@ -19,6 +24,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.file.Files
 import java.security.MessageDigest
 
@@ -447,5 +454,230 @@ class V50ReleaseManifestUpgradeAndGateUnitTest {
 
         assertTrue(resolveRepoFile("scripts/verify_packaged_apk_elf.py").isFile)
         assertTrue(resolveRepoFile("scripts/generate_harmony_v5_hub_manifests.py").isFile)
+    }
+
+    private fun buildSyntheticQ4acTable(fillByte: Byte = 0x3C): ByteArray {
+        val bytes = ByteArray(AceGspVerifier.EXPECTED_FILE_BYTES.toInt())
+        for (i in AceGspVerifier.HEADER_BYTES until bytes.size) {
+            bytes[i] = fillByte
+        }
+        val payloadCrc = AceGspVerifier.crc32Ieee(
+            bytes,
+            AceGspVerifier.HEADER_BYTES,
+            AceGspVerifier.GSP_PAYLOAD_BYTES,
+        )
+        val bb = ByteBuffer.wrap(bytes, 0, AceGspVerifier.HEADER_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        bb.putInt(0, AceGspVerifier.MAGIC_Q4AC)
+        bb.putInt(4, AceGspVerifier.VERSION_V1)
+        bb.putInt(8, AceGspVerifier.HEADER_BYTES)
+        bb.putInt(12, AceGspVerifier.FLAG_HAS_CRC32)
+        bb.putShort(16, AceGspVerifier.NUM_LAYERS.toShort())
+        bb.putShort(18, AceGspVerifier.NUM_EXPERTS.toShort())
+        bb.putShort(20, AceGspVerifier.ENC_FP16.toShort())
+        bytes[22] = 4
+        bytes[23] = 2
+        bb.putInt(24, 0)
+        bb.putInt(28, payloadCrc)
+        bb.putInt(32, AceGspVerifier.GSP_PAYLOAD_BYTES)
+        val hdrCrc = AceGspVerifier.crc32Ieee(bytes, 0, AceGspVerifier.HEADER_BYTES)
+        bb.putInt(24, hdrCrc)
+        return bytes
+    }
+
+    private fun writeMagicHeader(dir: File, name: String, magic: Int, size: Int): File {
+        val f = File(dir, name)
+        val data = ByteArray(size)
+        ByteBuffer.wrap(data, 0, 4).order(ByteOrder.LITTLE_ENDIAN).putInt(magic)
+        f.writeBytes(data)
+        return f
+    }
+
+    @Test
+    fun v50CoreSidecarsQ4acGspAndLmHeadCompanionJsonWireEndToEnd() {
+        val dir = Files.createTempDirectory("harmony-v5-sidecars-").toFile()
+        try {
+            // 1. Seed BOTH legacy v4.1 and v5.0 sidecars in the same models directory (upgrade coexistence).
+            val v41Trunk = File(dir, ModelCatalog.V8_TRUNK_FILENAME).apply { writeBytes(ByteArray(128)) }
+            val v50Trunk = File(dir, ModelCatalog.V50_TRUNK_FILENAME).apply { writeBytes(ByteArray(128)) }
+            val v41Perm = writeMagicHeader(dir, ModelCatalog.V8_EXPERT_PERM_FILENAME, HarmonyBinaryValidator.MAGIC_Q4EP, 128)
+            val v50Perm = writeMagicHeader(dir, ModelCatalog.V50_EXPERT_PERM_FILENAME, HarmonyBinaryValidator.MAGIC_Q4EP, 128)
+            val v41Freq = writeMagicHeader(dir, ModelCatalog.V8_EXPERT_FREQ_FILENAME, HarmonyBinaryValidator.MAGIC_Q4PR, 512)
+            val v50Freq = writeMagicHeader(dir, ModelCatalog.V50_EXPERT_FREQ_FILENAME, HarmonyBinaryValidator.MAGIC_Q4PR, 512)
+            val v41Frspec = writeMagicHeader(dir, ModelCatalog.V8_FRSPEC_VOCAB_FILENAME, HarmonyBinaryValidator.MAGIC_Q4VP, 128)
+            val v50Frspec = writeMagicHeader(dir, ModelCatalog.V50_FRSPEC_VOCAB_FILENAME, HarmonyBinaryValidator.MAGIC_Q4VP, 128)
+            val v41LmHead = File(dir, ModelCatalog.V8_LM_HEAD_OVERLAY_FILENAME).apply { writeBytes(ByteArray(128)) }
+            File(dir, ModelCatalog.V8_LM_HEAD_COMPANION_FILENAME).apply { writeText("""{"format":"w2_fwht128"}""") }
+            val v50LmHead = File(dir, ModelCatalog.V50_LM_HEAD_OVERLAY_FILENAME).apply { writeBytes(ByteArray(128)) }
+
+            // 2. .q4sc MUST fail closed (isOverlayReady == false) without sibling .q4sc.json!
+            assertFalse(
+                "lm_head_2bit_fwht128_v50.q4sc must fail closed without .q4sc.json",
+                ModelRepository.isOverlayReady(v50LmHead),
+            )
+            val v50LmJson = File(dir, ModelCatalog.V50_LM_HEAD_COMPANION_FILENAME).apply {
+                writeText("""{"format":"w2_fwht128","version":5}""")
+            }
+            assertTrue(
+                "lm_head_2bit_fwht128_v50.q4sc must pass isOverlayReady once .q4sc.json is present",
+                ModelRepository.isOverlayReady(v50LmHead),
+            )
+            assertTrue(v50LmJson.isFile)
+
+            // 3. resolveTrunkSidecarPaths & resolvePairedLocalArtifacts MUST prefer v5.0 sidecars for v5.0 trunk!
+            val discoveredSidecars = ModelCatalog.resolveTrunkSidecarPaths(v50Trunk)
+            assertEquals(v50Perm.absolutePath, discoveredSidecars.expertPermPath)
+            assertEquals(v50Freq.absolutePath, discoveredSidecars.expertProfilePath)
+            val defaultPaths = ModelCatalog.resolveDefaultLocalPaths(dir)
+            assertEquals(v50Trunk.absolutePath, defaultPaths.modelPath)
+
+            val localFiles = listOf(
+                LocalModelFile(v41Trunk, ModelRole.TRUNK, v41Trunk.length(), false),
+                LocalModelFile(v50Trunk, ModelRole.TRUNK, v50Trunk.length(), false),
+                LocalModelFile(v41Perm, ModelRole.PROFILE, v41Perm.length(), false),
+                LocalModelFile(v50Perm, ModelRole.PROFILE, v50Perm.length(), false),
+                LocalModelFile(v41Freq, ModelRole.PROFILE, v41Freq.length(), false),
+                LocalModelFile(v50Freq, ModelRole.PROFILE, v50Freq.length(), false),
+                LocalModelFile(v41Frspec, ModelRole.PROFILE, v41Frspec.length(), false),
+                LocalModelFile(v50Frspec, ModelRole.PROFILE, v50Frspec.length(), false),
+                LocalModelFile(v41LmHead, ModelRole.OVERLAY, v41LmHead.length(), false),
+                LocalModelFile(v50LmHead, ModelRole.OVERLAY, v50LmHead.length(), false),
+            )
+            val paired = ModelRepository.resolvePairedLocalArtifacts(localFiles)
+            assertEquals(ModelGeneration.V50, paired.trunkGeneration)
+            assertEquals(ModelCatalog.V50_TRUNK_FILENAME, paired.trunk?.file?.name)
+            assertEquals(ModelCatalog.V50_EXPERT_PERM_FILENAME, paired.expertPerm?.file?.name)
+            assertEquals(ModelCatalog.V50_EXPERT_FREQ_FILENAME, paired.expertProfile?.file?.name)
+            assertEquals(ModelCatalog.V50_FRSPEC_VOCAB_FILENAME, paired.frspecVocab?.file?.name)
+            assertEquals(ModelCatalog.V50_LM_HEAD_OVERLAY_FILENAME, paired.lmHeadW2Overlay?.file?.name)
+
+            // 4. Q4AC-GSP v5.0 verification + Auto PD-LRU shipping default (Q4_CECAR_MODE unset, Q4_ACE_GSP_* exported)
+            assertEquals(MoeCacheMode.LOSSLESS, HarmonyPreferences.DEFAULT_MOE_CACHE_MODE)
+            assertTrue(HarmonyPreferences.DEFAULT_ACE_COLD_MISS_SKIP)
+            assertEquals(
+                AceGspVerifier.V50_EXPECTED_SHA256,
+                AceGspVerifier.expectedSha256ForFilename(AceGspVerifier.V50_FILENAME),
+            )
+            assertEquals(
+                AceGspVerifier.EXPECTED_SHA256,
+                AceGspVerifier.expectedSha256ForFilename(AceGspVerifier.FILENAME),
+            )
+            val q4acBytes = buildSyntheticQ4acTable(0x3D)
+            val q4acSha = AceGspVerifier.sha256Hex(q4acBytes)
+            val q4acV50File = File(dir, AceGspVerifier.V50_FILENAME).apply { writeBytes(q4acBytes) }
+
+            val envV50Ace = HarmonyEngineService.buildV11EnvPlan(
+                HarmonyEngineService.StartConfig(
+                    modelPath = v50Trunk.absolutePath,
+                    engramPath = "",
+                    tokenizerPath = "",
+                    dflash2Path = "",
+                    visionPath = "",
+                    bindHost = "127.0.0.1",
+                    port = 8080,
+                    apiKey = "",
+                    maxContext = 32_768,
+                    ramBudgetMb = 2800,
+                    enableShortlist = true,
+                    moeTier2Mode = "dma40",
+                    lmHeadW2Path = v50LmHead.absolutePath,
+                    frspecVocabPath = v50Frspec.absolutePath,
+                    expertPermPath = v50Perm.absolutePath,
+                    expertProfilePath = v50Freq.absolutePath,
+                    aceGspPath = q4acV50File.absolutePath,
+                    aceGspExpectedSha256 = q4acSha,
+                ),
+                memTotalMb = 8_192L,
+            )
+            assertEquals(q4acV50File.absolutePath, envV50Ace[HarmonyEngineService.ENV_ACE_GSP_PATH])
+            assertEquals(q4acSha, envV50Ace[HarmonyEngineService.ENV_ACE_GSP_SHA256])
+            assertNull(
+                "Default shipping mode keeps Q4_CECAR_MODE unset so native q4_engine_attach_ace_gsp auto-enables PD-LRU",
+                envV50Ace[HarmonyEngineService.ENV_CECAR_MODE],
+            )
+            assertEquals(v50LmHead.absolutePath, envV50Ace[HarmonyEngineService.ENV_LM_HEAD_W2_PATH])
+            assertEquals(v50Perm.absolutePath, envV50Ace[HarmonyEngineService.ENV_EXPERT_PERM])
+            assertEquals(v50Freq.absolutePath, envV50Ace[HarmonyEngineService.ENV_EXPERT_PROFILE])
+            assertEquals(v50Frspec.absolutePath, envV50Ace[HarmonyEngineService.ENV_FRSPEC_VOCAB])
+
+            // 5. Generation isolation: v4.1 q4ac_v7_gsp.bin MUST NOT satisfy strict v5.0 lookup
+            val onlyV4Dir = Files.createTempDirectory("harmony-v4-gsp-only-").toFile()
+            try {
+                File(onlyV4Dir, AceGspVerifier.FILENAME).writeBytes(q4acBytes)
+                val v50Strict = AceGspVerifier.locateVerifiedOfficialInDirs(
+                    dirs = listOf(onlyV4Dir),
+                    preferV50 = true,
+                    requireGenerationMatch = true,
+                )
+                assertFalse("v4.1 q4ac_v7_gsp.bin must never be cross-applied onto a v5.0 trunk", v50Strict.verified)
+            } finally {
+                onlyV4Dir.deleteRecursively()
+            }
+
+            // 5b. Fail-closed unknown GSP filename & clean empty default SHA (PR #407 audit regression)
+            val unknownGspFile = File(dir, "custom_unpinned_gsp.bin").apply { writeBytes(q4acBytes) }
+            val defaultCfg = HarmonyEngineService.StartConfig(
+                modelPath = v50Trunk.absolutePath,
+                engramPath = "",
+                tokenizerPath = "",
+                dflash2Path = "",
+                visionPath = "",
+                bindHost = "127.0.0.1",
+                port = 8080,
+                apiKey = "",
+                maxContext = 32_768,
+                ramBudgetMb = 2800,
+                enableShortlist = true,
+                moeTier2Mode = "dma40",
+                aceGspPath = unknownGspFile.absolutePath,
+            )
+            assertEquals("", defaultCfg.aceGspExpectedSha256)
+            val envUnknownGsp = HarmonyEngineService.buildV11EnvPlan(defaultCfg, memTotalMb = 8_192L)
+            assertNull(
+                "Unknown GSP filename with empty expected SHA MUST fail closed (never bypass SHA-256)",
+                envUnknownGsp[HarmonyEngineService.ENV_ACE_GSP_PATH],
+            )
+            assertNull(envUnknownGsp[HarmonyEngineService.ENV_ACE_GSP_SHA256])
+            val defaultLkg = com.harmony.qwen4.engine.EngineLkgConfigSnapshot(
+                modelPath = v50Trunk.absolutePath,
+                engramPath = "",
+                tokenizerPath = "",
+                dflash2Path = "",
+                visionPath = "",
+                maxContext = 32_768,
+                ramBudgetMb = 2800,
+                enableShortlist = true,
+                moeTier2Mode = "dma40",
+            )
+            assertEquals("", defaultLkg.aceGspExpectedSha256)
+
+            // 5c. Partial v5.0 install MUST NOT cross-load legacy v7 .q4ep / .q4p sidecars
+            val partialV50Dir = Files.createTempDirectory("harmony-v5-partial-").toFile()
+            try {
+                val partialV50Trunk = File(partialV50Dir, ModelCatalog.V50_TRUNK_FILENAME).apply { writeBytes(ByteArray(128)) }
+                val legacyV7Perm = writeMagicHeader(partialV50Dir, "expert_perm_v7.q4ep", HarmonyBinaryValidator.MAGIC_Q4EP, 128)
+                val legacyV7Freq = writeMagicHeader(partialV50Dir, "expert_freq_v7_40x256.q4p", HarmonyBinaryValidator.MAGIC_Q4PR, 512)
+                val partialSidecars = ModelCatalog.resolveTrunkSidecarPaths(partialV50Trunk)
+                assertEquals("", partialSidecars.expertPermPath)
+                assertEquals("", partialSidecars.expertProfilePath)
+                val partialPaired = ModelRepository.resolvePairedLocalArtifacts(
+                    listOf(
+                        LocalModelFile(partialV50Trunk, ModelRole.TRUNK, partialV50Trunk.length(), false),
+                        LocalModelFile(legacyV7Perm, ModelRole.PROFILE, legacyV7Perm.length(), false),
+                        LocalModelFile(legacyV7Freq, ModelRole.PROFILE, legacyV7Freq.length(), false),
+                    ),
+                )
+                assertEquals(ModelGeneration.V50, partialPaired.trunkGeneration)
+                assertNull("Partial v5.0 install must never leak expert_perm_v7.q4ep", partialPaired.expertPerm)
+                assertNull("Partial v5.0 install must never leak expert_freq_v7_40x256.q4p", partialPaired.expertProfile)
+            } finally {
+                partialV50Dir.deleteRecursively()
+            }
+
+            // 6. Verify StoragePreflight supersedes v4.1 GSP & FR-Spec sidecars on v5.0 upgrade
+            assertTrue(ModelCatalog.V8_ACE_GSP_FILENAME in StoragePreflight.LEGACY_V4_SUPERSEDED_CORE_FILENAMES)
+            assertTrue(ModelCatalog.V8_FRSPEC_VOCAB_FILENAME in StoragePreflight.LEGACY_V4_SUPERSEDED_CORE_FILENAMES)
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

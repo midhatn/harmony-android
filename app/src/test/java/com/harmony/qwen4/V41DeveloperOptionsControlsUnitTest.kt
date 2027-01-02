@@ -239,13 +239,15 @@ class V41DeveloperOptionsControlsUnitTest {
     @Test
     fun v41PreferencesPersistRoundTripAndFailClosedOnUnknownWireValues() {
         assertEquals(MoeCacheMode.LOSSLESS, HarmonyPreferences.DEFAULT_MOE_CACHE_MODE)
-        assertFalse(HarmonyPreferences.DEFAULT_ACE_COLD_MISS_SKIP)
+        // v5.0 Rule-1 Silicon Verdict: Q4AC-GSP + Auto PD-LRU enabled by default (fail-closed when
+        // no verified GSP table is present on disk; AR ACE hard-off; Sacred Quran b=0 hard-locked).
+        assertTrue(HarmonyPreferences.DEFAULT_ACE_COLD_MISS_SKIP)
         assertFalse(HarmonyPreferences.DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD)
         assertFalse(VoiceNpuStatusResolver.DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD)
 
         val defaultUi = HarmonyUiState()
         assertEquals(MoeCacheMode.LOSSLESS, defaultUi.moeCacheMode)
-        assertFalse(defaultUi.aceColdMissSkipEnabled)
+        assertTrue(defaultUi.aceColdMissSkipEnabled)
         assertFalse(defaultUi.aceGspVerified)
         assertFalse(defaultUi.voiceHexagonNpuOffloadEnabled)
         assertEquals(VoiceNpuStatus.AUTO_CPU_FALLBACK, defaultUi.voiceNpuStatus)
@@ -253,20 +255,22 @@ class V41DeveloperOptionsControlsUnitTest {
         val (sp, rawStore) = createInMemorySharedPreferences()
         val prefs = HarmonyPreferences(createMockContextWithPrefs(sp))
 
-        // Initial defaults (Voice Hexagon NPU Offload is opt-in OFF per merged Engine PR #263)
+        // Initial defaults (Q4AC-GSP auto-activates fail-closed when verified; Voice NPU OFF)
         assertEquals(MoeCacheMode.LOSSLESS, prefs.moeCacheMode)
-        assertFalse(prefs.aceColdMissSkipEnabled)
+        assertTrue(prefs.aceColdMissSkipEnabled)
         assertFalse(prefs.voiceHexagonNpuOffloadEnabled)
 
-        // Round-trip Balanced (CECAR) + ACE ON; Voice Hexagon HMX removed in v5.0 -> stays permanently OFF
+        // Round-trip Balanced (CECAR) + ACE OFF/ON; Voice Hexagon HMX removed in v5.0 -> stays OFF
         prefs.moeCacheMode = MoeCacheMode.BALANCED_CECAR
-        prefs.aceColdMissSkipEnabled = true
+        prefs.aceColdMissSkipEnabled = false
         prefs.voiceHexagonNpuOffloadEnabled = true
 
         val prefsReloaded = HarmonyPreferences(createMockContextWithPrefs(sp))
         assertEquals(MoeCacheMode.BALANCED_CECAR, prefsReloaded.moeCacheMode)
-        assertTrue(prefsReloaded.aceColdMissSkipEnabled)
+        assertFalse(prefsReloaded.aceColdMissSkipEnabled)
         assertFalse("Voice Hexagon HMX removed in v5.0 -> stays OFF", prefsReloaded.voiceHexagonNpuOffloadEnabled)
+        prefsReloaded.aceColdMissSkipEnabled = true
+        assertTrue(prefs.aceColdMissSkipEnabled)
 
         // Round-trip Voice NPU back OFF
         prefsReloaded.voiceHexagonNpuOffloadEnabled = false

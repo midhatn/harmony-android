@@ -178,6 +178,8 @@ object StoragePreflight {
         ModelCatalog.V4_DFLASH2_FILENAME.lowercase(Locale.ROOT),
         ModelCatalog.V8_LM_HEAD_OVERLAY_FILENAME.lowercase(Locale.ROOT),
         ModelCatalog.V8_LM_HEAD_COMPANION_FILENAME.lowercase(Locale.ROOT),
+        ModelCatalog.V8_ACE_GSP_FILENAME.lowercase(Locale.ROOT),
+        ModelCatalog.V8_FRSPEC_VOCAB_FILENAME.lowercase(Locale.ROOT),
         ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME.lowercase(Locale.ROOT),
         "${ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME}.json".lowercase(Locale.ROOT),
         ModelCatalog.V6B_SWIFT_OVERLAY_FILENAME.lowercase(Locale.ROOT),
