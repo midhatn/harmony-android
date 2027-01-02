@@ -25,7 +25,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 python3 - "$REPO_ROOT" "$MANIFEST" "$ENGINE_DIR" "$TAG" "$SKIP_SHA" <<'PY'
-import hashlib, json, re, shutil, sys, tempfile, urllib.request, zipfile
+import hashlib, json, os, re, shutil, sys, tempfile, urllib.request, zipfile
 from pathlib import Path
 
 repo_root = Path(sys.argv[1])
