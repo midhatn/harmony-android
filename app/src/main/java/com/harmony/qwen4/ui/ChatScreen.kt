@@ -320,6 +320,7 @@ fun ChatScreen(
     var showAnswerStyleSheet by rememberSaveable { mutableStateOf(false) }
     var showAttachSheet by rememberSaveable { mutableStateOf(false) }
     var showCreativeStudioSheet by rememberSaveable { mutableStateOf(false) }
+    var showLiveBrowserCua by rememberSaveable { mutableStateOf(false) }
     var pendingCameraPath by rememberSaveable { mutableStateOf<String?>(null) }
     var dismissedStatusBanner by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedTopBannerKindName by rememberSaveable { mutableStateOf<String?>(null) }
@@ -1842,8 +1843,28 @@ fun ChatScreen(
                     showAttachSheet = false
                     showCreativeStudioSheet = true
                 },
+                onOpenLiveBrowserCua = {
+                    showAttachSheet = false
+                    if (state.isIncognito) {
+                        onToast(strings.liveBrowserIncognitoBlockedToast)
+                    } else {
+                        requireWebResearchConsent {
+                            showLiveBrowserCua = true
+                        }
+                    }
+                },
             )
         }
+    }
+
+    // Visible In-App Live Browser CUA powered by local Qwen4-35B + @page-agent/page-controller (MIT)
+    if (showLiveBrowserCua) {
+        LiveBrowserCuaDialog(
+            initialGoal = state.composerText,
+            vm = vm,
+            onToast = onToast,
+            onDismiss = { showLiveBrowserCua = false },
+        )
     }
 
     // Day-One Offline Creative Studio Modal Sheet (Slide -> Editable PPTX & Picture -> Live Code)
@@ -3371,6 +3392,7 @@ private fun AttachMediaSheetContent(
     onImportAudioNote: () -> Unit,
     onSelectAgentMode: (AgentMode) -> Unit,
     onOpenCreativeStudio: () -> Unit,
+    onOpenLiveBrowserCua: () -> Unit,
 ) {
     val strings = LocalAppStrings.current
     Column(
@@ -3451,6 +3473,12 @@ private fun AttachMediaSheetContent(
             title = strings.modeAgentTeamTitle,
             subtitle = strings.modeAgentTeamSubtitle,
             onClick = { onSelectAgentMode(AgentMode.SERIAL_TEAM) },
+        )
+        AttachOptionTile(
+            icon = Icons.Default.OpenInBrowser,
+            title = strings.liveBrowserEntryTitle,
+            subtitle = strings.liveBrowserEntrySubtitle,
+            onClick = onOpenLiveBrowserCua,
         )
         AttachOptionTile(
             icon = Icons.Default.AutoAwesome,

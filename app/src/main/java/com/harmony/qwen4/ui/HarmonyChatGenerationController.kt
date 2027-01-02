@@ -3773,4 +3773,177 @@ internal class HarmonyChatGenerationController(private val vm: HarmonyViewModel)
             )
         }
     }
+
+    /**
+     * Runs a single bounded JSON planning step for the Visible In-App Browser CUA (`LiveBrowserCuaDialog`)
+     * directly on Harmony's real local `Qwen4-35B` engine (or configured custom OpenAI endpoint).
+     * Never produces fake/stubbed responses: fails cleanly with an actionable message if no LLM is ready.
+     */
+    internal suspend fun runLiveBrowserCuaCompletion(messages: List<WireChatMessage>): String {
+        return with(vm) {
+            awaitDeferredStartupHydration()
+            val cur = _ui.value
+            val isAr = resolveIsArabic(cur.appLanguage)
+            if (cur.isIncognito) {
+                throw IllegalStateException(
+                    if (isAr) {
+                        "وكيل المتصفح المباشر معطّل في المحادثة المؤقتة."
+                    } else {
+                        "Live Web Agent is disabled in Temporary Chat."
+                    },
+                )
+            }
+            if (cur.endpointMode == EndpointMode.DEMO_REPLAY) {
+                throw IllegalStateException(
+                    if (isAr) {
+                        "شغّل محرك Qwen4 المحلي أو اختر نقطة اتصال مخصصة لاستخدام وكيل المتصفح المباشر."
+                    } else {
+                        "Switch from Demo Replay to Local Qwen4 or a custom endpoint to run Live Web Agent."
+                    },
+                )
+            }
+            val endpoint = EndpointConfig(
+                mode = cur.endpointMode,
+                localPort = cur.port,
+                customBaseUrl = cur.customEndpointUrl,
+                apiKey = if (cur.endpointMode == EndpointMode.CUSTOM_URL) {
+                    cur.customEndpointApiKey
+                } else {
+                    effectiveLocalServiceApiKey(cur)
+                },
+            )
+            if (endpoint.mode == EndpointMode.LOCAL_NPU && !(_ui.value.telemetry.running && _ui.value.telemetry.modelLoaded)) {
+                val hasActiveCustom = cur.activeCustomProfileId.isNotBlank() &&
+                    cur.customProfiles.any { it.id == cur.activeCustomProfileId && it.isTrunkAvailable(cur.persistedSafReadUris) }
+                val hasTrunk = hasActiveCustom || cur.localFiles.any { !it.isPartial && it.role == ModelRole.TRUNK }
+                if (!hasTrunk) {
+                    throw IllegalStateException(
+                        if (isAr) {
+                            "حمّل حزمة نواة هارموني أولاً لتشغيل وكيل المتصفح المباشر."
+                        } else {
+                            "Download Harmony V8 Core first to drive Live Web Agent locally."
+                        },
+                    )
+                }
+                if (!_ui.value.telemetry.running && !engineStartOrRunning.get()) {
+                    startEngine()
+                }
+                val ready = awaitEngineModelReady(
+                    telemetryFlow = _ui.map { it.telemetry },
+                    timeoutMs = 30_000L,
+                    fallbackPollMs = ENGINE_READY_FALLBACK_POLL_MS,
+                    shouldAbort = {
+                        userRequestedEngineStop.get() ||
+                            (!engineStartOrRunning.get() && !_ui.value.telemetry.running)
+                    },
+                    probeHealth = { api.fetchHealth(cur.port, endpoint.apiKey) },
+                )
+                if (!ready) {
+                    throw IllegalStateException(
+                        if (isAr) {
+                            "المحرك المحلي Qwen4 غير جاهز حالياً — حاول مرة أخرى بعد بدء التشغيل."
+                        } else {
+                            "Local Qwen4 engine is not ready yet — retry once the engine finishes loading."
+                        },
+                    )
+                }
+            }
+
+            val contentSb = StringBuilder()
+            val reasoningSb = StringBuilder()
+            var streamError: ChatStreamEvent.Error? = null
+            api.streamChatCompletion(
+                endpoint = endpoint,
+                model = _ui.value.telemetry.modelProfile.ifBlank { "qwen4-35b-a3b" },
+                messages = messages,
+                reasoningEffort = ThinkingMode.FAST.wireEffort,
+                maxTokens = 512,
+                temperature = 0.1,
+                thinkingBudget = 0,
+            ).collect { ev ->
+                when (ev) {
+                    is ChatStreamEvent.ContentDelta -> if (ev.text.isNotEmpty()) contentSb.append(ev.text)
+                    is ChatStreamEvent.ReasoningDelta -> if (ev.text.isNotEmpty()) reasoningSb.append(ev.text)
+                    is ChatStreamEvent.Error -> streamError = ev
+                    else -> Unit
+                }
+            }
+            val err = streamError
+            if (err != null) {
+                throw IllegalStateException(err.message.ifBlank { "LLM stream error (HTTP ${err.httpCode})" })
+            }
+            val finalContent = contentSb.toString().trim()
+            if (finalContent.isNotEmpty()) finalContent else reasoningSb.toString().trim()
+        }
+    }
+
+    /**
+     * Appends the grounded Visible Browser CUA session result and visited HTTPS sources directly
+     * into the active conversation thread and persists it incrementally (unless Incognito).
+     */
+    internal fun postLiveBrowserCuaResultToChat(
+        goal: String,
+        answer: String,
+        visitedUrls: List<String>,
+    ) {
+        with(vm) {
+            val cleanGoal = goal.trim()
+            val cleanAnswer = answer.trim()
+            if (cleanGoal.isEmpty() || cleanAnswer.isEmpty()) return
+
+            val cur = _ui.value
+            val isAr = resolveIsArabic(cur.appLanguage)
+            val convId = cur.activeConversationId.ifBlank { UUID.randomUUID().toString() }
+            val nextSeqBase = (cur.messages.maxOfOrNull { it.seq } ?: 0) + 1
+            val sources = visitedUrls
+                .filter { WebResearchEngine.isSafePublicHttpsUrl(it) }
+                .distinct()
+                .mapIndexed { idx, url ->
+                    val domain = WebResearchEngine.domainFromUrl(url)
+                    WebSource(
+                        index = idx + 1,
+                        title = domain.ifBlank { url },
+                        url = url,
+                        domain = domain,
+                        snippet = "",
+                        provider = "Live Web Agent",
+                    )
+                }
+
+            val userMsg = ChatMessage(
+                id = UUID.randomUUID().toString(),
+                seq = nextSeqBase,
+                role = "user",
+                content = cleanGoal,
+            )
+            val assistantMsg = ChatMessage(
+                id = UUID.randomUUID().toString(),
+                seq = nextSeqBase + 1,
+                role = "assistant",
+                content = cleanAnswer,
+                hasAnswerStarted = true,
+                sources = sources,
+                agentSummaryLabel = if (isAr) "وكيل المتصفح المباشر" else "Live Web Agent",
+            )
+            val updatedMessages = cur.messages + userMsg + assistantMsg
+            val convTitle = cur.activeConversationTitle
+                .takeIf { it.isNotBlank() && it != "New Chat" && it != "محادثة جديدة" }
+                ?: cleanGoal.take(48)
+
+            _ui.update {
+                it.copy(
+                    activeConversationId = convId,
+                    activeConversationTitle = convTitle,
+                    messages = updatedMessages,
+                )
+            }
+            persistIncrementalTurn(
+                convId = convId,
+                title = convTitle,
+                touchedMessages = listOf(userMsg, assistantMsg),
+                allLoadedMessages = updatedMessages,
+                isIncognitoOverride = cur.isIncognito,
+            )
+        }
+    }
 }

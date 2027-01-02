@@ -3737,3 +3737,65 @@ val AppStrings.imageUpscaleSuccessToast: String get() = if (isArabic) {
 } else {
     "Image upscaled 4× locally"
 }
+
+// Visible In-App Live Browser CUA (powered by local Qwen4-35B + @page-agent/page-controller, MIT)
+val AppStrings.liveBrowserEntryTitle: String get() = if (isArabic) {
+    "متصفح الوكيل المباشر"
+} else {
+    "Live Web Agent"
+}
+
+val AppStrings.liveBrowserEntrySubtitle: String get() = if (isArabic) {
+    "تصفّح تفاعلي مرئي يديره Qwen4 محلياً مع تحكم كامل وإمكانية تولّي القيادة فوراً."
+} else {
+    "Visible interactive browser driven locally by Qwen4 with live cursor & instant Take Over."
+}
+
+val AppStrings.liveBrowserTitle: String get() = if (isArabic) {
+    "متصفح الوكيل المباشر"
+} else {
+    "Live Web Agent"
+}
+
+val AppStrings.liveBrowserEmptySubtitle: String get() = if (isArabic) {
+    "اكتب مهمة أو رابط HTTPS ليتصفح الوكيل أمامك، مع إيقاف تلقائي عند تسجيل الدخول أو التحقق."
+} else {
+    "Enter a task or HTTPS URL to watch Qwen4 browse live — pauses automatically on sign-in or CAPTCHA."
+}
+
+val AppStrings.liveBrowserInputPlaceholder: String get() = if (isArabic) {
+    "اطلب مهمة ويب أو أدخل رابط HTTPS…"
+} else {
+    "Describe a web task or enter an HTTPS URL…"
+}
+
+val AppStrings.liveBrowserRunBtn: String get() = if (isArabic) "تشغيل" else "Run"
+val AppStrings.liveBrowserModeAuto: String get() = if (isArabic) "تلقائي" else "Auto"
+val AppStrings.liveBrowserModeGuide: String get() = if (isArabic) "إرشاد فقط" else "Guide Only"
+val AppStrings.liveBrowserTakeOverBtn: String get() = if (isArabic) "تولّي التحكم" else "Take Over"
+val AppStrings.liveBrowserResumeBtn: String get() = if (isArabic) "استئناف" else "Resume"
+val AppStrings.liveBrowserStopBtn: String get() = if (isArabic) "إيقاف" else "Stop"
+val AppStrings.liveBrowserApproveBtn: String get() = if (isArabic) "موافقة" else "Approve"
+val AppStrings.liveBrowserDenyBtn: String get() = if (isArabic) "رفض" else "Deny"
+val AppStrings.liveBrowserNextStepBtn: String get() = if (isArabic) "الخطوة التالية" else "Next Step"
+val AppStrings.liveBrowserResultHeader: String get() = if (isArabic) "نتيجة التصفح المباشر" else "Live Web Agent Result"
+val AppStrings.liveBrowserErrorHeader: String get() = if (isArabic) "تنبيه متصفح الوكيل" else "Live Web Agent Notice"
+val AppStrings.liveBrowserPostToChatBtn: String get() = if (isArabic) "إرسال إلى المحادثة" else "Post to Chat"
+
+val AppStrings.liveBrowserPostedToChatToast: String get() = if (isArabic) {
+    "تمت إضافة نتيجة الوكيل مع الروابط إلى المحادثة"
+} else {
+    "Added Live Web Agent result & sources to chat"
+}
+
+val AppStrings.liveBrowserHandoffDefault: String get() = if (isArabic) {
+    "دورك الآن — أكمل تسجيل الدخول أو التحقق ثم اضغط استئناف."
+} else {
+    "Your turn — complete sign-in or verification, then tap Resume."
+}
+
+val AppStrings.liveBrowserIncognitoBlockedToast: String get() = if (isArabic) {
+    "متصفح الوكيل المباشر معطّل في وضع المحادثة المؤقتة."
+} else {
+    "Live Web Agent is disabled in Temporary Chat."
+}
