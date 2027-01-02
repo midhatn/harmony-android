@@ -1380,14 +1380,15 @@ class HarmonyEngineService : Service() {
                     lease.transitionTo(HardwareLeaseState.FAILED)
                 } else {
                     imageNpuLeaseToken = imgLeaseRes?.token
-                    broadcastState(running = false, loadStage = "Creating image…")
+                    val runningStageTitle = if (upscaleOnly) "Upscaling 4×…" else "Creating image…"
+                    broadcastState(running = false, loadStage = runningStageTitle)
                     // Step 3: Bind ephemeral worker (`:image` or pluggable service) via BIND_AUTO_CREATE | BIND_IMPORTANT
                     lease.transitionTo(HardwareLeaseState.RUNNING_EPHEMERAL)
                     recordProcessBreadcrumb("phase=RUNNING_EPHEMERAL;mem=${mem.memAvailMb}")
                     broadcastImageProgress(jobId, ImageHandoffPhase.RUNNING_IMAGE.wire, 0, steps)
                     updateNotificationIfChanged(
-                        title = "Creating image…",
-                        text = "Step 0/$steps",
+                        title = runningStageTitle,
+                        text = if (upscaleOnly) "4× super-resolution" else "Step 0/$steps",
                         progress = AgentNotificationProgress(currentStep = 0, totalSteps = steps.coerceAtLeast(1), stageLabel = "Image"),
                     )
 
@@ -1407,8 +1408,8 @@ class HarmonyEngineService : Service() {
                                     val pw = d.getInt(HarmonyImageService.KEY_PREVIEW_WIDTH, 0)
                                     val ph = d.getInt(HarmonyImageService.KEY_PREVIEW_HEIGHT, 0)
                                     updateNotificationIfChanged(
-                                        title = "Creating image…",
-                                        text = "Step $step/$total",
+                                        title = runningStageTitle,
+                                        text = if (upscaleOnly) "4× super-resolution" else "Step $step/$total",
                                         progress = AgentNotificationProgress(currentStep = step, totalSteps = total, stageLabel = "Image"),
                                     )
                                     broadcastImageProgress(

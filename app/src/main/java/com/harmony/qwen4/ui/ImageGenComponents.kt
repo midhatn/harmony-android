@@ -197,22 +197,7 @@ fun ImageGeneratingShimmerCard(
         label = "imgShimmerAlpha",
     )
 
-    val phaseText = when (genState.phase) {
-        ImageGenPhase.DRAFTING_SCENE -> ig.phaseDraftingScene
-        ImageGenPhase.PREPARING_ENGINE -> ig.phasePreparingEngine
-        ImageGenPhase.CREATING_IMAGE -> if (genState.totalSteps > 0) {
-            if (strings.isArabic) {
-                "${ig.phaseCreatingImagePrefix} (خطوة ${genState.step} من ${genState.totalSteps})…"
-            } else {
-                "${ig.phaseCreatingImagePrefix} (step ${genState.step}/${genState.totalSteps})…"
-            }
-        } else {
-            "${ig.phaseCreatingImagePrefix}…"
-        }
-        ImageGenPhase.REVIEWING_DETAILS -> ig.phaseReviewingDetails
-        ImageGenPhase.RETRYING_IMAGE -> ig.phaseRetryingImage
-        else -> genState.statusDetail.ifBlank { ig.phasePreparingEngine }
-    }
+    val phaseText = formatImageGenPhaseLabel(genState = genState, strings = strings)
 
     val progressFraction = when (genState.phase) {
         ImageGenPhase.DRAFTING_SCENE -> 0.12f
@@ -222,6 +207,7 @@ fun ImageGeneratingShimmerCard(
             val t = genState.totalSteps.coerceAtLeast(1).toFloat()
             (0.25f + 0.65f * (s / t)).coerceIn(0.25f, 0.92f)
         }
+        ImageGenPhase.UPSCALING_4X -> 0.55f
         ImageGenPhase.REVIEWING_DETAILS -> 0.95f
         else -> 1f
     }
@@ -311,11 +297,39 @@ fun ImageGeneratingShimmerCard(
                 }
             }
 
-            LinearProgressIndicator(
-                progress = { progressFraction },
-                modifier = Modifier.fillMaxWidth(),
-            )
+            if (genState.phase == ImageGenPhase.UPSCALING_4X) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            } else {
+                LinearProgressIndicator(
+                    progress = { progressFraction },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
+    }
+}
+
+internal fun formatImageGenPhaseLabel(
+    genState: ImageGenerationUiState,
+    strings: AppStrings,
+): String {
+    val ig = strings.imageGen
+    return when (genState.phase) {
+        ImageGenPhase.DRAFTING_SCENE -> ig.phaseDraftingScene
+        ImageGenPhase.PREPARING_ENGINE -> ig.phasePreparingEngine
+        ImageGenPhase.CREATING_IMAGE -> if (genState.totalSteps > 0) {
+            if (strings.isArabic) {
+                "${ig.phaseCreatingImagePrefix} (خطوة ${genState.step} من ${genState.totalSteps})…"
+            } else {
+                "${ig.phaseCreatingImagePrefix} (step ${genState.step}/${genState.totalSteps})…"
+            }
+        } else {
+            "${ig.phaseCreatingImagePrefix}…"
+        }
+        ImageGenPhase.UPSCALING_4X -> strings.imageUpscalingInProgressLabel
+        ImageGenPhase.REVIEWING_DETAILS -> ig.phaseReviewingDetails
+        ImageGenPhase.RETRYING_IMAGE -> ig.phaseRetryingImage
+        else -> genState.statusDetail.ifBlank { ig.phasePreparingEngine }
     }
 }
 
@@ -437,6 +451,30 @@ fun GeneratedImageResultCard(
                         )
                     }
                 }
+
+                // [B30] Sleek inline upscale indicator on the existing image card (zero layout jump)
+                if (isUpscaling) {
+                    Surface(
+                        color = Color(0xCC0E1015),
+                        shape = RoundedCornerShape(50),
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(8.dp),
+                    ) {
+                        Text(
+                            text = strings.imageUpscalingInProgressLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFFF1F5F9),
+                            modifier = Modifier
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                                .semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                    }
+                }
+            }
+
+            if (isUpscaling) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
 
             // Clean 1-tap action strip: Save | Share | Edit / Fix | Report (wraps cleanly on narrow / 200% / Arabic screens)

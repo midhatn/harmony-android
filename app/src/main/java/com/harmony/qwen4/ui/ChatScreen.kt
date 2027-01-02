@@ -74,7 +74,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.AltRoute
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
@@ -104,6 +106,7 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.OpenInFull
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.PushPin
@@ -119,12 +122,13 @@ import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Compress
-import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.Image
-import androidx.compose.material.icons.outlined.Lightbulb
 import androidx.compose.material.icons.outlined.PhotoCamera
+import androidx.compose.material.icons.outlined.Slideshow
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -1088,10 +1092,7 @@ fun ChatScreen(
                         EmptyChatStarterView(
                             endpointMode = state.endpointMode,
                             hasStatusBanner = !state.engineStatusBanner.isNullOrBlank() || state.isIncognito,
-                            onSnapAndAsk = { launchFullResCamera() },
-                            onPickPhoto = {
-                                imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                            },
+                            onOpenQuranHifz = { vm.openQuranHifz(state.lastMushafPassage) },
                             onPrefillPrompt = { prefix ->
                                 vm.updateComposerText(prefix)
                                 runCatching { composerFocusRequester.requestFocus() }
@@ -1290,6 +1291,28 @@ fun ChatScreen(
                                                 )
                                             },
                                             hasSafWorkspace = state.safWorkspace.isConfigured,
+                                            onOpenOfficeFile = { path ->
+                                                val file = File(path)
+                                                val fmt = OfficeFormat.fromFileName(file.name)
+                                                if (file.isFile && fmt != null) {
+                                                    runCatching {
+                                                        val uri = FileProvider.getUriForFile(
+                                                            context,
+                                                            "${context.packageName}.fileprovider",
+                                                            file,
+                                                        )
+                                                        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                                                            setDataAndType(uri, fmt.mimeType)
+                                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                        }
+                                                        context.startActivity(viewIntent)
+                                                    }.onFailure {
+                                                        onToast(strings.files.officeDocOpenFailedToast)
+                                                    }
+                                                } else {
+                                                    onToast(strings.files.officeDocOpenFailedToast)
+                                                }
+                                            },
                                             onShareOfficeFile = { path ->
                                                 val file = File(path)
                                                 val fmt = OfficeFormat.fromFileName(file.name)
@@ -2904,8 +2927,7 @@ internal fun shouldUseHorizontalStarterChipStrip(
 private fun EmptyChatStarterView(
     endpointMode: EndpointMode,
     hasStatusBanner: Boolean = false,
-    onSnapAndAsk: () -> Unit,
-    onPickPhoto: () -> Unit,
+    onOpenQuranHifz: () -> Unit,
     onPrefillPrompt: (String) -> Unit,
 ) {
     val isDark = LocalHarmonyDarkTheme.current
@@ -2930,13 +2952,15 @@ private fun EmptyChatStarterView(
     )
 
     val tiles = listOf(
-        StarterItem(Icons.Outlined.PhotoCamera, strings.starterSnapTitle, strings.starterSnapSubtitle, onSnapAndAsk),
-        StarterItem(Icons.Outlined.Image, strings.starterPhotoTitle, strings.starterPhotoSubtitle, onPickPhoto),
-        StarterItem(Icons.Outlined.Edit, strings.starterWriteTitle, strings.starterWriteSubtitle) {
-            onPrefillPrompt(strings.starterWritePrefix)
+        StarterItem(Icons.Outlined.Slideshow, strings.starterPptxTitle, strings.starterPptxSubtitle) {
+            onPrefillPrompt(strings.starterPptxPrefix)
         },
-        StarterItem(Icons.Outlined.Lightbulb, strings.starterExplainTitle, strings.starterExplainSubtitle) {
-            onPrefillPrompt(strings.starterExplainPrefix)
+        StarterItem(Icons.Outlined.Description, strings.starterDocsTitle, strings.starterDocsSubtitle) {
+            onPrefillPrompt(strings.starterDocsPrefix)
+        },
+        StarterItem(Icons.AutoMirrored.Outlined.MenuBook, strings.starterQuranTitle, strings.starterQuranSubtitle, onOpenQuranHifz),
+        StarterItem(Icons.Outlined.AutoAwesome, strings.starterImageTitle, strings.starterImageSubtitle) {
+            onPrefillPrompt(strings.starterImagePrefix)
         },
     )
     val cols = adaptive.starterColumns.coerceIn(1, 4)
@@ -5372,6 +5396,7 @@ private fun ChatMessageCard(
     onPreviewArtifact: (WebArtifact) -> Unit,
     onShareArtifact: (WebArtifact) -> Unit,
     hasSafWorkspace: Boolean = false,
+    onOpenOfficeFile: (String) -> Unit = {},
     onShareOfficeFile: (String) -> Unit = {},
     onSaveOfficeFileToWorkspace: (String) -> Unit = {},
     onOpenSource: (WebSource) -> Unit,
@@ -5755,6 +5780,7 @@ private fun ChatMessageCard(
                         OfficeDocumentArtifactCard(
                             filePath = filePath,
                             hasSafWorkspace = hasSafWorkspace,
+                            onOpen = { onOpenOfficeFile(filePath) },
                             onShare = { onShareOfficeFile(filePath) },
                             onSaveToWorkspace = { onSaveOfficeFileToWorkspace(filePath) },
                         )
@@ -7108,6 +7134,7 @@ private fun WelcomeOnboardingCard(
 private fun OfficeDocumentArtifactCard(
     filePath: String,
     hasSafWorkspace: Boolean,
+    onOpen: () -> Unit,
     onShare: () -> Unit,
     onSaveToWorkspace: () -> Unit,
 ) {
@@ -7115,8 +7142,10 @@ private fun OfficeDocumentArtifactCard(
     val file = remember(filePath) { File(filePath) }
     val fmt = remember(filePath) { OfficeFormat.fromFileName(file.name) }
     val sizeKb = remember(filePath) { (file.length().coerceAtLeast(1L) + 1023L) / 1024L }
+    val docIcon = if (fmt == OfficeFormat.PDF) Icons.Default.PictureAsPdf else Icons.Default.Description
 
     Surface(
+        onClick = onOpen,
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
         shape = RoundedCornerShape(14.dp),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -7132,7 +7161,7 @@ private fun OfficeDocumentArtifactCard(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Icon(
-                imageVector = Icons.Default.Description,
+                imageVector = docIcon,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.size(22.dp),
@@ -7155,6 +7184,17 @@ private fun OfficeDocumentArtifactCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                )
+            }
+            IconButton(
+                onClick = onOpen,
+                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                    contentDescription = strings.files.officeDocOpenBtn,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp),
                 )
             }
             if (hasSafWorkspace) {

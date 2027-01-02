@@ -80,7 +80,7 @@ class OfficeDocumentToolset(
         put(
             fnSchema(
                 name = TOOL_LIST_FILES,
-                description = "List .docx, .xlsx, and .pptx Office documents available in Harmony's local offline workspace (including attached or generated files).",
+                description = "List .docx, .xlsx, .pptx, and .pdf documents available in Harmony's local offline workspace (including attached or generated files).",
                 properties = JSONObject(),
                 required = emptyList(),
             ),
@@ -88,9 +88,9 @@ class OfficeDocumentToolset(
         put(
             fnSchema(
                 name = TOOL_INSPECT,
-                description = "Inspect a local .docx, .xlsx, or .pptx file: outline/headings/sheets/slides, stats, OOXML validation, or text/style query returning exact element paths.",
+                description = "Inspect a local .docx, .xlsx, .pptx, or .pdf file: outline/headings/sheets/slides/pages, stats, structural validation, or text/style query.",
                 properties = JSONObject()
-                    .put("file", strProp("Workspace filename (e.g., report.docx, budget.xlsx, deck.pptx)."))
+                    .put("file", strProp("Workspace filename (e.g., report.pdf, report.docx, budget.xlsx, deck.pptx)."))
                     .put("mode", enumProp("Inspection mode (default outline).", listOf("outline", "stats", "validate", "query")))
                     .put("query", strProp("Text query when mode=query."))
                     .put("style", strProp("Optional Word style filter (e.g., Heading1) when mode=query on .docx."))
@@ -101,9 +101,9 @@ class OfficeDocumentToolset(
         put(
             fnSchema(
                 name = TOOL_READ,
-                description = "Read structured content from a local .docx (by path like /body, /body/p[1], /body/tbl[1]/tr[1]/tc[1]), .xlsx (by sheet + A1 range, returning compact requested format: default markdown, or csv/rows/cells/full), or .pptx (by slide number or full deck including speaker notes).",
+                description = "Read structured content from a local .docx (by path like /body, /body/p[1], /body/tbl[1]/tr[1]/tc[1]), .xlsx (by sheet + A1 range, returning compact requested format: default markdown, or csv/rows/cells/full), .pptx (by slide number or full deck including speaker notes), or generated .pdf.",
                 properties = JSONObject()
-                    .put("file", strProp("Workspace filename (.docx, .xlsx, .pptx)."))
+                    .put("file", strProp("Workspace filename (.docx, .xlsx, .pptx, .pdf)."))
                     .put("path", strProp("Optional DOCX path (/body, /body/p[N], /body/tbl[N], /body/tbl[N]/tr[R]/tc[C]) or Excel /Sheet1/A1:D10."))
                     .put("sheet", strProp("Optional Excel sheet name or 1-based index."))
                     .put("range", strProp("Optional Excel A1 range (e.g., A1:D20 or Sheet1!A1:C5)."))
@@ -116,14 +116,14 @@ class OfficeDocumentToolset(
         put(
             fnSchema(
                 name = TOOL_CREATE,
-                description = "Create a new, standards-compliant, offline .docx, .xlsx, or .pptx Office document in the local workspace (auto-supports Arabic RTL).",
+                description = "Create a new, standards-compliant, offline .pdf, .docx, .xlsx, or .pptx document in the local workspace (auto-supports Arabic RTL).",
                 properties = JSONObject()
-                    .put("file", strProp("Output filename ending in .docx, .xlsx, or .pptx."))
+                    .put("file", strProp("Output filename ending in .pdf, .docx, .xlsx, or .pptx."))
                     .put("title", strProp("Document or presentation title."))
                     .put("rtl", boolProp("Optional explicit RTL direction (auto-detected automatically for Arabic text)."))
                     .put("allow_formulas", boolProp("Optional XLSX flag (default true with safe-formula allowlist; set false for untrusted CSV/data imports)."))
-                    .put("paragraphs", arrProp("DOCX: array of strings or {text, style, heading_level, is_bullet, bold, italic, rtl} objects."))
-                    .put("tables", arrProp("DOCX: array of {rows: [[...]], header_bold, rtl} objects or 2D row arrays."))
+                    .put("paragraphs", arrProp("DOCX & PDF: array of strings or {text, style, heading_level, is_bullet, bold, italic, rtl} objects."))
+                    .put("tables", arrProp("DOCX & PDF: array of {rows: [[...]], header_bold, rtl} objects or 2D row arrays."))
                     .put("sheets", arrProp("XLSX: array of {name, rows: [[...]], header_bold, rtl, allow_formulas} sheet objects (safe formulas start with '=')."))
                     .put("sheet_name", strProp("XLSX shorthand: single sheet name when using top-level 'rows'."))
                     .put("rows", arrProp("XLSX shorthand: 2D array of cell values/formulas for single-sheet creation."))
@@ -208,14 +208,14 @@ class OfficeDocumentToolset(
         val workspaceFiles = listWorkspaceFiles().map { workspaceRelativePath(it) }
         val schemas = buildOpenAiToolsJson()
         return buildString {
-            appendLine("# Built-in Offline Office Document Tools (Word .docx / Excel .xlsx / PowerPoint .pptx)")
-            appendLine("You have built-in 100% offline tools to inspect, read, create, edit, and search/replace Word (.docx), Excel (.xlsx), and PowerPoint (.pptx) files locally on this device.")
+            appendLine("# Built-in Offline Office Document Tools (PDF .pdf / Word .docx / Excel .xlsx / PowerPoint .pptx)")
+            appendLine("You have built-in 100% offline tools to create, inspect, read, edit, and search/replace PDF (.pdf), Word (.docx), Excel (.xlsx), and PowerPoint (.pptx) files locally on this device.")
             if (workspaceFiles.isNotEmpty()) {
                 appendLine("Files currently in the local Office workspace: ${workspaceFiles.joinToString(", ") { "\"$it\"" }}.")
             }
             appendLine("To invoke a tool, emit a JSON block wrapped in <tool_call> and </tool_call> tags:")
-            appendLine("""<tool_call>{"name": "office_create", "arguments": {"file": "report.docx", "title": "Q4 Report", "paragraphs": ["Summary"]}}</tool_call>""")
-            appendLine("Workflow: use `office_inspect` (outline/validate/query) and `office_read` before editing existing files; use `office_create` to build new .docx/.xlsx/.pptx files cleanly (Arabic RTL is handled automatically); use `office_edit` or `office_search_replace` for atomic modifications.")
+            appendLine("""<tool_call>{"name": "office_create", "arguments": {"file": "report.pdf", "title": "Q4 Report", "paragraphs": ["Summary"]}}</tool_call>""")
+            appendLine("Workflow: use `office_create` to build new .pdf/.docx/.xlsx/.pptx files cleanly (Arabic RTL is handled automatically); use `office_inspect` (outline/validate/query) and `office_read` before editing existing .docx/.xlsx/.pptx files; use `office_edit` or `office_search_replace` for atomic OOXML modifications.")
             appendLine("<tools>")
             appendLine(schemas.toString())
             append("</tools>")
@@ -315,6 +315,7 @@ class OfficeDocumentToolset(
                     OfficeFormat.DOCX -> DocxEngine.query(file, textContains = q, styleFilter = args.optString("style", ""))
                     OfficeFormat.XLSX -> XlsxEngine.query(file, textContains = q, sheetSelector = args.optString("sheet", "").ifBlank { null })
                     OfficeFormat.PPTX -> PptxEngine.query(file, textContains = q)
+                    OfficeFormat.PDF -> PdfEngine.query(file, textContains = q)
                 }
                 JSONObject()
                     .put("ok", true)
@@ -329,6 +330,7 @@ class OfficeDocumentToolset(
                     OfficeFormat.DOCX -> DocxEngine.inspect(file).toJson()
                     OfficeFormat.XLSX -> XlsxEngine.inspect(file)
                     OfficeFormat.PPTX -> PptxEngine.inspect(file)
+                    OfficeFormat.PDF -> PdfEngine.inspect(file)
                 }
                 res.put("ok", true).put("mode", "outline").put("size_bytes", file.length())
             }
@@ -337,6 +339,7 @@ class OfficeDocumentToolset(
                     OfficeFormat.DOCX -> DocxEngine.stats(file)
                     OfficeFormat.XLSX -> XlsxEngine.stats(file)
                     OfficeFormat.PPTX -> PptxEngine.stats(file)
+                    OfficeFormat.PDF -> PdfEngine.stats(file)
                 }
                 res.put("ok", true).put("mode", "stats").put("size_bytes", file.length())
             }
@@ -374,6 +377,7 @@ class OfficeDocumentToolset(
                     PptxEngine.readDeck(file, startSlide = start, endSlide = end)
                 }
             }
+            OfficeFormat.PDF -> PdfEngine.read(file, maxLines = maxRows)
         }
         return res.put("ok", true)
     }
@@ -436,6 +440,28 @@ class OfficeDocumentToolset(
                         rtl = rtl,
                     )
                 }
+                OfficeFormat.PDF -> {
+                    val rawParas = parseDocxParagraphSpecs(args.optJSONArray("paragraphs"))
+                    val paras = if (rawParas.isNotEmpty()) {
+                        rawParas
+                    } else {
+                        val fallbackBody = args.optString("body", "")
+                            .ifBlank { args.optString("content", "") }
+                            .ifBlank { args.optString("text", "") }
+                        fallbackBody.replace("\r\n", "\n").split("\n")
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .map { DocxParagraphSpec(text = it) }
+                    }
+                    val tables = parseDocxTableSpecs(args.optJSONArray("tables"))
+                    PdfEngine.create(
+                        outFile = tmpFile,
+                        title = title,
+                        paragraphs = paras,
+                        tables = tables,
+                        rtl = rtl,
+                    )
+                }
             }
 
             val validation = OfficePackageSecurity.validateFile(tmpFile)
@@ -462,6 +488,11 @@ class OfficeDocumentToolset(
         val fileName = args.optString("file", "").trim()
         val (file, fmt) = resolveWorkspaceFile(fileName)
         if (!file.isFile) throw IllegalArgumentException("Office file '$fileName' does not exist in workspace")
+        if (fmt == OfficeFormat.PDF) {
+            throw IllegalArgumentException(
+                "PDF files are export-only; create a new .pdf with office_create or edit a .docx file.",
+            )
+        }
 
         val op = args.optString("op", "").trim().lowercase(Locale.ROOT)
         if (op == "batch") {
@@ -748,6 +779,10 @@ class OfficeDocumentToolset(
                 }
                 else -> throw IllegalArgumentException("Unsupported PPTX edit op '$op'")
             }
+
+            OfficeFormat.PDF -> throw IllegalArgumentException(
+                "PDF files are export-only; create a new .pdf with office_create or edit a .docx file.",
+            )
         }
     }
 
@@ -810,6 +845,9 @@ class OfficeDocumentToolset(
                 replace = replace,
                 slideNumber = if (args.has("slide") && !args.isNull("slide")) args.optInt("slide") else null,
                 caseSensitive = caseSensitive,
+            )
+            OfficeFormat.PDF -> throw IllegalArgumentException(
+                "PDF files are export-only; create a new .pdf with office_create or edit a .docx file.",
             )
         }
     }
@@ -984,7 +1022,11 @@ class OfficeDocumentToolset(
 
         private val OFFICE_INTENT_KEYWORDS_RE = Regex(
             "(?i)(?:\\.(?:docx|xlsx|pptx)\\b|\\b(?:docx|xlsx|pptx|word\\s+doc(?:ument)?|word\\s+file|excel|spreadsheet|workbook|powerpoint|slide\\s*deck|presentation|slides)\\b|" +
-                "وورد|إكسل|اكسل|إكسيل|باوربوينت|بوربوينت|جدول\\s+بيانات|عرض\\s+تقديمي|شرائح\\s+عرض|ملف\\s+(?:وورد|إكسل|اكسل|باوربوينت))",
+                "\\b(?:create|generate|make|build|export|save|write|draft|produce|convert\\s+to)\\s+(?:a\\s+|an\\s+|me\\s+a\\s+|the\\s+)?(?:[\\w-]+\\s+){0,3}\\.?pdf\\b|" +
+                "\\bpdf\\s+(?:file|document|report|summary|resume|cv|invoice|letter|contract|guide|brief)\\b|" +
+                "وورد|إكسل|اكسل|إكسيل|باوربوينت|بوربوينت|جدول\\s+بيانات|عرض\\s+تقديمي|شرائح\\s+عرض|ملف\\s+(?:وورد|إكسل|اكسل|باوربوينت)|" +
+                "(?:أنشئ|انشئ|اصنع|اعمل|اكتب|صدّر|صدر|حوّل\\s+إلى|حول\\s+الى|ولّد|ولد)\\s+(?:لي\\s+)?(?:ملف\\s+|مستند\\s+|تقرير\\s+)?(?:\\.?pdf|بي\\s*دي\\s*[إاأ]ف)|" +
+                "(?:ملف|مستند)\\s+(?:\\.?pdf|بي\\s*دي\\s*[إاأ]ف))",
         )
 
         fun isOfficeTool(rawName: String?): Boolean {
@@ -1001,7 +1043,7 @@ class OfficeDocumentToolset(
             attachedOfficeFileNames: List<String> = emptyList(),
             workspaceHasOfficeFiles: Boolean = false,
         ): Boolean {
-            if (attachedOfficeFileNames.any { OfficeFormat.fromFileName(it) != null }) return true
+            if (attachedOfficeFileNames.any { OfficeFormat.fromFileName(it)?.isEditableOoxml == true }) return true
             if (workspaceHasOfficeFiles) return true
             return OFFICE_INTENT_KEYWORDS_RE.containsMatchIn(userPrompt)
         }

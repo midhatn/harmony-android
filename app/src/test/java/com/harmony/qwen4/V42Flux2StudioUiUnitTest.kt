@@ -333,11 +333,12 @@ class V42Flux2StudioUiUnitTest {
             assertTrue("Arabic FLUX.2 string must contain Arabic letters: '$s'", s.any { it in '\u0600'..'\u06FF' })
         }
 
-        // LTR isolation around percentages and PSNR = ∞ in Arabic RTL badge
+        // LTR isolation around percentages in Arabic RTL badge & zero consumer PSNR/FLUX.2 jargon (B31)
         val arBadge = ar.flux2MaskCoverageBadge(isArabic = true, maskedPct = 22, snapbackLocked = true)
         assertTrue("Arabic badge must isolate percentage LTR: $arBadge", arBadge.contains("\u206622%\u2069"))
-        assertTrue("Arabic badge must isolate PSNR = ∞ LTR: $arBadge", arBadge.contains("\u2066PSNR = ∞\u2069"))
-        assertTrue(en.flux2MaskCoverageBadge(isArabic = false, maskedPct = 22, snapbackLocked = true).contains("78% Snapback locked"))
+        assertTrue("Arabic badge must isolate unchanged percentage LTR: $arBadge", arBadge.contains("\u206678%\u2069"))
+        assertFalse("Consumer badge must not expose PSNR jargon: $arBadge", arBadge.contains("PSNR"))
+        assertTrue(en.flux2MaskCoverageBadge(isArabic = false, maskedPct = 22, snapbackLocked = true).contains("78% unchanged"))
 
         // Strict 3-Option Models UX invariant untouched
         assertEquals(3, HarmonyPackCatalog.USER_VISIBLE_PACKS.size)

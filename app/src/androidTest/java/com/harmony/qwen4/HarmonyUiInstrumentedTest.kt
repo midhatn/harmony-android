@@ -63,6 +63,10 @@ import com.harmony.qwen4.ui.ChatMessage
 import com.harmony.qwen4.ui.ChatScreen
 import com.harmony.qwen4.ui.DeveloperOptionsScreen
 import com.harmony.qwen4.ui.EnglishStrings
+import com.harmony.qwen4.ui.starterDocsTitle
+import com.harmony.qwen4.ui.starterImageTitle
+import com.harmony.qwen4.ui.starterPptxTitle
+import com.harmony.qwen4.ui.starterQuranTitle
 import com.harmony.qwen4.ui.FirstTimeModelSetupContent
 import com.harmony.qwen4.ui.HarmonyTheme
 import com.harmony.qwen4.ui.HarmonyUiState
@@ -520,16 +524,16 @@ class HarmonyUiInstrumentedTest {
         composeRule.onNodeWithText(EnglishStrings.emptyHeroTitle)
             .performScrollTo()
             .assertIsDisplayed()
-        composeRule.onNodeWithText(EnglishStrings.starterSnapTitle)
+        composeRule.onNodeWithText(EnglishStrings.starterPptxTitle)
             .performScrollTo()
             .assertIsDisplayed()
-        composeRule.onNodeWithText(EnglishStrings.starterPhotoTitle)
+        composeRule.onNodeWithText(EnglishStrings.starterDocsTitle)
             .performScrollTo()
             .assertIsDisplayed()
-        composeRule.onNodeWithText(EnglishStrings.starterWriteTitle)
+        composeRule.onNodeWithText(EnglishStrings.starterQuranTitle)
             .performScrollTo()
             .assertIsDisplayed()
-        composeRule.onNodeWithText(EnglishStrings.starterExplainTitle)
+        composeRule.onNodeWithText(EnglishStrings.starterImageTitle)
             .performScrollTo()
             .assertIsDisplayed()
 

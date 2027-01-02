@@ -37,7 +37,7 @@ import javax.xml.transform.dom.DOMSource
 import javax.xml.transform.stream.StreamResult
 
 /**
- * Supported native OOXML document formats (`.docx`, `.xlsx`, `.pptx`).
+ * Supported native offline document formats (`.docx`, `.xlsx`, `.pptx`, and `.pdf`).
  */
 enum class OfficeFormat(
     val extension: String,
@@ -62,7 +62,16 @@ enum class OfficeFormat(
         label = "PPTX",
         mimeType = "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         mainPartPath = "ppt/presentation.xml",
+    ),
+    PDF(
+        extension = "pdf",
+        label = "PDF",
+        mimeType = "application/pdf",
+        mainPartPath = "",
     );
+
+    val isEditableOoxml: Boolean
+        get() = this != PDF
 
     companion object {
         fun fromFileName(nameOrPath: String): OfficeFormat? {
@@ -81,6 +90,7 @@ enum class OfficeFormat(
                 "docx", "word" -> DOCX
                 "xlsx", "excel" -> XLSX
                 "pptx", "ppt", "powerpoint" -> PPTX
+                "pdf" -> PDF
                 else -> null
             }
         }
@@ -257,7 +267,7 @@ object OfficePackageSecurity {
         }
         val format = OfficeFormat.fromFileName(segments.last())
             ?: throw OfficeSecurityException(
-                "Unsupported file extension in '$requestedName'; expected .docx, .xlsx, or .pptx",
+                "Unsupported file extension in '$requestedName'; expected .docx, .xlsx, .pptx, or .pdf",
             )
         if (format !in allowedFormats) {
             throw OfficeSecurityException("Format .${format.extension} is not allowed for this operation")
@@ -902,6 +912,9 @@ object OfficePackageSecurity {
         bytes: ByteArray,
         expectedFormat: OfficeFormat? = null,
     ): OfficeValidationReport {
+        if (expectedFormat == OfficeFormat.PDF || (expectedFormat == null && PdfEngine.hasPdfHeader(bytes))) {
+            return PdfEngine.validatePdfBytes(bytes)
+        }
         val errors = mutableListOf<String>()
         val warnings = mutableListOf<String>()
         val entries = try {
@@ -971,7 +984,7 @@ object OfficePackageSecurity {
                                     OfficeFormat.DOCX -> if (uri == DocxEngine.W_NS && loc == "body") hasDocxBody = true
                                     OfficeFormat.XLSX -> if (uri == XlsxEngine.SS_NS && loc == "sheet") hasXlsxSheet = true
                                     OfficeFormat.PPTX -> if (uri == PptxEngine.P_NS && loc == "sldId") hasPptxSldId = true
-                                    null -> Unit
+                                    OfficeFormat.PDF -> Unit
                                 }
                             }
                         }
@@ -992,7 +1005,7 @@ object OfficePackageSecurity {
                 OfficeFormat.DOCX -> if (!hasDocxBody) errors += "word/document.xml is missing <w:body>"
                 OfficeFormat.XLSX -> if (!hasXlsxSheet) errors += "xl/workbook.xml contains zero <sheet> entries"
                 OfficeFormat.PPTX -> if (!hasPptxSldId) warnings += "ppt/presentation.xml contains zero slides"
-                null -> Unit
+                OfficeFormat.PDF, null -> Unit
             }
         }
 

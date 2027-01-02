@@ -3845,7 +3845,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         internal fun hasConversationOfficeContext(messages: List<ChatMessage>): Boolean =
             messages.any { msg ->
                 msg.officeArtifactPaths.isNotEmpty() ||
-                    msg.attachmentLabels.any { OfficeFormat.fromFileName(it) != null }
+                    msg.attachmentLabels.any { OfficeFormat.fromFileName(it)?.isEditableOoxml == true }
             }
 
         internal fun hasConversationPoetryContext(messages: List<ChatMessage>): Boolean =

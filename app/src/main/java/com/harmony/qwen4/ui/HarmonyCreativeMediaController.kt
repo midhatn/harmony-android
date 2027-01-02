@@ -1293,24 +1293,22 @@ internal class HarmonyCreativeMediaController(private val vm: HarmonyViewModel) 
 
             pending.onProgress(step, total, rgb, pw, ph)
 
-            val uiPhase = when (phaseWire) {
-                ImageHandoffPhase.SUSPENDING_ENGINE.wire,
-                ImageHandoffPhase.PHASE_SUSPENDED.wire,
-                ImageHandoffPhase.CHECKING_MEMORY.wire,
-                -> ImageGenPhase.PREPARING_ENGINE
-                ImageHandoffPhase.RUNNING_IMAGE.wire -> {
-                    // Forward broadcast epoch if present; when absent (0L), NdGuardNpuLease's #329
-                    // epoch fence ensures delayed progress broadcasts never clobber a fenced :engine state.
-                    val progressEpoch = intent.getLongExtra(NdGuardNpuLease.JSON_KEY_EPOCH, 0L).coerceAtLeast(0L)
-                    NdGuardNpuLease.shared.syncFromRemoteProcess(
-                        remoteOwner = NpuTenant.IMAGE_DIT,
-                        remoteEpoch = progressEpoch,
-                    )
-                    ImageGenPhase.CREATING_IMAGE
-                }
-                ImageHandoffPhase.RESUMING_ENGINE.wire -> ImageGenPhase.REVIEWING_DETAILS
-                else -> ImageGenPhase.CREATING_IMAGE
+            val isUpscaleOnly = pending.isUpscaleOnly || jobId.startsWith("upscale4x_")
+            if (phaseWire == ImageHandoffPhase.RUNNING_IMAGE.wire) {
+                // Forward broadcast epoch if present; when absent (0L), NdGuardNpuLease's #329
+                // epoch fence ensures delayed progress broadcasts never clobber a fenced :engine state.
+                val progressEpoch = intent.getLongExtra(NdGuardNpuLease.JSON_KEY_EPOCH, 0L).coerceAtLeast(0L)
+                NdGuardNpuLease.shared.syncFromRemoteProcess(
+                    remoteOwner = NpuTenant.IMAGE_DIT,
+                    remoteEpoch = progressEpoch,
+                )
             }
+            // [B30 P0] Upscale-only jobs display their own inline "Upscaling 4×…" state via
+            // `upscalingImageRef` on the existing GeneratedImageResultCard — never overwrite
+            // `m.imageGenState` with a second "Creating image (step 0/1)..." card!
+            if (!shouldWriteProgressToMessageImageGenState(pending, jobId)) return
+
+            val uiPhase = resolveImageProgressPhase(phaseWire = phaseWire, isUpscaleJob = isUpscaleOnly)
 
             if (pending.messageId.isNotBlank()) {
                 val usingTaef2 = _ui.value.flux2Taef2PreviewEnabled && _ui.value.flux2Taef2Installed
@@ -1593,13 +1591,19 @@ internal class HarmonyCreativeMediaController(private val vm: HarmonyViewModel) 
                 }
                 val jobId = "upscale4x_${UUID.randomUUID().toString().take(8)}"
                 val stagedOut = File(outDir, "${jobId}.png")
+                val targetAspect = _ui.value.messages
+                    .firstOrNull { it.id == messageId }
+                    ?.generatedImageAspect
+                    ?.takeIf { it.isNotBlank() }
+                    ?: "1:1"
                 val deferred = CompletableDeferred<Intent>()
                 pendingEphemeralBatch = PendingEphemeralBatch(
                     jobId = jobId,
                     messageId = messageId,
-                    aspectRatio = "1:1",
+                    aspectRatio = targetAspect,
                     resultDeferred = deferred,
                     onProgress = { _, _, _, _, _ -> },
+                    isUpscaleOnly = true,
                 )
                 val intent = HarmonyEngineService.buildRunImageUpscaleIntent(
                     context = appContext,
@@ -1668,6 +1672,7 @@ internal class HarmonyCreativeMediaController(private val vm: HarmonyViewModel) 
                     }
                 } finally {
                     pendingEphemeralBatch = null
+                    updateAssistantMessage(messageId) { m -> clearImageGenStateForJob(m, jobId) }
                     _ui.update { it.copy(isImageHandoffActive = false, upscalingImageRef = null) }
                 }
             }
@@ -3003,4 +3008,37 @@ internal fun resolveImagePromptDraftingPolicy(
         includePromptDrafting = includeDrafting,
         enableMingPromptEnhance = enableMingEnhance,
     )
+}
+
+internal fun shouldWriteProgressToMessageImageGenState(
+    pending: PendingEphemeralBatch,
+    jobId: String,
+): Boolean {
+    if (pending.isUpscaleOnly || jobId.startsWith("upscale4x_")) return false
+    return pending.messageId.isNotBlank()
+}
+
+internal fun clearImageGenStateForJob(
+    message: ChatMessage,
+    jobId: String,
+): ChatMessage = if (message.imageGenState?.jobId == jobId) {
+    message.copy(imageGenState = null)
+} else {
+    message
+}
+
+internal fun resolveImageProgressPhase(
+    phaseWire: String,
+    isUpscaleJob: Boolean,
+): ImageGenPhase {
+    if (isUpscaleJob) return ImageGenPhase.UPSCALING_4X
+    return when (phaseWire) {
+        ImageHandoffPhase.SUSPENDING_ENGINE.wire,
+        ImageHandoffPhase.PHASE_SUSPENDED.wire,
+        ImageHandoffPhase.CHECKING_MEMORY.wire,
+        -> ImageGenPhase.PREPARING_ENGINE
+        ImageHandoffPhase.RUNNING_IMAGE.wire -> ImageGenPhase.CREATING_IMAGE
+        ImageHandoffPhase.RESUMING_ENGINE.wire -> ImageGenPhase.REVIEWING_DETAILS
+        else -> ImageGenPhase.CREATING_IMAGE
+    }
 }
