@@ -329,51 +329,30 @@ GPL, LGPL, AGPL, BUSL, or proprietary tracking/ad/analytics SDKs.
      guardrail code is 100% clean-room Apache-2.0 software with ZERO GPL-3.0,
      QFGPL-1.0, or CC BY-NC-ND code or databases bundled.
 
-12. v4.2.x / v5.0 Algorithmic & Technical Inspirations (Clean-Room Apache-2.0)
-   All algorithmic and systems references below are 100% clean-room Apache-2.0
-   re-implementations across `harmony-hexagon-v81` and `harmony-android` with
-   zero copied third-party code and zero GPL/AGPL/LGPL/BUSL/CC-BY-NC code:
-   - ashhart/HKV (HorizonKV v0.2.0–v0.9.0, MIT) — staggered KV refresh, layerwise
-     L4 spill, SBOX pruning, active `<think>` GC, AES-256-GCM AEAD + 0 ms
-     crypto-shred, append-only `.q4state` delta log, bounded `_L4FDPool`, and
-     zero-read-amp prefill inspiration
-   - IPADS-SAI/MobiInfer (Apache-2.0) — adaptive SpecMD (Least-Stale) speculative
-     decoding, single-pass fused BLOCK_PICK, HVX Bulk4 vgather/K64 prefetch,
-     2-bit k16/k32 HVX top-K, v85 12 MiB VTCM bootstrap, and 8 GB UFS O_DIRECT
-     per-layer floors inspiration
-   - IRIDIS — mobile off-Prime thermal affinity re-pinning with RLIMIT_NICE /
-     CAP_SYS_NICE guard, NDK `--gc-sections`/`--icf=safe` binary trimming, and
-     Adreno `clSetPerfHintQCOM` thermal step-down inspiration
-   - ik_llama.cpp (MIT) — sparse top-p/min-p sampling, DFlash-2 sparse verify,
-     and strict HTTP/JSON validation inspiration
-   - ggml-org/llama.cpp (MIT) — W8A8 DDR + `<512 B` strided output-burst 2D tile
-     cost model, 8 GB UFS zero-I/O harvest / `blk.39` pin, and strict HTTP
-     special-token / prompt-boundary hardening inspiration
-   - alibaba/MNN (Apache-2.0) — indirect `vmem`/`vmemu` live-`qf32` ELF hazard
-     check, speculative draft/budget guards, and ARM64 host math optimizations
-   - google-ai-edge/LiteRT-LM (Apache-2.0) — fail-closed checkpoint/rollback and
-     state corruption guard inspiration
-   - SuffixDecoding / FreeLong / DraftBridge — zero-malloc arena suffix decoding,
-     128K adaptive-stride anchor indexing, and neural-suffix draft merging
-   - sgl-project/sglang (Apache-2.0) — closed-`</think>` trailing-turn detection
-     for speculative/grammar state alignment inspiration
-   - NVIDIA/Model-Optimizer (Apache-2.0) — fail-closed DFlash-2 trained-vs-captured
-     tap-layer-ID validation inspiration
-   - ggml-org/whisper.cpp (MIT) — fail-closed non-finite/out-of-range audio float
-     metadata & CLI guard inspiration
-   - NexaAI (Apache-2.0) — strict OpenAI/Anthropic HTTP parameter &
-     `output_config.effort` parsing inspiration
-   - SalahAlHaismawi/nuqta-ocr (Apache-2.0) — ordinary Arabic Imla'i script
-     normalization (`H2`, strictly disabled on Sacred Quran Mushaf flows)
-   - Model Context Protocol (`2026-07-28` specification) & Ollama local API
-     interoperability — clean-room Android MCP client & loopback OpenAI-compatible
-     API with fail-closed auth and JSON depth/token hardening
+12. Android Client Standards, Clean-Room Inspirations & Cross-Repo References
+   All client inspirations below are 100% clean-room Apache-2.0 Kotlin
+   implementations inside `harmony-android` with zero copied third-party code
+   and zero GPL/AGPL/LGPL/BUSL/CC-BY-NC code:
    - NDGuard (`arXiv:2612.40881`, 2026, https://github.com/Shub-amG-upta/ndguard,
      MIT) — Shubham Gupta, Gagan Adithya Reddy, Aarav Muni, Pranav Gangwal,
      Aryama V Murthy, Priyesh Shukla, *NDGuard: Detecting and Fixing LLM Inference
      Nondeterminism on Edge NPUs* — clean-room research inspiration for Harmony's
      single-owner Hexagon NPU lease guard (`NdGuardNpuLease.kt`) and
      thermal/contention isolation (zero vendored code)
+   - SalahAlHaismawi/nuqta-ocr (Apache-2.0) — ordinary Arabic Imla'i script
+     normalization (`OrdinaryArabicScriptConverter`, `H2`, strictly disabled on
+     Sacred Quran Mushaf flows)
+   - Model Context Protocol (`2026-07-28` specification) & Ollama / OpenAI-compatible
+     local API interoperability — clean-room Android MCP client & loopback API with
+     fail-closed auth and JSON depth/token hardening
+   - Optional user-configured SearXNG HTTP JSON client interoperability —
+     clean-room HTTPS client supporting user-configured SearXNG instances (zero
+     SearXNG code embedded)
+   - Cross-Repository Attributions:
+     * Bare-metal C / Hexagon DSP engine algorithmic & systems references are
+       maintained in https://github.com/midhatn/harmony-hexagon-v81/blob/main/NOTICE
+     * Open-weight model & quantization provenance is maintained in
+       https://huggingface.co/MidhatN/Harmony-v5/blob/main/NOTICE
 
 ================================================================================
 COMMUNITY CONTRIBUTORS

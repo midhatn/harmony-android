@@ -813,9 +813,11 @@ class V301SecurityMcpPrivacyUnitTest {
         assertTrue("OkHttp bumped to 4.12.1", gradle.contains("com.squareup.okhttp3:okhttp:4.12.1"))
 
         val readme = resolveRepoFile("README.md").readText()
-        assertTrue("README pins MidhatN/Harmony-v4", readme.contains("MidhatN/Harmony-v4"))
-        assertTrue("README Image Generation Pack exact bytes pinned", readme.contains("4,668,816,318 B"))
-        assertTrue("README Voice Pack exact bytes pinned", readme.contains("1,410,759,168 B"))
+        assertTrue("README pins MidhatN/Harmony-v5", readme.contains("MidhatN/Harmony-v5"))
+        assertTrue("README retains read-only compat link to MidhatN/Harmony-v4", readme.contains("MidhatN/Harmony-v4"))
+        assertTrue("README Core Pack exact bytes pinned", readme.contains("21,186,596,060 B"))
+        assertTrue("README Image Generation Pack exact bytes pinned", readme.contains("4,629,285,822 B"))
+        assertTrue("README Voice Pack exact bytes pinned", readme.contains("360,994,326 B"))
 
         val deviceCatalog = resolveRepoFile("play-store/DEVICE_CATALOG_TARGETING.md").readText()
         assertTrue(deviceCatalog.contains("10,000 MiB"))
