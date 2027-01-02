@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.data
 
+import com.harmony.qwen4.ocr.QuranLookupVerse
 import com.harmony.qwen4.ocr.QuranVerifyEndpointClient
 import com.harmony.qwen4.ocr.QuranVerifyResult
 import com.harmony.qwen4.ocr.QuranVerifyStatus
 import com.harmony.qwen4.ocr.QuranWordDiff
+import com.harmony.qwen4.quran.QuranMetadataCatalog
+import com.harmony.qwen4.quran.QuranWordSpanMapper
+import com.harmony.qwen4.quran.TilawaPassage
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 
 /**
  * 1-tap composer Reasoning budget presets wired to Harmony / OpenAI payloads.
@@ -542,6 +547,7 @@ object QuranQuoteGuard {
 
     const val ORNATE_OPEN: Char = '\uFD3F'  // ﴿
     const val ORNATE_CLOSE: Char = '\uFD3E' // ﴾
+    const val AYAH_END_MARK: Char = '\u06DD' // ۝
     private const val CODE_FENCE: String = "```"
 
     /**
@@ -559,6 +565,37 @@ object QuranQuoteGuard {
         }
         return false
     }
+
+    /**
+     * O(N) check for any bare `۝` (`U+06DD`) NOT immediately followed by an Arabic-Indic (`٠-٩`)
+     * or ASCII (`0-9`) digit outside fenced code blocks (`B12a`).
+     */
+    fun containsBareAyahEndMarker(text: CharSequence): Boolean {
+        val n = text.length
+        var inFence = false
+        var i = 0
+        while (i < n) {
+            if (i + 2 < n && text[i] == '`' && text[i + 1] == '`' && text[i + 2] == '`') {
+                inFence = !inFence
+                i += 3
+                continue
+            }
+            if (!inFence && text[i] == AYAH_END_MARK) {
+                val next = if (i + 1 < n) text[i + 1] else '\u0000'
+                val hasDigit = next in '\u0660'..'\u0669' || next in '0'..'9'
+                if (!hasDigit) return true
+            }
+            i++
+        }
+        return false
+    }
+
+    /**
+     * Unified O(N) trigger for [verifyAndGuardAssistantOutput]: runs whenever assistant output
+     * contains ornate `﴿...﴾` quotes OR bare unnumbered `۝` end-of-ayah circles.
+     */
+    fun needsGuard(text: CharSequence): Boolean =
+        containsOrnateQuranQuotes(text) || containsBareAyahEndMarker(text)
 
     /**
      * Extracts all `﴿...﴾` Quran quote spans outside triple-backtick fenced code blocks.
@@ -714,7 +751,7 @@ object QuranQuoteGuard {
         verifyQuote: suspend (String) -> QuranVerifyResult,
     ): QuranQuoteGuardResult {
         val extracted = extractOrnateQuotes(assistantOutput)
-        if (extracted.isEmpty()) {
+        if (extracted.isEmpty() && !containsBareAyahEndMarker(assistantOutput)) {
             return QuranQuoteGuardResult(outputText = assistantOutput, quoteCount = 0)
         }
 
@@ -878,15 +915,256 @@ object QuranQuoteGuard {
         if (cursor < assistantOutput.length) {
             sb.append(assistantOutput, cursor, assistantOutput.length)
         }
+        val afterOrnate = sb.toString()
 
+        // B12a: Catch any remaining bare hollow `۝` (U+06DD with zero digits after it) outside
+        // fenced code blocks and ornate `﴿...﴾` spans, verify the preceding verse segment against
+        // `/v1/harmony/quran/verify`, snap to canonical Hafs Uthmani + `۝١..۝٢٥٥`, or strip empty `۝`!
+        if (!containsBareAyahEndMarker(afterOrnate)) {
+            return QuranQuoteGuardResult(
+                outputText = afterOrnate,
+                quoteCount = extracted.size,
+                verifiedExactCount = verifiedExact,
+                repairedCount = repaired,
+                unverifiedCount = unverified,
+                verifierUnavailable = verifierUnavailable,
+                modified = modified,
+                quotes = guardedQuotes,
+            )
+        }
+
+        val bareRes = guardBareAyahEndMarkers(
+            text = afterOrnate,
+            annotateExactMatches = annotateExactMatches,
+            verifyQuote = verifyQuote,
+        )
         return QuranQuoteGuardResult(
-            outputText = sb.toString(),
-            quoteCount = extracted.size,
+            outputText = bareRes.outputText,
+            quoteCount = extracted.size + bareRes.quoteCount,
+            verifiedExactCount = verifiedExact + bareRes.verifiedExactCount,
+            repairedCount = repaired + bareRes.repairedCount,
+            unverifiedCount = unverified + bareRes.unverifiedCount,
+            verifierUnavailable = verifierUnavailable || bareRes.verifierUnavailable,
+            modified = modified || bareRes.modified,
+            quotes = guardedQuotes + bareRes.quotes,
+        )
+    }
+
+    private suspend fun guardBareAyahEndMarkers(
+        text: String,
+        annotateExactMatches: Boolean,
+        verifyQuote: suspend (String) -> QuranVerifyResult,
+    ): QuranQuoteGuardResult {
+        val n = text.length
+        val skipMask = BooleanArray(n)
+        // Mark triple-backtick code fences
+        run {
+            var inside = false
+            var i = 0
+            while (i < n) {
+                if (text.startsWith(CODE_FENCE, startIndex = i)) {
+                    for (k in i until (i + CODE_FENCE.length).coerceAtMost(n)) skipMask[k] = true
+                    inside = !inside
+                    i += CODE_FENCE.length
+                } else {
+                    if (inside) skipMask[i] = true
+                    i++
+                }
+            }
+        }
+        // Mark already-verified ornate `﴿...﴾` spans
+        for (q in extractOrnateQuotes(text)) {
+            for (k in q.startIndex until q.endIndexExclusive.coerceAtMost(n)) skipMask[k] = true
+        }
+
+        val barePositions = mutableListOf<Int>()
+        for (i in 0 until n) {
+            if (!skipMask[i] && text[i] == AYAH_END_MARK) {
+                val next = if (i + 1 < n) text[i + 1] else '\u0000'
+                val hasDigit = next in '\u0660'..'\u0669' || next in '0'..'9'
+                if (!hasDigit) barePositions += i
+            }
+        }
+        if (barePositions.isEmpty()) {
+            return QuranQuoteGuardResult(outputText = text, quoteCount = 0)
+        }
+
+        val out = StringBuilder(n + barePositions.size * 32)
+        var cursor = 0
+        var verifiedExact = 0
+        var repaired = 0
+        var unverified = 0
+        var verifierUnavailable = false
+        val guardedQuotes = ArrayList<QuranGuardedQuote>(barePositions.size)
+
+        var runSurah = 0
+        var runStartAyah = 0
+        var runEndAyah = 0
+        var runPage = 0
+        var runHadRepair = false
+
+        fun flushVerifiedRunBadge() {
+            if (runSurah > 0 && runStartAyah > 0 && (annotateExactMatches || runHadRepair)) {
+                val refStr = if (runEndAyah > runStartAyah) {
+                    "$runSurah:$runStartAyah-$runEndAyah"
+                } else {
+                    "$runSurah:$runStartAyah"
+                }
+                val label = if (runPage > 0) "$refStr · p.$runPage" else refStr
+                out.append(" [✓ ").append(label).append(']')
+            }
+            runSurah = 0
+            runStartAyah = 0
+            runEndAyah = 0
+            runPage = 0
+            runHadRepair = false
+        }
+
+        for (idx in barePositions.indices) {
+            val markIdx = barePositions[idx]
+            if (markIdx < cursor) continue
+
+            // Find the start of the candidate verse segment strictly between [cursor, markIdx)
+            var segStart = markIdx
+            while (segStart > cursor) {
+                val ch = text[segStart - 1]
+                if (ch == '\n' || ch == '\r' || ch == ORNATE_CLOSE || ch == ']' || ch == ':') break
+                segStart--
+            }
+            // Skip leading whitespace and lightweight markdown list/quote/bold prefixes
+            var contentStart = segStart
+            while (contentStart < markIdx) {
+                val ch = text[contentStart]
+                if (ch == ' ' || ch == '\t' || ch == '>' || ch == '-' || ch == '*' || ch == '•') {
+                    contentStart++
+                } else {
+                    break
+                }
+            }
+            var contentEnd = markIdx
+            while (contentEnd > contentStart && (text[contentEnd - 1].isWhitespace() || text[contentEnd - 1] == '*')) {
+                contentEnd--
+            }
+
+            val prefixBeforeSeg = text.substring(cursor, contentStart)
+            // If there is substantive prose/newline separating from an earlier verified run, flush its badge first
+            val hasSubstantiveSeparator = prefixBeforeSeg.any { !it.isWhitespace() && it != '*' } ||
+                prefixBeforeSeg.count { it == '\n' } >= 2
+            if (hasSubstantiveSeparator) {
+                flushVerifiedRunBadge()
+            }
+            out.append(prefixBeforeSeg)
+
+            val candidate = text.substring(contentStart, contentEnd).trim()
+            if (candidate.length < 3) {
+                // Stray bare `۝` with no verse preceding it -> strip hollow circle cleanly
+                cursor = markIdx + 1
+                continue
+            }
+
+            val verifyRes = try {
+                verifyQuote(candidate)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                QuranVerifyResult(
+                    status = QuranVerifyStatus.UNAVAILABLE,
+                    endpointAvailable = false,
+                    dbLoaded = false,
+                    error = t.message ?: t.javaClass.simpleName,
+                )
+            }
+
+            val vk = verifyRes.effectiveVerseKey()
+            val parsedSurah = verifyRes.surah.takeIf { it > 0 }
+                ?: vk.substringBefore(':', "").toIntOrNull()
+                ?: 0
+            val parsedAyah = verifyRes.ayahStart.takeIf { it > 0 }
+                ?: vk.substringAfter(':', "").substringBefore('-').toIntOrNull()
+                ?: 0
+            val page = verifyRes.effectiveMadaniPage()
+
+            if (
+                (verifyRes.status == QuranVerifyStatus.EXACT_MATCH || verifyRes.status == QuranVerifyStatus.VERIFIED_WITH_CORRECTIONS) &&
+                verifyRes.canonicalUthmani.isNotBlank()
+            ) {
+                val canonical = verifyRes.canonicalUthmani.trim()
+                val marker = if (parsedAyah > 0) QuranWordSpanMapper.formatAyahEndMarker(parsedAyah) else ""
+                if (runSurah > 0 && (parsedSurah != runSurah || parsedAyah < runEndAyah)) {
+                    flushVerifiedRunBadge()
+                }
+                out.append(canonical).append(marker)
+                if (verifyRes.status == QuranVerifyStatus.EXACT_MATCH) {
+                    verifiedExact++
+                } else {
+                    repaired++
+                    runHadRepair = true
+                }
+                if (parsedSurah > 0 && parsedAyah > 0) {
+                    if (runSurah == 0) {
+                        runSurah = parsedSurah
+                        runStartAyah = parsedAyah
+                        runEndAyah = parsedAyah
+                        runPage = page
+                    } else {
+                        runEndAyah = maxOf(runEndAyah, parsedAyah)
+                        if (runPage <= 0 && page > 0) runPage = page
+                    }
+                }
+                guardedQuotes += QuranGuardedQuote(
+                    originalInnerText = candidate,
+                    finalInnerText = canonical,
+                    verdict = if (verifyRes.status == QuranVerifyStatus.EXACT_MATCH) {
+                        QuranQuoteVerdict.VERIFIED_EXACT
+                    } else {
+                        QuranQuoteVerdict.REPAIRED_TO_CANONICAL
+                    },
+                    verseKey = vk,
+                    madaniPage = page,
+                    wordDiffs = verifyRes.wordDiffs,
+                )
+            } else {
+                flushVerifiedRunBadge()
+                unverified++
+                if (verifyRes.status == QuranVerifyStatus.UNAVAILABLE) {
+                    verifierUnavailable = true
+                }
+                // Keep candidate text but NEVER leave an empty hollow `۝` circle on screen!
+                out.append(candidate)
+                val verdict = when (verifyRes.status) {
+                    QuranVerifyStatus.AMBIGUOUS -> QuranQuoteVerdict.UNVERIFIED_AMBIGUOUS
+                    QuranVerifyStatus.NOT_QURAN -> QuranQuoteVerdict.UNVERIFIED_NOT_QURAN
+                    else -> QuranQuoteVerdict.UNVERIFIED_VERIFIER_UNAVAILABLE
+                }
+                val tag = when (verifyRes.status) {
+                    QuranVerifyStatus.AMBIGUOUS -> " [⚠ Unverified Quran quote: ambiguous match — verify verse reference]"
+                    QuranVerifyStatus.NOT_QURAN -> " [⚠ Unverified Quran quote: does not match canonical Hafs Uthmani]"
+                    else -> " [⚠ Unverified — offline Quran verifier unavailable]"
+                }
+                out.append(tag)
+                guardedQuotes += QuranGuardedQuote(
+                    originalInnerText = candidate,
+                    finalInnerText = candidate,
+                    verdict = verdict,
+                    note = verifyRes.error,
+                )
+            }
+
+            // Advance cursor past the bare `۝` (and any trailing bold asterisks right after it)
+            cursor = markIdx + 1
+        }
+        flushVerifiedRunBadge()
+        if (cursor < n) {
+            out.append(text, cursor, n)
+        }
+        return QuranQuoteGuardResult(
+            outputText = out.toString(),
+            quoteCount = guardedQuotes.size,
             verifiedExactCount = verifiedExact,
             repairedCount = repaired,
             unverifiedCount = unverified,
             verifierUnavailable = verifierUnavailable,
-            modified = modified,
+            modified = true,
             quotes = guardedQuotes,
         )
     }
@@ -922,4 +1200,141 @@ object QuranQuoteGuard {
             endExclusive = closeIdx + 1,
         )
     }
+}
+
+/**
+ * Deterministic `hqur_v1` chat grounding helper (`B12a`): detects explicit Surah/Ayah requests
+ * (e.g., `سورة الإخلاص`, `آية الكرسي`, `Surah Al-Fatihah`, `2:255`) and looks up canonical Hafs
+ * Uthmani text + exact Arabic-Indic `۝١..۝٢٥٥` markers from local `/v1/harmony/quran/lookup`
+ * before generation so Qwen4 receives 100% verbatim reference verses on turn 1.
+ */
+object QuranChatGrounder {
+
+    private const val MAX_PASSAGES_PER_PROMPT = 4
+    private const val MAX_TOTAL_AYAHS_PER_PROMPT = 25
+    private const val MAX_FULL_SURAH_AYAHS = 15
+    private const val LONG_SURAH_PREVIEW_AYAHS = 5
+
+    private val AYAT_AL_KURSI_RE = Regex(
+        """(?i)(?:آي(?:ة|ه)\s+الكرسي|اي(?:ة|ه)\s+الكرسي|\bayat(?:ul|\s+al)?[-\s]?kursi\b|\bverse\s+of\s+the\s+throne\b)""",
+    )
+    private val NUMERIC_REF_RE = Regex("""\b(\d{1,3})\s*:\s*(\d{1,3})(?:\s*[-–—]\s*(\d{1,3}))?\b""")
+    private val AR_SURAH_RE = Regex("""(?:سورة|سوره)\s+([\u0600-\u06FF\u0670]+(?:\s+[\u0600-\u06FF\u0670]+)?)""")
+    private val EN_SURAH_RE = Regex("""(?i)\bsurah?\s+([A-Za-z][A-Za-z'\-’]*(?:\s+[A-Za-z][A-Za-z'\-’]*)?)""")
+
+    fun extractRequestedPassages(userPrompt: String): List<TilawaPassage> {
+        val raw = userPrompt.trim()
+        if (raw.isEmpty()) return emptyList()
+        val norm = QuranWordSpanMapper.normalizeArabicDigits(raw)
+        val found = LinkedHashSet<TilawaPassage>()
+
+        // 1. Famous named verse: Ayat al-Kursi (2:255)
+        if (AYAT_AL_KURSI_RE.containsMatchIn(norm)) {
+            found += TilawaPassage(2, 255, 255)
+        }
+
+        // 2. Explicit numeric refs (e.g. 2:255, 112:1-4, 36:1-5)
+        for (m in NUMERIC_REF_RE.findAll(norm)) {
+            val s = m.groupValues[1].toIntOrNull() ?: continue
+            val a1 = m.groupValues[2].toIntOrNull() ?: continue
+            val a2 = m.groupValues[3].toIntOrNull() ?: a1
+            val meta = QuranMetadataCatalog.surahOrNull(s) ?: continue
+            if (a1 in 1..meta.ayahCount && a2 >= a1) {
+                val cappedEnd = minOf(a2, meta.ayahCount, a1 + MAX_FULL_SURAH_AYAHS - 1)
+                found += TilawaPassage(s, a1, cappedEnd)
+            }
+            if (found.size >= MAX_PASSAGES_PER_PROMPT) break
+        }
+
+        // 3. Arabic `سورة <name>` mentions
+        if (found.size < MAX_PASSAGES_PER_PROMPT) {
+            for (m in AR_SURAH_RE.findAll(norm)) {
+                val rawCand = m.groupValues[1].trim()
+                val words = rawCand.split(Regex("\\s+"))
+                val meta = (if (words.size >= 2) QuranWordSpanMapper.findSurahByName("${words[0]} ${words[1]}") else null)
+                    ?: QuranWordSpanMapper.findSurahByName(words[0])
+                if (meta != null) {
+                    val end = if (meta.ayahCount <= MAX_FULL_SURAH_AYAHS) meta.ayahCount else minOf(LONG_SURAH_PREVIEW_AYAHS, meta.ayahCount)
+                    found += TilawaPassage(meta.number, 1, end)
+                    if (found.size >= MAX_PASSAGES_PER_PROMPT) break
+                }
+            }
+        }
+
+        // 4. English `Surah <name>` mentions
+        if (found.size < MAX_PASSAGES_PER_PROMPT) {
+            for (m in EN_SURAH_RE.findAll(norm)) {
+                val rawCand = m.groupValues[1].trim().trimEnd('.', ',', '?', '!', ':', ';')
+                val words = rawCand.split(Regex("\\s+"))
+                val meta = (if (words.size >= 2) QuranWordSpanMapper.findSurahByName("${words[0]} ${words[1]}") else null)
+                    ?: QuranWordSpanMapper.findSurahByName(words[0])
+                if (meta != null) {
+                    val end = if (meta.ayahCount <= MAX_FULL_SURAH_AYAHS) meta.ayahCount else minOf(LONG_SURAH_PREVIEW_AYAHS, meta.ayahCount)
+                    found += TilawaPassage(meta.number, 1, end)
+                    if (found.size >= MAX_PASSAGES_PER_PROMPT) break
+                }
+            }
+        }
+
+        // Enforce total ayah budget cleanly
+        val out = mutableListOf<TilawaPassage>()
+        var totalAyahs = 0
+        for (p in found) {
+            val count = (p.toAyah - p.fromAyah + 1).coerceAtLeast(1)
+            if (totalAyahs + count > MAX_TOTAL_AYAHS_PER_PROMPT) continue
+            out += p
+            totalAyahs += count
+        }
+        return out
+    }
+
+    suspend fun buildDeterministicGroundingBlock(
+        userPrompt: String,
+        client: QuranVerifyEndpointClient,
+        port: Int,
+        apiKey: String = "",
+    ): String {
+        val passages = extractRequestedPassages(userPrompt)
+        if (passages.isEmpty()) return ""
+        val blocks = mutableListOf<String>()
+        for (p in passages) {
+            val res = try {
+                client.lookupAyah(
+                    surah = p.surah,
+                    ayah = p.fromAyah,
+                    ayahEnd = p.toAyah,
+                    port = port,
+                    apiKey = apiKey,
+                )
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                continue
+            }
+            if (!res.ok || res.verses.isEmpty()) continue
+            val meta = QuranMetadataCatalog.surahOrNull(p.surah)
+            val header = if (meta != null) {
+                "Surah ${meta.number} (${meta.nameArabic} / ${meta.nameEnglish}, ${p.displayRef}):"
+            } else {
+                "Passage ${p.displayRef}:"
+            }
+            val joined = formatCanonicalVersesWithMarkers(res.verses)
+            blocks += "$header\n$joined"
+        }
+        if (blocks.isEmpty()) return ""
+        return buildString {
+            appendLine("<verified_quran_reference source=\"hqur_v1\">")
+            appendLine("Canonical Hafs Uthmani text from local offline hqur_v1 database. Copy verses 100% verbatim inside ﴿...﴾ with exact Arabic-Indic ayah numbers inside ۝ (e.g. ۝١, ۝٢, ۝٢٥٥). NEVER alter any letter/diacritic and NEVER emit an empty bare ۝ without its ayah number:")
+            for (b in blocks) {
+                appendLine(b)
+            }
+            append("</verified_quran_reference>")
+        }
+    }
+
+    internal fun formatCanonicalVersesWithMarkers(verses: List<QuranLookupVerse>): String =
+        verses.joinToString(" ") { v ->
+            val marker = if (v.ayah > 0) QuranWordSpanMapper.formatAyahEndMarker(v.ayah) else ""
+            "${v.textUthmani.trim()}$marker"
+        }
 }

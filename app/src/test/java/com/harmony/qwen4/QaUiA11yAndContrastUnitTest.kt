@@ -192,11 +192,12 @@ class QaUiA11yAndContrastUnitTest {
         assertTrue(arabicWithBareMath.startsWith("النتيجة هي "))
 
         val latexMath = buildInlineMarkdown("""المعادلة \(a + b = c\) صحيحة""", Color.Gray, Color.Cyan).text
-        assertTrue(latexMath.contains("""$lri\(a + b = c\)$pdi"""))
+        assertTrue(latexMath.contains("${lri}a + b = c$pdi"))
+        assertFalse("Raw LaTeX delimiters must be stripped", latexMath.contains("\\(") || latexMath.contains("\\)"))
 
-        // Currency must NOT be treated as inline math
+        // Pure English currency must NOT be altered with stray LRI/PDI
         val currency = buildInlineMarkdown("Costs \$50 and \$100 today", Color.Gray, Color.Cyan).text
-        assertFalse("Currency spans must not be altered with LRI/PDI", currency.contains(lri))
+        assertFalse("Pure English currency spans must not be altered with LRI/PDI", currency.contains(lri))
     }
 
     @Test

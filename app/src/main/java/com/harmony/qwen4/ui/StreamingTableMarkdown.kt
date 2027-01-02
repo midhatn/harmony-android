@@ -20,6 +20,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
@@ -33,6 +34,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
@@ -488,6 +490,75 @@ internal fun computeTableColumnWidthsDp(
 }
 
 /**
+ * Detects whether a GFM table is predominantly Arabic/RTL so Arabic tables always lay out Column 1
+ * on the RIGHT edge and start horizontal scrolling from the right even when the app UI is English.
+ */
+internal fun isArabicDominantTable(
+    headers: List<String>,
+    rows: List<List<String>>,
+): Boolean {
+    var arabicLetters = 0
+    var latinLetters = 0
+    var firstHeaderRtl: Boolean? = null
+    fun tally(cell: String, checkFirst: Boolean) {
+        if (checkFirst && firstHeaderRtl == null && cell.isNotBlank()) {
+            var i = 0
+            while (i < cell.length) {
+                val cp = Character.codePointAt(cell, i)
+                when (Character.getDirectionality(cp)) {
+                    Character.DIRECTIONALITY_RIGHT_TO_LEFT,
+                    Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC,
+                    -> {
+                        firstHeaderRtl = true
+                        break
+                    }
+                    Character.DIRECTIONALITY_LEFT_TO_RIGHT -> {
+                        firstHeaderRtl = false
+                        break
+                    }
+                }
+                i += Character.charCount(cp)
+            }
+        }
+        var i = 0
+        while (i < cell.length) {
+            val cp = Character.codePointAt(cell, i)
+            if (Character.getDirectionality(cp) == Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC &&
+                Character.isLetter(cp)
+            ) {
+                arabicLetters++
+            } else if (cp in 'A'.code..'Z'.code || cp in 'a'.code..'z'.code) {
+                latinLetters++
+            }
+            i += Character.charCount(cp)
+        }
+    }
+    for (h in headers) tally(h, checkFirst = true)
+    for (r in rows.take(8)) {
+        for (c in r) tally(c, checkFirst = false)
+    }
+    if (arabicLetters == 0) return false
+    return (firstHeaderRtl == true && arabicLetters >= 2) || arabicLetters >= latinLetters
+}
+
+internal fun resolveTableLayoutDirection(
+    headers: List<String>,
+    rows: List<List<String>>,
+    outerDirection: LayoutDirection,
+): LayoutDirection {
+    if (isArabicDominantTable(headers, rows)) return LayoutDirection.Rtl
+    val hasAnyLatin = headers.any { it.any { c -> c in 'A'..'Z' || c in 'a'..'z' } } ||
+        rows.take(8).any { r -> r.any { it.any { c -> c in 'A'..'Z' || c in 'a'..'z' } } }
+    val hasAnyArabic = headers.any {
+        it.any { c -> Character.getDirectionality(c) == Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC }
+    } || rows.take(8).any { r ->
+        r.any { it.any { c -> Character.getDirectionality(c) == Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC } }
+    }
+    if (hasAnyLatin && !hasAnyArabic) return LayoutDirection.Ltr
+    return outerDirection
+}
+
+/**
  * Stable, zero-twitch GFM table renderer with `@Immutable` [ImmutableMarkdownTableData] parameters
  * (fully Compose-skippable!), parsed inline Markdown (`**bold**`, `*italic*`, `` `code` ``),
  * dynamic column widths, explicit-width header & row dividers, and horizontal scroll edge affordance.
@@ -505,7 +576,10 @@ fun ZeroTwitchMarkdownTable(
     val rows = tableData.rows
     val colCount = tableData.colCount
     val fontScale = LocalDensity.current.fontScale
-    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val outerDir = LocalLayoutDirection.current
+    val tableDir = remember(tableData, outerDir) {
+        resolveTableLayoutDirection(headers, rows.map { it.cells }, outerDir)
+    }
     val colWidthsDp = remember(tableData, colCount, fontScale) {
         computeTableColumnWidthsDp(headers, rows.map { it.cells }, colCount, fontScale)
     }
@@ -515,124 +589,137 @@ fun ZeroTwitchMarkdownTable(
     }
     val scrollState = rememberScrollState()
 
-    Surface(
-        color = tableBg,
-        shape = RoundedCornerShape(10.dp),
-        modifier = modifier
-            .fillMaxWidth()
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(10.dp)),
-    ) {
-        Box(modifier = Modifier.fillMaxWidth()) {
-            Column(
-                modifier = Modifier
-                    .horizontalScroll(scrollState)
-                    .padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(colSpacingDp.dp),
-                    modifier = Modifier.heightIn(min = 24.dp),
+    CompositionLocalProvider(LocalLayoutDirection provides tableDir) {
+        val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+        Surface(
+            color = tableBg,
+            shape = RoundedCornerShape(10.dp),
+            modifier = modifier
+                .fillMaxWidth()
+                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(10.dp)),
+        ) {
+            Box(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier
+                        .horizontalScroll(scrollState)
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    for (c in 0 until colCount) {
-                        val cellText = headers.getOrElse(c) { "" }
-                        val annotatedHeader = remember(cellText, inlineCodeBg, inlineCodeFg) {
-                            buildInlineMarkdown(cellText, inlineCodeBg, inlineCodeFg)
-                        }
-                        Text(
-                            text = annotatedHeader,
-                            style = MaterialTheme.typography.labelMedium.copy(textDirection = TextDirection.Content),
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.width(colWidthsDp[c].dp),
-                        )
-                    }
-                }
-                // Explicit totalTableWidth prevents 0px collapse inside horizontalScroll!
-                Spacer(
-                    Modifier
-                        .width(totalTableWidth)
-                        .height(1.dp)
-                        .background(MaterialTheme.colorScheme.outline),
-                )
-                rows.forEachIndexed { rowIdx, rowHolder ->
-                    key(rowIdx) {
-                        val row = rowHolder.cells
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(colSpacingDp.dp),
-                            modifier = Modifier.heightIn(min = 22.dp),
-                        ) {
-                            for (c in 0 until colCount) {
-                                val cell = row.getOrElse(c) { "" }
-                                val annotatedCell = remember(cell, inlineCodeBg, inlineCodeFg) {
-                                    buildInlineMarkdown(cell, inlineCodeBg, inlineCodeFg)
-                                }
-                                Text(
-                                    text = annotatedCell,
-                                    style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Content),
-                                    modifier = Modifier.width(colWidthsDp[c].dp),
-                                )
-                            }
-                        }
-                        if (rowIdx < rows.lastIndex) {
-                            Spacer(
-                                Modifier
-                                    .width(totalTableWidth)
-                                    .height(0.5.dp)
-                                    .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
-                            )
-                        }
-                    }
-                }
-                if (trailingLine.isNotBlank()) {
-                    val tailCells = remember(trailingLine) {
-                        MarkdownParser.splitTableRow(trailingLine)
-                    }
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(colSpacingDp.dp),
-                        modifier = Modifier
-                            .heightIn(min = 22.dp)
-                            .padding(top = 2.dp),
+                        modifier = Modifier.heightIn(min = 24.dp),
                     ) {
                         for (c in 0 until colCount) {
-                            val cell = tailCells.getOrElse(c) { "" }
+                            val cellText = headers.getOrElse(c) { "" }
+                            val annotatedHeader = remember(cellText, inlineCodeBg, inlineCodeFg, isRtl) {
+                                buildInlineMarkdown(cellText, inlineCodeBg, inlineCodeFg, inRtlContext = isRtl)
+                            }
                             Text(
-                                text = buildInlineMarkdown(
-                                    raw = cell,
-                                    inlineCodeBg = inlineCodeBg,
-                                    inlineCodeFg = inlineCodeFg,
-                                    isStreamingTail = true,
+                                text = annotatedHeader,
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    textDirection = TextDirection.Content,
+                                    textAlign = TextAlign.Start,
                                 ),
-                                style = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Content),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.width(colWidthsDp[c].dp),
                             )
                         }
                     }
-                }
-            }
-            if (scrollState.canScrollForward) {
-                Box(
-                    modifier = Modifier
-                        .matchParentSize()
-                        .drawBehind {
-                            val fadeW = 24.dp.toPx().coerceAtMost(size.width)
-                            val startX = if (isRtl) 0f else (size.width - fadeW)
-                            val colors = if (isRtl) {
-                                listOf(tableBg.copy(alpha = 0.92f), Color.Transparent)
-                            } else {
-                                listOf(Color.Transparent, tableBg.copy(alpha = 0.92f))
+                    // Explicit totalTableWidth prevents 0px collapse inside horizontalScroll!
+                    Spacer(
+                        Modifier
+                            .width(totalTableWidth)
+                            .height(1.dp)
+                            .background(MaterialTheme.colorScheme.outline),
+                    )
+                    rows.forEachIndexed { rowIdx, rowHolder ->
+                        key(rowIdx) {
+                            val row = rowHolder.cells
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(colSpacingDp.dp),
+                                modifier = Modifier.heightIn(min = 22.dp),
+                            ) {
+                                for (c in 0 until colCount) {
+                                    val cell = row.getOrElse(c) { "" }
+                                    val annotatedCell = remember(cell, inlineCodeBg, inlineCodeFg, isRtl) {
+                                        buildInlineMarkdown(cell, inlineCodeBg, inlineCodeFg, inRtlContext = isRtl)
+                                    }
+                                    Text(
+                                        text = annotatedCell,
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            textDirection = TextDirection.Content,
+                                            textAlign = TextAlign.Start,
+                                        ),
+                                        modifier = Modifier.width(colWidthsDp[c].dp),
+                                    )
+                                }
                             }
-                            drawRect(
-                                brush = Brush.horizontalGradient(
-                                    colors = colors,
-                                    startX = startX,
-                                    endX = startX + fadeW,
-                                ),
-                                topLeft = Offset(startX, 0f),
-                                size = Size(fadeW, size.height),
-                            )
-                        },
-                )
+                            if (rowIdx < rows.lastIndex) {
+                                Spacer(
+                                    Modifier
+                                        .width(totalTableWidth)
+                                        .height(0.5.dp)
+                                        .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+                                )
+                            }
+                        }
+                    }
+                    if (trailingLine.isNotBlank()) {
+                        val tailCells = remember(trailingLine) {
+                            MarkdownParser.splitTableRow(trailingLine)
+                        }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(colSpacingDp.dp),
+                            modifier = Modifier
+                                .heightIn(min = 22.dp)
+                                .padding(top = 2.dp),
+                        ) {
+                            for (c in 0 until colCount) {
+                                val cell = tailCells.getOrElse(c) { "" }
+                                Text(
+                                    text = buildInlineMarkdown(
+                                        raw = cell,
+                                        inlineCodeBg = inlineCodeBg,
+                                        inlineCodeFg = inlineCodeFg,
+                                        isStreamingTail = true,
+                                        inRtlContext = isRtl,
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        textDirection = TextDirection.Content,
+                                        textAlign = TextAlign.Start,
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.width(colWidthsDp[c].dp),
+                                )
+                            }
+                        }
+                    }
+                }
+                if (scrollState.canScrollForward) {
+                    Box(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .drawBehind {
+                                val fadeW = 24.dp.toPx().coerceAtMost(size.width)
+                                val startX = if (isRtl) 0f else (size.width - fadeW)
+                                val colors = if (isRtl) {
+                                    listOf(tableBg.copy(alpha = 0.92f), Color.Transparent)
+                                } else {
+                                    listOf(Color.Transparent, tableBg.copy(alpha = 0.92f))
+                                }
+                                drawRect(
+                                    brush = Brush.horizontalGradient(
+                                        colors = colors,
+                                        startX = startX,
+                                        endX = startX + fadeW,
+                                    ),
+                                    topLeft = Offset(startX, 0f),
+                                    size = Size(fadeW, size.height),
+                                )
+                            },
+                    )
+                }
             }
         }
     }

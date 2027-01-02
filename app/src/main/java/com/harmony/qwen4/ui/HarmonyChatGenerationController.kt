@@ -40,6 +40,7 @@ import com.harmony.qwen4.data.MemoryPromptComposer
 import com.harmony.qwen4.data.NetworkMonitor
 import com.harmony.qwen4.data.NetworkStatus
 import com.harmony.qwen4.data.Personalization
+import com.harmony.qwen4.data.QuranChatGrounder
 import com.harmony.qwen4.data.QuranQuoteGuard
 import com.harmony.qwen4.data.RepetitionLoopBreaker
 import com.harmony.qwen4.data.ResponseStyle
@@ -2485,6 +2486,38 @@ internal class HarmonyChatGenerationController(private val vm: HarmonyViewModel)
                         finalWireMsgs = mutableWire
                     }
 
+                    // B12a: Deterministic `hqur_v1` chat grounding for explicit Surah/Ayah prompts
+                    // (O(1) zero-overhead skip on non-Quran turns; preserves `.q4pc` prefix cache!)
+                    if (
+                        endpoint.mode == EndpointMode.LOCAL_NPU &&
+                        _ui.value.telemetry.running &&
+                        QuranChatGrounder.extractRequestedPassages(latestUserPrompt).isNotEmpty()
+                    ) {
+                        val curQState = _ui.value
+                        val quranGrounding = QuranChatGrounder.buildDeterministicGroundingBlock(
+                            userPrompt = latestUserPrompt,
+                            client = quranVerifyClient,
+                            port = curQState.port,
+                            apiKey = effectiveLocalServiceApiKey(curQState),
+                        )
+                        if (quranGrounding.isNotBlank()) {
+                            finalWireMsgs = appendTailNoteToLastUserWireMessage(finalWireMsgs, quranGrounding)
+                        }
+                    }
+
+                    // B25: Multi-turn script-switch language guard (0 tokens & 0 `.q4pc` cache impact
+                    // on same-language turns; triggers strictly when user switches AR <-> EN cleanly!)
+                    val langSwitchNote = buildLanguageSwitchDirectiveIfNeeded(
+                        promptHistory = promptHistory,
+                        latestUserPrompt = latestUserPrompt,
+                    )
+                    if (!langSwitchNote.isNullOrBlank()) {
+                        finalWireMsgs = appendTailNoteToLastUserWireMessage(
+                            finalWireMsgs,
+                            "[Language instruction: $langSwitchNote]",
+                        )
+                    }
+
                     // [P0-1] Final hard prompt-window enforcement right before wire serialization so
                     // total prompt tokens NEVER exceed maxContextTokens - reserveOutputTokens (even after
                     // tool schemas, OCR grounding, Quran verification, or web-research injection!).
@@ -2841,8 +2874,12 @@ internal class HarmonyChatGenerationController(private val vm: HarmonyViewModel)
                             val cappedCalls = parsedCalls.take(McpToolBridge.MAX_TOOL_CALLS_PER_ROUND)
                             val droppedFanoutCount = (parsedCalls.size - cappedCalls.size).coerceAtLeast(0)
                             val isFinalToolRound = round >= McpToolBridge.MAX_TOOL_ROUNDS_PER_TURN
+                            val isProsodyCheckRound = exposeProsodyTool &&
+                                cappedCalls.isNotEmpty() &&
+                                cappedCalls.all { ArabicProsodyToolset.isProsodyTool(it.rawName) }
 
                             val responseBlocks = mutableListOf<String>()
+                            val prosodyOutcomes = mutableListOf<com.harmony.qwen4.mcp.McpToolExecutionOutcome>()
                             val toolAttachments = mutableListOf<MediaAttachment>()
                             val ocrCandidateAttachments = mutableListOf<MediaAttachment>()
                             for (call in cappedCalls) {
@@ -2850,7 +2887,9 @@ internal class HarmonyChatGenerationController(private val vm: HarmonyViewModel)
                                 val outcome = if (exposeOfficeTools && OfficeDocumentToolset.isOfficeTool(call.rawName)) {
                                     withContext(Dispatchers.IO) { turnOfficeToolset.execute(call) }
                                 } else if (exposeProsodyTool && ArabicProsodyToolset.isProsodyTool(call.rawName)) {
-                                    withContext(Dispatchers.Default) { ArabicProsodyToolset.execute(call) }
+                                    withContext(Dispatchers.Default) { ArabicProsodyToolset.execute(call) }.also {
+                                        prosodyOutcomes += it
+                                    }
                                 } else if (exposeVideoZoomTool && VideoZoomToolset.isVideoZoomTool(call.rawName)) {
                                     videoZoomDispatchesThisTurn++
                                     executeCappedVideoZoomCall(
@@ -2942,13 +2981,34 @@ internal class HarmonyChatGenerationController(private val vm: HarmonyViewModel)
                                 ""
                             }
 
+                            val prosodyDirective = if (isProsodyCheckRound) {
+                                val isArUi = resolveIsArabic(state.appLanguage)
+                                val reasoningEntry = formatProsodyCheckReasoningEntry(
+                                    round = round,
+                                    rawDraftContent = roundContent,
+                                    outcomes = prosodyOutcomes,
+                                    isArabic = isArUi,
+                                )
+                                if (reasoningEntry.isNotBlank()) {
+                                    val existingR = coalescer.currentReasoningString()
+                                    val prefix = if (existingR.isNotBlank() && !existingR.endsWith("\n\n")) "\n\n" else ""
+                                    coalescer.append(
+                                        reasoningDelta = "$prefix$reasoningEntry",
+                                        forceImmediate = true,
+                                    )
+                                }
+                                "\n\n[Prosody check recorded in collapsible reasoning. When ready, present ONLY the final verified Arabic poem inside a ```poetry block (`صدر   عجز` per line) in 100% pure Arabic — NEVER apologize for or mention earlier draft attempts or tool rounds.]"
+                            } else {
+                                ""
+                            }
+
                             val assistantToolWireContent = roundContent.ifBlank {
                                 serializeToolCallsAsQwenXml(cappedCalls)
                             }
                             roundWire += WireChatMessage(role = "assistant", content = assistantToolWireContent)
                             roundWire += WireChatMessage(
                                 role = "user",
-                                content = responseBlocks.joinToString("\n") + ocrNote + fanoutNote + zoomCapDirective + finalRoundDirective,
+                                content = responseBlocks.joinToString("\n") + ocrNote + fanoutNote + zoomCapDirective + prosodyDirective + finalRoundDirective,
                                 attachments = toolAttachments,
                             )
                             val boundedRoundWire = ConversationCompactor.enforcePromptWindowOnWireMessages(
@@ -2957,7 +3017,7 @@ internal class HarmonyChatGenerationController(private val vm: HarmonyViewModel)
                             ).messages
                             roundWire = boundedRoundWire.toMutableList()
 
-                            coalescer.clearContent(forceFlush = false)
+                            coalescer.clearContent(forceFlush = isProsodyCheckRound)
                             roundStreamTools = emptyList()
                             val nextRoundTools = mutableListOf<ToolCallRecord>()
                             val roundBaseToolIdx = toolCallsAcc.size
@@ -3213,14 +3273,15 @@ internal class HarmonyChatGenerationController(private val vm: HarmonyViewModel)
                     }
 
                     // Deterministic post-generation QuranQuoteGuard: O(N) zero-overhead skip unless
-                    // assistant output contains ornate `﴿...﴾` Quran quotes; verifies/repairs against
-                    // local loopback `/v1/harmony/quran/verify` strictly with `effectiveLocalServiceApiKey`.
+                    // assistant output contains ornate `﴿...﴾` Quran quotes OR bare hollow `۝` circles;
+                    // verifies/repairs against local loopback `/v1/harmony/quran/verify` strictly with
+                    // `effectiveLocalServiceApiKey`.
                     val preGuardContent = coalescer.currentContentString()
                     if (
                         activeTurnId.get() == turnId &&
                         !loopTriggered &&
                         !streamEncounteredError &&
-                        QuranQuoteGuard.containsOrnateQuranQuotes(preGuardContent)
+                        QuranQuoteGuard.needsGuard(preGuardContent)
                     ) {
                         val curState = _ui.value
                         val activeVerifyClient = if (curState.telemetry.running) {
@@ -3994,4 +4055,116 @@ internal class HarmonyChatGenerationController(private val vm: HarmonyViewModel)
             )
         }
     }
+}
+
+private val EXPLICIT_CROSS_LANG_CUE_RE = Regex(
+    """(?i)(?:\b(?:translate|translation|in\s+arabic|to\s+arabic|into\s+arabic|in\s+english|to\s+english|into\s+english|reply\s+in\s+arabic|answer\s+in\s+arabic)\b|ترجم|ترجمة|بالعربي(?:ة|ه)?|بالإنجليزي(?:ة|ه)?|بالانجليزي(?:ة|ه)?)""",
+)
+
+private val TOOL_CALL_XML_BLOCK_RE = Regex("""(?is)<tool_call>.*?</tool_call>""")
+
+/**
+ * Appends an ephemeral wire-only tail note to the final `user` message without modifying UI
+ * bubbles, SQLite history, or earlier prefix-cached system/conversation turns.
+ */
+internal fun appendTailNoteToLastUserWireMessage(
+    wireMessages: List<WireChatMessage>,
+    note: String,
+): List<WireChatMessage> {
+    if (note.isBlank() || wireMessages.isEmpty()) return wireMessages
+    val lastUserIdx = wireMessages.indexOfLast { it.role == "user" }
+    if (lastUserIdx < 0) return wireMessages
+    val mutable = wireMessages.toMutableList()
+    val orig = mutable[lastUserIdx]
+    mutable[lastUserIdx] = orig.copy(content = "${orig.content.trimEnd()}\n\n$note")
+    return mutable
+}
+
+/**
+ * Detects clean multi-turn script switches (AR -> EN or EN -> AR) so Qwen4 matches the user's
+ * latest message language instead of bleeding the previous turn's language (`B25`), with 0 extra
+ * tokens on same-language conversations or explicit translation requests.
+ */
+internal fun buildLanguageSwitchDirectiveIfNeeded(
+    promptHistory: List<ChatMessage>,
+    latestUserPrompt: String,
+): String? {
+    val cleanLatest = latestUserPrompt.trim()
+    if (cleanLatest.isEmpty() || EXPLICIT_CROSS_LANG_CUE_RE.containsMatchIn(cleanLatest)) return null
+
+    // Find the most recent substantive prior turn (excluding the latest user turn at the tail)
+    val latestIdx = promptHistory.indexOfLast { it.role == "user" }
+    if (latestIdx <= 0) return null
+    val priorMsg = promptHistory.subList(0, latestIdx)
+        .lastOrNull { it.content.isNotBlank() && !it.redacted }
+        ?: return null
+
+    fun countScripts(s: String): Pair<Int, Int> {
+        var ar = 0
+        var lat = 0
+        var i = 0
+        while (i < s.length) {
+            val cp = Character.codePointAt(s, i)
+            if (Character.getDirectionality(cp) == Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC &&
+                Character.isLetter(cp)
+            ) {
+                ar++
+            } else if (cp in 'A'.code..'Z'.code || cp in 'a'.code..'z'.code) {
+                lat++
+            }
+            i += Character.charCount(cp)
+        }
+        return ar to lat
+    }
+
+    val (curAr, curLat) = countScripts(cleanLatest)
+    val (prevAr, prevLat) = countScripts(priorMsg.content)
+
+    return when {
+        // Prior turn predominantly Arabic -> latest user prompt strictly English/Latin
+        curAr == 0 && curLat >= 4 && prevAr >= 4 && prevAr > prevLat ->
+            "Reply strictly in English to match the user's latest message."
+        // Prior turn strictly English/Latin -> latest user prompt predominantly Arabic
+        curAr >= 3 && curAr > curLat * 2 && prevAr == 0 && prevLat >= 4 ->
+            "أجب باللغة العربية فقط لتتطابق مع رسالة المستخدم الأخيرة."
+        else -> null
+    }
+}
+
+/**
+ * Formats an intermediate `verify_arabic_meter` prosody check round cleanly for the collapsible
+ * `reasoning` dropdown (`B18`) so intermediate drafts & tool checks stay hidden by default while
+ * remaining inspectable if the user expands the dropdown.
+ */
+internal fun formatProsodyCheckReasoningEntry(
+    round: Int,
+    rawDraftContent: String,
+    outcomes: List<com.harmony.qwen4.mcp.McpToolExecutionOutcome>,
+    isArabic: Boolean,
+): String {
+    val header = if (isArabic) {
+        "التحقق من الوزن والعروض (جولة $round):"
+    } else {
+        "Checking Arabic meter (Round $round):"
+    }
+    val cleanedDraft = TOOL_CALL_XML_BLOCK_RE.replace(rawDraftContent, "").trim()
+    val summaries = outcomes.mapNotNull { out ->
+        val parsed = runCatching { org.json.JSONObject(out.textSummary) }.getOrNull()
+        if (parsed != null) {
+            val guidance = parsed.optString("guidance", "").trim()
+            val error = parsed.optString("error", "").trim()
+            guidance.ifBlank { error }.ifBlank { null }
+        } else {
+            out.textSummary.take(160).trim().ifBlank { null }
+        }
+    }
+    return buildString {
+        appendLine(header)
+        if (cleanedDraft.isNotBlank()) {
+            appendLine(cleanedDraft.take(400))
+        }
+        for (s in summaries) {
+            appendLine("• $s")
+        }
+    }.trim()
 }

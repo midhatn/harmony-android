@@ -120,7 +120,11 @@ sealed interface MdBlock {
     @Immutable
     data class Quote(val text: String) : MdBlock
     @Immutable
-    data class Paragraph(val text: String, val isHorizontalRule: Boolean = false) : MdBlock
+    data class Paragraph(
+        val text: String,
+        val isHorizontalRule: Boolean = false,
+        val isDisplayMath: Boolean = false,
+    ) : MdBlock
     @Immutable
     data class PoetryBlock(
         val couplets: List<PoetryCouplet>,
@@ -244,6 +248,49 @@ object MarkdownParser {
                 continue
             }
 
+            // 2c. Display LaTeX math block ($$...$$ or \[...\]) — kept inside MdBlock.Paragraph(isDisplayMath=true) for binary/source compatibility!
+            if (trimmed.startsWith("$$") || trimmed.startsWith("\\[")) {
+                val isDollar = trimmed.startsWith("$$")
+                val openDelim = if (isDollar) "$$" else "\\["
+                val closeDelim = if (isDollar) "$$" else "\\]"
+                val afterOpen = trimmed.removePrefix(openDelim)
+                val sameLineClose = afterOpen.lastIndexOf(closeDelim)
+                if (sameLineClose >= 0 && (afterOpen.length > closeDelim.length || !isDollar || afterOpen.isNotEmpty())) {
+                    val inner = afterOpen.substring(0, sameLineClose).trim()
+                    if (inner.isNotEmpty()) {
+                        blocks += MdBlock.Paragraph(text = inner, isDisplayMath = true)
+                    }
+                    i++
+                    continue
+                }
+                val mathBuf = StringBuilder()
+                if (afterOpen.isNotBlank()) mathBuf.append(afterOpen.trim())
+                i++
+                while (i < n) {
+                    val curLine = lines[i].trim()
+                    val closePos = curLine.indexOf(closeDelim)
+                    if (closePos >= 0) {
+                        val beforeClose = curLine.substring(0, closePos).trim()
+                        if (beforeClose.isNotEmpty()) {
+                            if (mathBuf.isNotEmpty()) mathBuf.append('\n')
+                            mathBuf.append(beforeClose)
+                        }
+                        i++
+                        break
+                    }
+                    if (curLine.isNotEmpty()) {
+                        if (mathBuf.isNotEmpty()) mathBuf.append('\n')
+                        mathBuf.append(curLine)
+                    }
+                    i++
+                }
+                val body = mathBuf.toString().trim()
+                if (body.isNotEmpty()) {
+                    blocks += MdBlock.Paragraph(text = body, isDisplayMath = true)
+                }
+                continue
+            }
+
             // 3. GFM Pipe Table (header row + separator row)
             if (trimmed.contains("|") && i + 1 < n && TABLE_SEP_RE.matches(lines[i + 1].trim())) {
                 val headers = splitTableRow(trimmed)
@@ -315,6 +362,8 @@ object MarkdownParser {
                 if (
                     ct.isEmpty() ||
                     ct.startsWith("```") ||
+                    ct.startsWith("$$") ||
+                    ct.startsWith("\\[") ||
                     ct.startsWith(">") ||
                     HR_RE.matches(ct) ||
                     HEADING_RE.matches(ct) ||
@@ -732,6 +781,8 @@ class IncrementalMarkdownParser {
         var pos = fromOffset
         val n = raw.length
         var inCodeFence = false
+        var inDisplayMathDollar = false
+        var inDisplayMathBracket = false
         var inGfmTable = false
         var prevLineHadPipe = false
         var lastSafeEnd = fromOffset
@@ -758,8 +809,9 @@ class IncrementalMarkdownParser {
             var trimEnd = lineEnd
             while (trimEnd > start && raw[trimEnd - 1].isWhitespace()) trimEnd--
             val isBlank = start >= trimEnd
+            val trimLen = trimEnd - start
             val startsWithFence = !isBlank &&
-                (trimEnd - start) >= 3 &&
+                trimLen >= 3 &&
                 raw[start] == '`' &&
                 raw[start + 1] == '`' &&
                 raw[start + 2] == '`'
@@ -767,6 +819,18 @@ class IncrementalMarkdownParser {
             if (inCodeFence) {
                 if (startsWithFence) {
                     inCodeFence = false
+                    prevLineHadPipe = false
+                    lastSafeEnd = nl + 1
+                }
+            } else if (inDisplayMathDollar) {
+                if (!isBlank && raw.substring(start, trimEnd).contains("$$")) {
+                    inDisplayMathDollar = false
+                    prevLineHadPipe = false
+                    lastSafeEnd = nl + 1
+                }
+            } else if (inDisplayMathBracket) {
+                if (!isBlank && raw.substring(start, trimEnd).contains("\\]")) {
+                    inDisplayMathBracket = false
                     prevLineHadPipe = false
                     lastSafeEnd = nl + 1
                 }
@@ -798,6 +862,24 @@ class IncrementalMarkdownParser {
                 if (startsWithFence) {
                     inCodeFence = true
                     prevLineHadPipe = false
+                } else if (!isBlank && trimLen >= 2 && raw[start] == '$' && raw[start + 1] == '$') {
+                    val tail = raw.substring(start + 2, trimEnd)
+                    if (tail.contains("$$")) {
+                        prevLineHadPipe = false
+                        lastSafeEnd = nl + 1
+                    } else {
+                        inDisplayMathDollar = true
+                        prevLineHadPipe = false
+                    }
+                } else if (!isBlank && trimLen >= 2 && raw[start] == '\\' && raw[start + 1] == '[') {
+                    val tail = raw.substring(start + 2, trimEnd)
+                    if (tail.contains("\\]")) {
+                        prevLineHadPipe = false
+                        lastSafeEnd = nl + 1
+                    } else {
+                        inDisplayMathBracket = true
+                        prevLineHadPipe = false
+                    }
                 } else if (isBlank) {
                     prevLineHadPipe = false
                     lastSafeEnd = nl + 1
@@ -823,6 +905,280 @@ private const val UNICODE_RLI: Char = '\u2067'
 private const val UNICODE_PDI: Char = '\u2069'
 private val INLINE_MATH_EXPR_RE = Regex("""\d+(?:[.,]\d+)?(?:\s*[+\-−×÷*/=<>^±≈≤≥]\s*\d+(?:[.,]\d+)?)+""")
 private val MATH_OPERATOR_RE = Regex("""[+\-−×÷*/=<>^±≈≤≥\\]""")
+// General Unicode currency symbol (\p{Sc}: $, €, £, ¥, ₹, ₩, ₺, ...) + European digits (optional leading sign),
+// plus standalone signed European numbers (+15%, -3.14, ±0.5). Zero hardcoded currency literals; postfix currencies
+// like "10,000 ﷼" stay untouched because digits precede the currency symbol.
+private val PREFIX_CURRENCY_NUM_RE = Regex("""[+\-−±]?\p{Sc}\s?[0-9]+(?:[.,][0-9]+)*%?""")
+private val SIGNED_NUM_RE = Regex("""[+\-−±][0-9]+(?:[.,][0-9]+)*%?""")
+
+private fun containsRtlDirectionChar(text: CharSequence): Boolean {
+    var i = 0
+    val n = text.length
+    while (i < n) {
+        val cp = Character.codePointAt(text, i)
+        val dir = Character.getDirectionality(cp)
+        if (dir == Character.DIRECTIONALITY_RIGHT_TO_LEFT ||
+            dir == Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC
+        ) {
+            return true
+        }
+        i += Character.charCount(cp)
+    }
+    return false
+}
+
+/**
+ * Pure-Kotlin linear LaTeX-to-Unicode math formatter stripping raw `$$...$$`, `\[...\]`,
+ * `\(...\)`, and `$...$` delimiters and converting standard operators, fractions, roots, Greek
+ * letters, and super/subscripts cleanly without any external rendering engine.
+ */
+internal object LatexMathFormatter {
+    private val LATEX_COMMANDS: List<Pair<String, String>> = listOf(
+        "\\leftrightarrow" to "↔",
+        "\\Leftrightarrow" to "⇔",
+        "\\rightarrow" to "→",
+        "\\Rightarrow" to "⇒",
+        "\\leftarrow" to "←",
+        "\\Leftarrow" to "⇐",
+        "\\subseteq" to "⊆",
+        "\\therefore" to "∴",
+        "\\because" to "∵",
+        "\\varepsilon" to "ε",
+        "\\epsilon" to "ε",
+        "\\partial" to "∂",
+        "\\approx" to "≈",
+        "\\forall" to "∀",
+        "\\exists" to "∃",
+        "\\subset" to "⊂",
+        "\\lambda" to "λ",
+        "\\Lambda" to "Λ",
+        "\\varphi" to "φ",
+        "\\degree" to "°",
+        "\\times" to "×",
+        "\\equiv" to "≡",
+        "\\infty" to "∞",
+        "\\nabla" to "∇",
+        "\\notin" to "∉",
+        "\\alpha" to "α",
+        "\\gamma" to "γ",
+        "\\delta" to "δ",
+        "\\Delta" to "Δ",
+        "\\theta" to "θ",
+        "\\Theta" to "Θ",
+        "\\sigma" to "σ",
+        "\\Sigma" to "Σ",
+        "\\omega" to "ω",
+        "\\Omega" to "Ω",
+        "\\ldots" to "…",
+        "\\cdots" to "…",
+        "\\qquad" to "  ",
+        "\\cdot" to "·",
+        "\\prod" to "∏",
+        "\\beta" to "β",
+        "\\circ" to "∘",
+        "\\dots" to "…",
+        "\\quad" to " ",
+        "\\div" to "÷",
+        "\\neq" to "≠",
+        "\\leq" to "≤",
+        "\\geq" to "≥",
+        "\\sum" to "∑",
+        "\\int" to "∫",
+        "\\cup" to "∪",
+        "\\cap" to "∩",
+        "\\rho" to "ρ",
+        "\\tau" to "τ",
+        "\\phi" to "φ",
+        "\\pm" to "±",
+        "\\mp" to "∓",
+        "\\ne" to "≠",
+        "\\le" to "≤",
+        "\\ge" to "≥",
+        "\\to" to "→",
+        "\\in" to "∈",
+        "\\mu" to "μ",
+        "\\pi" to "π",
+        "\\Pi" to "Π",
+    )
+
+    private val SUPERSCRIPTS: Map<Char, Char> = mapOf(
+        '0' to '⁰', '1' to '¹', '2' to '²', '3' to '³', '4' to '⁴',
+        '5' to '⁵', '6' to '⁶', '7' to '⁷', '8' to '⁸', '9' to '⁹',
+        '+' to '⁺', '-' to '⁻', 'n' to 'ⁿ', 'i' to 'ⁱ',
+    )
+
+    private val SUBSCRIPTS: Map<Char, Char> = mapOf(
+        '0' to '₀', '1' to '₁', '2' to '₂', '3' to '₃', '4' to '₄',
+        '5' to '₅', '6' to '₆', '7' to '₇', '8' to '₈', '9' to '₉',
+        '+' to '₊', '-' to '₋', 'i' to 'ᵢ', 'n' to 'ₙ',
+    )
+
+    private val TEXT_CMD_RE = Regex("""\\(?:text|mathrm|mathbf|mathit|operatorname)\{([^{}]*)\}""")
+    private val SPACE_CMD_RE = Regex("""\\[,;:!]""")
+    private val LEFT_RIGHT_RE = Regex("""\\(?:left|right)\b\s*""")
+
+    fun formatToUnicode(rawLatex: String): String {
+        var s = rawLatex.trim()
+        if (s.startsWith("$$") && s.endsWith("$$") && s.length >= 4) {
+            s = s.substring(2, s.length - 2).trim()
+        } else if (s.startsWith("\\[") && s.endsWith("\\]") && s.length >= 4) {
+            s = s.substring(2, s.length - 2).trim()
+        } else if (s.startsWith("\\(") && s.endsWith("\\)") && s.length >= 4) {
+            s = s.substring(2, s.length - 2).trim()
+        } else if (s.startsWith("$") && s.endsWith("$") && s.length >= 2) {
+            s = s.substring(1, s.length - 1).trim()
+        }
+        if (s.isEmpty()) return ""
+
+        // Unwrap \text{...}, \mathrm{...}, \left / \right, and escaped punctuation
+        s = TEXT_CMD_RE.replace(s) { it.groupValues[1] }
+        s = LEFT_RIGHT_RE.replace(s, "")
+        s = SPACE_CMD_RE.replace(s, " ")
+        s = s.replace("\\%", "%").replace("\\$", "$").replace("\\{", "{").replace("\\}", "}")
+
+        // Expand \frac{num}{den} and \sqrt{x} safely (bounded passes for nested braces)
+        s = expandFractionsAndRoots(s)
+
+        // Replace LaTeX command names with Unicode glyphs (boundary-checked so \in doesn't eat \infty)
+        for ((cmd, glyph) in LATEX_COMMANDS) {
+            s = replaceLatexCommand(s, cmd, glyph)
+        }
+
+        // Convert ^{...} / ^x and _{...} / _x to Unicode superscripts/subscripts where representable
+        s = convertScripts(s, '^', SUPERSCRIPTS)
+        s = convertScripts(s, '_', SUBSCRIPTS)
+
+        return s.replace(Regex("[ \\t]{2,}"), " ").trim()
+    }
+
+    private fun replaceLatexCommand(src: String, cmd: String, glyph: String): String {
+        if (!src.contains(cmd)) return src
+        val sb = StringBuilder(src.length)
+        var i = 0
+        val n = src.length
+        while (i < n) {
+            val pos = src.indexOf(cmd, i)
+            if (pos < 0) {
+                sb.append(src, i, n)
+                break
+            }
+            val after = pos + cmd.length
+            val nextIsLetter = after < n && src[after].isLetter()
+            if (nextIsLetter) {
+                sb.append(src, i, after)
+                i = after
+            } else {
+                sb.append(src, i, pos)
+                sb.append(glyph)
+                i = after
+                if (i < n && src[i] == ' ' && i + 1 < n && src[i + 1].isLetterOrDigit()) {
+                    sb.append(' ')
+                    i++
+                }
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun readBalancedGroup(src: String, openBraceIdx: Int): Pair<String, Int>? {
+        if (openBraceIdx >= src.length || src[openBraceIdx] != '{') return null
+        var depth = 0
+        var i = openBraceIdx
+        while (i < src.length) {
+            when (src[i]) {
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) {
+                        return src.substring(openBraceIdx + 1, i) to (i + 1)
+                    }
+                }
+            }
+            i++
+        }
+        return null
+    }
+
+    private fun expandFractionsAndRoots(input: String): String {
+        var cur = input
+        repeat(4) {
+            var changed = false
+            val out = StringBuilder(cur.length)
+            var i = 0
+            while (i < cur.length) {
+                if (cur.startsWith("\\frac", i)) {
+                    var p = i + 5
+                    while (p < cur.length && cur[p].isWhitespace()) p++
+                    val numGroup = readBalancedGroup(cur, p)
+                    if (numGroup != null) {
+                        var p2 = numGroup.second
+                        while (p2 < cur.length && cur[p2].isWhitespace()) p2++
+                        val denGroup = readBalancedGroup(cur, p2)
+                        if (denGroup != null) {
+                            val num = numGroup.first.trim()
+                            val den = denGroup.first.trim()
+                            val simpleNum = num.none { it.isWhitespace() || it == '+' || it == '-' }
+                            val simpleDen = den.none { it.isWhitespace() || it == '+' || it == '-' }
+                            out.append(if (simpleNum) num else "($num)")
+                            out.append(if (simpleNum && simpleDen) "/" else " / ")
+                            out.append(if (simpleDen) den else "($den)")
+                            i = denGroup.second
+                            changed = true
+                            continue
+                        }
+                    }
+                } else if (cur.startsWith("\\sqrt", i)) {
+                    var p = i + 5
+                    while (p < cur.length && cur[p].isWhitespace()) p++
+                    val argGroup = readBalancedGroup(cur, p)
+                    if (argGroup != null) {
+                        val inner = argGroup.first.trim()
+                        val simple = inner.length <= 2 && inner.all { it.isLetterOrDigit() }
+                        out.append('√')
+                        out.append(if (simple) inner else "($inner)")
+                        i = argGroup.second
+                        changed = true
+                        continue
+                    }
+                }
+                out.append(cur[i])
+                i++
+            }
+            cur = out.toString()
+            if (!changed) return cur
+        }
+        return cur
+    }
+
+    private fun convertScripts(src: String, marker: Char, map: Map<Char, Char>): String {
+        if (!src.contains(marker)) return src
+        val sb = StringBuilder(src.length)
+        var i = 0
+        val n = src.length
+        while (i < n) {
+            if (src[i] == marker && i + 1 < n) {
+                if (src[i + 1] == '{') {
+                    val grp = readBalancedGroup(src, i + 1)
+                    if (grp != null) {
+                        val inner = grp.first.trim()
+                        if (inner.isNotEmpty() && inner.all { it in map }) {
+                            for (ch in inner) sb.append(map[ch])
+                            i = grp.second
+                            continue
+                        }
+                    }
+                } else if (src[i + 1] in map) {
+                    sb.append(map[src[i + 1]])
+                    i += 2
+                    continue
+                }
+            }
+            sb.append(src[i])
+            i++
+        }
+        return sb.toString()
+    }
+}
 
 /**
  * Unicode UAX #9 first-strong BiDi character direction detector so bilingual chats render Arabic
@@ -914,14 +1270,17 @@ fun buildInlineMarkdown(
     inlineCodeBg: Color,
     inlineCodeFg: Color,
     isStreamingTail: Boolean = false,
+    inRtlContext: Boolean = false,
 ): AnnotatedString {
     val src = if (isStreamingTail) MarkdownParser.stabilizeStreamingInlineMarkdown(raw) else raw
+    val isolateRtlTokens = inRtlContext || containsRtlDirectionChar(src)
     return buildAnnotatedString {
         appendInlineMarkdownSpan(
             src = src,
             inlineCodeBg = inlineCodeBg,
             inlineCodeFg = inlineCodeFg,
             depth = 0,
+            isolateRtlTokens = isolateRtlTokens,
         )
     }
 }
@@ -931,6 +1290,7 @@ private fun AnnotatedString.Builder.appendInlineMarkdownSpan(
     inlineCodeBg: Color,
     inlineCodeFg: Color,
     depth: Int,
+    isolateRtlTokens: Boolean,
 ) {
     var i = 0
     val n = src.length
@@ -957,27 +1317,52 @@ private fun AnnotatedString.Builder.appendInlineMarkdownSpan(
                 continue
             }
         }
-        // Inline LaTeX math delimiters \( ... \) or \[ ... \] — isolate strictly LTR
+        // Inline LaTeX math delimiters \( ... \) or \[ ... \] — strip delimiters, format Unicode math, isolate strictly LTR
         if (src[i] == '\\' && i + 1 < n && (src[i + 1] == '(' || src[i + 1] == '[')) {
             val closeToken = if (src[i + 1] == '(') "\\)" else "\\]"
             val end = src.indexOf(closeToken, i + 2)
             if (end > i + 2) {
-                append(UNICODE_LRI)
-                append(src.substring(i, end + 2))
-                append(UNICODE_PDI)
+                val formatted = LatexMathFormatter.formatToUnicode(src.substring(i + 2, end))
+                if (formatted.isNotEmpty()) {
+                    append(UNICODE_LRI)
+                    append(formatted)
+                    append(UNICODE_PDI)
+                }
                 i = end + 2
                 continue
             }
         }
-        // Inline $...$ math span (must contain math operator & no edge whitespace so currency like "$50 and $100" stays untouched)
+        // Inline $$...$$ math span — strip delimiters, format Unicode math, isolate strictly LTR
+        if (src[i] == '$' && i + 1 < n && src[i + 1] == '$') {
+            val end = src.indexOf("$$", i + 2)
+            if (end > i + 2) {
+                val formatted = LatexMathFormatter.formatToUnicode(src.substring(i + 2, end))
+                if (formatted.isNotEmpty()) {
+                    append(UNICODE_LRI)
+                    append(formatted)
+                    append(UNICODE_PDI)
+                }
+                i = end + 2
+                continue
+            }
+        }
+        // Inline $...$ math span (must contain math operator, no edge whitespace, closing '$' NOT
+        // immediately followed by a digit so currency ranges like "$10-$20" or "$0.05 - ($1.05)" stay untouched)
         if (src[i] == '$' && i + 1 < n && !src[i + 1].isWhitespace() && src[i + 1] != '$') {
             val end = src.indexOf('$', i + 1)
-            if (end > i + 1 && !src[end - 1].isWhitespace()) {
+            val followedByDigit = end >= 0 && end + 1 < n && src[end + 1].isDigit()
+            if (end > i + 1 && !src[end - 1].isWhitespace() && !followedByDigit) {
                 val inner = src.substring(i + 1, end)
-                if (!inner.contains('\n') && MATH_OPERATOR_RE.containsMatchIn(inner)) {
-                    append(UNICODE_LRI)
-                    append(src.substring(i, end + 1))
-                    append(UNICODE_PDI)
+                val lastCh = inner.last()
+                val endsWithTrailingOp = lastCh == '+' || lastCh == '-' || lastCh == '/' || lastCh == '*' || lastCh == '('
+                val hasNonTextRtl = containsRtlDirectionChar(inner) && !inner.contains("\\text{")
+                if (!inner.contains('\n') && !endsWithTrailingOp && !hasNonTextRtl && MATH_OPERATOR_RE.containsMatchIn(inner)) {
+                    val formatted = LatexMathFormatter.formatToUnicode(inner)
+                    if (formatted.isNotEmpty()) {
+                        append(UNICODE_LRI)
+                        append(formatted)
+                        append(UNICODE_PDI)
+                    }
                     i = end + 1
                     continue
                 }
@@ -994,7 +1379,7 @@ private fun AnnotatedString.Builder.appendInlineMarkdownSpan(
                     if (urlText.startsWith("http://") || urlText.startsWith("https://") || urlText.startsWith("mailto:")) {
                         val startOut = length
                         if (depth < 2) {
-                            appendInlineMarkdownSpan(labelText, inlineCodeBg, inlineCodeFg, depth + 1)
+                            appendInlineMarkdownSpan(labelText, inlineCodeBg, inlineCodeFg, depth + 1, isolateRtlTokens)
                         } else {
                             append(labelText)
                         }
@@ -1019,9 +1404,9 @@ private fun AnnotatedString.Builder.appendInlineMarkdownSpan(
                 val startOut = length
                 val inner = src.substring(i + 2, end)
                 if (depth < 2) {
-                    appendInlineMarkdownSpan(inner, inlineCodeBg, inlineCodeFg, depth + 1)
+                    appendInlineMarkdownSpan(inner, inlineCodeBg, inlineCodeFg, depth + 1, isolateRtlTokens)
                 } else {
-                    append(isolateBareMathEquationsLtr(inner))
+                    append(isolateBareMathEquationsLtr(inner, isolateRtlTokens))
                 }
                 addStyle(SpanStyle(textDecoration = TextDecoration.LineThrough), startOut, length)
                 i = end + 2
@@ -1040,9 +1425,9 @@ private fun AnnotatedString.Builder.appendInlineMarkdownSpan(
                 val startOut = length
                 val boldInner = src.substring(i + 2, end)
                 if (depth < 2) {
-                    appendInlineMarkdownSpan(boldInner, inlineCodeBg, inlineCodeFg, depth + 1)
+                    appendInlineMarkdownSpan(boldInner, inlineCodeBg, inlineCodeFg, depth + 1, isolateRtlTokens)
                 } else {
-                    append(isolateBareMathEquationsLtr(boldInner))
+                    append(isolateBareMathEquationsLtr(boldInner, isolateRtlTokens))
                 }
                 addStyle(SpanStyle(fontWeight = FontWeight.Bold), startOut, length)
                 i = end + 2
@@ -1056,24 +1441,56 @@ private fun AnnotatedString.Builder.appendInlineMarkdownSpan(
                 val startOut = length
                 val italicInner = src.substring(i + 1, end)
                 if (depth < 2) {
-                    appendInlineMarkdownSpan(italicInner, inlineCodeBg, inlineCodeFg, depth + 1)
+                    appendInlineMarkdownSpan(italicInner, inlineCodeBg, inlineCodeFg, depth + 1, isolateRtlTokens)
                 } else {
-                    append(isolateBareMathEquationsLtr(italicInner))
+                    append(isolateBareMathEquationsLtr(italicInner, isolateRtlTokens))
                 }
                 addStyle(SpanStyle(fontStyle = FontStyle.Italic), startOut, length)
                 i = end + 1
                 continue
             }
         }
+        // General Unicode prefix currency (\p{Sc}: $, €, £, ¥, ₹, ...) or signed European numbers
+        // (+15%, -3.14, -$5) inside RTL prose — isolate strictly LTR so currency/sign stays on LEFT!
+        if (isolateRtlTokens) {
+            val ch = src[i]
+            val prevIsBoundary = i == 0 || !src[i - 1].isLetterOrDigit()
+            val isCurrencyStart = Character.getType(ch) == Character.CURRENCY_SYMBOL.toInt()
+            val isSignStart = prevIsBoundary && (ch == '+' || ch == '-' || ch == '−' || ch == '±')
+            if (isCurrencyStart || isSignStart) {
+                val curMatch = PREFIX_CURRENCY_NUM_RE.matchAt(src, i)
+                if (curMatch != null) {
+                    append(UNICODE_LRI)
+                    append(curMatch.value)
+                    append(UNICODE_PDI)
+                    i = curMatch.range.last + 1
+                    continue
+                }
+                if (isSignStart) {
+                    val signMatch = SIGNED_NUM_RE.matchAt(src, i)
+                    if (signMatch != null) {
+                        append(UNICODE_LRI)
+                        append(signMatch.value)
+                        append(UNICODE_PDI)
+                        i = signMatch.range.last + 1
+                        continue
+                    }
+                }
+            }
+        }
         // Bare arithmetic equation (e.g. "17 × 23 = 391") inside RTL prose — isolate strictly LTR
-        if (src[i].isDigit()) {
+        // while respecting letter boundaries so identifiers like "Qwen4-35B" stay intact!
+        if (src[i].isDigit() && (i == 0 || !src[i - 1].isLetter())) {
             val mathMatch = INLINE_MATH_EXPR_RE.matchAt(src, i)
             if (mathMatch != null) {
-                append(UNICODE_LRI)
-                append(mathMatch.value)
-                append(UNICODE_PDI)
-                i = mathMatch.range.last + 1
-                continue
+                val endPos = mathMatch.range.last + 1
+                if (endPos >= n || !src[endPos].isLetter()) {
+                    append(UNICODE_LRI)
+                    append(mathMatch.value)
+                    append(UNICODE_PDI)
+                    i = endPos
+                    continue
+                }
             }
         }
         append(src[i])
@@ -1081,8 +1498,49 @@ private fun AnnotatedString.Builder.appendInlineMarkdownSpan(
     }
 }
 
-private fun isolateBareMathEquationsLtr(text: String): String =
-    INLINE_MATH_EXPR_RE.replace(text) { m -> "$UNICODE_LRI${m.value}$UNICODE_PDI" }
+private fun isolateBareMathEquationsLtr(text: String, isolateRtlTokens: Boolean = false): String {
+    val sb = StringBuilder(text.length + 16)
+    var i = 0
+    val n = text.length
+    while (i < n) {
+        if (isolateRtlTokens) {
+            val ch = text[i]
+            val prevIsBoundary = i == 0 || !text[i - 1].isLetterOrDigit()
+            val isCurrencyStart = Character.getType(ch) == Character.CURRENCY_SYMBOL.toInt()
+            val isSignStart = prevIsBoundary && (ch == '+' || ch == '-' || ch == '−' || ch == '±')
+            if (isCurrencyStart || isSignStart) {
+                val curMatch = PREFIX_CURRENCY_NUM_RE.matchAt(text, i)
+                if (curMatch != null) {
+                    sb.append(UNICODE_LRI).append(curMatch.value).append(UNICODE_PDI)
+                    i = curMatch.range.last + 1
+                    continue
+                }
+                if (isSignStart) {
+                    val signMatch = SIGNED_NUM_RE.matchAt(text, i)
+                    if (signMatch != null) {
+                        sb.append(UNICODE_LRI).append(signMatch.value).append(UNICODE_PDI)
+                        i = signMatch.range.last + 1
+                        continue
+                    }
+                }
+            }
+        }
+        if (text[i].isDigit() && (i == 0 || !text[i - 1].isLetter())) {
+            val mathMatch = INLINE_MATH_EXPR_RE.matchAt(text, i)
+            if (mathMatch != null) {
+                val endPos = mathMatch.range.last + 1
+                if (endPos >= n || !text[endPos].isLetter()) {
+                    sb.append(UNICODE_LRI).append(mathMatch.value).append(UNICODE_PDI)
+                    i = endPos
+                    continue
+                }
+            }
+        }
+        sb.append(text[i])
+        i++
+    }
+    return sb.toString()
+}
 
 /**
  * Draw-phase 500 ms slow-blink cursor dot (2 Hz toggle via `graphicsLayer`, ZERO 120 Hz
@@ -2134,6 +2592,37 @@ private fun MdParagraphBlock(
                 .fillMaxWidth()
                 .padding(vertical = 4.dp),
         )
+    } else if (block.isDisplayMath) {
+        val formattedFormula = remember(block.text) {
+            LatexMathFormatter.formatToUnicode(block.text)
+        }
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Text(
+                        text = "$UNICODE_LRI$formattedFormula$UNICODE_PDI",
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontFamily = FontFamily.Serif,
+                            fontWeight = FontWeight.Medium,
+                            textDirection = TextDirection.Ltr,
+                            textAlign = TextAlign.Center,
+                        ),
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+            }
+        }
     } else {
         val tashkeelState = LocalTashkeelRenderState.current
         val baseParaStyle = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content)
