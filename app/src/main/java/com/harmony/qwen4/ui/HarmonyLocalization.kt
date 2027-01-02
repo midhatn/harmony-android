@@ -3763,7 +3763,7 @@ val AppStrings.liveBrowserInputPlaceholder: String get() = if (isArabic) {
 val AppStrings.liveBrowserRunBtn: String get() = if (isArabic) "تشغيل" else "Run"
 val AppStrings.liveBrowserModeAuto: String get() = if (isArabic) "تلقائي" else "Auto"
 val AppStrings.liveBrowserModeGuide: String get() = if (isArabic) "إرشاد فقط" else "Guide Only"
-val AppStrings.liveBrowserTakeOverBtn: String get() = if (isArabic) "تولّي التحكم" else "Take Over"
+val AppStrings.liveBrowserTakeOverBtn: String get() = if (isArabic) "تحكّم" else "Take Over"
 val AppStrings.liveBrowserResumeBtn: String get() = if (isArabic) "استئناف" else "Resume"
 val AppStrings.liveBrowserStopBtn: String get() = if (isArabic) "إيقاف" else "Stop"
 val AppStrings.liveBrowserApproveBtn: String get() = if (isArabic) "موافقة" else "Approve"
@@ -3814,4 +3814,27 @@ val AppStrings.consentFullDuplexMicDecline: String get() = if (isArabic) {
     "استخدام الضغط للتحدث"
 } else {
     FeatureConsentType.FULL_DUPLEX_MIC.negativeLabel
+}
+
+val AppStrings.liveBrowserVoicePillOn: String get() = if (isArabic) "صوت حر: مفعل" else "Hands-Free On"
+val AppStrings.liveBrowserVoicePillOff: String get() = if (isArabic) "صوت حر" else "Hands-Free"
+val AppStrings.liveBrowserVoiceListening: String get() = if (isArabic) "يستمع…" else "Listening…"
+val AppStrings.liveBrowserVoiceSpeaking: String get() = if (isArabic) "يتحدث…" else "Speaking…"
+val AppStrings.liveBrowserVoiceHeardPrefix: String get() = if (isArabic) "المسموع: " else "Heard: "
+val AppStrings.liveBrowserVoiceMuteDesc: String get() = if (isArabic) "كتم السرد الصوتي" else "Mute voice narration"
+val AppStrings.liveBrowserVoiceUnmuteDesc: String get() = if (isArabic) "تشغيل السرد الصوتي" else "Unmute voice narration"
+val AppStrings.liveBrowserVoiceMicNeededToast: String get() = if (isArabic) {
+    "يلزم إذن الميكروفون للتوجيه الصوتي الحر."
+} else {
+    "Microphone permission is required for hands-free voice control."
+}
+val AppStrings.liveBrowserVoiceMicDeniedToast: String get() = if (isArabic) {
+    "يمكنك تفعيل إذن الميكروفون من إعدادات التطبيق للتوجيه الصوتي الحر."
+} else {
+    "Enable Microphone permission in App Settings to use hands-free voice browsing."
+}
+val AppStrings.liveBrowserVoiceHintBanner: String get() = if (isArabic) {
+    "قل «توقف» أو «تحكم» أو «أكمل» أو وجّه الوكيل بصوتك."
+} else {
+    "Say \"Stop\", \"Pause\", \"Resume\", or speak a new goal anytime."
 }
