@@ -248,14 +248,18 @@ object MarkdownParser {
                 continue
             }
 
-            // 2c. Display LaTeX math block ($$...$$ or \[...\]) — kept inside MdBlock.Paragraph(isDisplayMath=true) for binary/source compatibility!
-            if (trimmed.startsWith("$$") || trimmed.startsWith("\\[")) {
+            // 2c. Standalone display LaTeX math block ($$...$$ or \[...\]) — kept inside
+            // MdBlock.Paragraph(isDisplayMath=true) for binary/source compatibility!
+            // Lines with trailing prose after a same-line closer (e.g. "$$x = 0.05$$ هي تكلفة الكرة.")
+            // fall through to normal paragraph parsing so inline math formats without dropping text.
+            val displayKind = classifyDisplayMathLine(trimmed)
+            if (displayKind != DisplayMathLineKind.NONE) {
                 val isDollar = trimmed.startsWith("$$")
                 val openDelim = if (isDollar) "$$" else "\\["
                 val closeDelim = if (isDollar) "$$" else "\\]"
                 val afterOpen = trimmed.removePrefix(openDelim)
-                val sameLineClose = afterOpen.lastIndexOf(closeDelim)
-                if (sameLineClose >= 0 && (afterOpen.length > closeDelim.length || !isDollar || afterOpen.isNotEmpty())) {
+                if (displayKind == DisplayMathLineKind.SINGLE_LINE_STANDALONE) {
+                    val sameLineClose = afterOpen.indexOf(closeDelim)
                     val inner = afterOpen.substring(0, sameLineClose).trim()
                     if (inner.isNotEmpty()) {
                         blocks += MdBlock.Paragraph(text = inner, isDisplayMath = true)
@@ -265,6 +269,7 @@ object MarkdownParser {
                 }
                 val mathBuf = StringBuilder()
                 if (afterOpen.isNotBlank()) mathBuf.append(afterOpen.trim())
+                var trailingAfterClose = ""
                 i++
                 while (i < n) {
                     val curLine = lines[i].trim()
@@ -275,6 +280,7 @@ object MarkdownParser {
                             if (mathBuf.isNotEmpty()) mathBuf.append('\n')
                             mathBuf.append(beforeClose)
                         }
+                        trailingAfterClose = curLine.substring(closePos + closeDelim.length).trim()
                         i++
                         break
                     }
@@ -287,6 +293,9 @@ object MarkdownParser {
                 val body = mathBuf.toString().trim()
                 if (body.isNotEmpty()) {
                     blocks += MdBlock.Paragraph(text = body, isDisplayMath = true)
+                }
+                if (trailingAfterClose.isNotEmpty()) {
+                    blocks += MdBlock.Paragraph(text = trailingAfterClose)
                 }
                 continue
             }
@@ -362,8 +371,7 @@ object MarkdownParser {
                 if (
                     ct.isEmpty() ||
                     ct.startsWith("```") ||
-                    ct.startsWith("$$") ||
-                    ct.startsWith("\\[") ||
+                    classifyDisplayMathLine(ct) != DisplayMathLineKind.NONE ||
                     ct.startsWith(">") ||
                     HR_RE.matches(ct) ||
                     HEADING_RE.matches(ct) ||
@@ -575,6 +583,27 @@ object MarkdownParser {
             sb.append(closer)
         }
         return sb.toString()
+    }
+
+    internal enum class DisplayMathLineKind {
+        NONE,
+        SINGLE_LINE_STANDALONE,
+        OPEN_MULTILINE,
+    }
+
+    internal fun classifyDisplayMathLine(trimmed: String): DisplayMathLineKind {
+        val isDollar = trimmed.startsWith("$$")
+        val isBracket = !isDollar && trimmed.startsWith("\\[")
+        if (!isDollar && !isBracket) return DisplayMathLineKind.NONE
+        val openDelim = if (isDollar) "$$" else "\\["
+        val closeDelim = if (isDollar) "$$" else "\\]"
+        val afterOpen = trimmed.removePrefix(openDelim)
+        val firstClose = afterOpen.indexOf(closeDelim)
+        return when {
+            firstClose < 0 -> DisplayMathLineKind.OPEN_MULTILINE
+            afterOpen.substring(firstClose + closeDelim.length).isBlank() -> DisplayMathLineKind.SINGLE_LINE_STANDALONE
+            else -> DisplayMathLineKind.NONE
+        }
     }
 
     private fun containsArabicChar(text: String): Boolean {
@@ -862,23 +891,28 @@ class IncrementalMarkdownParser {
                 if (startsWithFence) {
                     inCodeFence = true
                     prevLineHadPipe = false
-                } else if (!isBlank && trimLen >= 2 && raw[start] == '$' && raw[start + 1] == '$') {
-                    val tail = raw.substring(start + 2, trimEnd)
-                    if (tail.contains("$$")) {
-                        prevLineHadPipe = false
-                        lastSafeEnd = nl + 1
-                    } else {
-                        inDisplayMathDollar = true
-                        prevLineHadPipe = false
-                    }
-                } else if (!isBlank && trimLen >= 2 && raw[start] == '\\' && raw[start + 1] == '[') {
-                    val tail = raw.substring(start + 2, trimEnd)
-                    if (tail.contains("\\]")) {
-                        prevLineHadPipe = false
-                        lastSafeEnd = nl + 1
-                    } else {
-                        inDisplayMathBracket = true
-                        prevLineHadPipe = false
+                } else if (!isBlank && trimLen >= 2 && (
+                        (raw[start] == '$' && raw[start + 1] == '$') ||
+                            (raw[start] == '\\' && raw[start + 1] == '[')
+                        )
+                ) {
+                    val trimmedLine = raw.substring(start, trimEnd)
+                    when (MarkdownParser.classifyDisplayMathLine(trimmedLine)) {
+                        MarkdownParser.DisplayMathLineKind.SINGLE_LINE_STANDALONE -> {
+                            prevLineHadPipe = false
+                            lastSafeEnd = nl + 1
+                        }
+                        MarkdownParser.DisplayMathLineKind.OPEN_MULTILINE -> {
+                            if (trimmedLine.startsWith("$$")) {
+                                inDisplayMathDollar = true
+                            } else {
+                                inDisplayMathBracket = true
+                            }
+                            prevLineHadPipe = false
+                        }
+                        MarkdownParser.DisplayMathLineKind.NONE -> {
+                            prevLineHadPipe = hasPipe
+                        }
                     }
                 } else if (isBlank) {
                     prevLineHadPipe = false

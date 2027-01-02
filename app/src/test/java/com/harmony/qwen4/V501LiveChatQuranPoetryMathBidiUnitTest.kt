@@ -147,6 +147,41 @@ class V501LiveChatQuranPoetryMathBidiUnitTest {
         }
         assertFalse("Offline path must strip empty bare ۝", QuranQuoteGuard.containsBareAyahEndMarker(offlineRes.outputText))
         assertTrue(offlineRes.outputText.contains("[⚠ Unverified"))
+
+        // Mixed numbered + bare ۝ on same line isolates ONLY the trailing bare verse without dragging ayah 1!
+        val seenMixedSegments = mutableListOf<String>()
+        val mixedRes = QuranQuoteGuard.verifyAndGuardAssistantOutput(
+            "قُلْ هُوَ ٱللَّهُ أَحَدٌ \u06DD\u0661 اللَّهُ الصَّمَدُ ۝",
+        ) { seg ->
+            seenMixedSegments += seg
+            QuranVerifyResult(
+                status = QuranVerifyStatus.VERIFIED_WITH_CORRECTIONS,
+                surah = 112,
+                ayahStart = 2,
+                ayahEnd = 2,
+                verseKey = "112:2",
+                madaniPage = 604,
+                canonicalUthmani = "ٱللَّهُ ٱلصَّمَدُ",
+            )
+        }
+        assertEquals(listOf("اللَّهُ الصَّمَدُ"), seenMixedSegments)
+        assertTrue(mixedRes.outputText.contains("قُلْ هُوَ ٱللَّهُ أَحَدٌ \u06DD\u0661 ٱللَّهُ ٱلصَّمَدُ \u06DD\u0662"))
+        assertFalse(QuranQuoteGuard.containsBareAyahEndMarker(mixedRes.outputText))
+
+        // Multi-ayah match uses ayahEnd (not ayahStart) for the trailing ۝ marker and badge range!
+        val multiRes = QuranQuoteGuard.verifyAndGuardAssistantOutput("قُلْ هُوَ اللَّهُ أَحَدٌ اللَّهُ الصَّمَدُ ۝") {
+            QuranVerifyResult(
+                status = QuranVerifyStatus.EXACT_MATCH,
+                surah = 112,
+                ayahStart = 1,
+                ayahEnd = 2,
+                verseKey = "112:1-2",
+                madaniPage = 604,
+                canonicalUthmani = "قُلْ هُوَ ٱللَّهُ أَحَدٌ \u06DD\u0661 ٱللَّهُ ٱلصَّمَدُ",
+            )
+        }
+        assertTrue(multiRes.outputText.contains("ٱللَّهُ ٱلصَّمَدُ \u06DD\u0662"))
+        assertTrue(multiRes.outputText.contains("[✓ 112:1-2 · p.604]"))
     }
 
     // ---- B18: Poetry Meter Check Hidden in Collapsible Reasoning Dropdown ----
@@ -345,5 +380,28 @@ class V501LiveChatQuranPoetryMathBidiUnitTest {
         val streamedMath = streamed.filterIsInstance<MdBlock.Paragraph>().filter { it.isDisplayMath }
         assertEquals(1, streamedMath.size)
         assertEquals("x + 1 = 2\n2x = 2", streamedMath[0].text)
+
+        // Leading $$...$$ with trailing Arabic prose or multiple $$...$$ on one line MUST NOT drop prose!
+        val trailingProseLine = "${dd}x = 0.05${dd} هي تكلفة الكرة."
+        val trailingBlocks = MarkdownParser.parse(trailingProseLine)
+        assertEquals(1, trailingBlocks.size)
+        val trailingPara = trailingBlocks[0] as MdBlock.Paragraph
+        assertFalse("Line with trailing prose must parse as normal paragraph, not display-math block", trailingPara.isDisplayMath)
+        assertEquals(trailingProseLine, trailingPara.text)
+        val renderedTrailing = buildInlineMarkdown(trailingPara.text, Color.Gray, Color.Cyan).text
+        assertTrue(renderedTrailing.contains("${lri}x = 0.05$pdi"))
+        assertTrue(renderedTrailing.contains("هي تكلفة الكرة."))
+        assertFalse(renderedTrailing.contains(dd))
+
+        val multiInlineLine = "${dd}x = 1${dd} و ${dd}y = 2${dd}"
+        val multiBlocks = MarkdownParser.parse(multiInlineLine)
+        assertEquals(1, multiBlocks.size)
+        val multiPara = multiBlocks[0] as MdBlock.Paragraph
+        assertFalse("Line with multiple $$...$$ must parse as normal paragraph", multiPara.isDisplayMath)
+        val renderedMulti = buildInlineMarkdown(multiPara.text, Color.Gray, Color.Cyan).text
+        assertTrue(renderedMulti.contains("${lri}x = 1$pdi"))
+        assertTrue(renderedMulti.contains(" و "))
+        assertTrue(renderedMulti.contains("${lri}y = 2$pdi"))
+        assertFalse(renderedMulti.contains(dd))
     }
 }

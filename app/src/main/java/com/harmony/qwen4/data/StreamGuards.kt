@@ -1029,6 +1029,16 @@ object QuranQuoteGuard {
             while (segStart > cursor) {
                 val ch = text[segStart - 1]
                 if (ch == '\n' || ch == '\r' || ch == ORNATE_CLOSE || ch == ']' || ch == ':') break
+                if (ch == AYAH_END_MARK) {
+                    // Stop right after any earlier numbered `۝[٠-٩0-9]+` on the same line so prior
+                    // already-numbered ayahs are never dragged into the next bare `۝` candidate.
+                    var afterNum = segStart
+                    while (afterNum < markIdx && (text[afterNum] in '\u0660'..'\u0669' || text[afterNum] in '0'..'9')) {
+                        afterNum++
+                    }
+                    segStart = afterNum
+                    break
+                }
                 segStart--
             }
             // Skip leading whitespace and lightweight markdown list/quote/bold prefixes
@@ -1082,6 +1092,9 @@ object QuranQuoteGuard {
             val parsedAyah = verifyRes.ayahStart.takeIf { it > 0 }
                 ?: vk.substringAfter(':', "").substringBefore('-').toIntOrNull()
                 ?: 0
+            val parsedAyahEnd = verifyRes.ayahEnd.takeIf { it >= parsedAyah && it > 0 }
+                ?: vk.substringAfter(':', "").substringAfter('-', "").toIntOrNull()?.takeIf { it >= parsedAyah }
+                ?: parsedAyah
             val page = verifyRes.effectiveMadaniPage()
 
             if (
@@ -1089,7 +1102,7 @@ object QuranQuoteGuard {
                 verifyRes.canonicalUthmani.isNotBlank()
             ) {
                 val canonical = verifyRes.canonicalUthmani.trim()
-                val marker = if (parsedAyah > 0) QuranWordSpanMapper.formatAyahEndMarker(parsedAyah) else ""
+                val marker = if (parsedAyahEnd > 0) QuranWordSpanMapper.formatAyahEndMarker(parsedAyahEnd) else ""
                 if (runSurah > 0 && (parsedSurah != runSurah || parsedAyah < runEndAyah)) {
                     flushVerifiedRunBadge()
                 }
@@ -1104,10 +1117,10 @@ object QuranQuoteGuard {
                     if (runSurah == 0) {
                         runSurah = parsedSurah
                         runStartAyah = parsedAyah
-                        runEndAyah = parsedAyah
+                        runEndAyah = parsedAyahEnd
                         runPage = page
                     } else {
-                        runEndAyah = maxOf(runEndAyah, parsedAyah)
+                        runEndAyah = maxOf(runEndAyah, parsedAyahEnd)
                         if (runPage <= 0 && page > 0) runPage = page
                     }
                 }
