@@ -193,7 +193,7 @@ class McpToolBridge(
             }
             return buildString {
                 appendLine("# Connected MCP Tools")
-                appendLine("This phone is ${McpServerStore.LOCAL_PHONE_HANDLE}. Users may refer to external MCP servers by short handles (e.g., @pc, @mac, @server, @notes, @home, @git).")
+                appendLine("Users may refer to connected external MCP servers by short handles (e.g., @pc, @mac, @server, @notes, @home, @git).")
                 appendLine("You have access to the following external MCP tools. To call a tool, output a JSON block wrapped in <tool_call> and </tool_call> tags:")
                 appendLine("""<tool_call>{"name": "tool_name", "arguments": {...}}</tool_call>""")
                 appendLine("Only call tools when genuinely helpful for the user's request. Prefer read-only inspection tools before mutating actions. Screenshots via screen_capture default to max_width=$DEFAULT_SCREENSHOT_MAX_WIDTH (112 Q4V1 visual tokens).")
@@ -214,7 +214,7 @@ class McpToolBridge(
 
         return buildString {
             appendLine("# Connected MCP Tools (Two-Zone Search Mode)")
-            appendLine("This phone is ${McpServerStore.LOCAL_PHONE_HANDLE}. Connected MCP servers (${active.size} total tools): $serverSummary.")
+            appendLine("Connected MCP servers (${active.size} total tools): $serverSummary.")
             appendLine("To keep prompt prefix caching fast, full schemas are indexed locally. Call `$META_TOOL_SEARCH_NAME` with keywords (and optional `server_handle`) to fetch exact schemas, then invoke the returned `mcp__<handle>__<tool>` directly.")
             appendLine("""<tool_call>{"name": "$META_TOOL_SEARCH_NAME", "arguments": {"query": "screenshot window", "limit": 5}}</tool_call>""")
             appendLine("If a tool spills oversized output (> $MAX_INLINE_OUTPUT_CHARS chars) into the local DocumentChunkIndex, call `$META_OUTPUT_SEARCH_NAME` with `doc_id` and `query` to read relevant excerpts.")

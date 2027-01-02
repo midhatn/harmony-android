@@ -89,15 +89,6 @@
     <string name="hybrid_vision_ocr_title">Hybrid Vision + Arabic OCR</string>
     <string name="hybrid_vision_ocr_subtitle">Auto-ground Arabic photos with built-in offline Waraqa OCR alongside Qwen4 Vision (skips non-Arabic photos automatically).</string>
     <string name="hybrid_vision_ocr_pill">Vision + Waraqa OCR (%1$s)</string>
-    <string name="api_hub_mcp_title">Local MCP Server (@me · /mcp)</string>
-    <string name="api_hub_mcp_subtitle">Expose this phone (@me) over Streamable HTTP MCP: Harmony Chat, Waraqa Arabic OCR, Image Studio &amp; Status.</string>
-    <string name="api_hub_mcp_running">MCP Running</string>
-    <string name="api_hub_mcp_stopped">MCP Stopped</string>
-    <string name="api_hub_mcp_start">Start /mcp Server</string>
-    <string name="api_hub_mcp_stop">Stop /mcp Server</string>
-    <string name="api_hub_mcp_endpoint_label">Streamable HTTP MCP URL</string>
-    <string name="api_hub_mcp_copy_config">Copy MCP Client JSON</string>
-    <string name="api_hub_mcp_tools_label">Advertised Tools (11): harmony_chat · harmony_ocr_arabic · harmony_generate_image · harmony_status · 7 @me local phone tools</string>
     <string name="multi_agent_panel_title">Parallel Agents</string>
     <string name="multi_agent_stop_all">Stop All</string>
     <string name="multi_agent_paused_locked">Paused while screen is locked</string>
@@ -105,7 +96,7 @@
     <string name="tile_harmony_active_agents">%1$d active</string>
     <string name="tile_harmony_ready">Ready</string>
     <string name="saf_workspace_title">Local Workspace Folder (Optional)</string>
-    <string name="saf_workspace_subtitle">Choose one local folder via Android Files for Harmony agents and @me MCP. Uses zero storage permissions.</string>
+    <string name="saf_workspace_subtitle">Choose one local folder via Android Files for Harmony agents and local tools. Uses zero storage permissions.</string>
     <string name="saf_workspace_pick_btn">Choose Folder</string>
     <string name="saf_workspace_change_btn">Change Folder</string>
     <string name="saf_workspace_clear_btn">Disconnect</string>

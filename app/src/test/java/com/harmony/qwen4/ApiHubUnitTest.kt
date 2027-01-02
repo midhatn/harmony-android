@@ -217,6 +217,8 @@ class ApiHubUnitTest {
         assertEquals("usb", usbJson.getString("mode"))
         assertEquals("http://127.0.0.1:8080/v1", usbJson.getString("base_url"))
         assertFalse(usbJson.has("api_key"))
+        assertFalse("Removed local @me MCP server must not appear in API Hub QR payload", usbJson.has("mcp_handle"))
+        assertFalse("Removed local /mcp endpoint must not appear in API Hub QR payload", usbJson.has("mcp_url"))
 
         val token = ApiHubConfig.generateEphemeralBearerToken()
         val lanEp = ApiHubConfig.buildEndpoint(ApiHubBindMode.LOCAL_LAN, 8080, "10.42.0.15", token, "qwen4-35b-a3b")
