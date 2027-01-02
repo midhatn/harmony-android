@@ -1,7 +1,17 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
+<p align="center">
+  <img src="docs/assets/harmony_banner.png" alt="Harmony: Private On-Device AI" width="760" />
+</p>
+
 # Harmony: Offline Private AI (`harmony-android`)
 
-**100% offline-by-default, zero-telemetry Android 12–16 Jetpack Compose Material 3 app (`v5.0.0`, `versionCode = 24`)** for running **Harmony v5.0 Core (`Qwen4-35B-A3B` universal `2.02 bpw` FITQ 2.0.7 + Dual-Regime Heal + Bilingual Arabic On-Policy `DFlash-2`)**, **Full-Duplex Bilingual Voice + Audio-Visual Video + Offline Quran Hifz (`Cohere Transcribe 2.0 Nano` + Android Native Offline `TextToSpeech` + `Smart Turn v3.2` + `14.42 MiB` Pure-C11 AV Video Pack + `Tilawa v3.2.0`)**, **On-Device Image Studio (`FLUX.2-klein-4B` universal `4.31 GiB` `ET_N/2` + `FLUX.2-small-decoder` + `TAEF2` Live Preview + `QuickSRNetLarge` 4× Upscaler)**, **Pure-C11 Arabic OCR (`Waraqa Turath H=96` + `Qwen4 27L Vision`)**, **Offline Quran Verification (`Tanzil HQUR`)**, **In-App Live Visible Browser Agent**, and a **Local OpenAI + Ollama API Hub & Remote MCP Client** directly on Snapdragon flagship Hexagon NPUs (`>= 8 GB` RAM, with ARM64 CPU fallback and zero-download Interactive Demo).
+[![Release v5.0.0](https://img.shields.io/github/v/release/midhatn/harmony-android?label=release&color=2ea44f)](https://github.com/midhatn/harmony-android/releases/tag/v5.0.0)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![CI Verify](https://github.com/midhatn/harmony-android/actions/workflows/ci-verify.yml/badge.svg?branch=main)](https://github.com/midhatn/harmony-android/actions/workflows/ci-verify.yml)
+[![Harmony Android CI](https://github.com/midhatn/harmony-android/actions/workflows/android-ci.yml/badge.svg?branch=main)](https://github.com/midhatn/harmony-android/actions/workflows/android-ci.yml)
+[![Model Hub: MidhatN/Harmony-v5](https://img.shields.io/badge/HuggingFace-MidhatN%2FHarmony--v5-ffd21e)](https://huggingface.co/MidhatN/Harmony-v5)
+
+**100% offline-by-default, zero-telemetry Android 12–16 Jetpack Compose Material 3 app (`v5.0.0`, `versionCode = 24`)** for running **Harmony v5.0 Core (`Qwen4-35B-A3B` universal `2.02 bpw` FITQ 2.0.7 + Dual-Regime Heal + Bilingual Arabic On-Policy `DFlash-2`)**, **Full-Duplex Bilingual Voice + Audio-Visual Video + Offline Quran Hifz (`Cohere Transcribe 2.0 Nano` + Android Native Offline `TextToSpeech` + `Smart Turn v3.2` + `14.42 MiB` Pure-C11 AV Video Pack + `Tilawa v3.2.0`)**, **On-Device Image Studio (`FLUX.2-klein-4B` universal `4.31 GiB` `ET_N/2` + `FLUX.2-small-decoder` + `TAEF2` Live Preview + `QuickSRNetLarge` 4× Upscaler)**, **Pure-C11 Arabic OCR (`Waraqa Turath H=96` + `Qwen4 27L Vision`)**, **Offline Quran Verification (`Tanzil HQUR`)**, **Voice-Guided In-App Live Visible Browser Agent**, and a **Local OpenAI + Ollama API Hub & Remote MCP Client** directly on Snapdragon flagship Hexagon NPUs (`>= 8 GB` RAM, with ARM64 CPU fallback and zero-download Interactive Demo).
 
 ## Connected 4-Repo Harmony Ecosystem
 
@@ -52,11 +62,55 @@ Harmony `v5.0.0` exposes **only 3 simple 1-click download options** in Onboardin
 
 Power-user controls (BYOM custom containers, API Hub / remote MCP client, thermal/memory diagnostics) stay neatly tucked under **Settings -> Developer Options** (preserving the 5-Item Consumer Settings).
 
+## Verified On-Device Benchmarks (`v5.0.0` on Snapdragon 8 Elite Gen 5 / `SM8850`, `0%` Idle)
+
+All measurements below were recorded on live `SM8850` (`Hexagon v81`) silicon with final `v5.0.0` engine binaries (`36deff0`), frozen `V50-2.02bpw` Core trunk, and `dflash2_harmony_v50_ar_w4q8.q4d`.
+
+### Core Decode, Lossless Prefill & 10-Minute Continuous Thermal Soak (`v5.0.0` vs `v4.2`)
+
+| Workload | `v4.2` Baseline | **`v5.0.0` Final (`36deff0` + Arabic `DFlash-2`)** | Notes |
+| :--- | :---: | :---: | :--- |
+| **16 GB Code (`dma_buf=7500 MiB`)** | `33.5 t/s` | **`38.4 t/s`** (`zm 43.8`, `AL 6.10`, `80%` acc) | **`+14.6%`** (`39.8 t/s` @ `4.4 GHz`) |
+| **8 GB Code (`dma_buf=2800 MiB`)** | `14.5 t/s` | **`23.0 t/s`** (`zm 40.5`, `AL 5.33`) | **`+58.6%`** (`26.6 t/s` @ `4.4 GHz`) |
+| **16 GB English (`dma_buf=7500 MiB`)** | — | **`23.1 t/s`** (`zm 27.4`, `AL 3.88`, `44%` acc) | `0` downshifts |
+| **8 GB English (`dma_buf=2800 MiB`)** | `10.8 t/s` | **`16.2 t/s`** (`zm 27.1`, `AL 3.66`) | **`+50.0%`**, `0` downshifts |
+| **16 GB Arabic (`dma_buf=7500 MiB`, AR ACE off)** | `15.0 t/s` | **`15.3 t/s`** (`zm 17.6`, `AL 1.16`, `25%` acc) | Clean MSA prose |
+| **16 GB Sacred Quran (`--strict b=0`)** | `14.6 t/s` | **`15.4 t/s`** (`zm 18.6`, `AL 1.60`) | **`135/135` chars `100%` bit-exact** (`16G == 8G == --spec off`) |
+| **Lossless Prefill (`--spec off`, `b=0`)** | `540.51 t/s` (`P=4096`) | **`560.55 t/s`** (`16G P=2000`) · **`542.21 t/s`** (`16G P=4096`) · **`276.78 t/s`** (`8G P=2000`) | Zero prefill regression |
+| **10-Min Continuous Thermal Soak** | — | **`603 s`**, `31/31` HTTP 200, `9,377` tokens, **`THERMAL_STATUS = NONE` (`117/117`)** | `CODE 99.5%` / `AR 92.2%` retention; peak skin `43.56°C`; `19,096` FastRPC cmds, `0` errors |
+
+### Core Trunk Intelligence & Verbatim Arabic / Quran Evaluation (`V50-2.02bpw`, `Q4` Engram ON)
+
+| Benchmark | `v4.2.2` | **`v5.0.0`** | Delta vs `v4.2.2` |
+| :--- | ---: | ---: | ---: |
+| **Canonical 5-AR Mean** (`96.83%` BF16) | `66.68%` | **`67.88%`** | **`+1.20 pp`** |
+| `include_base_44_arabic` (`99.7%` BF16) | `62.68%` | **`66.67%`** | **`+3.99 pp`** |
+| Native `arabicmmlu` (`1,943`) | `68.66%` | **`70.41%`** | **`+1.75 pp`** |
+| **All-9 Bilingual Macro** (4 EN + 5 AR, `96.84%` BF16) | `66.14%` | **`66.55%`** | **`+0.41 pp`** |
+| `wikitext` (`word_ppl`, lower is better) | `11.986` | **`11.827`** | **`-0.159`** |
+| **Official `MizanBench-v2` (`360/360`)** | — | **`59.44%`** | — |
+| **Sacred Quran `quran5`** (Silicon A8 `b=0`) | `5/5` | **`5/5` (`100.0%`)** | `100%` word + tashkeel exact (`top1 = 99.053%`) |
+
+### Multimodal & On-Device APK Suite (Snapdragon `SM8850`, `0%` Idle)
+
+| Component | Measured Latency / Throughput | Notes |
+| :--- | :--- | :--- |
+| **`Tilawa v3.2.0` Quran Hifz** (LiteRT 2.5.0 XNNPACK CPU, `0%` NPU) | Cold boot **`397.8 ms`** · Hifz `Surah 36:1–5` (`28.60 s`) **`4,685 ms` (`6.1× RT`)** · Free Recitation **`897.3 ms` (`31.9× RT`)** | `5/5` ayahs, `0` false mistakes |
+| **`Cohere Transcribe 2.0 Nano`** (6T ARM64) | JNI EN **`162.2 ms` (`54.3× RT`)** · Code-Switch **`54.8 ms` (`51.0× RT`)** · CLI AR **`283.9 ms` (`35.3× RT`)** | `100%` verbatim + 10 ms CTC timestamps |
+| **`Smart Turn v3.2`** (4T ARM64) | **`66.5–82.6 ms`** | Semantic end-of-turn (`eot_prob=0.9088` CLI / `0.9888` JNI) |
+| **`Waraqa Turath H=96` OCR** (6T ARM64) | JNI **`110.01 ms`** · CLI **`130.7–141.5 ms/page`** | **`-25.6%`** vs `v4.2.1` (`175.68 ms`), full tashkeel |
+| **AV-Video (`FaceDetector-small` + CED + CAM++ + LR-ASD)** | `FaceDetector-small` `score = 0.9354` | 10 s 4-model real speaker timeline verified |
+| **`FLUX.2-klein-4B` + `FLUX.2-small-decoder`** (Hexagon v81 + OpenCL) | `256×256` **`13.55 s`** (`vae 300.4 ms`) · `512×512` **`26.38 s`** (`vae 1.30 s`) | Universal `8 GB / 16 GB`, high-res visual QA PASS |
+| **`madebyollin/taef2` Live Step Preview** | **`485.26 ms/step`** (`2.86×` faster/step; 4-step `512px` `1.46 s` vs `5.55 s` = **`3.80×`**) | Per-step denoising previews |
+| **`QuickSRNetLarge 4×` Upscaler** (`256 -> 1024`) | JNI **`1,622.3 ms`** · CLI `1,646.48 ms` | Clean `1024×1024` output, zero halo/ringing |
+
 ## Key Capabilities (`v5.0.0`)
 
 - **Bare-Metal 5-Engine Native Stack + Tilawa Hifz (`harmony-hexagon-v81` `v5.0.0` / `36deff0`):** Ships `11` verified Hexagon/ARM64 `.so` libraries (`5` ARM64 JNI including `libharmony_av_video_engine.so` + `6` Hexagon DSP skeletons across `v81`/`v79`/`v85` for LLM & Image), Play native debug symbols (`harmony-native-debug-symbols-arm64-v8a.zip`, `5/5` GNU Build-ID parity), plus 16 KB aligned `libtilawa.so` (`QuickJS`) and Google AI Edge LiteRT `2.5.0` strictly scoped to Tilawa Quran Hifz, all pinned in [`ENGINE_VERSION.json`](ENGINE_VERSION.json).
 - **Universal `2.02 bpw` Core, Single-Owner NPU Lease, ADPF Thermal Pacing & Audio-Visual Video:** Runs the single `9.02 GiB` `2.02 bpw` core across all `8 / 12 / 16 GB` Snapdragon flagships (`100%` verbatim Sacred Quran fidelity) with ephemeral encrypted `.q4state` KV-AEAD crypto-shred, clean-room single-owner Hexagon NPU lease isolation (`NdGuardNpuLease.kt`), Android 15/16 ADPF thermal pacing, MCP `2026-07-28` client + Ollama/OpenAI loopback API interoperability, and `libharmony_av_video_engine.so` (multi-speaker diarization, soundscape tagging, face & active speaker attribution).
 - **Full-Duplex On-Device Bilingual Voice & Offline Quran Hifz (`RECORD_AUDIO` Foreground-Only + Hardware AEC):** Speak naturally and interrupt mid-sentence with `Cohere Transcribe 2.0 Nano` ASR (+ pure-Kotlin `sohaibt/arabic-itn` with Sacred Quran bypass), Android native offline `TextToSpeech` (`100%` Sacred Quran bypass), `Smart Turn v3.2` semantic turn detection, and `Tilawa v3.2.0` live offline Quran recitation & Hifz verification. Releases `AudioRecord` and unmaps audio weights immediately (`0 MB` idle audio RAM) on `ON_STOP`/screen lock/Hang Up, declares **ZERO `FOREGROUND_SERVICE_MICROPHONE`**, and falls back cleanly to zero-permission `RecognizerIntent` if declined.
+- **Voice-Guided Play-Safe In-App Live Browser Agent (`WebView`, Zero Accessibility / Zero Overlay Permissions):** Watch and steer multi-step web tasks visually inside Harmony's in-app WebView powered by offline-bundled `@page-agent/page-controller` (`MIT`) with animated `SimulatorMask` cursor and edge-glow overlays, optional hands-free English/Arabic voice steering (`Pause / Resume / Stop / Take Over`), and automatic human handoff on login, CAPTCHA, or payment screens — plus optional user-configured **SearXNG** private web search.
+- **Creative Studio, On-Phone Office Creation & Multi-Agent Workflows:** Preview generated HTML/CSS/JS/SVG inside a zero-network `LiveCanvas` sandbox (`connect-src 'none'`), create and read `.docx`/`.pptx`/`.xlsx` documents natively via pure-Kotlin OOXML (`SlideToPptx`, `PictureToCode`), and orchestrate local parallel or serial multi-agent workflows (`ParallelAgent` / `SerialAgentRunner`) completely offline.
 - **Pure-C11 Arabic OCR + Verbatim Offline Quran Guardrail:** Pairs Option 1's `33.4 MiB` `Waraqa Turath H=96` (`Q4OCR`, with deskew, `page_clean`, and optional non-Quran `OrdinaryArabicScriptConverter` Imla'i normalization) with `Qwen4 27L Vision` and `Tanzil` `HQUR` (`HARMONY_QURAN_DB`) for 100%-offline verbatim Hafs 'an 'Asim Quran verification.
 - **On-Device Image Studio (`FLUX.2-klein-4B`, `4.31 GiB`, `>= 8 GB` RAM):** Runs universal `ET_N/2` `FLUX.2-klein-4B` (4-step, Apache-2.0) + `FLUX.2-small-decoder` VAE + live per-step `TAEF2` preview + `QuickSRNetLarge` 4× upscaler in an isolated `:image` subprocess with Path-A-strict UFS streaming (`HARMONY_IMG_DIT_CACHE_MB=-1`) on `8 GB` phones, HarfBuzz `F=2` RTL Arabic compositing, and CRC32-verified IPTC `trainedAlgorithmicMedia` XMP provenance.
 - **Google Play Compliant by Construction (`PLAY_PERMS = 12`, `FORBIDDEN_PERMS_COUNT = 0`):** Dual flavors (`play` `.aab` `com.harmony.qwen4` & `sideload` `.apk` `com.harmony.qwen4.direct` with zero GMS/MLKit), 16 KB page alignment (`zipalign -c -P 16 4`), R8 Full Mode + ART Baseline Profile (`baseline-prof.txt`), fail-closed `HarmonyBinaryValidator` DCL lock, on-device `ContentSafetyFilter`, and per-output `FlagOutputDialog`.

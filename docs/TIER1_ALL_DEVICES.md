@@ -4,6 +4,8 @@
 -->
 # Harmony Exhaustive Tier 1 Zero-Day Device Catalog (All Form Factors Worldwide)
 
+> **Harmony `v5.0.0` Memory Policy Update:** Beginning with `v4.1.0` and continuing in **`v5.0.0`**, Harmony's universal `2.02 bpw` Core (`9.02 GiB`) and universal `ET_N/2` `FLUX.2-klein-4B` Image Studio (`4.31 GiB`) run on **`>= 8 GB` physical RAM (`>= 6,144 MiB` kernel `totalMem`)** with automatic UFS streaming (`PD-LRU` + `HARMONY_IMG_DIT_CACHE_MB=-1`), while **`16 GB / 24 GB` RAM** remains recommended for maximum speed. The hardware roster below catalogs Tier 1 Snapdragon `>= 12 GB` flagship models and trims (`SM8850`, `SM8845`, `SM8750`, and `SM8950`/`SM8975`).
+
 **Last Verified:** December 22, 2026  
 **Scope:** **EXHAUSTIVE worldwide catalog** of commercially launched / reference hardware devices across **all form factors** (Smartphones, Gaming Phones, Foldables & Flips, Tablets & Gaming Tablets, Android Gaming Handhelds, and Dev Kits / Embedded SOMs) running **Harmony Tier 1 Zero-Day Snapdragon SoCs** with **`>= 12 GB` LPDDR5X/5T RAM**.  
 **Tier 1 Zero-Day SoCs Covered (`v3.0.0`):**
