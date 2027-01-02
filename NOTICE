@@ -284,6 +284,38 @@ GPL, LGPL, AGPL, BUSL, or proprietary tracking/ad/analytics SDKs.
      INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
      PARTICULAR PURPOSE AND NONINFRINGEMENT.
 
+10c. Visible In-App Browser CUA Engine (alibaba/page-agent & ai-motion)
+   - @page-agent/page-controller v1.12.4 (`alibaba/page-agent`)
+     * Copyright (c) 2026 SimonLuvRamen
+     * Copyright (c) 2026 Alibaba Group Holding Limited
+     * License:  MIT License
+     * Source:   https://github.com/alibaba/page-agent
+     * Role:     Self-contained offline IIFE bundle (`app/src/main/assets/page_agent_controller.min.js`)
+                 providing DOM tree indexing, `SimulatorMask` cursor/ripple overlays, and
+                 interactive element actions inside Harmony's Play-safe visible in-app WebView
+                 (`LiveBrowserCuaSheet.kt` / `LiveBrowserCuaController.kt`).
+   - browser-use (`browser-use/browser-use`)
+     * License:  MIT License
+     * Source:   https://github.com/browser-use/browser-use
+     * Role:     Upstream MIT DOM dehydration & action-schema foundation acknowledged by
+                 `alibaba/page-agent`.
+   - ai-motion v0.4.8 (`gaomeng1900/ai-motion`)
+     * Copyright (c) 2025 Simon<gaomeng1900@gmail.com>
+     * License:  MIT License
+     * Source:   https://github.com/gaomeng1900/ai-motion
+     * Role:     Lightweight WebGL/CSS animated edge glow bundled inside `SimulatorMask`
+                 for Harmony's visible in-app Browser CUA overlay.
+   - MIT License Notice: Permission is hereby granted, free of charge, to any person
+     obtaining a copy of this software and associated documentation files (the "Software"),
+     to deal in the Software without restriction, including without limitation the rights
+     to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+     the Software, and to permit persons to whom the Software is furnished to do so,
+     subject to the following conditions: The above copyright notice and this permission
+     notice shall be included in all copies or substantial portions of the Software.
+     THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+     INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+     PARTICULAR PURPOSE AND NONINFRINGEMENT.
+
 11. Offline Canonical Hafs Uthmani Quran Text Attribution (Tanzil Project)
    - Source:   Tanzil Project (https://tanzil.net — https://tanzil.net/download/)
    - License:  Creative Commons Attribution 3.0 Unported (CC BY 3.0,

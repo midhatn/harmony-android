@@ -2869,6 +2869,15 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         executionMode: CuaExecutionMode = parallelOrchestrator.cuaExecutionMode,
     ): String = chatGenerationController.launchParallelWebCua(title, url, userPrompt, maxRiskTier, executionMode)
 
+    suspend fun runLiveBrowserCuaCompletion(messages: List<WireChatMessage>): String =
+        chatGenerationController.runLiveBrowserCuaCompletion(messages)
+
+    fun postLiveBrowserCuaResultToChat(
+        goal: String,
+        answer: String,
+        visitedUrls: List<String>,
+    ) = chatGenerationController.postLiveBrowserCuaResultToChat(goal, answer, visitedUrls)
+
     fun launchParallelRemoteMcp(
         title: String,
         serverHandle: String,

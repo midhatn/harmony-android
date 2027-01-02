@@ -54,6 +54,11 @@
     private java.lang.Object host(java.lang.String, java.lang.String, java.nio.ByteBuffer[]);
 }
 
+# Keep @JavascriptInterface bridge for visible in-app PageController Browser CUA under R8
+-keepclassmembers class com.harmony.qwen4.ui.LiveBrowserCuaJsBridge {
+    @android.webkit.JavascriptInterface <methods>;
+}
+
 # Keep WorkManager worker constructor required for reflection instantiation
 -keep class com.harmony.qwen4.models.ModelDownloadWorker {
     public <init>(android.content.Context, androidx.work.WorkerParameters);
