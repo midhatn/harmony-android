@@ -91,6 +91,23 @@ class V50RedTeamCoreServicesAuditUnitTest {
         assertFalse("SentenceSpeechQueue leaked <quran_verification>: $js2", js2.contains("الحمد لله"))
         assertFalse("SentenceSpeechQueue leaked <quran_tajweed_analysis>: $js2", js2.contains("إدغام"))
         assertTrue(js2.contains("Final note"))
+
+        // Split opening <quran_verification ...> with long attribute (>26 chars) & newline before '>'
+        clauseSplitter.reset()
+        sentenceQueue.reset()
+        val splitAttrDeltas = listOf(
+            "Intro. <quran_verification source=\"canonical_uthmani_hafs_v1\"\n",
+            "status=\"verified\">قل أعوذ برب الفلق.</quran_verification> Done.\n",
+        )
+        val c3 = splitAttrDeltas.flatMap { clauseSplitter.pushDelta(it) } + clauseSplitter.flush()
+        val s3 = splitAttrDeltas.flatMap { sentenceQueue.pushDelta(it) } +
+            listOfNotNull(sentenceQueue.flush().takeIf { it.isNotBlank() })
+        val jc3 = c3.joinToString(" ")
+        val js3 = s3.joinToString(" ")
+        assertFalse("ClauseStreamSplitter must hold unclosed <quran_verification ...> across newlines: $jc3", jc3.contains("canonical_uthmani") || jc3.contains("برب الفلق"))
+        assertTrue(jc3.contains("Done"))
+        assertFalse("SentenceSpeechQueue must hold unclosed <quran_verification ...> across newlines: $js3", js3.contains("canonical_uthmani") || js3.contains("برب الفلق"))
+        assertTrue(js3.contains("Done"))
     }
 
     @Test
@@ -150,6 +167,7 @@ class V50RedTeamCoreServicesAuditUnitTest {
             repoRoot(),
             "app/src/main/java/com/harmony/qwen4/ui/HarmonyDownloadStorageController.kt",
         ).readText()
+        assertTrue("fetchV5CorePackManifest must be wired in refreshRemoteManifest", ctrl.contains("repo.fetchV5CorePackManifest()"))
         assertTrue("planV4ToV5Upgrade must be wired in production", ctrl.contains("repo.planV4ToV5Upgrade("))
         assertTrue("commitAtomicV4ToV5Reclaim must be wired in production", ctrl.contains("repo.commitAtomicV4ToV5Reclaim("))
         assertTrue("Must await real engine stop instead of blind delay(600L)", ctrl.contains("awaitEngineStopped("))

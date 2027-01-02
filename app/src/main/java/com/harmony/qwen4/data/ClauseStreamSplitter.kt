@@ -31,6 +31,7 @@ class ClauseStreamSplitter(
     private var insidePoetryFence: Boolean = false
     private var quranQuoteDepth: Int = 0
     private var activeQuranTagClose: String? = null
+    private var awaitingQuranOpenTagEnd: Boolean = false
     private var emittedClauseCount: Int = 0
 
     fun reset() {
@@ -40,6 +41,7 @@ class ClauseStreamSplitter(
         insidePoetryFence = false
         quranQuoteDepth = 0
         activeQuranTagClose = null
+        awaitingQuranOpenTagEnd = false
         emittedClauseCount = 0
     }
 
@@ -49,7 +51,7 @@ class ClauseStreamSplitter(
         val clauses = mutableListOf<String>()
         while (true) {
             stripClosedReasoningAndCodeBlocks(clauses)
-            if (insideThinkBlock || insideCodeFence || quranQuoteDepth > 0 || activeQuranTagClose != null) return clauses
+            if (insideThinkBlock || insideCodeFence || quranQuoteDepth > 0 || activeQuranTagClose != null || awaitingQuranOpenTagEnd) return clauses
 
             if (insidePoetryFence) {
                 val closeIdx = buf.indexOf("```")
@@ -104,13 +106,14 @@ class ClauseStreamSplitter(
         val clauses = mutableListOf<String>()
         stripClosedReasoningAndCodeBlocks(clauses)
         // Never leak unclosed <think> reasoning, unclosed fenced code tails, or unclosed Sacred Quran quotes into TTS!
-        if (insideThinkBlock || insideCodeFence || quranQuoteDepth > 0 || activeQuranTagClose != null) {
+        if (insideThinkBlock || insideCodeFence || quranQuoteDepth > 0 || activeQuranTagClose != null || awaitingQuranOpenTagEnd) {
             buf.clear()
             insideThinkBlock = false
             insideCodeFence = false
             insidePoetryFence = false
             quranQuoteDepth = 0
             activeQuranTagClose = null
+            awaitingQuranOpenTagEnd = false
             return clauses
         }
         if (insidePoetryFence) {
@@ -270,9 +273,11 @@ class ClauseStreamSplitter(
                     val openEnd = cur.indexOf('>', startIndex = earliestQuran)
                     if (openEnd < 0) {
                         if (earliestQuran > 0) buf.delete(0, earliestQuran)
+                        awaitingQuranOpenTagEnd = true
                         return
                     }
                     buf.delete(0, openEnd + 1)
+                    awaitingQuranOpenTagEnd = false
                     activeQuranTagClose = closeTag
                     continue
                 }

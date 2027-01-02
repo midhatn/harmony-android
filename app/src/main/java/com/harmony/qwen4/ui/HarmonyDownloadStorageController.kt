@@ -16,6 +16,7 @@ import com.harmony.qwen4.models.CustomModelProfile
 import com.harmony.qwen4.models.DownloadProgressBus
 import com.harmony.qwen4.models.EngramChoice
 import com.harmony.qwen4.models.HarmonyBinaryValidator
+import com.harmony.qwen4.models.HarmonyCorePackSpec
 import com.harmony.qwen4.models.HarmonyPackCatalog
 import com.harmony.qwen4.models.HarmonyPackId
 import com.harmony.qwen4.models.ImageModelCatalog
@@ -27,9 +28,11 @@ import com.harmony.qwen4.models.ModelGeneration
 import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
 import com.harmony.qwen4.models.SafZeroCopyByomMount
+import com.harmony.qwen4.models.StoragePreflight
 import com.harmony.qwen4.models.V4ToV5UpgradeStrategy
 import com.harmony.qwen4.ocr.WaraqaOcrService
 import com.harmony.qwen4.engine.HarmonyEngineService
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -45,6 +48,31 @@ import com.harmony.qwen4.ui.HarmonyViewModel.Companion.isAudioPackFilename
  * Model catalog, 3-pack downloads, BYOM profiles, SAF imports, and local storage controller.
  */
 internal class HarmonyDownloadStorageController(private val vm: HarmonyViewModel) {
+
+    @Volatile
+    private var activeV5CorePackSpec: HarmonyCorePackSpec? = null
+
+    private fun resolveEffectiveCorePackSpec(): HarmonyCorePackSpec =
+        activeV5CorePackSpec?.takeIf { it.isLiveDownloadable } ?: HarmonyPackCatalog.CORE_PACK
+
+    private fun hasSupersededLegacyFilesOnDisk(
+        installedNames: Set<String>,
+        coreSpec: HarmonyCorePackSpec,
+    ): Boolean {
+        val targetLower = coreSpec.toModelArtifacts().flatMap { art ->
+            buildList {
+                add(art.filename.lowercase(Locale.ROOT))
+                if (art.companionFilename.isNotBlank()) add(art.companionFilename.lowercase(Locale.ROOT))
+            }
+        }.toSet()
+        val supersededLower = StoragePreflight.LEGACY_V4_SUPERSEDED_CORE_FILENAMES +
+            StoragePreflight.LEGACY_NON_TRUNK_RETIRED_FILENAMES +
+            coreSpec.replacesLegacyFiles.map { it.lowercase(Locale.ROOT) }
+        return installedNames.any { name ->
+            val lower = name.lowercase(Locale.ROOT)
+            lower in supersededLower && lower !in targetLower
+        }
+    }
 
     internal fun getCachedOrComputeModelSha256(file: File): Pair<String, Boolean> = with(vm) {
         modelFingerprintCache.getOrComputeSha256(file)
@@ -163,17 +191,20 @@ internal class HarmonyDownloadStorageController(private val vm: HarmonyViewModel
             refreshLocalModels()
             refreshAudioPacksStatus()
             val cur = _ui.value
-            // Atomic v4.2.2 -> v5.0 reclaim: once every v5.0 Core Pack artifact is verified on disk,
+            // Atomic v4.2.2 -> v5.0 reclaim: once every active Core Pack artifact is verified on disk,
             // confirm `:engine` is stopped before unlinking superseded legacy weights.
-            val coreSpec = HarmonyPackCatalog.CORE_PACK
-            if (coreSpec.replacesLegacyFiles.isNotEmpty()) {
-                val installedNow = files.filter { !it.isPartial }.map { it.file.name }.toSet()
+            val coreSpec = resolveEffectiveCorePackSpec()
+            val installedNow = files.filter { !it.isPartial }.map { it.file.name }.toSet()
+            val shouldCheckReclaim = coreSpec.schema == HarmonyPackCatalog.CORE_PACK_MANIFEST_SCHEMA_V2 ||
+                coreSpec.replacesLegacyFiles.isNotEmpty() ||
+                hasSupersededLegacyFilesOnDisk(installedNow, coreSpec)
+            if (shouldCheckReclaim) {
                 val coreArtifacts = coreSpec.toModelArtifacts()
                 val allV5Present = coreArtifacts.isNotEmpty() && coreArtifacts.all { art ->
                     art.filename in installedNow &&
                         (art.companionFilename.isBlank() || art.companionFilename in installedNow)
                 }
-                val hasLegacyToReclaim = coreSpec.replacesLegacyFiles.any { it in installedNow }
+                val hasLegacyToReclaim = hasSupersededLegacyFilesOnDisk(installedNow, coreSpec)
                 if (allV5Present && hasLegacyToReclaim) {
                     val engineStopped = if (cur.telemetry.running && cur.telemetry.attachedExternal) {
                         false
@@ -184,6 +215,8 @@ internal class HarmonyDownloadStorageController(private val vm: HarmonyViewModel
                     }
                     if (engineStopped) {
                         val reclaim = withContext(Dispatchers.IO) {
+                            runCatching { WaraqaOcrService.close() }
+                            runCatching { offlineAudioOrchestrator.quiesceAndReleaseNativeSession() }
                             runCatching { repo.commitAtomicV4ToV5Reclaim(coreSpec) }.getOrNull()
                         }
                         if (reclaim != null && reclaim.reclaimedFilenames.isNotEmpty()) {
@@ -496,6 +529,10 @@ internal class HarmonyDownloadStorageController(private val vm: HarmonyViewModel
         with(vm) {
             viewModelScope.launch {
                 val (items, notice) = repo.fetchRemoteCatalog()
+                val v5Spec = repo.fetchV5CorePackManifest()
+                if (v5Spec != null && v5Spec.isLiveDownloadable) {
+                    activeV5CorePackSpec = v5Spec
+                }
                 _ui.update { cur ->
                     withDerivedEngineState(cur.copy(catalog = items, manifestNotice = notice))
                 }
@@ -571,8 +608,17 @@ internal class HarmonyDownloadStorageController(private val vm: HarmonyViewModel
             // Pack #2 (Image Generation) and Pack #3 (Voice) are optional 1-click packs.
             val effectiveCatalog = ModelCatalog.mergeBuiltInDayOneDefaults(cur.catalog)
             val wantImagePack = includeImagePack ?: cur.onboardingIncludeImagePack
+            val v5SpecOverride = activeV5CorePackSpec?.takeIf { it.isLiveDownloadable }
             val bundle = if (chosenEngram == EngramChoice.Q4_FAST && !wantImagePack) {
-                HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.CORE_AI, effectiveCatalog)
+                if (v5SpecOverride != null) {
+                    HarmonyPackCatalog.resolvePackArtifacts(
+                        HarmonyPackId.CORE_AI,
+                        effectiveCatalog,
+                        v7CorePackOverride = v5SpecOverride,
+                    )
+                } else {
+                    HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.CORE_AI, effectiveCatalog)
+                }
             } else {
                 ModelCatalog.defaultBundleArtifacts(
                     engramChoice = chosenEngram,
@@ -625,16 +671,16 @@ internal class HarmonyDownloadStorageController(private val vm: HarmonyViewModel
                 primaryMissingBytes + companionMissingBytes
             }
             val storage = repo.getStorageSummary(cur.downloads.keys)
-            val coreSpec = HarmonyPackCatalog.CORE_PACK
-            val v4ToV5Plan = if (chosenEngram == EngramChoice.Q4_FAST && !wantImagePack && coreSpec.replacesLegacyFiles.isNotEmpty()) {
+            val coreSpec = resolveEffectiveCorePackSpec()
+            val shouldPlanV4ToV5 = chosenEngram == EngramChoice.Q4_FAST &&
+                !wantImagePack &&
+                (coreSpec.schema == HarmonyPackCatalog.CORE_PACK_MANIFEST_SCHEMA_V2 ||
+                    coreSpec.replacesLegacyFiles.isNotEmpty() ||
+                    hasSupersededLegacyFilesOnDisk(installedNames, coreSpec))
+            val v4ToV5Plan = if (shouldPlanV4ToV5) {
                 repo.planV4ToV5Upgrade(coreSpec, cur.downloads.keys)
             } else {
                 null
-            }
-            if (v4ToV5Plan?.strategy == V4ToV5UpgradeStrategy.PRE_RECLAIM_NON_TRUNK_THEN_SHADOW) {
-                v4ToV5Plan.reclaimableNonTrunkFiles.forEach { legacyFile ->
-                    runCatching { legacyFile.delete() }
-                }
             }
             val effectiveNeedBytes = v4ToV5Plan?.deltaDownloadBytes ?: pendingBytes
             val hasSufficientRoom = if (v4ToV5Plan != null) {
@@ -654,7 +700,41 @@ internal class HarmonyDownloadStorageController(private val vm: HarmonyViewModel
                 _ui.update { it.copy(engineStatusBanner = msg) }
                 return msg
             }
-            repo.enqueueDownloadBatch(pending, preferUidt = true, wifiOnly = cur.wifiOnlyDownloads)
+            if (v4ToV5Plan?.strategy == V4ToV5UpgradeStrategy.PRE_RECLAIM_NON_TRUNK_THEN_SHADOW) {
+                val toPreReclaim = v4ToV5Plan.reclaimableNonTrunkFiles.toList()
+                val wifiOnly = cur.wifiOnlyDownloads
+                viewModelScope.launch(Dispatchers.IO) {
+                    val engineStopped = if (_ui.value.telemetry.running && _ui.value.telemetry.attachedExternal) {
+                        false
+                    } else if (_ui.value.telemetry.running || engineStartOrRunning.get()) {
+                        engineLifecycleController.awaitEngineStopped()
+                    } else {
+                        true
+                    }
+                    if (!engineStopped) {
+                        val msg = if (isAr) {
+                            "أوقف المحرك النشط أولاً لتحرير المساحة قبل تنزيل حزمة الذكاء الأساسي."
+                        } else {
+                            "Stop the active engine before reclaiming superseded models for download."
+                        }
+                        _ui.update {
+                            it.copy(
+                                onboardingAutoStartPending = false,
+                                engineStatusBanner = msg,
+                            )
+                        }
+                        return@launch
+                    }
+                    runCatching { WaraqaOcrService.close() }
+                    runCatching { offlineAudioOrchestrator.quiesceAndReleaseNativeSession() }
+                    toPreReclaim.forEach { legacyFile ->
+                        runCatching { legacyFile.delete() }
+                    }
+                    repo.enqueueDownloadBatch(pending, preferUidt = true, wifiOnly = wifiOnly)
+                }
+            } else {
+                repo.enqueueDownloadBatch(pending, preferUidt = true, wifiOnly = cur.wifiOnlyDownloads)
+            }
             val trackedFilenames = bundle.flatMap { art ->
                 buildList {
                     add(art.filename)

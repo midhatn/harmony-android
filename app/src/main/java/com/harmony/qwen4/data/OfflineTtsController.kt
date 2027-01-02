@@ -282,6 +282,7 @@ class SentenceSpeechQueue(
     private var inPoetryFence = false
     private var quranQuoteDepth = 0
     private var activeQuranTagClose: String? = null
+    private var awaitingQuranOpenTagEnd = false
 
     fun pushDelta(delta: String): List<String> {
         if (delta.isEmpty()) return emptyList()
@@ -290,7 +291,7 @@ class SentenceSpeechQueue(
 
         while (true) {
             if (stripActiveOrInlineQuranSpans(emitted)) {
-                if (quranQuoteDepth > 0 || activeQuranTagClose != null) break
+                if (quranQuoteDepth > 0 || activeQuranTagClose != null || awaitingQuranOpenTagEnd) break
                 continue
             }
             if (inCodeFence) {
@@ -375,14 +376,15 @@ class SentenceSpeechQueue(
     fun flush(): String {
         val flushed = mutableListOf<String>()
         while (stripActiveOrInlineQuranSpans(flushed)) {
-            if (quranQuoteDepth > 0 || activeQuranTagClose != null) break
+            if (quranQuoteDepth > 0 || activeQuranTagClose != null || awaitingQuranOpenTagEnd) break
         }
-        if (inCodeFence || quranQuoteDepth > 0 || activeQuranTagClose != null) {
+        if (inCodeFence || quranQuoteDepth > 0 || activeQuranTagClose != null || awaitingQuranOpenTagEnd) {
             buf.clear()
             inCodeFence = false
             inPoetryFence = false
             quranQuoteDepth = 0
             activeQuranTagClose = null
+            awaitingQuranOpenTagEnd = false
             return flushed.joinToString(" ").trim()
         }
         val wasPoetry = inPoetryFence
@@ -409,6 +411,7 @@ class SentenceSpeechQueue(
         inPoetryFence = false
         quranQuoteDepth = 0
         activeQuranTagClose = null
+        awaitingQuranOpenTagEnd = false
     }
 
     /**
@@ -477,11 +480,13 @@ class SentenceSpeechQueue(
             val tagClose = if (isVerify) "</quran_verification>" else "</quran_tajweed_analysis>"
             val openEnd = cur.indexOf('>', startIndex = earliestQuran)
             if (openEnd < 0) {
-                // Keep opening tag prefix intact until '>' arrives on next delta
+                // Keep incomplete opening <quran_... tag in buf and pause splitting until '>' arrives
                 if (earliestQuran > 0) buf.delete(0, earliestQuran)
-                return false
+                awaitingQuranOpenTagEnd = true
+                return true
             }
             buf.delete(0, openEnd + 1)
+            awaitingQuranOpenTagEnd = false
             activeQuranTagClose = tagClose
         }
         return true
