@@ -50,6 +50,15 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
         }
     }
 
+    internal fun completeActiveFullDuplexAsrLease() {
+        with(vm) {
+            val current = activeFullDuplexAsrLease.getAndSet(null) ?: return
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { leaseScheduler.completeVoicePhase(current) }
+            }
+        }
+    }
+
     internal fun openLiveVoice() {
         with(vm) {
             _ui.update {
@@ -260,6 +269,12 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
                     }
                     val stateNow = fullDuplexSession.snapshot.value.state
                     if (stateNow == FullDuplexState.LISTENING || stateNow == FullDuplexState.USER_SPEAKING) {
+                        if (decision != null) {
+                            val previous = activeFullDuplexAsrLease.getAndSet(decision)
+                            if (previous != null) {
+                                runCatching { leaseScheduler.completeVoicePhase(previous) }
+                            }
+                        }
                         try {
                             if (decision?.singleComponentOnly == true) {
                                 offlineAudioOrchestrator.getOrOpenAsrOnlySessionHandle()
@@ -267,7 +282,7 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
                                 offlineAudioOrchestrator.getOrOpenSessionHandle()
                             }
                         } catch (ce: CancellationException) {
-                            if (decision != null) {
+                            if (decision != null && activeFullDuplexAsrLease.compareAndSet(decision, null)) {
                                 withContext(NonCancellable) {
                                     runCatching { leaseScheduler.completeVoicePhase(decision) }
                                 }
@@ -295,6 +310,7 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
             fullDuplexWarmupJob = null
             activeSystemTtsFallbackEpoch.set(-1L)
             fullDuplexSession.stop()
+            completeActiveFullDuplexAsrLease()
             completeActiveFullDuplexTtsLease()
             // 8/12 GB RAM coexistence & zero Main-thread AudioRecord.join/munmap ANR (#154 [APK-9]).
             viewModelScope.launch(Dispatchers.IO) {
@@ -474,6 +490,7 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
             fullDuplexWarmupJob?.cancel()
             fullDuplexWarmupJob = null
             fullDuplexSession.markPermissionDeclined()
+            completeActiveFullDuplexAsrLease()
             completeActiveFullDuplexTtsLease()
             viewModelScope.launch(Dispatchers.IO) {
                 runCatching { fullDuplexDriver.stopAndRelease() }
@@ -486,6 +503,7 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
             fullDuplexWarmupJob?.cancel()
             fullDuplexWarmupJob = null
             fullDuplexSession.handleCaptureFailure(errorCode)
+            completeActiveFullDuplexAsrLease()
             completeActiveFullDuplexTtsLease()
             viewModelScope.launch(Dispatchers.IO) {
                 runCatching { fullDuplexDriver.stopAndRelease() }
@@ -723,6 +741,7 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
             if (trimmed.isEmpty()) return
             fullDuplexWarmupJob?.cancel()
             fullDuplexWarmupJob = null
+            completeActiveFullDuplexAsrLease()
             completeActiveFullDuplexTtsLease()
             if (_ui.value.fullDuplexSnapshot.usingFullDuplex) {
                 activeFullDuplexTurnEpoch = fullDuplexSession.beginAssistantTurn()
@@ -743,10 +762,15 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
 
     internal fun sendVoicePhotoMessage(file: File) {
         with(vm) {
+            val isAr = resolveIsArabic(_ui.value.appLanguage)
             val maxDim = maxOf(_ui.value.visionPreset.maxDim, 1024)
+            fullDuplexWarmupJob?.cancel()
+            fullDuplexWarmupJob = null
+            completeActiveFullDuplexAsrLease()
+            completeActiveFullDuplexTtsLease()
             _ui.update {
                 it.copy(
-                    liveVoiceCaptionUser = "📷 Analyzing photo…",
+                    liveVoiceCaptionUser = if (isAr) "📷 جارٍ تحليل الصورة…" else "📷 Analyzing photo…",
                     liveVoiceCaptionAssistant = "",
                 )
             }
@@ -754,6 +778,9 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
                 val res = MediaEncoder.encodeCameraFile(appContext, file, maxDim = maxDim)
                 res.onSuccess { att ->
                     cacheAttachmentAsync(att)
+                    if (_ui.value.fullDuplexSnapshot.usingFullDuplex) {
+                        activeFullDuplexTurnEpoch = fullDuplexSession.beginAssistantTurn()
+                    }
                     sendMessageInternal(
                         rawPrompt = DEFAULT_PHOTO_PROMPT,
                         clearComposer = false,
@@ -761,8 +788,15 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
                         explicitAttachments = listOf(att),
                     )
                 }.onFailure { err ->
+                    val detail = err.message.orEmpty().ifBlank { if (isAr) "خطأ غير معروف" else "unknown error" }
                     _ui.update {
-                        it.copy(liveVoiceCaptionAssistant = "Couldn't read that photo: ${err.message}")
+                        it.copy(
+                            liveVoiceCaptionAssistant = if (isAr) {
+                                "تعذّرت قراءة هذه الصورة: $detail"
+                            } else {
+                                "Couldn't read that photo: $detail"
+                            },
+                        )
                     }
                 }
             }

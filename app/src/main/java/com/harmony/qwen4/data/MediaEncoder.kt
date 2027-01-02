@@ -8,6 +8,7 @@ import android.graphics.Matrix
 import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import android.util.Base64
 import com.harmony.qwen4.models.AudioModelCatalog
 import com.harmony.qwen4.video.AdaptiveVideoKeyframeSelector
@@ -372,8 +373,22 @@ object MediaEncoder {
         if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) {
             return computeFrameFingerprintFromSamples(0, 0, IntArray(0))
         }
-        return computeFrameFingerprintFromDimensions(bmp.width, bmp.height) { x, y ->
-            bmp.getPixel(x, y)
+        val isHardware = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            bmp.config == Bitmap.Config.HARDWARE
+        val readable = if (isHardware) {
+            bmp.copy(Bitmap.Config.ARGB_8888, false)
+                ?: return computeFrameFingerprintFromSamples(0, 0, IntArray(0))
+        } else {
+            bmp
+        }
+        return try {
+            computeFrameFingerprintFromDimensions(readable.width, readable.height) { x, y ->
+                readable.getPixel(x, y)
+            }
+        } finally {
+            if (readable !== bmp && !readable.isRecycled) {
+                readable.recycle()
+            }
         }
     }
 

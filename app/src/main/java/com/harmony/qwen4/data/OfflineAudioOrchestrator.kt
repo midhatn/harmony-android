@@ -1246,14 +1246,22 @@ class OfflineAudioOrchestrator(
             return ImportedAudioNoteResult(
                 ok = false,
                 displayName = displayName,
-                error = "Selected audio file is empty or unreadable.",
+                error = if (isArabicUi) {
+                    "الملف الصوتي المحدد فارغ أو غير قابل للقراءة."
+                } else {
+                    "Selected audio file is empty or unreadable."
+                },
             )
         }
         if (audioFile.length() > MAX_AUDIO_IMPORT_BYTES) {
             return ImportedAudioNoteResult(
                 ok = false,
                 displayName = displayName,
-                error = "Audio file exceeds the 50 MB offline limit.",
+                error = if (isArabicUi) {
+                    "يتجاوز الملف الصوتي الحد الأقصى البالغ 50 ميغابايت."
+                } else {
+                    "Audio file exceeds the 50 MB offline limit."
+                },
             )
         }
         val packs = inspectPacks()
@@ -1263,7 +1271,11 @@ class OfflineAudioOrchestrator(
                 ok = false,
                 displayName = displayName,
                 packMissing = true,
-                error = "Download the optional Voice Pack (Cohere Transcribe 2.0 Nano, Apache-2.0) to transcribe voice notes offline.",
+                error = if (isArabicUi) {
+                    "نزّل حزمة الصوت الاختيارية (Cohere Transcribe 2.0 Nano، Apache-2.0) لتفريغ الملاحظات الصوتية بدون إنترنت."
+                } else {
+                    "Download the optional Voice Pack (Cohere Transcribe 2.0 Nano, Apache-2.0) to transcribe voice notes offline."
+                },
             )
         }
         if (!backend.isAvailable) {
@@ -1271,7 +1283,11 @@ class OfflineAudioOrchestrator(
                 ok = false,
                 displayName = displayName,
                 engineUnavailable = true,
-                error = "Offline audio engine (${HarmonyAudioNative.NATIVE_LIB_NAME}) is not bundled in this build.",
+                error = if (isArabicUi) {
+                    "محرك الصوت المحلي (${HarmonyAudioNative.NATIVE_LIB_NAME}) غير مضمّن في هذا الإصدار."
+                } else {
+                    "Offline audio engine (${HarmonyAudioNative.NATIVE_LIB_NAME}) is not bundled in this build."
+                },
             )
         }
         val turnTaking = isTurnTakingSingleComponentMode
@@ -1289,10 +1305,15 @@ class OfflineAudioOrchestrator(
                 transcodedTempWav = converted
                 converted
             } else {
+                val ext = audioFile.extension.ifBlank { if (isArabicUi) "غير معروف" else "unknown" }
                 return ImportedAudioNoteResult(
                     ok = false,
                     displayName = displayName,
-                    error = "Could not decode compressed audio format (${audioFile.extension.ifBlank { "unknown" }}) to PCM16 WAV.",
+                    error = if (isArabicUi) {
+                        "تعذّر فك تشفير تنسيق الصوت المضغوط ($ext) إلى PCM16 WAV."
+                    } else {
+                        "Could not decode compressed audio format ($ext) to PCM16 WAV."
+                    },
                 )
             }
         } else {
@@ -1315,7 +1336,11 @@ class OfflineAudioOrchestrator(
             ok = false,
             displayName = displayName,
             engineUnavailable = true,
-            error = "Failed to initialize offline ASR session.",
+            error = if (isArabicUi) {
+                "تعذّرت تهيئة جلسة التفريغ الصوتي المحلية."
+            } else {
+                "Failed to initialize offline ASR session."
+            },
         )
         val parsed: AudioTranscriptionResult = HarmonyAudioNative.parseTranscriptionJson(rawJson)
         return if (parsed.ok && parsed.text.isNotBlank()) {
@@ -1358,7 +1383,13 @@ class OfflineAudioOrchestrator(
             ImportedAudioNoteResult(
                 ok = false,
                 displayName = displayName,
-                error = parsed.error.ifBlank { "Offline transcription produced no speech text." },
+                error = parsed.error.ifBlank {
+                    if (isArabicUi) {
+                        "لم يُنتج التفريغ الصوتي المحلي أي نص منطوق."
+                    } else {
+                        "Offline transcription produced no speech text."
+                    }
+                },
             )
         }
     }
@@ -1670,6 +1701,7 @@ class OfflineAudioOrchestrator(
                                 try {
                                     val outBuf = codec.getOutputBuffer(outIdx)
                                     if (outBuf != null && info.size > 0) {
+                                        outBuf.clear()
                                         val safeLimit = (info.offset + info.size).coerceIn(0, outBuf.capacity())
                                         val safePos = info.offset.coerceIn(0, safeLimit)
                                         outBuf.limit(safeLimit)

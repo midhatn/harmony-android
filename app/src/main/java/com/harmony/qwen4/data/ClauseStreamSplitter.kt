@@ -30,6 +30,8 @@ class ClauseStreamSplitter(
     private var insideCodeFence: Boolean = false
     private var insidePoetryFence: Boolean = false
     private var quranQuoteDepth: Int = 0
+    private var quranQuoteOpenChar: Char = '\uFD3F'
+    private var quranQuoteCloseChar: Char = '\uFD3E'
     private var activeQuranTagClose: String? = null
     private var awaitingQuranOpenTagEnd: Boolean = false
     private var emittedClauseCount: Int = 0
@@ -40,6 +42,8 @@ class ClauseStreamSplitter(
         insideCodeFence = false
         insidePoetryFence = false
         quranQuoteDepth = 0
+        quranQuoteOpenChar = '\uFD3F'
+        quranQuoteCloseChar = '\uFD3E'
         activeQuranTagClose = null
         awaitingQuranOpenTagEnd = false
         emittedClauseCount = 0
@@ -112,6 +116,8 @@ class ClauseStreamSplitter(
             insideCodeFence = false
             insidePoetryFence = false
             quranQuoteDepth = 0
+            quranQuoteOpenChar = '\uFD3F'
+            quranQuoteCloseChar = '\uFD3E'
             activeQuranTagClose = null
             awaitingQuranOpenTagEnd = false
             return clauses
@@ -232,8 +238,8 @@ class ClauseStreamSplitter(
                 var i = 0
                 while (i < buf.length && quranQuoteDepth > 0) {
                     when (buf[i]) {
-                        '\uFD3E' -> quranQuoteDepth++
-                        '\uFD3F' -> quranQuoteDepth = (quranQuoteDepth - 1).coerceAtLeast(0)
+                        quranQuoteOpenChar -> quranQuoteDepth++
+                        quranQuoteCloseChar -> quranQuoteDepth = (quranQuoteDepth - 1).coerceAtLeast(0)
                     }
                     i++
                 }
@@ -246,7 +252,15 @@ class ClauseStreamSplitter(
             val firstLt = cur.indexOf('<')
             val openThink = if (firstLt >= 0) cur.indexOf("<think>", startIndex = firstLt, ignoreCase = true) else -1
             val openFence = cur.indexOf("```")
-            val openOrnate = cur.indexOf('\uFD3E')
+            // Canonical Unicode ornate Quran quotes use U+FD3F (`﴿`) open -> U+FD3E (`﴾`) close,
+            // with reversed-pair fallback (`﴾...﴿`, U+FD3E -> U+FD3F) matching QuranQuoteGuard.
+            val openStandardOrnate = cur.indexOf('\uFD3F')
+            val openReversedOrnate = cur.indexOf('\uFD3E')
+            val openOrnate = when {
+                openStandardOrnate >= 0 && (openReversedOrnate < 0 || openStandardOrnate <= openReversedOrnate) -> openStandardOrnate
+                openReversedOrnate >= 0 -> openReversedOrnate
+                else -> -1
+            }
             val openQuranVerify = if (firstLt >= 0) cur.indexOf("<quran_verification", startIndex = firstLt, ignoreCase = true) else -1
             val openQuranTajweed = if (firstLt >= 0) cur.indexOf("<quran_tajweed_analysis", startIndex = firstLt, ignoreCase = true) else -1
             var earliestQuran = openOrnate
@@ -265,6 +279,9 @@ class ClauseStreamSplitter(
                     emitCleanedChunks(before, outClauses)
                 }
                 if (earliestQuran == openOrnate) {
+                    val isStandard = cur[openOrnate] == '\uFD3F'
+                    quranQuoteOpenChar = if (isStandard) '\uFD3F' else '\uFD3E'
+                    quranQuoteCloseChar = if (isStandard) '\uFD3E' else '\uFD3F'
                     buf.delete(0, openOrnate + 1)
                     quranQuoteDepth = 1
                     continue

@@ -69,7 +69,7 @@ object ArabicAsrItn {
 
     private data class NumEntry(val value: Long, val kind: NumKind)
     private data class NumMatch(val end: Int, val value: Long?, val digits: String)
-    private data class SpanMatch(val end: Int, val type: String, val value: String)
+    private data class SpanMatch(val end: Int, val type: String, val value: String, val startIdx: Int = -1)
     private data class DecimalMatch(val end: Int, val whole: Long, val frac: String)
     private data class IntMatch(val end: Int, val value: Int)
     private data class StringMatch(val end: Int, val value: String)
@@ -133,6 +133,21 @@ object ArabicAsrItn {
         "قوله تعالي",
         "قال الله تعالي",
         "القران الكريم",
+        // Unvocalized ASR-transcribed Sacred Quran numeric collocations (Cohere 2.0 Nano emits 0 harakat)
+        "تسع وتسعون نعجه",
+        "احد عشر كوكبا",
+        "ثلاث مايه سنين",
+        "ثلاثمايه سنين",
+        "ثلاث ميه سنين",
+        "خمسين الف سنه",
+        "عليها تسعه عشر",
+        "سبع سماوات",
+        "سبع سموات",
+        "ثمانيه ازواج",
+        "خير من الف شهر",
+        "ستين مسكينا",
+        "اربعين ليله",
+        "سبعين ذراعا",
     )
 
     // Sacred Quran / classical citation words (checked on diacritic-stripped text WITHOUT
@@ -669,7 +684,8 @@ object ArabicAsrItn {
                 i++
                 continue
             }
-            val a = toks[i].start
+            val startTokIdx = if (m.startIdx >= i) m.startIdx else i
+            val a = toks[startTokIdx].start
             val b = toks[m.end - 1].end
             out.append(conv, pos, a)
             out.append(m.value)
@@ -1189,6 +1205,7 @@ object ArabicAsrItn {
         if (t.conj) return null
         var j: Int
         var h: Int
+        var allow24h = false
         val numEntry = numEntryOf(t)
         when {
             t.key in ORDINALS -> {
@@ -1199,6 +1216,20 @@ object ArabicAsrItn {
             t.digits != null && t.digits.length <= 2 -> {
                 j = i + 1
                 h = t.digits.toIntOrNull() ?: return null
+                allow24h = true
+            }
+            numEntry != null && numEntry.kind == NumKind.PRE_TEN &&
+                i + 1 < n && toks[i].post.isEmpty() && !toks[i + 1].conj && toks[i + 1].key in TEN_WORDS -> {
+                // MSA compound 11/12 hours: "إحدى عشرة", "أحد عشر", "اثنتا عشرة", "اثنا عشر"
+                j = i + 2
+                h = (10L + numEntry.value).toInt()
+            }
+            numEntry != null && numEntry.kind == NumKind.UNIT && numEntry.value in 3L..9L &&
+                i + 1 < n && toks[i].post.isEmpty() && !toks[i + 1].conj && toks[i + 1].key in TEN_WORDS -> {
+                // MSA compound 24h 13..19 hours: "الساعة ثلاثة عشر" -> 13:00 (never "03:00 عشر"!)
+                j = i + 2
+                h = (10L + numEntry.value).toInt()
+                allow24h = true
             }
             numEntry != null && (numEntry.kind == NumKind.UNIT || numEntry.kind == NumKind.TEN || numEntry.kind == NumKind.TEEN) -> {
                 j = i + 1
@@ -1206,7 +1237,7 @@ object ArabicAsrItn {
             }
             else -> return null
         }
-        val maxHour = if (t.digits != null && t.digits.isNotEmpty()) 23 else 12
+        val maxHour = if (allow24h) 23 else 12
         if (h !in 1..maxHour) return null
 
         fun at(k: Int): Tok? = if (k < n && toks[k - 1].post.isEmpty()) toks[k] else null
@@ -1367,6 +1398,7 @@ object ArabicAsrItn {
                         end = yearR.end,
                         type = "date",
                         value = String.format(Locale.US, "%04d-%02d-%02d AH", yearR.value, hMonth.value, dayFirst.value),
+                        startIdx = j,
                     )
                 }
             }
@@ -1394,6 +1426,7 @@ object ArabicAsrItn {
                         end = yearR.end,
                         type = "date",
                         value = String.format(Locale.US, "%04d-%02d-%02d AH", yearR.value, hMonthFirst.value, dayR.value),
+                        startIdx = j,
                     )
                 }
             }

@@ -153,6 +153,7 @@ fun LiveVoiceDialog(
     var isListening by remember { mutableStateOf(false) }
     var hifzMode by rememberSaveable(state.liveVoiceInitialHifzMode) { mutableStateOf(state.liveVoiceInitialHifzMode) }
     var isSwitchingFromHifz by remember { mutableStateOf(false) }
+    var isClosingLiveVoice by remember { mutableStateOf(false) }
     val hifzTeardownHandle = remember { mutableStateOf<(suspend () -> Unit)?>(null) }
     var autoListen by rememberSaveable { mutableStateOf(true) }
     var fullDuplexPaused by rememberSaveable { mutableStateOf(false) }
@@ -302,12 +303,7 @@ fun LiveVoiceDialog(
         }
     }
 
-    val keyboardController = LocalSoftwareKeyboardController.current
-    val focusManager = LocalFocusManager.current
-
     LaunchedEffect(Unit) {
-        focusManager.clearFocus(force = true)
-        keyboardController?.hide()
         if (!hifzMode) {
             if (hasRecordAudioPermission()) {
                 vm.startFullDuplexLiveVoice()
@@ -445,12 +441,12 @@ fun LiveVoiceDialog(
     }
 
     // Hands-free auto-loop (half-duplex RecognizerIntent fallback only; Full-Duplex stays continuously live)
-    LaunchedEffect(state.liveSpeechDoneNonce, autoListen, fdSnap.usingFullDuplex) {
-        if (!fdSnap.usingFullDuplex && state.liveSpeechDoneNonce > lastHandledSpeechNonce) {
+    LaunchedEffect(state.liveSpeechDoneNonce, autoListen, fdSnap.usingFullDuplex, hifzMode) {
+        if (!hifzMode && !fdSnap.usingFullDuplex && state.liveSpeechDoneNonce > lastHandledSpeechNonce) {
             lastHandledSpeechNonce = state.liveSpeechDoneNonce
             if (autoListen && !isListening && !state.isGenerating && voiceAvailable) {
                 delay(350L)
-                if (autoListen && !isListening && !state.isGenerating) {
+                if (!hifzMode && autoListen && !isListening && !state.isGenerating) {
                     launchListening()
                 }
             }
@@ -514,11 +510,25 @@ fun LiveVoiceDialog(
     }
 
     val closeLiveVoiceNow: () -> Unit = {
-        vm.stopFullDuplexLiveVoice()
-        vm.releaseAudioNativeSession()
-        vm.stopSpeaking()
-        if (state.isGenerating) vm.abortGeneration()
-        onDismiss()
+        if (!isClosingLiveVoice) {
+            isClosingLiveVoice = true
+            vm.stopFullDuplexLiveVoice()
+            vm.releaseAudioNativeSession()
+            vm.stopSpeaking()
+            if (state.isGenerating) vm.abortGeneration()
+            val hifzTeardown = if (hifzMode) hifzTeardownHandle.value else null
+            if (hifzTeardown != null) {
+                dialogScope.launch {
+                    try {
+                        runCatching { hifzTeardown() }
+                    } finally {
+                        onDismiss()
+                    }
+                }
+            } else {
+                onDismiss()
+            }
+        }
     }
     val density = LocalDensity.current
     val fontScale = density.fontScale
@@ -541,6 +551,14 @@ fun LiveVoiceDialog(
         // Explicit BackHandler guarantees Android system Back stops FullDuplexVoiceSession & dismisses cleanly even in Landscape!
         BackHandler(enabled = true) {
             closeLiveVoiceNow()
+        }
+
+        // Capture IME & Focus controllers strictly INSIDE Dialog so clearFocus/hide targets the Dialog window (#406).
+        val dialogKeyboardController = LocalSoftwareKeyboardController.current
+        val dialogFocusManager = LocalFocusManager.current
+        LaunchedEffect(Unit) {
+            dialogFocusManager.clearFocus(force = true)
+            dialogKeyboardController?.hide()
         }
 
         // Enforce true edge-to-edge full-screen Dialog window & crisp light system bar icons
@@ -840,36 +858,39 @@ fun LiveVoiceDialog(
                             }
                         }
 
-                        // Voice persona preference cycler (on-device offline TTS)
-                        val personaDesc = strings.voicePersonaDesc(state.neuralVoicePreset.displayLabel(isArabic))
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                                .clip(RoundedCornerShape(50))
-                                .semantics {
-                                    role = Role.Button
-                                    contentDescription = personaDesc
-                                }
-                                .clickable(role = Role.Button) {
-                                    val next = vm.cycleNeuralVoicePreset()
-                                    showDialogNotice("${next.displayLabel(isArabic)} · ${next.displayPersona(isArabic)}")
-                                },
-                        ) {
-                            Surface(
-                                color = Color(0xFF14171F),
-                                shape = RoundedCornerShape(50),
-                                border = BorderStroke(1.dp, Color(0xFF3B4254)),
+                        // Voice persona preference cycler (shown only when a custom neural TTS pack is installed;
+                        // hidden under Android native TextToSpeech where NeuralVoicePreset has no effect)
+                        if (state.audioTtsPackInstalled) {
+                            val personaDesc = strings.voicePersonaDesc(state.neuralVoicePreset.displayLabel(isArabic))
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .semantics {
+                                        role = Role.Button
+                                        contentDescription = personaDesc
+                                    }
+                                    .clickable(role = Role.Button) {
+                                        val next = vm.cycleNeuralVoicePreset()
+                                        showDialogNotice("${next.displayLabel(isArabic)} · ${next.displayPersona(isArabic)}")
+                                    },
                             ) {
-                                Text(
-                                    text = isolateLtr(state.neuralVoicePreset.shortPill),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = Color(0xFF6EE7B7),
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                )
+                                Surface(
+                                    color = Color(0xFF14171F),
+                                    shape = RoundedCornerShape(50),
+                                    border = BorderStroke(1.dp, Color(0xFF3B4254)),
+                                ) {
+                                    Text(
+                                        text = isolateLtr(state.neuralVoicePreset.shortPill),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color(0xFF6EE7B7),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    )
+                                }
                             }
                         }
 
@@ -1243,7 +1264,7 @@ fun LiveVoiceDialog(
                                     Text(
                                         text = strings.liveEmptyHint,
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = Color(0xFF64748B),
+                                        color = Color(0xFF94A3B8),
                                         textAlign = TextAlign.Center,
                                     )
                                 }

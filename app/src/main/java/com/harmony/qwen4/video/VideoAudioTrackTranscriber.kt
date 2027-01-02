@@ -843,7 +843,7 @@ object VideoAudioTrackTranscriber {
 
         fun process(monoSamples: FloatArray, inputSampleRateHz: Int): FloatArray {
             if (monoSamples.isEmpty()) return FloatArray(0)
-            val srcRate = inputSampleRateHz.coerceIn(8_000, 96_000)
+            val srcRate = inputSampleRateHz.coerceIn(8_000, 192_000)
             val dstRate = targetSampleRateHz.coerceIn(8_000, 48_000)
             if (srcRate != lastSrcRateHz) {
                 lastSrcRateHz = srcRate
@@ -884,7 +884,7 @@ object VideoAudioTrackTranscriber {
     }
 
     /**
-     * Pure-JVM linear resampler converting mono float PCM from any source rate (`8..96 kHz`) to
+     * Pure-JVM linear resampler converting mono float PCM from any source rate (`8..192 kHz`) to
      * `16 kHz` mono PCM (`TARGET_SAMPLE_RATE_HZ`). Zero-copy when already at target rate.
      */
     fun resampleMonoToTargetRate(
@@ -892,8 +892,8 @@ object VideoAudioTrackTranscriber {
         inputSampleRateHz: Int,
         targetSampleRateHz: Int = TARGET_SAMPLE_RATE_HZ,
     ): FloatArray {
-        require(inputSampleRateHz in 8_000..96_000) {
-            "Unsupported input sample rate: $inputSampleRateHz Hz (expected 8000..96000 Hz)"
+        require(inputSampleRateHz in 8_000..192_000) {
+            "Unsupported input sample rate: $inputSampleRateHz Hz (expected 8000..192000 Hz)"
         }
         require(targetSampleRateHz in 8_000..48_000) {
             "Unsupported target sample rate: $targetSampleRateHz Hz (expected 8000..48000 Hz)"
@@ -1409,24 +1409,47 @@ object VideoAudioTrackTranscriber {
         var codec: MediaCodec? = null
         return try {
             extractor = MediaExtractor().apply(configureExtractor)
-            var audioTrackIdx = -1
-            var trackFormat: MediaFormat? = null
+            // Collect all audio/* tracks and open the first track supported by an on-device MediaCodec
+            // decoder so dual-track containers (e.g. unsupported DTS/AC3 track 0 + AAC track 1) succeed.
+            val candidateAudioTracks = ArrayList<Pair<Int, MediaFormat>>(2)
             for (i in 0 until extractor.trackCount) {
                 val fmt = extractor.getTrackFormat(i)
                 val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
                 if (mime.startsWith("audio/")) {
-                    audioTrackIdx = i
+                    candidateAudioTracks += i to fmt
+                }
+            }
+            // Audio-less video (silent GIF-like MP4, screen capture without mic): return null cleanly.
+            if (candidateAudioTracks.isEmpty()) return null
+
+            var selectedTrackIdx = -1
+            var trackFormat: MediaFormat? = null
+            for ((idx, fmt) in candidateAudioTracks) {
+                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+                var probeCodec: MediaCodec? = null
+                val opened = try {
+                    probeCodec = MediaCodec.createDecoderByType(mime).apply {
+                        configure(fmt, null, null, 0)
+                        start()
+                    }
+                    true
+                } catch (_: Throwable) {
+                    runCatching { probeCodec?.release() }
+                    probeCodec = null
+                    false
+                }
+                if (opened && probeCodec != null) {
+                    codec = probeCodec
+                    selectedTrackIdx = idx
                     trackFormat = fmt
                     break
                 }
             }
-            // Audio-less video (silent GIF-like MP4, screen capture without mic): return null cleanly.
-            if (audioTrackIdx < 0 || trackFormat == null) return null
-            val mime = trackFormat.getString(MediaFormat.KEY_MIME) ?: return null
-            extractor.selectTrack(audioTrackIdx)
+            if (selectedTrackIdx < 0 || trackFormat == null || codec == null) return null
+            extractor.selectTrack(selectedTrackIdx)
 
             var sampleRate = if (trackFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                trackFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8_000, 96_000)
+                trackFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8_000, 192_000)
             } else {
                 TARGET_SAMPLE_RATE_HZ
             }
@@ -1439,11 +1462,6 @@ object VideoAudioTrackTranscriber {
                 trackFormat.getInteger(MediaFormat.KEY_PCM_ENCODING)
             } else {
                 AudioFormat.ENCODING_PCM_16BIT
-            }
-
-            codec = MediaCodec.createDecoderByType(mime).apply {
-                configure(trackFormat, null, null, 0)
-                start()
             }
 
             var totalSamplesProcessed = 0L
@@ -1484,7 +1502,7 @@ object VideoAudioTrackTranscriber {
                         madeProgress = true
                         val outFmt = codec.outputFormat
                         if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                            sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8_000, 96_000)
+                            sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8_000, 192_000)
                         }
                         if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                             channels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)

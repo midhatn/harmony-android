@@ -303,12 +303,37 @@ class WaraqaOcrSessionManager(
                     runCatching { backend.setUthmaniNormalize(handle, uthmaniNormalizeEnabled) }
                 }
             }
-            val parsed = WaraqaNativeBridge.parseRecognitionJson(rawJson)
+            var parsed = WaraqaNativeBridge.parseRecognitionJson(rawJson)
             if (!parsed.isSuccess) return@synchronized parsed
+            // Fail-closed Sacred Quran / Mushaf guard (B20): if native Uthmani->Imla'i normalization
+            // was enabled and recognized output contains Sacred Quran / Mushaf markers, immediately
+            // re-run verbatim with native normalization OFF so Uthmani Quran text is NEVER mutated.
+            val detectedSacredQuran = isVerifiedSacredQuran ||
+                OrdinaryArabicScriptConverter.isDetectedSacredQuranOrMushafText(parsed.text)
+            if (allowNativeNorm && detectedSacredQuran) {
+                runCatching { backend.setUthmaniNormalize(handle, false) }
+                try {
+                    val verbatimRaw = backend.recognizePageRgba(
+                        handle,
+                        preprocessed.rgbaBytes,
+                        preprocessed.width,
+                        preprocessed.height,
+                        autoOrient,
+                    )
+                    val verbatimParsed = WaraqaNativeBridge.parseRecognitionJson(verbatimRaw)
+                    if (verbatimParsed.isSuccess) {
+                        parsed = verbatimParsed
+                    }
+                } catch (_: Throwable) {
+                    // Preserve parsed result if verbatim retry fails unexpectedly
+                } finally {
+                    runCatching { backend.setUthmaniNormalize(handle, uthmaniNormalizeEnabled) }
+                }
+            }
             val normalizedText = OrdinaryArabicScriptConverter.convertIfPermitted(
                 text = parsed.text,
                 policy = scriptPolicy,
-                isVerifiedSacredQuran = isVerifiedSacredQuran,
+                isVerifiedSacredQuran = detectedSacredQuran,
             )
             val scriptAdjusted = if (normalizedText != parsed.text) {
                 parsed.copy(text = normalizedText)
@@ -917,6 +942,7 @@ object WaraqaOcrService {
             )
         } finally {
             if (!bmp.isRecycled) bmp.recycle()
+            runCatching { session.releaseHmxIfActive() }
         }
     }
 
@@ -1113,6 +1139,7 @@ object WaraqaOcrService {
                 if (!bmp.isRecycled) bmp.recycle()
             }
             reusableBitmap = null
+            runCatching { session.releaseHmxIfActive() }
         }
     }
 
@@ -1182,12 +1209,16 @@ object WaraqaOcrService {
             )
         }
         val dspDir = resolveHexagonDspLibDirIfIdle(context)
-        session.exportSearchablePdf(
-            modelPath = modelFile.absolutePath,
-            imageBytes = imageBytes,
-            outputPdfFile = outputPdfFile,
-            dspLibDir = dspDir,
-        )
+        try {
+            session.exportSearchablePdf(
+                modelPath = modelFile.absolutePath,
+                imageBytes = imageBytes,
+                outputPdfFile = outputPdfFile,
+                dspLibDir = dspDir,
+            )
+        } finally {
+            runCatching { session.releaseHmxIfActive() }
+        }
     }
 
     suspend fun exportBitmapToSearchablePdf(

@@ -113,16 +113,67 @@ object OrdinaryArabicScriptConverter {
     )
 
     /**
+     * Fail-closed detector identifying Sacred Quran / Mushaf OCR output so Uthmani Quran pages are
+     * NEVER mutated to Imla'i even when `OcrScriptPolicy.ORDINARY_BOOK_IMLAI` is enabled globally.
+     *
+     * Triggers on unambiguous Mushaf structural markers (deliberately excluding stray single-word
+     * small-waw `U+06E5` / small-yeh `U+06E6` found in ordinary classical printed books):
+     * - Canonical ornate Quran quotes (`﴿` `U+FD3F` / `﴾` `U+FD3E`).
+     * - Mushaf Waqf pause marks (`U+06D6..U+06DC`), End-of-Ayah (`U+06DD` `۝`), Rub el Hizb
+     *   (`U+06DE` `۞`), and Sajdah (`U+06E9` `۩`).
+     * - Quranic ligatures (`U+FDF0..U+FDFD`, including `﷽`).
+     * - Harmony Sacred Quran verification / Tajweed tags (`<quran_verification>`,
+     *   `<quran_tajweed_analysis>`, `hqur_v1.q4qr`).
+     * - Canonical Basmalah / Sadaqallah phrases (`بسم الله الرحمن الرحيم`, `صدق الله العظيم`).
+     */
+    fun isDetectedSacredQuranOrMushafText(text: CharSequence): Boolean {
+        if (text.isEmpty()) return false
+        for (i in 0 until text.length) {
+            val cp = text[i].code
+            if (cp == 0xFD3E || cp == 0xFD3F ||
+                cp in 0x06D6..0x06DE ||
+                cp == 0x06E9 ||
+                cp in 0xFDF0..0xFDFD
+            ) {
+                return true
+            }
+        }
+        val raw = text.toString()
+        if (raw.contains("<quran_verification", ignoreCase = true) ||
+            raw.contains("<quran_tajweed_analysis", ignoreCase = true) ||
+            raw.contains("hqur_v1.q4qr", ignoreCase = true)
+        ) {
+            return true
+        }
+        val stripped = buildString(text.length) {
+            for (i in 0 until text.length) {
+                val ch = text[i]
+                val cp = ch.code
+                if (cp in 0x064B..0x065F || cp == 0x0670 || cp == 0x0640 || cp in 0x06D6..0x06ED) continue
+                when (ch) {
+                    '\u0671', 'أ', 'إ', 'آ' -> append('ا')
+                    else -> append(ch)
+                }
+            }
+        }
+        return stripped.contains("بسم الله الرحمن الرحيم") ||
+            stripped.contains("صدق الله العظيم")
+    }
+
+    /**
      * Guardrail entry point enforcing [OcrScriptPolicy]: returns [text] verbatim (byte-identical)
-     * whenever [policy] is not [OcrScriptPolicy.ORDINARY_BOOK_IMLAI] or [isVerifiedSacredQuran]
-     * is `true`.
+     * whenever [policy] is not [OcrScriptPolicy.ORDINARY_BOOK_IMLAI], [isVerifiedSacredQuran]
+     * is `true`, or [isDetectedSacredQuranOrMushafText] detects Sacred Quran / Mushaf content.
      */
     fun convertIfPermitted(
         text: String,
         policy: OcrScriptPolicy,
         isVerifiedSacredQuran: Boolean = false,
     ): String {
-        if (policy != OcrScriptPolicy.ORDINARY_BOOK_IMLAI || isVerifiedSacredQuran) {
+        if (policy != OcrScriptPolicy.ORDINARY_BOOK_IMLAI ||
+            isVerifiedSacredQuran ||
+            isDetectedSacredQuranOrMushafText(text)
+        ) {
             return text
         }
         return toOrdinaryScript(text)

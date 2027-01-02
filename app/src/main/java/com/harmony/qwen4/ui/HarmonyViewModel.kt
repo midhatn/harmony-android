@@ -435,6 +435,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     internal val activeFullDuplexTtsLease = AtomicReference<Pair<Long, VoiceLeaseDecision>?>(null)
 
+    internal val activeFullDuplexAsrLease = AtomicReference<VoiceLeaseDecision?>(null)
+
     internal var fullDuplexWarmupJob: Job? = null
 
     internal val fullDuplexSession: FullDuplexVoiceSession = FullDuplexVoiceSession(
@@ -1773,6 +1775,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         fullDuplexWarmupJob?.cancel()
         fullDuplexWarmupJob = null
         activeFullDuplexTtsLease.set(null)
+        activeFullDuplexAsrLease.set(null)
         activeSystemTtsFallbackEpoch.set(-1L)
         fullDuplexSession.stop()
         runCatching { npuStateSyncExecutor.shutdownNow() }
@@ -1929,6 +1932,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     internal fun completeActiveFullDuplexTtsLease(expectedEpoch: Long? = null) = voiceSessionController.completeActiveFullDuplexTtsLease(expectedEpoch)
 
+    internal fun completeActiveFullDuplexAsrLease() = voiceSessionController.completeActiveFullDuplexAsrLease()
+
     fun openLiveVoice() = voiceSessionController.openLiveVoice()
 
     fun openQuranHifz(passage: com.harmony.qwen4.quran.TilawaPassage? = null) =
@@ -1969,6 +1974,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             fullDuplexWarmupJob = null
             activeSystemTtsFallbackEpoch.set(-1L)
             fullDuplexSession.stop()
+            completeActiveFullDuplexAsrLease()
             completeActiveFullDuplexTtsLease()
             viewModelScope.launch(Dispatchers.IO) {
                 runCatching { fullDuplexDriver.stopAndRelease() }
@@ -2950,6 +2956,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 fullDuplexWarmupJob = null
                 activeSystemTtsFallbackEpoch.set(-1L)
                 fullDuplexSession.stop()
+                completeActiveFullDuplexAsrLease()
                 completeActiveFullDuplexTtsLease()
                 stopSpeaking()
             }
@@ -3514,6 +3521,24 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     "تعذّر نسخ هذا الملف الصوتي. يُرجى استخدام تسجيل صوتي بصيغة WAV بتردد 16 كيلوهرتز أو التحقق من حزمة الصوت المحلية في النماذج والتخزين."
                 } else {
                     "Could not transcribe this audio file. Please use a 16 kHz WAV voice note or verify the offline voice pack in Models & Storage."
+                }
+            } else if (isArabic && !OfflineTtsController.containsArabicScript(trimmed)) {
+                when {
+                    norm.contains("empty or unreadable") ->
+                        "الملف الصوتي المحدد فارغ أو غير قابل للقراءة."
+                    norm.contains("exceeds the 50 mb") ->
+                        "يتجاوز الملف الصوتي الحد الأقصى البالغ 50 ميغابايت."
+                    norm.contains("download the optional voice pack") ->
+                        "نزّل حزمة الصوت الاختيارية (Cohere Transcribe 2.0 Nano) لتفريغ الملاحظات الصوتية بدون إنترنت."
+                    norm.contains("not bundled in this build") ->
+                        "محرك الصوت المحلي غير مضمّن في هذا الإصدار."
+                    norm.contains("could not decode compressed audio") ->
+                        "تعذّر فك تشفير تنسيق الصوت المضغوط إلى WAV."
+                    norm.contains("failed to initialize offline asr") ->
+                        "تعذّرت تهيئة جلسة التفريغ الصوتي المحلية."
+                    norm.contains("produced no speech text") ->
+                        "لم يُنتج التفريغ الصوتي المحلي أي نص منطوق."
+                    else -> trimmed
                 }
             } else {
                 trimmed

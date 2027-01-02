@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import com.harmony.qwen4.models.AudioModelCatalog
 import com.harmony.qwen4.models.InstalledAvVideoPackStatus
 import com.harmony.qwen4.service.AvVideoBurstAttribution
@@ -863,6 +864,7 @@ object AudioVisualVideoAnalyzer {
                     }.getOrNull() ?: continue
 
                     var normalized: Bitmap? = null
+                    var softwareCopy: Bitmap? = null
                     try {
                         val targetBmp = if (outW == 0) {
                             val bounded = computeBoundedBurstDimensions(
@@ -889,7 +891,14 @@ object AudioVisualVideoAnalyzer {
                         }
                         val pixels = pixelScratch ?: continue
                         val dst = framesBytes ?: continue
-                        targetBmp.getPixels(pixels, 0, outW, 0, 0, outW, outH)
+                        val readableBmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                            targetBmp.config == Bitmap.Config.HARDWARE
+                        ) {
+                            targetBmp.copy(Bitmap.Config.ARGB_8888, false)?.also { softwareCopy = it } ?: continue
+                        } else {
+                            targetBmp
+                        }
+                        readableBmp.getPixels(pixels, 0, outW, 0, 0, outW, outH)
                         packArgbPixelsToRgbBytes(
                             argbPixels = pixels,
                             dst = dst,
@@ -898,6 +907,10 @@ object AudioVisualVideoAnalyzer {
                         )
                         writtenFrames++
                     } finally {
+                        val sw = softwareCopy
+                        if (sw != null && sw !== normalized && sw !== bmp && !sw.isRecycled) {
+                            sw.recycle()
+                        }
                         val norm = normalized
                         if (norm != null && norm !== bmp && !norm.isRecycled) {
                             norm.recycle()
