@@ -13,9 +13,11 @@ import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import java.io.ByteArrayInputStream
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -282,6 +284,30 @@ class AndroidVisibleWebViewDriver(
                 return false
             }
 
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?,
+            ): WebResourceResponse? {
+                val reqUrl = request?.url?.toString()?.trim().orEmpty()
+                if (reqUrl.isEmpty()) return super.shouldInterceptRequest(view, request)
+                val allowed = if (request?.isForMainFrame == true) {
+                    LiveBrowserUrlPolicy.isAllowedMainFrameUrl(reqUrl)
+                } else {
+                    LiveBrowserUrlPolicy.isAllowedSubresourceUrl(reqUrl)
+                }
+                if (!allowed) {
+                    return WebResourceResponse(
+                        "text/plain",
+                        "utf-8",
+                        403,
+                        "Blocked by Harmony WebView SSRF Policy",
+                        emptyMap(),
+                        ByteArrayInputStream(ByteArray(0)),
+                    )
+                }
+                return super.shouldInterceptRequest(view, request)
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 val cleanUrl = url?.trim().orEmpty()
                 if (cleanUrl.startsWith("https://", ignoreCase = true)) {
@@ -417,23 +443,25 @@ class AndroidVisibleWebViewDriver(
             params = JSONObject().put("enableMask", enableMask),
             timeoutMs = 12_000L,
         )
+        // Always read the native-trusted WebView URL on Main so hostile page JS can never spoof
+        // `data.url` to bypass `/login`, `/checkout`, or `/oauth/authorize` auto-handoff checks.
+        val trustedUrl = withContext(Dispatchers.Main) {
+            if (destroyed.get()) lastUrlRef.get() else webView.url.orEmpty().ifBlank { lastUrlRef.get() }
+        }
+        val trustedTitle = withContext(Dispatchers.Main) {
+            if (destroyed.get()) lastTitleRef.get() else webView.title.orEmpty().ifBlank { lastTitleRef.get() }
+        }
         val data = resp.optJSONObject("data")
         if (!resp.optBoolean("ok", false) || data == null) {
-            val fallbackUrl = withContext(Dispatchers.Main) {
-                if (destroyed.get()) lastUrlRef.get() else webView.url.orEmpty().ifBlank { lastUrlRef.get() }
-            }
-            val fallbackTitle = withContext(Dispatchers.Main) {
-                if (destroyed.get()) lastTitleRef.get() else webView.title.orEmpty().ifBlank { lastTitleRef.get() }
-            }
             return LiveBrowserPageState(
-                url = fallbackUrl,
-                title = fallbackTitle,
+                url = trustedUrl,
+                title = trustedTitle,
                 excerpt = resp.optString("error", ""),
             )
         }
         return LiveBrowserPageState(
-            url = data.optString("url", lastUrlRef.get()),
-            title = data.optString("title", lastTitleRef.get()),
+            url = trustedUrl,
+            title = data.optString("title", "").ifBlank { trustedTitle },
             header = data.optString("header", ""),
             content = data.optString("content", ""),
             footer = data.optString("footer", ""),

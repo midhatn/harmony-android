@@ -199,6 +199,21 @@ object LiveBrowserUrlPolicy {
     fun isAllowedMainFrameUrl(rawUrl: String): Boolean =
         WebResearchEngine.isSafePublicHttpsUrl(rawUrl)
 
+    /**
+     * Subresource SSRF policy for WebView `shouldInterceptRequest`: permits only public HTTPS
+     * subresources plus safe inline `data:image/` / `data:font/` / `blob:` URIs, blocking all
+     * loopback (`127.0.0.1`/`localhost`), RFC1918, cleartext `http://`, and `file://` fetches.
+     */
+    fun isAllowedSubresourceUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return false
+        val lo = trimmed.lowercase(Locale.ROOT)
+        if (lo.startsWith("data:image/") || lo.startsWith("data:font/") || lo.startsWith("blob:https://")) {
+            return true
+        }
+        return WebResearchEngine.isSafePublicHttpsUrl(trimmed)
+    }
+
     fun isAuthOrPaymentHandoffUrl(rawUrl: String): Boolean =
         AUTH_OR_PAYMENT_PATH_RE.containsMatchIn(rawUrl)
 
@@ -781,7 +796,7 @@ class LiveBrowserCuaController(
         approvalDeferred?.complete(false)
         guideDeferred?.complete(Unit)
         scope.launch {
-            runCatching { driver.hideMask() }
+            runDriverSafe { driver.hideMask() }
         }
         _state.update {
             it.copy(
@@ -854,7 +869,7 @@ class LiveBrowserCuaController(
         activeJob?.cancel()
         activeJob = null
         scope.launch {
-            runCatching { driver.hideMask() }
+            runDriverSafe { driver.hideMask() }
         }
         _state.update {
             it.copy(
@@ -897,7 +912,7 @@ class LiveBrowserCuaController(
         reasonEn: String,
         reasonAr: String,
     ) {
-        runCatching { driver.hideMask() }
+        runDriverSafe { driver.hideMask() }
         val waiter = CompletableDeferred<Unit>()
         takeoverDeferred = waiter
         _state.update {
@@ -950,9 +965,9 @@ class LiveBrowserCuaController(
                     // Re-observe after user hands back control!
                     val refreshed = driver.getBrowserState(enableMask = _state.value.mode == LiveBrowserCuaMode.AUTONOMOUS)
                     updateBrowserLocation(refreshed.url, refreshed.title)
-                    val (recheck, _) = LiveBrowserSafetyEvaluator.evaluatePageBeforeModel(refreshed)
+                    val (recheck, recheckReason) = LiveBrowserSafetyEvaluator.evaluatePageBeforeModel(refreshed)
                     if (recheck == LiveBrowserPreActionDecision.HANDOFF_TO_USER) {
-                        val (stillEn, stillAr) = formatHandoffMessages(pageReason)
+                        val (stillEn, stillAr) = formatHandoffMessages(recheckReason)
                         enterUserHandoffAndWait(stillEn, stillAr)
                     }
                     continue
@@ -1000,7 +1015,7 @@ class LiveBrowserCuaController(
 
                 val action = parsed.action
                 if (action is LiveBrowserAction.Done) {
-                    runCatching { driver.hideMask() }
+                    runDriverSafe { driver.hideMask() }
                     loopBreaker.recordTurnOutcome(activeTaskId, succeeded = true)
                     recordStep(
                         step = step,
@@ -1095,7 +1110,7 @@ class LiveBrowserCuaController(
 
                 // In GUIDE_ONLY mode, point non-interactively at the element so the user taps it themselves!
                 if (_state.value.mode == LiveBrowserCuaMode.GUIDE_ONLY && targetIndex != null) {
-                    runCatching { driver.guidePointElement(targetIndex) }
+                    runDriverSafe { driver.guidePointElement(targetIndex) }
                     val label = inspected?.label?.ifBlank { "#$targetIndex" } ?: "#$targetIndex"
                     val instructionEn = parsed.nextGoal.ifBlank { "Tap [$targetIndex] \"$label\", then tap Next Step." }
                     val instructionAr = parsed.nextGoal.ifBlank { "اضغط على [$targetIndex] \"$label\" ثم اضغط الخطوة التالية." }
@@ -1184,8 +1199,8 @@ class LiveBrowserCuaController(
             }
 
             // Reached maxSteps cleanly: synthesize final summary from last observed page!
-            runCatching { driver.hideMask() }
-            val lastState = runCatching { driver.getBrowserState(enableMask = false) }.getOrNull()
+            runDriverSafe { driver.hideMask() }
+            val lastState = runDriverSafeOrNull { driver.getBrowserState(enableMask = false) }
             val fallbackText = buildString {
                 append("Reached maximum $safeMaxSteps browser steps.")
                 if (lastState != null && lastState.title.isNotBlank()) {
@@ -1217,7 +1232,7 @@ class LiveBrowserCuaController(
         element: LiveBrowserElementInfo?,
         currentUrl: String,
     ): Boolean {
-        runCatching { driver.hideMask() }
+        runDriverSafe { driver.hideMask() }
         val waiter = CompletableDeferred<Boolean>()
         approvalDeferred = waiter
         val label = element?.label?.ifBlank { element.tag } ?: action.wireName
@@ -1275,8 +1290,28 @@ class LiveBrowserCuaController(
         }
     }
 
+    private suspend inline fun runDriverSafe(crossinline block: suspend () -> Unit) {
+        try {
+            block()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            // Best-effort driver UI cleanup; never mask coroutine cancellation.
+        }
+    }
+
+    private suspend inline fun <T> runDriverSafeOrNull(crossinline block: suspend () -> T): T? {
+        return try {
+            block()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private fun finishWithError(message: String) {
-        scope.launch { runCatching { driver.hideMask() } }
+        scope.launch { runDriverSafe { driver.hideMask() } }
         _state.update {
             it.copy(
                 phase = LiveBrowserCuaPhase.ERROR,

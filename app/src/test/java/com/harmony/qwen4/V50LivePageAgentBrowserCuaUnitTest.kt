@@ -175,6 +175,16 @@ class V50LivePageAgentBrowserCuaUnitTest {
         assertTrue(LiveBrowserUrlPolicy.isAuthOrPaymentHandoffUrl("https://shop.example.org/checkout"))
         assertTrue(LiveBrowserUrlPolicy.isAuthOrPaymentHandoffUrl("https://auth.example.org/oauth/authorize"))
         assertFalse(LiveBrowserUrlPolicy.isAuthOrPaymentHandoffUrl("https://en.wikipedia.org/wiki/Riyadh"))
+
+        // Subresource SSRF defense-in-depth (blocks loopback :engine cleartext & unsafe schemes)
+        assertTrue(LiveBrowserUrlPolicy.isAllowedSubresourceUrl("https://upload.wikimedia.org/logo.png"))
+        assertTrue(LiveBrowserUrlPolicy.isAllowedSubresourceUrl("data:image/svg+xml;base64,PHN2Zz4="))
+        assertTrue(LiveBrowserUrlPolicy.isAllowedSubresourceUrl("blob:https://en.wikipedia.org/1234"))
+        assertFalse(LiveBrowserUrlPolicy.isAllowedSubresourceUrl("http://127.0.0.1:8080/v1/health"))
+        assertFalse(LiveBrowserUrlPolicy.isAllowedSubresourceUrl("http://localhost:8080/v1/chat/completions"))
+        assertFalse(LiveBrowserUrlPolicy.isAllowedSubresourceUrl("http://example.com/pixel.gif"))
+        assertFalse(LiveBrowserUrlPolicy.isAllowedSubresourceUrl("file:///etc/passwd"))
+        assertFalse(LiveBrowserUrlPolicy.isAllowedSubresourceUrl("data:text/html,<script>alert(1)</script>"))
     }
 
     @Test
