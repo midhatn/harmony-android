@@ -94,6 +94,7 @@ enum class McpFirewallAction(val wire: String) {
 enum class McpApprovalChoice(val wire: String) {
     ALLOW_ONCE("allow_once"),
     ALWAYS_ALLOW("always_allow"),
+    REAPPROVE_SCHEMA_ONCE("reapprove_schema_once"),
     DENY("deny"),
 }
 

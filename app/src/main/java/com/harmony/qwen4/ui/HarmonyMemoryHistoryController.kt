@@ -941,7 +941,9 @@ internal class HarmonyMemoryHistoryController(private val vm: HarmonyViewModel) 
                         pendingSelectConversationId = null
                     }
                     cancelLoadEarlierMessages()
-                    prefs.activeConversationId = ""
+                    if (prefs.activeConversationId == convId) {
+                        prefs.activeConversationId = ""
+                    }
                     val localShred = runCatching {
                         kvAeadShredder.shredAndPurgeStateArtifacts(
                             stateDir = null,
@@ -959,25 +961,30 @@ internal class HarmonyMemoryHistoryController(private val vm: HarmonyViewModel) 
                     )
                 }
                 _ui.update { cur ->
+                    val clearActive = cur.activeConversationId == convId
                     cur.copy(
-                        kvAeadTelemetry = activeDeleteShredSnap ?: cur.kvAeadTelemetry,
+                        kvAeadTelemetry = if (clearActive) (activeDeleteShredSnap ?: cur.kvAeadTelemetry) else cur.kvAeadTelemetry,
                         conversations = list,
                         pendingUndoDeleteTitle = existingConv?.title ?: "Chat",
-                        activeConversationId = if (deletingActive) "" else cur.activeConversationId,
-                        activeConversationTitle = if (deletingActive) "New Chat" else cur.activeConversationTitle,
-                        activeArtifact = if (deletingActive) null else cur.activeArtifact,
-                        messages = if (deletingActive) emptyList() else cur.messages,
-                        hasEarlierMessages = if (deletingActive) false else cur.hasEarlierMessages,
-                        totalMessagesCount = if (deletingActive) 0 else cur.totalMessagesCount,
-                        compactedSummary = if (deletingActive) "" else cur.compactedSummary,
-                        compactedUpToSeq = if (deletingActive) -1 else cur.compactedUpToSeq,
-                        composerText = if (deletingActive) "" else cur.composerText,
-                        composerExternalVersion = if (deletingActive) cur.composerExternalVersion + 1L else cur.composerExternalVersion,
-                        pendingAttachments = if (deletingActive) emptyList() else cur.pendingAttachments,
-                        pendingDocuments = if (deletingActive) emptyList() else cur.pendingDocuments,
-                        pendingQuotedReply = if (deletingActive) null else cur.pendingQuotedReply,
-                        contextUsedTokens = if (deletingActive) 0 else cur.contextUsedTokens,
-                        showContextWarning = if (deletingActive) false else cur.showContextWarning,
+                        activeConversationId = if (clearActive) "" else cur.activeConversationId,
+                        activeConversationTitle = if (clearActive) "New Chat" else cur.activeConversationTitle,
+                        activeMemorySnapshot = if (clearActive) "" else cur.activeMemorySnapshot,
+                        activeVoiceNoteTranscript = if (clearActive) null else cur.activeVoiceNoteTranscript,
+                        waraqaOcrPreview = if (clearActive) null else cur.waraqaOcrPreview,
+                        trimmedOlderTurnsCount = if (clearActive) 0 else cur.trimmedOlderTurnsCount,
+                        activeArtifact = if (clearActive) null else cur.activeArtifact,
+                        messages = if (clearActive) emptyList() else cur.messages,
+                        hasEarlierMessages = if (clearActive) false else cur.hasEarlierMessages,
+                        totalMessagesCount = if (clearActive) 0 else cur.totalMessagesCount,
+                        compactedSummary = if (clearActive) "" else cur.compactedSummary,
+                        compactedUpToSeq = if (clearActive) -1 else cur.compactedUpToSeq,
+                        composerText = if (clearActive) "" else cur.composerText,
+                        composerExternalVersion = if (clearActive) cur.composerExternalVersion + 1L else cur.composerExternalVersion,
+                        pendingAttachments = if (clearActive) emptyList() else cur.pendingAttachments,
+                        pendingDocuments = if (clearActive) emptyList() else cur.pendingDocuments,
+                        pendingQuotedReply = if (clearActive) null else cur.pendingQuotedReply,
+                        contextUsedTokens = if (clearActive) 0 else cur.contextUsedTokens,
+                        showContextWarning = if (clearActive) false else cur.showContextWarning,
                         unreadConversationIds = cur.unreadConversationIds - convId,
                         needsActionConversationIds = cur.needsActionConversationIds - convId,
                         queuedPrompts = PromptQueueReducer.clearForConversation(cur.queuedPrompts, convId),
@@ -1246,6 +1253,7 @@ internal class HarmonyMemoryHistoryController(private val vm: HarmonyViewModel) 
 
     internal fun loadInitialChatHistory() {
         with(vm) {
+            val launchEpoch = chatSessionEpoch.get()
             viewModelScope.launch(Dispatchers.IO) {
                 val list = runCatching { historyStore.listConversations() }.getOrDefault(emptyList())
                 val activeMemories = runCatching { memoryRepo.listActive() }.getOrDefault(emptyList())
@@ -1286,6 +1294,18 @@ internal class HarmonyMemoryHistoryController(private val vm: HarmonyViewModel) 
                     isArabic = resolveIsArabic(_ui.value.appLanguage),
                 )
                 _ui.update { cur ->
+                    val canRestoreActiveChat = chatSessionEpoch.get() == launchEpoch &&
+                        !cur.isIncognito &&
+                        cur.messages.isEmpty() &&
+                        cur.activeConversationId.isBlank()
+                    if (!canRestoreActiveChat) {
+                        return@update cur.copy(
+                            conversations = list,
+                            memories = activeMemories,
+                            contextMaxTokens = maxCtx,
+                            historyLoadErrorBanner = errorBanner,
+                        )
+                    }
                     val restoredDraft = activeConv?.draftText.orEmpty()
                     val applyDraft = restoredDraft.isNotBlank() && restoredDraft != cur.composerText
                     cur.copy(
@@ -1520,7 +1540,7 @@ internal class HarmonyMemoryHistoryController(private val vm: HarmonyViewModel) 
                 if (ops.isEmpty()) return@launch
                 var lastMut: com.harmony.qwen4.data.MemoryMutationResult? = null
                 for (op in ops) {
-                    lastMut = when (op.op) {
+                    val mut = when (op.op) {
                         MemoryExtractor.Tier2OpKind.ADD -> runCatching {
                             memoryRepo.addOrUpdateMemory(
                                 category = op.category,
@@ -1545,6 +1565,9 @@ internal class HarmonyMemoryHistoryController(private val vm: HarmonyViewModel) 
                             memoryRepo.softDeleteMemory(op.targetId, reason = "tier2_delete", recordUndo = true)
                         }.getOrNull()
                         MemoryExtractor.Tier2OpKind.NOOP -> null
+                    }
+                    if (mut != null && mut.kind != MemoryMutationKind.NOOP) {
+                        lastMut = mut
                     }
                 }
                 if (lastMut != null && lastMut.kind != MemoryMutationKind.NOOP) {

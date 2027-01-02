@@ -348,8 +348,22 @@ internal class HarmonyMcpClientController(private val vm: HarmonyViewModel) {
 
     internal fun addDiscoveredLanMcpService(svc: DiscoveredMcpLanService): McpServerConfig {
         return with(vm) {
-            val id = McpServerStore.sanitizeServerId(svc.handle)
-            val existing = mcpServerStore.getServer(id)
+            val baseId = McpServerStore.sanitizeServerId(svc.handle)
+            var id = baseId
+            val existingByBase = mcpServerStore.getServer(id)
+            val sameOrigin = existingByBase != null &&
+                McpNetworkSecurityGuard.isSameOriginUrl(existingByBase.endpointUrl, svc.endpointUrl)
+            var existing = if (sameOrigin) existingByBase else null
+            if (existingByBase != null && !sameOrigin) {
+                val suffix = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(svc.endpointUrl.lowercase(java.util.Locale.ROOT).toByteArray(Charsets.UTF_8))
+                    .take(4)
+                    .joinToString("") { "%02x".format(it) }
+                id = McpServerStore.sanitizeServerId("${baseId}_$suffix")
+                existing = mcpServerStore.getServer(id)?.takeIf {
+                    McpNetworkSecurityGuard.isSameOriginUrl(it.endpointUrl, svc.endpointUrl)
+                }
+            }
             val fallbackUrls = McpServerConfig.sanitizeFallbackUrls(
                 primaryEndpointUrl = svc.endpointUrl,
                 candidates = listOfNotNull(svc.tailscaleUrl.takeIf { it.isNotBlank() }) +
@@ -357,7 +371,7 @@ internal class HarmonyMcpClientController(private val vm: HarmonyViewModel) {
             )
             val cfg = McpServerConfig(
                 id = id,
-                handle = svc.handle,
+                handle = if (existingByBase != null && !sameOrigin) "@$id" else svc.handle,
                 name = svc.displayName,
                 endpointUrl = svc.endpointUrl,
                 enabled = existing?.enabled ?: true,
@@ -374,8 +388,11 @@ internal class HarmonyMcpClientController(private val vm: HarmonyViewModel) {
                 fallbackEndpointUrls = fallbackUrls,
                 discoveredServiceName = svc.serviceName,
             )
+            // Never overwrite an already-established TOFU pin from an unauthenticated mDNS TXT record;
+            // only establish an initial LAN-eligible pin when no pin exists yet for this endpoint.
             if (svc.tlsFingerprintSha256.isNotBlank() &&
-                McpNetworkSecurityGuard.isEligibleForSelfSignedLanTofuUrl(svc.endpointUrl)
+                McpNetworkSecurityGuard.isEligibleForSelfSignedLanTofuUrl(svc.endpointUrl) &&
+                mcpTofuPinStore.getPinnedSha256(svc.endpointUrl) == null
             ) {
                 mcpTofuPinStore.prePinFromPairing(svc.endpointUrl, svc.tlsFingerprintSha256)
             }

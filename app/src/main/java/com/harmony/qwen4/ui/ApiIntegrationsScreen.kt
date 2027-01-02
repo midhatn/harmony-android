@@ -565,7 +565,7 @@ fun DeveloperOptionsScreen(
     val scope = rememberCoroutineScope()
     var portInput by rememberSaveable(state.port) { mutableStateOf(state.port.toString()) }
     var customUrlInput by rememberSaveable(state.customEndpointUrl) { mutableStateOf(state.customEndpointUrl) }
-    var customKeyInput by rememberSaveable(state.customEndpointApiKey) { mutableStateOf(state.customEndpointApiKey) }
+    var customKeyInput by remember(state.customEndpointApiKey) { mutableStateOf(state.customEndpointApiKey) }
     // Preserve trailing spaces while user types into Custom Instructions without preference trim fighting cursor
     var customInstrInput by rememberSaveable { mutableStateOf(state.customInstructions) }
     LaunchedEffect(state.customInstructions) {
@@ -1735,7 +1735,9 @@ fun DeveloperOptionsScreen(
                                 onClick = {
                                     scope.launch {
                                         val json = withContext(Dispatchers.IO) { vm.exportMemoriesJson() }
-                                        clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText("memories", json))
+                                        clipboard.nativeClipboard.setPrimaryClip(
+                                            createSensitiveClipData("memories", json, sensitive = true),
+                                        )
                                         onToast(strings.memoryExportedToast)
                                     }
                                 },

@@ -996,7 +996,9 @@ fun LiveCanvasSheet(
                 }
                 IconButton(
                     onClick = {
-                        clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText("canvas_source", block.displaySource))
+                        clipboard.nativeClipboard.setPrimaryClip(
+                            createSensitiveClipData("canvas_source", block.displaySource, sensitive = isIncognito),
+                        )
                         onToast(if (strings.isArabic) "تم نسخ المصدر" else "Copied source")
                     },
                     modifier = Modifier.size(48.dp),

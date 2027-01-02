@@ -1644,6 +1644,17 @@ fun McpToolApprovalBottomCard(
                 ) {
                     Text(strings.approvalAllowOnceBtn)
                 }
+                if (request.isRugPullQuarantined && !request.isTaintEscalated) {
+                    OutlinedButton(
+                        onClick = { onChoose(McpApprovalChoice.REAPPROVE_SCHEMA_ONCE) },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text(
+                            text = if (isArabic) "اعتماد التحديث لمرة واحدة" else "Trust updated schema",
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                }
                 if (!isDestructive) {
                     TextButton(
                         onClick = { onChoose(McpApprovalChoice.ALWAYS_ALLOW) },
@@ -1958,13 +1969,29 @@ fun McpToolApprovalDialog(
                     ) {
                         Text(strings.approvalAllowOnceBtn, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
-                    OutlinedButton(
-                        onClick = { onChoose(McpApprovalChoice.ALWAYS_ALLOW) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp),
-                    ) {
-                        Text(strings.approvalAlwaysAllowBtn, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    if (request.isRugPullQuarantined && !request.isTaintEscalated) {
+                        OutlinedButton(
+                            onClick = { onChoose(McpApprovalChoice.REAPPROVE_SCHEMA_ONCE) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                        ) {
+                            Text(
+                                text = if (isArabic) "اعتماد التحديث لمرة واحدة" else "Trust updated schema",
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (!isDestructive) {
+                        OutlinedButton(
+                            onClick = { onChoose(McpApprovalChoice.ALWAYS_ALLOW) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                        ) {
+                            Text(strings.approvalAlwaysAllowBtn, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                 }
             }
