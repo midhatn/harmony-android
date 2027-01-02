@@ -134,6 +134,7 @@ import com.harmony.qwen4.data.FullDuplexState
 import com.harmony.qwen4.data.FullDuplexTurnCallbacks
 import com.harmony.qwen4.data.FullDuplexVoiceSession
 import com.harmony.qwen4.data.OfflineTtsController
+import com.harmony.qwen4.data.WebResearchEngine
 import com.harmony.qwen4.data.WebSearchProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -250,8 +251,22 @@ class AndroidVisibleWebViewDriver(
     private val onLocationChanged: (url: String, title: String?) -> Unit,
     private val onBlockedUrl: (String) -> Unit,
     private val onRenderCrash: () -> Unit,
-    private val allowedSearxngBaseUrl: String? = null,
+    allowedSearxngBaseUrl: String? = null,
 ) : LiveBrowserPageDriver {
+
+    private val allowedSearxngBaseRef = AtomicReference<String?>(
+        LiveBrowserUrlPolicy.normalizeSearxngBaseUrl(allowedSearxngBaseUrl),
+    )
+
+    fun updateAllowedSearxngBaseUrl(rawBaseUrl: String?) {
+        val normalized = LiveBrowserUrlPolicy.normalizeSearxngBaseUrl(rawBaseUrl)
+        val prev = allowedSearxngBaseRef.getAndSet(normalized)
+        if (prev != normalized && !destroyed.get()) {
+            runCatching {
+                ServiceWorkerController.getInstance().setServiceWorkerClient(createServiceWorkerClient(normalized))
+            }
+        }
+    }
 
     val jsBridge: LiveBrowserCuaJsBridge = LiveBrowserCuaJsBridge()
     private val destroyed = AtomicBoolean(false)
@@ -317,7 +332,7 @@ class AndroidVisibleWebViewDriver(
                 allowFileAccess = false
                 allowContentAccess = false
             }
-            swc.setServiceWorkerClient(createServiceWorkerClient(allowedSearxngBaseUrl))
+            swc.setServiceWorkerClient(createServiceWorkerClient(allowedSearxngBaseRef.get()))
         }
         wv.addJavascriptInterface(jsBridge, LiveBrowserCuaJsBridge.JS_INTERFACE_NAME)
         wv.webChromeClient = object : WebChromeClient() {
@@ -337,7 +352,7 @@ class AndroidVisibleWebViewDriver(
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val targetUrl = request?.url?.toString()?.trim().orEmpty()
                 if (targetUrl.isEmpty()) return true
-                if (!LiveBrowserUrlPolicy.isAllowedMainFrameUrl(targetUrl, allowedSearxngBaseUrl)) {
+                if (!LiveBrowserUrlPolicy.isAllowedMainFrameUrl(targetUrl, allowedSearxngBaseRef.get())) {
                     onBlockedUrl(targetUrl)
                     return true
                 }
@@ -350,10 +365,11 @@ class AndroidVisibleWebViewDriver(
             ): WebResourceResponse? {
                 val reqUrl = request?.url?.toString()?.trim().orEmpty()
                 if (reqUrl.isEmpty()) return super.shouldInterceptRequest(view, request)
+                val currentAllowedSearxng = allowedSearxngBaseRef.get()
                 val allowed = if (request?.isForMainFrame == true) {
-                    LiveBrowserUrlPolicy.isAllowedMainFrameUrl(reqUrl, allowedSearxngBaseUrl)
+                    LiveBrowserUrlPolicy.isAllowedMainFrameUrl(reqUrl, currentAllowedSearxng)
                 } else {
-                    LiveBrowserUrlPolicy.isAllowedSubresourceUrl(reqUrl, allowedSearxngBaseUrl)
+                    LiveBrowserUrlPolicy.isAllowedSubresourceUrl(reqUrl, currentAllowedSearxng)
                 }
                 if (!allowed) {
                     return WebResourceResponse(
@@ -370,7 +386,7 @@ class AndroidVisibleWebViewDriver(
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 val cleanUrl = url?.trim().orEmpty()
-                if (cleanUrl.startsWith("https://", ignoreCase = true)) {
+                if (LiveBrowserUrlPolicy.isAllowedMainFrameUrl(cleanUrl, allowedSearxngBaseRef.get())) {
                     mainFrameErrorObserved.set(false)
                     lastUrlRef.set(cleanUrl)
                     navigationObserved.set(true)
@@ -383,7 +399,8 @@ class AndroidVisibleWebViewDriver(
                 if (destroyed.get()) return
                 val cleanUrl = url?.trim().orEmpty()
                 val title = view?.title?.trim().orEmpty()
-                val okPage = !mainFrameErrorObserved.get() && cleanUrl.startsWith("https://", ignoreCase = true)
+                val okPage = !mainFrameErrorObserved.get() &&
+                    LiveBrowserUrlPolicy.isAllowedMainFrameUrl(cleanUrl, allowedSearxngBaseRef.get())
                 if (okPage) {
                     lastUrlRef.set(cleanUrl)
                     if (title.isNotEmpty()) lastTitleRef.set(title)
@@ -478,7 +495,7 @@ class AndroidVisibleWebViewDriver(
     }
 
     override suspend fun navigate(url: String): LiveBrowserActionResult {
-        if (!LiveBrowserUrlPolicy.isAllowedMainFrameUrl(url, allowedSearxngBaseUrl)) {
+        if (!LiveBrowserUrlPolicy.isAllowedMainFrameUrl(url, allowedSearxngBaseRef.get())) {
             onBlockedUrl(url)
             return LiveBrowserActionResult(success = false, message = "Blocked non-HTTPS or unsafe URL.")
         }
@@ -502,7 +519,7 @@ class AndroidVisibleWebViewDriver(
                     if (destroyed.get()) "" else webView.url.orEmpty()
                 }
                 val ok = !destroyed.get() && !mainFrameErrorObserved.get() &&
-                    fallbackUrl.startsWith("https://", ignoreCase = true)
+                    LiveBrowserUrlPolicy.isAllowedMainFrameUrl(fallbackUrl, allowedSearxngBaseRef.get())
                 ok to if (ok) fallbackUrl else ""
             }
         if (!loadedOk || finalUrl.isBlank()) {
@@ -679,7 +696,7 @@ class AndroidVisibleWebViewDriver(
     }
 
     fun reloadCurrentPage() {
-        if (!destroyed.get() && lastUrlRef.get().startsWith("https://", ignoreCase = true)) {
+        if (!destroyed.get() && LiveBrowserUrlPolicy.isAllowedMainFrameUrl(lastUrlRef.get(), allowedSearxngBaseRef.get())) {
             webView.reload()
         }
     }
@@ -1112,19 +1129,19 @@ fun LiveBrowserCuaDialog(
 
     val searchProvider = vmState.webSearchProvider
     val searxngUrl = vmState.searxngUrl
-    val allowedSearxngBase = remember(searchProvider, searxngUrl) {
-        if (searchProvider == WebSearchProvider.SEARXNG) {
-            LiveBrowserUrlPolicy.normalizeSearxngBaseUrl(searxngUrl)
-        } else {
-            null
-        }
+    val usesOptionalSearxng = searchProvider == WebSearchProvider.SEARXNG || searchProvider == WebSearchProvider.AUTO
+    val configuredSearxngBase = remember(usesOptionalSearxng, searxngUrl) {
+        if (usesOptionalSearxng) LiveBrowserUrlPolicy.normalizeSearxngBaseUrl(searxngUrl) else null
     }
 
     var goalInput by remember { mutableStateOf(initialGoal.trim()) }
     var loadProgress by remember { mutableIntStateOf(0) }
     val controllerRef = remember { AtomicReference<LiveBrowserCuaController?>(null) }
 
-    val driver = remember(context, allowedSearxngBase) {
+    // Keep driver, controller, and voiceController keyed ONLY on stable configuredSearxngBase so
+    // background local-SearXNG probing NEVER tears down the mounted AndroidView WebView or kills
+    // Frame-1 autoStartVoice tasks!
+    val driver = remember(context, configuredSearxngBase) {
         AndroidVisibleWebViewDriver(
             context = context,
             onProgressChanged = { loadProgress = it },
@@ -1150,20 +1167,47 @@ fun LiveBrowserCuaDialog(
                     },
                 )
             },
-            allowedSearxngBaseUrl = allowedSearxngBase,
+            allowedSearxngBaseUrl = configuredSearxngBase,
         )
     }
 
-    val controller = remember(driver, searchProvider, searxngUrl, isArabic) {
+    val controller = remember(driver, searchProvider, configuredSearxngBase, isArabic) {
         LiveBrowserCuaController(
             scope = scope,
             driver = driver,
             completeLlm = { messages -> vm.runLiveBrowserCuaCompletion(messages) },
             maxSteps = LiveBrowserCuaController.DEFAULT_MAX_STEPS,
             searchProvider = searchProvider,
-            searxngUrl = searxngUrl,
+            searxngUrl = configuredSearxngBase.orEmpty(),
             preferArabic = isArabic,
+            localSearxngProbe = if (usesOptionalSearxng && configuredSearxngBase == null) {
+                {
+                    if (WebResearchEngine.probeLocalSearxngReachable()) {
+                        WebResearchEngine.DEFAULT_LOCAL_SEARXNG_URL
+                    } else {
+                        null
+                    }
+                }
+            } else {
+                null
+            },
+            onDetectedLocalSearxng = { detected ->
+                driver.updateAllowedSearxngBaseUrl(configuredSearxngBase ?: detected)
+            },
         ).also { controllerRef.set(it) }
+    }
+
+    LaunchedEffect(usesOptionalSearxng, configuredSearxngBase, driver, controller) {
+        if (usesOptionalSearxng && configuredSearxngBase == null) {
+            val detected = if (WebResearchEngine.probeLocalSearxngReachable()) {
+                WebResearchEngine.DEFAULT_LOCAL_SEARXNG_URL
+            } else {
+                null
+            }
+            controller.updateDetectedLocalSearxngUrl(detected)
+        } else {
+            driver.updateAllowedSearxngBaseUrl(configuredSearxngBase)
+        }
     }
 
     val narrationSpeaker = remember(context) {
@@ -1487,30 +1531,35 @@ fun LiveBrowserCuaDialog(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    OutlinedTextField(
-                        value = goalInput,
-                        onValueChange = { goalInput = it },
-                        modifier = Modifier.weight(1f),
-                        singleLine = true,
-                        placeholder = {
-                            Text(
-                                text = strings.liveBrowserInputPlaceholder,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                    Box(modifier = Modifier.weight(1f)) {
+                        DynamicBidiInputScope(goalInput) { inputDir ->
+                            OutlinedTextField(
+                                value = goalInput,
+                                onValueChange = { goalInput = it },
+                                textStyle = dynamicInputTextStyle(inputDir),
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                placeholder = {
+                                    Text(
+                                        text = strings.liveBrowserInputPlaceholder,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                                keyboardActions = KeyboardActions(
+                                    onGo = {
+                                        val g = goalInput.trim()
+                                        if (g.isNotEmpty()) {
+                                            dismissImeKeyboard()
+                                            controller.startTask(g, mode = uiState.mode)
+                                        }
+                                    },
+                                ),
+                                shape = RoundedCornerShape(14.dp),
                             )
-                        },
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                        keyboardActions = KeyboardActions(
-                            onGo = {
-                                val g = goalInput.trim()
-                                if (g.isNotEmpty()) {
-                                    dismissImeKeyboard()
-                                    controller.startTask(g, mode = uiState.mode)
-                                }
-                            },
-                        ),
-                        shape = RoundedCornerShape(14.dp),
-                    )
+                        }
+                    }
                     Button(
                         onClick = {
                             val g = goalInput.trim()

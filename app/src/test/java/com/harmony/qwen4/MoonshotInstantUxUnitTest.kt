@@ -655,7 +655,7 @@ class MoonshotInstantUxUnitTest {
         assertEquals("-1", env8[HarmonyImageService.ENV_IMG_DIT_CACHE_MB])
         assertNull("OpenCL WanVAE must stay enabled (HARMONY_IMG_DISABLE_GPU_VAE unset)", env8[HarmonyImageService.ENV_IMG_DISABLE_GPU_VAE])
 
-        // C. >= 10 GB (10,000 MiB, 11,400 MiB, 15,872 MiB): unlocked + AUTO_CACHE (ditCacheMb=0) + 1024 default res
+        // C. >= 10 GB (10,000 MiB, 11,400 MiB, 15,872 MiB): unlocked + AUTO_CACHE (ditCacheMb=0) + 512 fast default res (+ 1-tap 4x QuickSRNetLarge -> 2048)
         for (mb in listOf(10_000L, 11_400L, 15_872L)) {
             val prof12Plus = DeviceMemoryTierPolicy.resolveImageGenExecutionProfile(
                 LiveMemorySnapshot.fromMb(memTotalMb = mb, memAvailMb = 4_800L),
@@ -665,7 +665,8 @@ class MoonshotInstantUxUnitTest {
             assertEquals(0, prof12Plus.ditCacheMb)
             assertTrue(prof12Plus.enableGpuVae)
             assertFalse(prof12Plus.shrinkAndUnloadEngineBeforeImage)
-            assertEquals(1024, prof12Plus.recommendedBaseResolution)
+            assertEquals(DeviceMemoryTierPolicy.IMAGE_GEN_DEFAULT_BASE_RESOLUTION, prof12Plus.recommendedBaseResolution)
+            assertEquals(512, prof12Plus.recommendedBaseResolution)
             assertEquals(0, HarmonyImageService.resolveEffectiveDitCacheMb(requestedDitCacheMb = 0, memTotalMb = mb))
         }
 

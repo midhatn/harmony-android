@@ -592,11 +592,48 @@ class V50LiveBrowserCuaVoiceUnitTest {
             LiveBrowserUrlPolicy.isAllowedMainFrameUrl("https://10.42.0.50:9000/internal", lanSearx),
         )
 
-        // 4) Blank / invalid / cleartext HTTP / loopback SearXNG URLs safely fall back to DuckDuckGo & stay blocked!
+        // 4) Safe local on-device SearXNG (http://127.0.0.1:8888 & http://localhost:8888) allowed for
+        //    both AUTO and SEARXNG modes (and same-origin subresources), while :engine port 8080 and
+        //    other local ports remain hard-blocked!
+        val localSearx = "http://127.0.0.1:8888"
+        assertEquals(localSearx, LiveBrowserUrlPolicy.normalizeSearxngBaseUrl("http://127.0.0.1:8888/search/"))
+        assertEquals("http://localhost:8888", LiveBrowserUrlPolicy.normalizeSearxngBaseUrl("http://localhost:8888"))
+        assertTrue(LiveBrowserUrlPolicy.isAllowedMainFrameUrl("http://127.0.0.1:8888/search?q=harmony", localSearx))
+        assertTrue(LiveBrowserUrlPolicy.isAllowedSubresourceUrl("http://127.0.0.1:8888/static/themes/simple/css/ltr.css", localSearx))
+        assertFalse(
+            "Harmony :engine loopback port 8080 must stay hard-blocked",
+            LiveBrowserUrlPolicy.isAllowedMainFrameUrl("http://127.0.0.1:8080/v1/models", localSearx),
+        )
+        assertFalse(
+            "Different loopback port must stay hard-blocked",
+            LiveBrowserUrlPolicy.isAllowedMainFrameUrl("http://127.0.0.1:9000/admin", localSearx),
+        )
+        val autoDetectedUrl = LiveBrowserUrlPolicy.resolveStartUrl(
+            goal = "أخبار التقنية",
+            searchProvider = WebSearchProvider.AUTO,
+            searxngUrl = "",
+            preferArabic = true,
+            detectedLocalSearxngUrl = localSearx,
+        )
+        assertTrue("AUTO with detected local SearXNG must use it, got: $autoDetectedUrl", autoDetectedUrl.startsWith("http://127.0.0.1:8888/search?q="))
+        assertTrue("Arabic query must append &language=ar, got: $autoDetectedUrl", autoDetectedUrl.endsWith("&language=ar"))
+
+        val autoFallbackDdg = LiveBrowserUrlPolicy.resolveStartUrl(
+            goal = "latest benchmarks",
+            searchProvider = WebSearchProvider.AUTO,
+            searxngUrl = "",
+            detectedLocalSearxngUrl = null,
+        )
+        assertTrue("AUTO with no SearXNG must fall back to DuckDuckGo, got: $autoFallbackDdg", autoFallbackDdg.startsWith("https://html.duckduckgo.com/html/?q="))
+
+        // 5) Blank / invalid / cleartext LAN/public HTTP / :engine 8080 / IPv6 loopback / metadata URLs
+        //    safely fall back to DuckDuckGo & stay blocked!
         listOf(
             "",
             "http://search.example.org",
             "http://10.42.0.50:8080",
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
             "https://127.0.0.1:8080",
             "https://localhost:8443",
             "https://[::1]:8443",
@@ -653,6 +690,111 @@ class V50LiveBrowserCuaVoiceUnitTest {
             assertTrue("EN string must not be blank", en.isNotBlank())
             assertTrue("AR string must not be blank", ar.isNotBlank())
             assertTrue("AR string must differ from EN: $en / $ar", en != ar)
+        }
+    }
+
+    @Test
+    fun localSearxngProbe_updatesDriverBeforeFrame1NavigateWithoutRecreatingWebView() = runBlocking<Unit> {
+        val events = CopyOnWriteArrayList<String>()
+        val probeCalls = AtomicInteger(0)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val driver = object : LiveBrowserPageDriver {
+                override suspend fun navigate(url: String): LiveBrowserActionResult {
+                    events += "navigate:$url"
+                    return LiveBrowserActionResult(success = true, message = "Loaded $url", navigatedUrl = url)
+                }
+
+                override suspend fun getBrowserState(enableMask: Boolean): LiveBrowserPageState =
+                    LiveBrowserPageState(url = "http://127.0.0.1:8888/search?q=harmony", title = "SearXNG")
+
+                override suspend fun inspectElement(index: Int): LiveBrowserElementInfo =
+                    LiveBrowserElementInfo(found = false, index = index)
+
+                override suspend fun clickElement(index: Int): LiveBrowserActionResult =
+                    LiveBrowserActionResult(success = true, message = "ok")
+
+                override suspend fun inputText(index: Int, text: String, pressEnter: Boolean): LiveBrowserActionResult =
+                    LiveBrowserActionResult(success = true, message = "ok")
+
+                override suspend fun selectOption(index: Int, optionText: String): LiveBrowserActionResult =
+                    LiveBrowserActionResult(success = true, message = "ok")
+
+                override suspend fun scroll(down: Boolean, numPages: Double, enableMask: Boolean): LiveBrowserActionResult =
+                    LiveBrowserActionResult(success = true, message = "ok")
+
+                override suspend fun guidePointElement(index: Int): LiveBrowserActionResult =
+                    LiveBrowserActionResult(success = true, message = "ok")
+
+                override suspend fun showMask() = Unit
+
+                override suspend fun hideMask() = Unit
+
+                override suspend fun dispose() = Unit
+            }
+
+            val controller = LiveBrowserCuaController(
+                scope = scope,
+                driver = driver,
+                completeLlm = { """{"action":"done","summary":"Found results"}""" },
+                searchProvider = WebSearchProvider.AUTO,
+                searxngUrl = "",
+                localSearxngProbe = {
+                    probeCalls.incrementAndGet()
+                    "http://127.0.0.1:8888"
+                },
+                onDetectedLocalSearxng = { detected ->
+                    events += "driver_allow:$detected"
+                },
+            )
+
+            controller.startTask("harmony offline ai")
+            withTimeout(5_000L) {
+                while (controller.state.value.phase != LiveBrowserCuaPhase.COMPLETED) {
+                    delay(15L)
+                }
+            }
+            assertEquals(1, probeCalls.get())
+            assertTrue("Expected driver allow update before navigate, got: $events", events.size >= 2)
+            assertEquals("driver_allow:http://127.0.0.1:8888", events[0])
+            assertTrue(
+                "Expected Frame-1 navigate to local SearXNG, got: ${events[1]}",
+                events[1].startsWith("navigate:http://127.0.0.1:8888/search?q="),
+            )
+
+            // Verify fallback to DuckDuckGo when local SearXNG probe returns null
+            val fallbackUrls = CopyOnWriteArrayList<String>()
+            val fallbackDriver = FakeBrowserDriver(
+                stateProvider = { LiveBrowserPageState(url = "https://html.duckduckgo.com/html/?q=test", title = "DDG") },
+            )
+            val fallbackController = LiveBrowserCuaController(
+                scope = scope,
+                driver = fallbackDriver,
+                completeLlm = { """{"action":"done","summary":"Done"}""" },
+                searchProvider = WebSearchProvider.AUTO,
+                searxngUrl = "",
+                localSearxngProbe = { null },
+                onDetectedLocalSearxng = { fallbackUrls += it.orEmpty() },
+            )
+            fallbackController.startTask("latest news")
+            withTimeout(5_000L) {
+                while (fallbackController.state.value.phase != LiveBrowserCuaPhase.COMPLETED) {
+                    delay(15L)
+                }
+            }
+            assertTrue(
+                "Expected DuckDuckGo fallback when local SearXNG absent, got: ${fallbackDriver.navigatedUrls}",
+                fallbackDriver.navigatedUrls.firstOrNull()?.startsWith("https://html.duckduckgo.com/html/?q=") == true,
+            )
+
+            // Regression guard: LiveBrowserCuaSheet MUST keep driver/controller keyed on configuredSearxngBase
+            // (never on async probe state that would destroy the live mounted AndroidView WebView!).
+            val sheetSrc = File(repoRoot(), "app/src/main/java/com/harmony/qwen4/ui/LiveBrowserCuaSheet.kt").readText(Charsets.UTF_8)
+            assertTrue(sheetSrc.contains("remember(context, configuredSearxngBase)"))
+            assertTrue(sheetSrc.contains("driver.updateAllowedSearxngBaseUrl("))
+            assertFalse(sheetSrc.contains("produceState<String?>"))
+        } finally {
+            scope.cancel()
         }
     }
 }

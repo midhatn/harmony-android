@@ -104,7 +104,8 @@ import org.json.JSONObject
  * and discovered tool count badges.
  */
 internal fun normalizeMcpDisplayCopy(raw: String): String = raw
-    .replace("harmony_mcp v1.0.0", "harmony_mcp v1.1.0")
+    .replace("harmony_mcp v1.0.0", "harmony_mcp v1.2.2")
+    .replace("harmony_mcp v1.1.0", "harmony_mcp v1.2.2")
     .replace("gemini-pc-mcp", "harmony_mcp")
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -486,7 +487,7 @@ fun McpServersSettingsSection(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-            // Companion harmony_mcp v1.1.0 One-Line Quick Setup (Windows / macOS / Linux)
+            // Companion harmony_mcp v1.2.2 One-Line Quick Setup (Windows / macOS / Linux)
             Surface(
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
                 shape = RoundedCornerShape(16.dp),
@@ -546,14 +547,17 @@ fun McpServersSettingsSection(
                                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                                         Text(
                                             text = cmd.oneLineCommand,
-                                            style = MaterialTheme.typography.labelSmall.copy(
-                                                fontFamily = FontFamily.Monospace,
-                                                fontSize = 11.sp,
-                                                textDirection = TextDirection.Ltr,
+                                            style = dynamicTextStyleForDirection(
+                                                MaterialTheme.typography.labelSmall.copy(
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 11.sp,
+                                                ),
+                                                LayoutDirection.Ltr,
                                             ),
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             maxLines = 2,
                                             overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.fillMaxWidth(),
                                         )
                                     }
                                 }

@@ -2326,7 +2326,7 @@ class HardwareLeaseScheduler(
         const val EXTRA_SERENO_SPEC_MAX_K: String = "serenoSpeculativeMaxK"
         const val EXTRA_SERENO_MAX_IMAGE_DIM: String = "serenoMaxImageDim"
         const val EXTRA_SERENO_PREFER_EFFICIENCY: String = "serenoPreferPowerEfficiency"
-        const val DEFAULT_IMAGE_PIPELINE_BUDGET_MS: Long = 120_000L
+        const val DEFAULT_IMAGE_PIPELINE_BUDGET_MS: Long = 240_000L
         const val MING_IMAGE_STAGE_TIMEOUT_MS: Long = 300_000L
         const val MING_IMAGE_PIPELINE_BUDGET_MS: Long = 360_000L
         const val DEFAULT_RESEARCH_ARTIFACT_BUDGET_MS: Long = 180_000L
@@ -2334,9 +2334,9 @@ class HardwareLeaseScheduler(
         const val DEFAULT_CUA_LOW_MEM_SUSPEND_MB: Long = 1_024L
 
         /**
-         * Resolves pipeline budget cleanly: preserves `120 s` for fast 4-step packs while granting
-         * `360 s` for 8–12 step Ming-Image UFS-streaming renders on 12 GB phones so suspend +
-         * render_initial never prematurely times out at ~103 s.
+         * Resolves pipeline budget cleanly: grants `240 s` for fast 4-step `FLUX.2` packs (enough
+         * for suspend + render + resume even under thermal load) and `360 s` for 8–12 step legacy
+         * packs so `render_initial` never prematurely times out.
          */
         fun recommendedImagePipelineBudgetMs(
             steps: Int,

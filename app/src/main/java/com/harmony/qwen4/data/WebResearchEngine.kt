@@ -22,7 +22,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.net.ConnectException
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
@@ -237,6 +241,13 @@ object WebResearchEngine {
     const val PROVIDER_DIRECT_URL = "Web"
     const val PROVIDER_SEARXNG = "SearXNG"
     const val PROVIDER_WEB_MARKDOWN = "Web · Markdown"
+    const val DEFAULT_LOCAL_SEARXNG_PORT = 8888
+    const val DEFAULT_LOCAL_SEARXNG_URL = "http://127.0.0.1:8888"
+    private const val LOCAL_SEARXNG_CONNECT_TIMEOUT_MS = 250L
+
+    /** Active local `:engine` loopback port (always hard-blocked alongside default `8080`). */
+    @Volatile
+    var activeEngineLoopbackPort: Int = HarmonyPreferences.DEFAULT_PORT
 
     @Volatile
     private var tavilyCooldownUntilMs: Long = 0L
@@ -295,6 +306,30 @@ object WebResearchEngine {
             .connectTimeout(CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
             .readTimeout(8L, TimeUnit.SECONDS)
             .callTimeout(10L, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
+
+    // Strict loopback-only DNS & fast-fail 250 ms connect client strictly for safe local non-engine
+    // SearXNG instances (e.g. http://127.0.0.1:8888). Loopback ECONNREFUSED returns in < 2 ms when
+    // no local instance is running, enabling instant zero-config DuckDuckGo fallback.
+    private val loopbackOnlyDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val h = hostname.trim().lowercase(Locale.ROOT).trimEnd('.')
+            if (h != "127.0.0.1" && h != "localhost") {
+                throw UnknownHostException("Loopback-only SearXNG DNS blocked non-loopback host: $hostname")
+            }
+            return listOf(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
+        }
+    }
+
+    private val localSearxngClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .dns(loopbackOnlyDns)
+            .connectTimeout(LOCAL_SEARXNG_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .readTimeout(6L, TimeUnit.SECONDS)
+            .callTimeout(8L, TimeUnit.SECONDS)
             .followRedirects(false)
             .followSslRedirects(false)
             .build()
@@ -1103,6 +1138,116 @@ object WebResearchEngine {
     }
 
     /**
+     * Strictly linear-time O(N) HTML parser for standard SearXNG `<article class="result ...">`
+     * pages so stock local/self-hosted SearXNG instances (where `format=json` is disabled by
+     * default) work out of the box with zero `settings.yml` edits, while enforcing
+     * [isSafePublicHttpsUrl] on EVERY extracted result URL.
+     */
+    fun parseSearxngHtml(html: String, maxResults: Int = 5): List<WebSource> {
+        if (html.isBlank() || maxResults <= 0) return emptyList()
+        val lower = html.lowercase(Locale.ROOT)
+        val out = mutableListOf<WebSource>()
+        val seenUrls = HashSet<String>()
+        var scanPos = 0
+        while (scanPos < lower.length && out.size < maxResults) {
+            val artStart = lower.indexOf("<article", scanPos)
+            if (artStart < 0) break
+            val afterName = artStart + 8
+            if (afterName < lower.length && !lower[afterName].isWhitespace() && lower[afterName] != '>') {
+                scanPos = afterName
+                continue
+            }
+            val openEnd = lower.indexOf('>', afterName)
+            if (openEnd < 0) break
+            val openTag = html.substring(artStart, openEnd + 1)
+            val cls = extractHtmlAttrValue(openTag, "class")
+            val artClose = lower.indexOf("</article>", openEnd + 1)
+            val blockEnd = if (artClose >= 0) artClose else html.length
+            scanPos = if (artClose >= 0) artClose + 10 else html.length
+            if (!hasClassToken(cls, "result")) continue
+
+            val block = html.substring(openEnd + 1, blockEnd)
+            val blockLower = lower.substring(openEnd + 1, blockEnd)
+
+            // 1. Prefer <h3><a href="...">Title</a></h3> (standard SearXNG Simple theme), else first safe <a href="https://...">
+            var rawHref: String? = null
+            var rawTitleHtml = ""
+            val h3Start = blockLower.indexOf("<h3")
+            val h3End = if (h3Start >= 0) blockLower.indexOf("</h3>", h3Start) else -1
+            val linkSearchStart = if (h3Start >= 0 && h3End > h3Start) h3Start else 0
+            val linkSearchEnd = if (h3Start >= 0 && h3End > h3Start) h3End else blockLower.length
+            var aPos = linkSearchStart
+            while (aPos < linkSearchEnd) {
+                val aLt = blockLower.indexOf("<a", aPos)
+                if (aLt < 0 || aLt >= linkSearchEnd) break
+                val afterA = aLt + 2
+                if (afterA < linkSearchEnd && !blockLower[afterA].isWhitespace() && blockLower[afterA] != '>') {
+                    aPos = afterA
+                    continue
+                }
+                val aGt = blockLower.indexOf('>', afterA)
+                if (aGt < 0 || aGt >= linkSearchEnd) break
+                val aTag = block.substring(aLt, aGt + 1)
+                val hrefAttr = extractHtmlAttrValue(aTag, "href")
+                val closeA = blockLower.indexOf("</a>", aGt + 1)
+                if (!hrefAttr.isNullOrBlank() && closeA > aGt && closeA <= linkSearchEnd) {
+                    val decodedHref = decodeHtmlEntities(hrefAttr).trim()
+                    if (isSafePublicHttpsUrl(decodedHref)) {
+                        rawHref = decodedHref
+                        rawTitleHtml = block.substring(aGt + 1, closeA)
+                        break
+                    }
+                }
+                aPos = if (closeA > aGt) closeA + 4 else aGt + 1
+            }
+            val url = rawHref ?: continue
+            val canon = canonicalizeUrl(url)
+            if (!seenUrls.add(canon)) continue
+            val title = decodeHtmlEntities(stripHtmlTagsLinear(rawTitleHtml))
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (title.isEmpty()) continue
+
+            // 2. Extract optional <p class="content">...</p> snippet
+            var snippet = ""
+            var pPos = 0
+            while (pPos < blockLower.length) {
+                val pLt = blockLower.indexOf("<p", pPos)
+                if (pLt < 0) break
+                val afterP = pLt + 2
+                if (afterP < blockLower.length && !blockLower[afterP].isWhitespace() && blockLower[afterP] != '>') {
+                    pPos = afterP
+                    continue
+                }
+                val pGt = blockLower.indexOf('>', afterP)
+                if (pGt < 0) break
+                val pTag = block.substring(pLt, pGt + 1)
+                val pCls = extractHtmlAttrValue(pTag, "class")
+                if (hasClassToken(pCls, "content")) {
+                    val closeP = blockLower.indexOf("</p>", pGt + 1)
+                    if (closeP > pGt) {
+                        snippet = decodeHtmlEntities(stripHtmlTagsLinear(block.substring(pGt + 1, closeP)))
+                            .replace(Regex("\\s+"), " ")
+                            .trim()
+                        break
+                    }
+                }
+                pPos = pGt + 1
+            }
+
+            out += WebSource(
+                index = out.size + 1,
+                title = title,
+                url = url,
+                domain = domainFromUrl(url),
+                snippet = snippet,
+                provider = PROVIDER_SEARXNG,
+            )
+        }
+        return out
+    }
+
+    /**
      * Exact 2026 Tavily REST HTTP status classification & fallback matrix (pure, JVM-testable).
      */
     fun classifyTavilyHttpStatus(code: Int): TavilyHttpClassification = when (code) {
@@ -1547,19 +1692,72 @@ object WebResearchEngine {
      * at runtime with `UnknownServiceException`. Loopback, unspecified, link-local, `.internal`,
      * and cloud-metadata hosts are strictly blocked so SearXNG can never target `:engine` or metadata.
      */
+    /**
+     * Returns `true` strictly for safe on-device local loopback SearXNG endpoints
+     * (`http://127.0.0.1:<port>` or `http://localhost:<port>` with `port in 1024..65535` and
+     * `port != 8080` and `port != blockedEnginePort`), protecting Harmony's `:engine` loopback server
+     * while allowing local on-device SearXNG (`http://127.0.0.1:8888`) with zero root.
+     */
+    fun isSafeLocalLoopbackSearxngUrl(
+        rawUrl: String,
+        blockedEnginePort: Int = activeEngineLoopbackPort,
+    ): Boolean {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty() || trimmed.length > 512) return false
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return false
+        if (!uri.scheme.equals("http", ignoreCase = true)) return false
+        if (!uri.userInfo.isNullOrBlank()) return false
+        val rawHost = uri.host?.trim()?.lowercase(Locale.ROOT) ?: return false
+        if (rawHost != "127.0.0.1" && rawHost != "localhost") return false
+        val port = uri.port
+        if (port !in 1024..65535) return false
+        if (port == HarmonyPreferences.DEFAULT_PORT || port == blockedEnginePort) return false
+        return true
+    }
+
+    /**
+     * Fast loopback TCP reachability probe (`<= 250 ms`) strictly gated by
+     * [isSafeLocalLoopbackSearxngUrl] so non-loopback or `:engine` ports are NEVER probed.
+     */
+    suspend fun probeLocalSearxngReachable(
+        url: String = DEFAULT_LOCAL_SEARXNG_URL,
+        timeoutMs: Int = LOCAL_SEARXNG_CONNECT_TIMEOUT_MS.toInt(),
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!isSafeLocalLoopbackSearxngUrl(url)) return@withContext false
+        val port = runCatching { URI(url.trim()).port }.getOrNull() ?: return@withContext false
+        if (port !in 1024..65535) return@withContext false
+        runCatching {
+            Socket().use { sock ->
+                sock.connect(InetSocketAddress(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)), port), timeoutMs.coerceIn(50, 1000))
+                true
+            }
+        }.getOrDefault(false)
+    }
+
     fun validateSearxngBaseUrlError(rawUrl: String): String? {
         val trimmed = rawUrl.trim()
         if (trimmed.isEmpty() || trimmed.length > 512) {
-            return "Enter a valid https:// SearXNG URL (e.g., https://search.example.org)."
+            return "Enter a valid https:// URL or local http://127.0.0.1:8888 SearXNG URL."
         }
         val uri = runCatching { URI(trimmed) }.getOrNull()
             ?: return "Invalid SearXNG URL format."
         val scheme = uri.scheme?.lowercase(Locale.ROOT)
-            ?: return "SearXNG URL must use https://."
+            ?: return "SearXNG URL must use https:// (or local http://127.0.0.1:<port>)."
         if (!uri.userInfo.isNullOrBlank()) {
             return "SearXNG URL must not contain embedded credentials."
         }
-        val host = uri.host?.trim()?.lowercase(Locale.ROOT)?.trimEnd('.')?.removePrefix("[")?.removeSuffix("]")
+        val rawHost = uri.host?.trim()?.lowercase(Locale.ROOT)
+        if ((rawHost == "127.0.0.1" || rawHost == "localhost") && scheme == "http") {
+            val port = uri.port
+            if (port == HarmonyPreferences.DEFAULT_PORT || port == activeEngineLoopbackPort) {
+                return "Harmony local engine port ($port) is reserved and cannot be used for SearXNG."
+            }
+            if (port in 1024..65535) {
+                return null
+            }
+            return "Local SearXNG URL must specify a non-reserved port (e.g., http://127.0.0.1:8888)."
+        }
+        val host = rawHost?.trimEnd('.')?.removePrefix("[")?.removeSuffix("]")
             ?: return "SearXNG URL is missing a hostname."
         if (host.isEmpty()) return "SearXNG URL is missing a hostname."
         if (
@@ -1678,6 +1876,38 @@ object WebResearchEngine {
         } else {
             "$baseWithPath${sep}q=$encodedQuery&format=json"
         }
+        return if (freshness.searxngTimeRange.isNotEmpty() && !withQuery.contains("time_range=", ignoreCase = true)) {
+            "$withQuery&time_range=${freshness.searxngTimeRange}"
+        } else {
+            withQuery
+        }
+    }
+
+    /**
+     * Normalizes a valid SearXNG base URL into `<base>/search?q=<encoded>` (HTML format without
+     * `format=json`) for automatic fallback when stock SearXNG disables the JSON API.
+     */
+    fun normalizeSearxngHtmlSearchUrl(
+        rawBaseUrl: String,
+        encodedQuery: String,
+        freshness: WebSearchFreshnessWindow = WebSearchFreshnessWindow.NONE,
+    ): String? {
+        if (!isValidSearxngBaseUrl(rawBaseUrl)) return null
+        val trimmed = rawBaseUrl.trim().trimEnd('/')
+        val withoutFormat = trimmed
+            .replace(Regex("([?&])format=json(&|$)", RegexOption.IGNORE_CASE)) { m ->
+                if (m.groupValues[1] == "?" && m.groupValues[2] == "&") "?" else m.groupValues[2]
+            }
+            .trimEnd('?', '&', '/')
+        val baseWithPath = if (withoutFormat.contains("?")) {
+            withoutFormat
+        } else if (withoutFormat.endsWith("/search", ignoreCase = true)) {
+            withoutFormat
+        } else {
+            "$withoutFormat/search"
+        }
+        val sep = if (baseWithPath.contains('?')) "&" else "?"
+        val withQuery = "$baseWithPath${sep}q=$encodedQuery"
         return if (freshness.searxngTimeRange.isNotEmpty() && !withQuery.contains("time_range=", ignoreCase = true)) {
             "$withQuery&time_range=${freshness.searxngTimeRange}"
         } else {
@@ -1820,8 +2050,12 @@ object WebResearchEngine {
     }
 
     /**
-     * Queries a user-configured BYO SearXNG instance (`<base>/search?q=...&format=json`) and
-     * enforces strict public-HTTPS SSRF filtering on EVERY returned search result URL.
+     * Queries a validated local (`http://127.0.0.1:8888`) or custom HTTPS SearXNG instance:
+     * 1. Tries `<base>/search?q=...&format=json` first.
+     * 2. If the instance is reachable but returns `403`/`400` or empty JSON (stock `settings.yml`
+     *    default without `json` enabled), automatically falls back to standard HTML
+     *    `<base>/search?q=...` and parses `<article class="result">` via [parseSearxngHtml].
+     * 3. Enforces strict public-HTTPS SSRF filtering on EVERY returned search result URL.
      */
     suspend fun searchSearxng(
         baseUrl: String,
@@ -1829,18 +2063,21 @@ object WebResearchEngine {
         maxResults: Int = 5,
     ): List<WebSource> = withContext(Dispatchers.IO) {
         val cleanQuery = query.trim()
-        if (cleanQuery.isEmpty()) return@withContext emptyList()
+        if (cleanQuery.isEmpty() || !isValidSearxngBaseUrl(baseUrl)) return@withContext emptyList()
         val encoded = URLEncoder.encode(cleanQuery, StandardCharsets.UTF_8.name())
         val freshness = WebSearchFreshness.detect(cleanQuery)
-        val searchUrl = normalizeSearxngSearchUrl(baseUrl, encoded, freshness = freshness) ?: return@withContext emptyList()
-        val req = Request.Builder()
-            .url(searchUrl)
+        val jsonUrl = normalizeSearxngSearchUrl(baseUrl, encoded, freshness = freshness) ?: return@withContext emptyList()
+        val activeClient = if (isSafeLocalLoopbackSearxngUrl(baseUrl)) localSearxngClient else searxngClient
+        val jsonReq = Request.Builder()
+            .url(jsonUrl)
             .header("User-Agent", USER_AGENT)
             .header("Accept", "application/json")
             .get()
             .build()
+        var reachedServer = false
         try {
-            executeCancellable(searxngClient, req) { resp ->
+            val jsonHits = executeCancellable(activeClient, jsonReq) { resp ->
+                reachedServer = true
                 if (!resp.isSuccessful) return@executeCancellable emptyList()
                 val bounded = readBoundedTextFromBodyWithStatus(resp.body, resp.header("Content-Type"), MAX_PAGE_BYTES)
                 if (bounded.truncated) {
@@ -1848,6 +2085,34 @@ object WebResearchEngine {
                     return@executeCancellable emptyList()
                 }
                 deduplicateSources(parseSearxngJson(bounded.text, maxResults = maxResults), maxResults = maxResults)
+            }
+            if (jsonHits.isNotEmpty()) return@withContext jsonHits
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: ConnectException) {
+            return@withContext emptyList()
+        } catch (_: SocketTimeoutException) {
+            return@withContext emptyList()
+        } catch (_: UnknownHostException) {
+            return@withContext emptyList()
+        } catch (_: Throwable) {
+            // Fall through only if server was reachable
+        }
+
+        if (!reachedServer) return@withContext emptyList()
+        val htmlUrl = normalizeSearxngHtmlSearchUrl(baseUrl, encoded, freshness = freshness) ?: return@withContext emptyList()
+        val htmlReq = Request.Builder()
+            .url(htmlUrl)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
+            .get()
+            .build()
+        try {
+            executeCancellable(activeClient, htmlReq) { resp ->
+                if (!resp.isSuccessful) return@executeCancellable emptyList()
+                val bounded = readBoundedTextFromBodyWithStatus(resp.body, resp.header("Content-Type"), MAX_PAGE_BYTES)
+                if (bounded.text.isBlank()) return@executeCancellable emptyList()
+                deduplicateSources(parseSearxngHtml(bounded.text, maxResults = maxResults), maxResults = maxResults)
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -1857,12 +2122,15 @@ object WebResearchEngine {
     }
 
     /**
-     * Free-first hybrid search router:
-     * - [WebSearchProvider.AUTO]: 100% free DuckDuckGo + Wikipedia out of the box; if power user
-     *   explicitly configured a BYO SearXNG URL (or Tavily BYOK key) in Advanced, tries it first
-     *   with automatic seamless fallback to DuckDuckGo + Wikipedia!
+     * Free-first zero-config hybrid search router:
+     * - [WebSearchProvider.AUTO]: tries custom SearXNG (if configured) -> auto-detected local
+     *   loopback SearXNG (`http://127.0.0.1:8888`, `< 2 ms` fast-fail when absent) -> optional
+     *   Tavily BYOK -> seamless DuckDuckGo + Wikipedia fallback.
+     * - [WebSearchProvider.SEARXNG]: tries custom SearXNG (if valid) or auto-detected local
+     *   loopback SearXNG (`http://127.0.0.1:8888`), then seamlessly falls back to DuckDuckGo +
+     *   Wikipedia whenever unconfigured/unreachable/empty (never dead-ends!). Still rejects
+     *   explicitly configured invalid/cleartext-LAN URLs with actionable HTTPS guidance.
      * - [WebSearchProvider.DUCKDUCKGO]: strictly zero-key DuckDuckGo + Wikipedia.
-     * - [WebSearchProvider.SEARXNG]: user-configured self-hosted SearXNG instance.
      * - [WebSearchProvider.TAVILY]: strictly Tavily (surfaces exact `401`/`432`/`433` error).
      */
     suspend fun searchHybrid(
@@ -1874,6 +2142,7 @@ object WebResearchEngine {
         chunksPerSource: Int = 3,
         customSearchEndpoint: String = "",
         nowMs: Long = System.currentTimeMillis(),
+        localSearxngUrl: String = DEFAULT_LOCAL_SEARXNG_URL,
         searxngExecutor: suspend (String, String, Int) -> List<WebSource> = { base, q, m ->
             searchSearxng(base, q, maxResults = m)
         },
@@ -1897,28 +2166,28 @@ object WebResearchEngine {
         }
 
         if (provider == WebSearchProvider.SEARXNG) {
-            val searxErr = if (cleanSearxng.isEmpty()) {
-                "SearXNG URL not configured. Add your instance URL in Settings → Web Research → Advanced or switch to Auto."
-            } else {
-                validateSearxngBaseUrlError(cleanSearxng)
+            if (cleanSearxng.isNotEmpty()) {
+                val searxErr = validateSearxngBaseUrlError(cleanSearxng)
+                if (searxErr != null) {
+                    return HybridSearchOutcome(
+                        sources = emptyList(),
+                        activeProvider = PROVIDER_SEARXNG,
+                        errorMessage = searxErr,
+                    )
+                }
+                val srcs = searxngExecutor(cleanSearxng, cleanQuery, maxResults)
+                if (srcs.isNotEmpty()) {
+                    return HybridSearchOutcome(sources = srcs, activeProvider = PROVIDER_SEARXNG)
+                }
+            } else if (isSafeLocalLoopbackSearxngUrl(localSearxngUrl)) {
+                val localHits = searxngExecutor(localSearxngUrl, cleanQuery, maxResults)
+                if (localHits.isNotEmpty()) {
+                    return HybridSearchOutcome(sources = localHits, activeProvider = PROVIDER_SEARXNG)
+                }
             }
-            if (searxErr != null) {
-                return HybridSearchOutcome(
-                    sources = emptyList(),
-                    activeProvider = PROVIDER_SEARXNG,
-                    errorMessage = searxErr,
-                )
-            }
-            val srcs = searxngExecutor(cleanSearxng, cleanQuery, maxResults)
-            return if (srcs.isNotEmpty()) {
-                HybridSearchOutcome(sources = srcs, activeProvider = PROVIDER_SEARXNG)
-            } else {
-                HybridSearchOutcome(
-                    sources = emptyList(),
-                    activeProvider = PROVIDER_SEARXNG,
-                    errorMessage = "SearXNG instance returned no results (verify JSON format is enabled).",
-                )
-            }
+            // Seamless zero-config fallback to DuckDuckGo + Wikipedia whenever SearXNG is blank or unreachable
+            val ddg = ddgExecutor(cleanQuery, maxResults, "")
+            return HybridSearchOutcome(sources = ddg, activeProvider = PROVIDER_DUCKDUCKGO)
         }
 
         if (provider == WebSearchProvider.TAVILY) {
@@ -1942,15 +2211,21 @@ object WebResearchEngine {
         }
 
         // AUTO:
-        // 1) If power user explicitly configured BYO SearXNG -> try free SearXNG first, fallback to DDG
+        // 1) If user explicitly configured a valid custom SearXNG URL -> try it first
         if (isValidSearxngBaseUrl(cleanSearxng)) {
             val sx = searxngExecutor(cleanSearxng, cleanQuery, maxResults)
             if (sx.isNotEmpty()) {
                 return HybridSearchOutcome(sources = sx, activeProvider = PROVIDER_SEARXNG)
             }
+        } else if (cleanSearxng.isEmpty() && isSafeLocalLoopbackSearxngUrl(localSearxngUrl)) {
+            // 2) Zero-config auto-detection of local on-device SearXNG (http://127.0.0.1:8888)
+            val localSx = searxngExecutor(localSearxngUrl, cleanQuery, maxResults)
+            if (localSx.isNotEmpty()) {
+                return HybridSearchOutcome(sources = localSx, activeProvider = PROVIDER_SEARXNG)
+            }
         }
 
-        // 2) If power user explicitly saved Tavily BYOK key & not cooling down -> try Tavily, fallback to DDG
+        // 3) If power user explicitly saved Tavily BYOK key & not cooling down -> try Tavily, fallback to DDG
         if (cleanKey.isNotEmpty() && nowMs >= tavilyCooldownUntilMs) {
             val resp = tavilyExecutor(cleanQuery, cleanKey, tavilySearchDepth, maxResults, chunksPerSource)
             val cls = classifyTavilyHttpStatus(resp.httpCode)
@@ -1973,7 +2248,7 @@ object WebResearchEngine {
             )
         }
 
-        // 3) Zero-friction 100% free default: DuckDuckGo + Wikipedia
+        // 4) Zero-friction 100% free default: DuckDuckGo + Wikipedia
         val ddg = ddgExecutor(cleanQuery, maxResults, "")
         return HybridSearchOutcome(sources = ddg, activeProvider = PROVIDER_DUCKDUCKGO)
     }

@@ -88,9 +88,40 @@ object QuranWordSpanMapper {
     }
 
     /**
+     * Converts a positive integer to Eastern Arabic-Indic digits (`٠–٩`, `U+0660..U+0669`) for
+     * Mushaf end-of-ayah markers (`۝١`, `۝٢`, …).
+     */
+    fun toArabicIndicDigits(n: Int): String {
+        if (n <= 0) return n.toString()
+        val ascii = n.toString()
+        val sb = StringBuilder(ascii.length)
+        for (ch in ascii) {
+            if (ch in '0'..'9') {
+                sb.append((0x0660 + (ch.code - '0'.code)).toChar())
+            } else {
+                sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    /**
+     * Formats a canonical Mushaf end-of-ayah marker (`" ۝١"`, `" ۝٢"`, …) rendered strictly after
+     * verbatim `uthmaniText` so 1-based lexical word UTF-16 ranges are never perturbed.
+     */
+    fun formatAyahEndMarker(ayahNumber: Int): String {
+        if (ayahNumber <= 0) return ""
+        return " \u06DD${toArabicIndicDigits(ayahNumber)}"
+    }
+
+    /**
      * Layers live Tilawa recitation word highlights (current spoken word + active confirmed/due
      * mistake markers) cleanly over Harmony's 8-color [QuranTajweedRenderer] [AnnotatedString]
      * without disturbing a single Uthmani character or foreground Tajweed color.
+     *
+     * When [ayahNumber] is positive, appends [formatAyahEndMarker] (`۝١`, `۝٢`, …) styled in
+     * [ayahMarkerColor] strictly AFTER `uthmaniText` and all word highlight ranges so 1-based
+     * lexical word UTF-16 offsets remain 100% invariant.
      */
     fun renderLiveRecitationAyah(
         uthmaniText: String,
@@ -103,6 +134,8 @@ object QuranWordSpanMapper {
         activeHighlightBg: Color = Color(0x4010B981),
         completedHighlightBg: Color = Color(0x1810B981),
         mistakeHighlightBg: Color = Color(0x45EF4444),
+        ayahNumber: Int? = null,
+        ayahMarkerColor: Color = Color(0xFFD4AF37),
     ): AnnotatedString {
         val baseAnnotated = QuranTajweedRenderer.renderAnnotatedString(
             uthmaniText = uthmaniText,
@@ -112,7 +145,8 @@ object QuranWordSpanMapper {
         )
         if (uthmaniText.isEmpty()) return baseAnnotated
         val ranges = lexicalWordRanges(uthmaniText)
-        if (ranges.isEmpty()) return baseAnnotated
+        val markerAyah = ayahNumber?.takeIf { it > 0 }
+        if (ranges.isEmpty() && markerAyah == null) return baseAnnotated
 
         return buildAnnotatedString {
             append(baseAnnotated)
@@ -139,6 +173,11 @@ object QuranWordSpanMapper {
                         addStyle(SpanStyle(background = completedHighlightBg), start, endExcl)
                     }
                 }
+            }
+            if (markerAyah != null) {
+                val markerStart = length
+                append(formatAyahEndMarker(markerAyah))
+                addStyle(SpanStyle(color = ayahMarkerColor), markerStart, length)
             }
         }
     }

@@ -437,7 +437,7 @@ class AdaptiveHardeningV110UnitTest {
         val res = scheduler.run(
             stages = stages,
             blackboard = bb,
-            totalBudgetMs = HardwareLeaseScheduler.DEFAULT_IMAGE_PIPELINE_BUDGET_MS,
+            totalBudgetMs = 120_000L,
         )
         assertFalse(res.success)
         assertTrue("Pipeline must abort once non-refundable 120 s budget is spent", res.budgetExhausted)

@@ -840,19 +840,12 @@ object Flux2InpaintCanvasPlanner {
 
     /**
      * Resolves the exact `(aspectRatio, targetWidth, targetHeight)` matching
-     * `ImageOrchestrator.dimensionsForAspectRatio(aspectRatio, baseRes = 1024)`.
+     * `ImageOrchestrator.dimensionsForAspectRatio(aspectRatio)` so Engine `q4_img_runtime.c`
+     * always receives `cw == mw == dec_w` and `ch == mh == dec_h`.
      */
     fun resolveTargetSpec(sourceWidth: Int, sourceHeight: Int): Flux2InpaintTargetSpec {
         val aspect = selectAspectRatioForSource(sourceWidth, sourceHeight)
-        val (w, h) = when (aspect) {
-            "16:9" -> 1280 to 720
-            "9:16" -> 720 to 1280
-            "4:3" -> 1152 to 864
-            "3:4" -> 864 to 1152
-            "3:2" -> 1248 to 832
-            "2:3" -> 832 to 1248
-            else -> 1024 to 1024
-        }
+        val (w, h) = com.harmony.qwen4.data.ImageOrchestrator.dimensionsForAspectRatio(aspect)
         return Flux2InpaintTargetSpec(aspectRatio = aspect, targetWidth = w, targetHeight = h)
     }
 

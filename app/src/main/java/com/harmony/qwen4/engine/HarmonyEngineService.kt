@@ -1168,8 +1168,8 @@ class HarmonyEngineService : Service() {
         val tePath = intent.getStringExtra(EXTRA_IMAGE_TE_PATH).orEmpty()
         val vaePath = intent.getStringExtra(EXTRA_IMAGE_VAE_PATH).orEmpty()
         val modelLabel = intent.getStringExtra(EXTRA_IMAGE_MODEL_LABEL).orEmpty().ifBlank { "FLUX.2-klein-4B" }
-        val width = intent.getIntExtra(EXTRA_IMAGE_WIDTH, 1024)
-        val height = intent.getIntExtra(EXTRA_IMAGE_HEIGHT, 1024)
+        val width = intent.getIntExtra(EXTRA_IMAGE_WIDTH, DeviceMemoryTierPolicy.IMAGE_GEN_DEFAULT_BASE_RESOLUTION)
+        val height = intent.getIntExtra(EXTRA_IMAGE_HEIGHT, DeviceMemoryTierPolicy.IMAGE_GEN_DEFAULT_BASE_RESOLUTION)
         val steps = intent.getIntExtra(EXTRA_IMAGE_STEPS, 4)
         val seed = intent.getLongExtra(EXTRA_IMAGE_SEED, System.currentTimeMillis())
         val requiredMb = intent.getLongExtra(EXTRA_IMAGE_REQUIRED_MB, ImageHandoffLeasePolicy.DEFAULT_FLUX2_REQUIRED_MB)

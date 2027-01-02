@@ -724,7 +724,7 @@ internal fun QuranHifzModeContent(
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -892,6 +892,7 @@ internal fun QuranHifzModeContent(
                                         .toSet()
 
                                     val annotated = remember(
+                                        ayahNum,
                                         uthmani,
                                         spans,
                                         activeWord,
@@ -906,6 +907,7 @@ internal fun QuranHifzModeContent(
                                             activeWordIndex1Based = activeWord,
                                             completedUpToWord1Based = completedUpTo,
                                             mistakeWordIndices1Based = mistakeWords,
+                                            ayahNumber = ayahNum,
                                         )
                                     }
                                     Text(

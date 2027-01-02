@@ -890,17 +890,21 @@ internal fun FullScreenDraftSheetDialog(
                             .padding(14.dp),
                     ) {
                         IncognitoKeyboardScope(enabled = isIncognito) {
-                            BasicTextField(
-                                state = textFieldState,
-                                textStyle = MaterialTheme.typography.bodyLarge.copy(
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    textDirection = TextDirection.Content,
-                                ),
-                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                keyboardOptions = keyboardOptions,
-                                lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 8),
-                                modifier = Modifier.fillMaxSize(),
-                            )
+                            DynamicBidiInputScope(textFieldState.text) { inputDir ->
+                                BasicTextField(
+                                    state = textFieldState,
+                                    textStyle = dynamicTextStyleForDirection(
+                                        MaterialTheme.typography.bodyLarge.copy(
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        ),
+                                        inputDir,
+                                    ),
+                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                    keyboardOptions = keyboardOptions,
+                                    lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 8),
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
                         }
                     }
                 }

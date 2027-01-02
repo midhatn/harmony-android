@@ -1977,14 +1977,17 @@ fun DeveloperOptionsScreen(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
-                                OutlinedTextField(
-                                    value = searxngUrlInput,
-                                    onValueChange = { searxngUrlInput = it },
-                                    placeholder = { Text("https://search.example.org", fontSize = 13.sp) },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(14.dp),
-                                )
+                                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                    OutlinedTextField(
+                                        value = searxngUrlInput,
+                                        onValueChange = { searxngUrlInput = it },
+                                        textStyle = dynamicInputTextStyle(LayoutDirection.Ltr),
+                                        placeholder = { Text("https://search.example.org", fontSize = 13.sp) },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                        shape = RoundedCornerShape(14.dp),
+                                    )
+                                }
                                 FlowRow(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -4839,15 +4842,18 @@ private fun AddEditMemoryDialog(
                         )
                     }
                 }
-                OutlinedTextField(
-                    value = content,
-                    onValueChange = { content = it.take(240) },
-                    placeholder = { Text(sanitizeMemoryPlaceholder(strings.memoryContentPlaceholder), fontSize = 13.sp) },
-                    minLines = 2,
-                    maxLines = 4,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                )
+                DynamicBidiInputScope(content) { inputDir ->
+                    OutlinedTextField(
+                        value = content,
+                        onValueChange = { content = it.take(240) },
+                        textStyle = dynamicInputTextStyle(inputDir),
+                        placeholder = { Text(sanitizeMemoryPlaceholder(strings.memoryContentPlaceholder), fontSize = 13.sp) },
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                    )
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()

@@ -18,6 +18,7 @@ import org.json.JSONObject
 import java.net.URI
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 enum class LiveBrowserCuaMode {
@@ -205,7 +206,7 @@ object LiveBrowserUrlPolicy {
         allowedSearxngBaseUrl: String? = null,
     ): Boolean {
         if (WebResearchEngine.isSafePublicHttpsUrl(rawUrl)) return true
-        if (!allowedSearxngBaseUrl.isNullOrBlank() && isSameHttpsOrigin(rawUrl, allowedSearxngBaseUrl)) {
+        if (!allowedSearxngBaseUrl.isNullOrBlank() && isSameSearxngOrigin(rawUrl, allowedSearxngBaseUrl)) {
             return true
         }
         return false
@@ -213,9 +214,9 @@ object LiveBrowserUrlPolicy {
 
     /**
      * Subresource SSRF policy for WebView `shouldInterceptRequest`: permits only public HTTPS
-     * subresources (plus same-origin assets of a valid user-configured HTTPS SearXNG instance)
-     * and safe inline `data:image/` / `data:font/` / `blob:` URIs, blocking all loopback
-     * (`127.0.0.1`/`localhost`/`::1`), cleartext `http://`, and `file://` fetches.
+     * subresources (plus same-origin assets of a validated HTTPS or local non-engine loopback
+     * SearXNG instance) and safe inline `data:image/` / `data:font/` / `blob:` URIs, hard-blocking
+     * Harmony's `:engine` loopback port, arbitrary loopback/LAN cleartext `http://`, and `file://`.
      */
     fun isAllowedSubresourceUrl(
         rawUrl: String,
@@ -228,54 +229,63 @@ object LiveBrowserUrlPolicy {
             return true
         }
         if (WebResearchEngine.isSafePublicHttpsUrl(trimmed)) return true
-        if (!allowedSearxngBaseUrl.isNullOrBlank() && isSameHttpsOrigin(trimmed, allowedSearxngBaseUrl)) {
+        if (!allowedSearxngBaseUrl.isNullOrBlank() && isSameSearxngOrigin(trimmed, allowedSearxngBaseUrl)) {
             return true
         }
         return false
     }
 
     /**
-     * Normalizes an explicitly user-configured BYO `https://` SearXNG base URL.
-     * Enforces [WebResearchEngine.isValidSearxngBaseUrl] (hard-blocking loopback `127.0.0.1`,
-     * `::1`, `localhost`, link-local, metadata, credentials, and cleartext `http://`), strips
-     * trailing slashes and any trailing `/search` suffix so search queries cleanly target
-     * `<searxngBase>/search?q=...`.
+     * Normalizes a validated HTTPS SearXNG base URL OR a safe local non-engine loopback SearXNG
+     * URL (`http://127.0.0.1:<port>` / `http://localhost:<port>`, `port in 1024..65535`,
+     * `port != 8080` and `!= activeEngineLoopbackPort`). Hard-blocks `:engine` port, `::1`,
+     * `0.0.0.0`, link-local, metadata, credentials, and cleartext LAN/public `http://`.
      */
     fun normalizeSearxngBaseUrl(rawUrl: String?): String? {
         val trimmed = rawUrl?.trim().orEmpty()
         if (trimmed.isEmpty() || !WebResearchEngine.isValidSearxngBaseUrl(trimmed)) return null
         val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
         val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
-        if (scheme != "https" || !uri.userInfo.isNullOrBlank()) return null
+        val isSafeLocal = WebResearchEngine.isSafeLocalLoopbackSearxngUrl(trimmed)
+        if (!isSafeLocal && scheme != "https") return null
+        if (!uri.userInfo.isNullOrBlank()) return null
         val host = uri.rawHostOrHost() ?: return null
-        val portPart = if (uri.port in 1..65535 && uri.port != 443) ":${uri.port}" else ""
+        val defaultPort = if (scheme == "http") 80 else 443
+        val portPart = if (uri.port in 1..65535 && uri.port != defaultPort) ":${uri.port}" else ""
         var path = uri.rawPath.orEmpty().trimEnd('/')
         if (path.endsWith("/search", ignoreCase = true)) {
             path = path.dropLast("/search".length).trimEnd('/')
         }
-        val normalized = "https://$host$portPart$path"
+        val normalized = "$scheme://$host$portPart$path"
         return normalized.takeIf { WebResearchEngine.isValidSearxngBaseUrl(it) }
     }
 
     /**
-     * Returns `true` strictly when [candidateUrl] shares the exact HTTPS scheme, host, and port
-     * of a validated user-configured SearXNG base URL (never allowing loopback or cleartext HTTP).
+     * Returns `true` strictly when [candidateUrl] shares the exact scheme (`https` or validated
+     * local non-engine loopback `http`), host, and port of a validated SearXNG base URL.
      */
-    fun isSameHttpsOrigin(candidateUrl: String, allowedBaseUrl: String): Boolean {
+    fun isSameSearxngOrigin(candidateUrl: String, allowedBaseUrl: String): Boolean {
         val cleanBase = normalizeSearxngBaseUrl(allowedBaseUrl) ?: return false
         val cleanCand = candidateUrl.trim()
         if (cleanCand.isEmpty() || !WebResearchEngine.isValidSearxngBaseUrl(cleanCand)) return false
         val baseUri = runCatching { URI(cleanBase) }.getOrNull() ?: return false
         val candUri = runCatching { URI(cleanCand) }.getOrNull() ?: return false
-        if (!candUri.scheme.equals("https", ignoreCase = true)) return false
+        val baseScheme = baseUri.scheme?.lowercase(Locale.ROOT) ?: return false
+        val candScheme = candUri.scheme?.lowercase(Locale.ROOT) ?: return false
+        if (baseScheme != candScheme) return false
         if (!candUri.userInfo.isNullOrBlank()) return false
         val baseHost = baseUri.host?.trim()?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
         val candHost = candUri.host?.trim()?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
         if (baseHost.isEmpty() || baseHost != candHost) return false
-        val basePort = if (baseUri.port > 0) baseUri.port else 443
-        val candPort = if (candUri.port > 0) candUri.port else 443
+        val defaultPort = if (baseScheme == "http") 80 else 443
+        val basePort = if (baseUri.port > 0) baseUri.port else defaultPort
+        val candPort = if (candUri.port > 0) candUri.port else defaultPort
         return basePort == candPort
     }
+
+    fun isSameHttpsOrigin(candidateUrl: String, allowedBaseUrl: String): Boolean =
+        isSameSearxngOrigin(candidateUrl, allowedBaseUrl) &&
+            candidateUrl.trim().startsWith("https://", ignoreCase = true)
 
     /**
      * Builds `<searxngBase>/search?q=<encoded>` (adding `&language=ar` when Arabic query or UI)
@@ -327,9 +337,11 @@ object LiveBrowserUrlPolicy {
         searchProvider: WebSearchProvider = WebSearchProvider.AUTO,
         searxngUrl: String = "",
         preferArabic: Boolean = false,
+        detectedLocalSearxngUrl: String? = null,
     ): String {
-        val activeSearxngBase = if (searchProvider == WebSearchProvider.SEARXNG) {
-            normalizeSearxngBaseUrl(searxngUrl)
+        val usesOptionalSearxng = searchProvider == WebSearchProvider.SEARXNG || searchProvider == WebSearchProvider.AUTO
+        val activeSearxngBase = if (usesOptionalSearxng) {
+            normalizeSearxngBaseUrl(searxngUrl) ?: normalizeSearxngBaseUrl(detectedLocalSearxngUrl)
         } else {
             null
         }
@@ -365,9 +377,9 @@ object LiveBrowserUrlPolicy {
             }
         }
 
-        if (searchProvider == WebSearchProvider.SEARXNG) {
+        if (activeSearxngBase != null) {
             buildSearxngSearchUrl(
-                searxngUrl = searxngUrl,
+                searxngUrl = activeSearxngBase,
                 query = trimmedGoal,
                 preferArabic = preferArabic,
             )?.let { return it }
@@ -868,14 +880,32 @@ class LiveBrowserCuaController(
     private val searchProvider: WebSearchProvider = WebSearchProvider.AUTO,
     private val searxngUrl: String = "",
     private val preferArabic: Boolean = false,
+    private val localSearxngProbe: (suspend () -> String?)? = null,
+    private val onDetectedLocalSearxng: (String?) -> Unit = {},
 ) {
     private val _state = MutableStateFlow(LiveBrowserCuaUiState(maxSteps = maxSteps.coerceIn(1, MAX_ALLOWED_STEPS)))
     val state: StateFlow<LiveBrowserCuaUiState> = _state.asStateFlow()
 
-    private val allowedSearxngBaseUrl: String? = if (searchProvider == WebSearchProvider.SEARXNG) {
+    private val usesOptionalSearxng: Boolean =
+        searchProvider == WebSearchProvider.SEARXNG || searchProvider == WebSearchProvider.AUTO
+
+    private val configuredAllowedSearxngBaseUrl: String? = if (usesOptionalSearxng) {
         LiveBrowserUrlPolicy.normalizeSearxngBaseUrl(searxngUrl)
     } else {
         null
+    }
+
+    private val detectedLocalSearxngRef = AtomicReference<String?>(null)
+    private val localSearxngProbed = AtomicBoolean(false)
+
+    private fun currentAllowedSearxngBaseUrl(): String? =
+        configuredAllowedSearxngBaseUrl ?: detectedLocalSearxngRef.get()
+
+    fun updateDetectedLocalSearxngUrl(rawUrl: String?) {
+        val normalized = LiveBrowserUrlPolicy.normalizeSearxngBaseUrl(rawUrl)
+        detectedLocalSearxngRef.set(normalized)
+        localSearxngProbed.set(true)
+        onDetectedLocalSearxng(configuredAllowedSearxngBaseUrl ?: normalized)
     }
 
     private val activeGoalRef = AtomicReference("")
@@ -891,7 +921,8 @@ class LiveBrowserCuaController(
 
     fun updateBrowserLocation(url: String, title: String? = null) {
         _state.update { cur ->
-            val nextVisited = if (url.startsWith("https://", ignoreCase = true) && !cur.visitedUrls.contains(url)) {
+            val allowed = LiveBrowserUrlPolicy.isAllowedMainFrameUrl(url, currentAllowedSearxngBaseUrl())
+            val nextVisited = if (allowed && !cur.visitedUrls.contains(url)) {
                 cur.visitedUrls + url
             } else {
                 cur.visitedUrls
@@ -917,15 +948,58 @@ class LiveBrowserCuaController(
         activeTaskId = "live_cua_${System.nanoTime()}"
         loopBreaker.reset(activeTaskId)
 
+        val safeMaxSteps = maxSteps.coerceIn(1, MAX_ALLOWED_STEPS)
+        activeGoalRef.set(cleanGoal)
+
+        val needsDeferredLocalProbe = usesOptionalSearxng &&
+            configuredAllowedSearxngBaseUrl == null &&
+            localSearxngProbe != null &&
+            !localSearxngProbed.get()
+
+        if (needsDeferredLocalProbe) {
+            _state.value = LiveBrowserCuaUiState(
+                phase = LiveBrowserCuaPhase.LOADING_PAGE,
+                mode = mode,
+                goal = cleanGoal,
+                currentUrl = "",
+                stepIndex = 0,
+                maxSteps = safeMaxSteps,
+                statusEn = "Preparing search…",
+                statusAr = "جارٍ تجهيز البحث…",
+                visitedUrls = emptyList(),
+            )
+            activeJob = scope.launch {
+                val detected = runCatching { localSearxngProbe.invoke() }.getOrNull()
+                updateDetectedLocalSearxngUrl(detected)
+                val startUrl = LiveBrowserUrlPolicy.resolveStartUrl(
+                    goal = cleanGoal,
+                    explicitUrl = explicitStartUrl,
+                    searchProvider = searchProvider,
+                    searxngUrl = searxngUrl,
+                    preferArabic = preferArabic,
+                    detectedLocalSearxngUrl = detectedLocalSearxngRef.get(),
+                )
+                _state.update {
+                    it.copy(
+                        currentUrl = startUrl,
+                        statusEn = "Opening ${WebResearchEngine.domainFromUrl(startUrl)}…",
+                        statusAr = "جارٍ فتح ${WebResearchEngine.domainFromUrl(startUrl)}…",
+                        visitedUrls = listOf(startUrl),
+                    )
+                }
+                runLoop(startUrl, safeMaxSteps)
+            }
+            return
+        }
+
         val startUrl = LiveBrowserUrlPolicy.resolveStartUrl(
             goal = cleanGoal,
             explicitUrl = explicitStartUrl,
             searchProvider = searchProvider,
             searxngUrl = searxngUrl,
             preferArabic = preferArabic,
+            detectedLocalSearxngUrl = detectedLocalSearxngRef.get(),
         )
-        val safeMaxSteps = maxSteps.coerceIn(1, MAX_ALLOWED_STEPS)
-        activeGoalRef.set(cleanGoal)
 
         _state.value = LiveBrowserCuaUiState(
             phase = LiveBrowserCuaPhase.LOADING_PAGE,
@@ -956,7 +1030,7 @@ class LiveBrowserCuaController(
         if (cur.phase == LiveBrowserCuaPhase.USER_TAKEOVER && cur.isSecurityHandoff) {
             return false
         }
-        val explicitTarget = LiveBrowserUrlPolicy.extractExplicitTargetUrl(cleanGoal, allowedSearxngBaseUrl)
+        val explicitTarget = LiveBrowserUrlPolicy.extractExplicitTargetUrl(cleanGoal, currentAllowedSearxngBaseUrl())
         if (!cur.isRunning || explicitTarget != null) {
             startTask(goal = cleanGoal, explicitStartUrl = explicitTarget, mode = cur.mode)
             return true
@@ -1275,7 +1349,7 @@ class LiveBrowserCuaController(
                     action = action,
                     currentUrl = pageState.url,
                     element = inspected,
-                    allowedSearxngBaseUrl = allowedSearxngBaseUrl,
+                    allowedSearxngBaseUrl = currentAllowedSearxngBaseUrl(),
                 )
 
                 when (actionDecision) {
