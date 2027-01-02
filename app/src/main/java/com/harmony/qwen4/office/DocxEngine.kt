@@ -166,12 +166,11 @@ object DocxEngine {
             )
         }
         for (p in paragraphs) {
-            val effectiveRtl = p.rtl ?: (docRtl || OfficePackageSecurity.containsArabicScript(p.text))
+            val effectiveRtl = p.rtl ?: rtl ?: OfficePackageSecurity.containsArabicScript(p.text)
             bodyXml.append(buildParagraphXml(p.copy(rtl = effectiveRtl)))
         }
         for (t in tables) {
-            val tableRtl = t.rtl ?: docRtl
-            bodyXml.append(buildTableXml(t.copy(rtl = tableRtl)))
+            bodyXml.append(buildTableXml(t.copy(rtl = t.rtl ?: rtl)))
         }
         if (title.isBlank() && paragraphs.isEmpty() && tables.isEmpty()) {
             bodyXml.append(buildParagraphXml(DocxParagraphSpec(text = "", rtl = docRtl)))
@@ -978,14 +977,23 @@ object DocxEngine {
                 styleEl.setAttributeNS(W_NS, "w:val", cleanStyle)
             }
         }
-        if (pPr != null && effectiveRtl) {
-            if (firstDirectChild(pPr, W_NS, "bidi") == null) {
-                pPr.appendChild(doc.createElementNS(W_NS, "w:bidi"))
-            }
-            if (firstDirectChild(pPr, W_NS, "jc") == null) {
-                val jc = doc.createElementNS(W_NS, "w:jc")
-                jc.setAttributeNS(W_NS, "w:val", "right")
-                pPr.appendChild(jc)
+        if (pPr != null) {
+            if (effectiveRtl) {
+                if (firstDirectChild(pPr, W_NS, "bidi") == null) {
+                    pPr.appendChild(doc.createElementNS(W_NS, "w:bidi"))
+                }
+                if (firstDirectChild(pPr, W_NS, "jc") == null) {
+                    val jc = doc.createElementNS(W_NS, "w:jc")
+                    jc.setAttributeNS(W_NS, "w:val", "right")
+                    pPr.appendChild(jc)
+                }
+            } else {
+                firstDirectChild(pPr, W_NS, "bidi")?.let { pPr.removeChild(it) }
+                firstDirectChild(pPr, W_NS, "jc")?.let { jcEl ->
+                    if (getWordAttr(jcEl, "val").equals("right", ignoreCase = true)) {
+                        pPr.removeChild(jcEl)
+                    }
+                }
             }
         }
 
@@ -1007,14 +1015,18 @@ object DocxEngine {
         val runEl = doc.createElementNS(W_NS, "w:r")
         if (existingRPr != null) {
             val clonedRPr = existingRPr as? Element
-            if (clonedRPr != null && effectiveRtl) {
-                if (firstDirectChild(clonedRPr, W_NS, "rtl") == null) {
-                    clonedRPr.appendChild(doc.createElementNS(W_NS, "w:rtl"))
-                }
-                if (firstDirectChild(clonedRPr, W_NS, "lang") == null) {
-                    val lang = doc.createElementNS(W_NS, "w:lang")
-                    lang.setAttributeNS(W_NS, "w:bidi", "ar-SA")
-                    clonedRPr.appendChild(lang)
+            if (clonedRPr != null) {
+                if (effectiveRtl) {
+                    if (firstDirectChild(clonedRPr, W_NS, "rtl") == null) {
+                        clonedRPr.appendChild(doc.createElementNS(W_NS, "w:rtl"))
+                    }
+                    if (firstDirectChild(clonedRPr, W_NS, "lang") == null) {
+                        val lang = doc.createElementNS(W_NS, "w:lang")
+                        lang.setAttributeNS(W_NS, "w:bidi", "ar-SA")
+                        clonedRPr.appendChild(lang)
+                    }
+                } else {
+                    firstDirectChild(clonedRPr, W_NS, "rtl")?.let { clonedRPr.removeChild(it) }
                 }
             }
             runEl.appendChild(existingRPr)
@@ -1030,6 +1042,9 @@ object DocxEngine {
             }
             if (effectiveRtl) {
                 rPr.appendChild(doc.createElementNS(W_NS, "w:rtl"))
+                val lang = doc.createElementNS(W_NS, "w:lang")
+                lang.setAttributeNS(W_NS, "w:bidi", "ar-SA")
+                rPr.appendChild(lang)
             }
             runEl.appendChild(rPr)
         }
@@ -1155,13 +1170,14 @@ object DocxEngine {
                     tcPr.appendChild(shd)
                 }
                 tcEl.appendChild(tcPr)
+                val cellRtl = resolveTableCellRtl(spec.rtl, tableRtl, cellText)
                 tcEl.appendChild(
                     createParagraphElement(
                         doc,
                         DocxParagraphSpec(
                             text = cellText,
                             bold = (rIdx == 0 && spec.headerBold),
-                            rtl = tableRtl || OfficePackageSecurity.containsArabicScript(cellText),
+                            rtl = cellRtl,
                         ),
                     ),
                 )
@@ -1238,12 +1254,13 @@ object DocxEngine {
                     sb.append("<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F1F5F9\"/>")
                 }
                 sb.append("</w:tcPr>")
+                val cellRtl = resolveTableCellRtl(spec.rtl, tableRtl, cellText)
                 sb.append(
                     buildParagraphXml(
                         DocxParagraphSpec(
                             text = cellText,
                             bold = (rIdx == 0 && spec.headerBold),
-                            rtl = tableRtl || OfficePackageSecurity.containsArabicScript(cellText),
+                            rtl = cellRtl,
                         ),
                     ),
                 )
@@ -1266,15 +1283,23 @@ object DocxEngine {
             "<Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"/>" +
             "</Types>"
 
+    private fun resolveTableCellRtl(explicitTableRtl: Boolean?, inferredTableRtl: Boolean, cellText: String): Boolean {
+        if (explicitTableRtl != null) return explicitTableRtl
+        if (OfficePackageSecurity.containsArabicScript(cellText)) return true
+        if (cellText.any { it in 'A'..'Z' || it in 'a'..'z' }) return false
+        return inferredTableRtl
+    }
+
     private fun buildStylesXml(docRtl: Boolean): String {
-        val bidiDefault = if (docRtl) "<w:bidi/>" else ""
-        val rtlRunDefault = if (docRtl) "<w:rtl/><w:lang w:val=\"en-US\" w:bidi=\"ar-SA\"/>" else "<w:lang w:val=\"en-US\" w:bidi=\"ar-SA\"/>"
+        // Keep docDefaults bidi-neutral so pure-English paragraphs in mixed EN+AR documents never
+        // inherit document-wide <w:bidi/>/<w:rtl/>; RTL paragraphs declare explicit <w:bidi/>+<w:rtl/>.
+        val listIndentAttr = if (docRtl) "w:right=\"360\"" else "w:left=\"360\""
         return OfficePackageSecurity.XML_DECL +
             "<w:styles xmlns:w=\"$W_NS\">" +
             "<w:docDefaults>" +
             "<w:rPrDefault><w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:cs=\"Arial\"/>" +
-            "<w:sz w:val=\"22\"/><w:szCs w:val=\"22\"/>$rtlRunDefault</w:rPr></w:rPrDefault>" +
-            "<w:pPrDefault><w:pPr>$bidiDefault<w:spacing w:after=\"120\" w:line=\"276\" w:lineRule=\"auto\"/></w:pPr></w:pPrDefault>" +
+            "<w:sz w:val=\"22\"/><w:szCs w:val=\"22\"/><w:lang w:val=\"en-US\" w:bidi=\"ar-SA\"/></w:rPr></w:rPrDefault>" +
+            "<w:pPrDefault><w:pPr><w:spacing w:after=\"120\" w:line=\"276\" w:lineRule=\"auto\"/></w:pPr></w:pPrDefault>" +
             "</w:docDefaults>" +
             "<w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/></w:style>" +
             "<w:style w:type=\"paragraph\" w:styleId=\"Title\"><w:name w:val=\"Title\"/><w:basedOn w:val=\"Normal\"/>" +
@@ -1286,7 +1311,7 @@ object DocxEngine {
             "<w:style w:type=\"paragraph\" w:styleId=\"Heading3\"><w:name w:val=\"heading 3\"/><w:basedOn w:val=\"Normal\"/>" +
             "<w:pPr><w:keepNext/><w:spacing w:before=\"160\" w:after=\"60\"/></w:pPr><w:rPr><w:b/><w:bCs/><w:color w:val=\"334155\"/><w:sz w:val=\"24\"/><w:szCs w:val=\"24\"/></w:rPr></w:style>" +
             "<w:style w:type=\"paragraph\" w:styleId=\"ListParagraph\"><w:name w:val=\"List Paragraph\"/><w:basedOn w:val=\"Normal\"/>" +
-            "<w:pPr><w:ind w:left=\"360\"/><w:spacing w:after=\"80\"/></w:pPr></w:style>" +
+            "<w:pPr><w:ind $listIndentAttr/><w:spacing w:after=\"80\"/></w:pPr></w:style>" +
             "</w:styles>"
     }
 

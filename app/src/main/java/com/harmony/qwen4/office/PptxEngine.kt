@@ -513,13 +513,12 @@ object PptxEngine {
                     // Add a new body text shape to spTree if slide only had a title shape
                     val spTree = slideDoc.getElementsByTagNameNS(P_NS, "spTree").item(0) as? Element
                     if (spTree != null) {
-                        val effectiveRtl = rtl ?: bullets.any { OfficePackageSecurity.containsArabicScript(it) }
                         val bodyFragment = buildBodyShapeXml(
                             shapeId = allocateNextShapeId(slideDoc),
                             lines = bullets,
                             isBullets = true,
                             colorHex = "334155",
-                            rtl = effectiveRtl,
+                            rtl = rtl,
                         )
                         val fragDoc = OfficePackageSecurity.parseXmlDomSafe(
                             (OfficePackageSecurity.XML_DECL + "<wrap xmlns:p=\"$P_NS\" xmlns:a=\"$A_NS\" xmlns:r=\"${OfficePackageSecurity.DOC_REL_NS}\">$bodyFragment</wrap>")
@@ -751,6 +750,9 @@ object PptxEngine {
                         val rEl = doc.createElementNS(A_NS, "a:r")
                         if (firstRPr != null) rEl.appendChild(firstRPr.cloneNode(true))
                         val tEl = doc.createElementNS(A_NS, "a:t")
+                        if (line.firstOrNull()?.isWhitespace() == true || line.lastOrNull()?.isWhitespace() == true) {
+                            tEl.setAttributeNS("http://www.w3.org/XML/1998/namespace", "xml:space", "preserve")
+                        }
                         tEl.appendChild(doc.createTextNode(line))
                         rEl.appendChild(tEl)
                         pEl.insertBefore(rEl, anchor)
@@ -809,9 +811,21 @@ object PptxEngine {
                 if (lineRtl) pPr.setAttribute("rtl", "1")
                 pEl.appendChild(pPr)
                 val rEl = doc.createElementNS(A_NS, "a:r")
-                if (existingRPr != null) rEl.appendChild(existingRPr.cloneNode(true))
+                if (existingRPr != null) {
+                    val cloned = existingRPr.cloneNode(true) as? Element
+                    if (cloned != null) {
+                        applyLanguageToDrawingRPr(doc, cloned, lineRtl)
+                        rEl.appendChild(cloned)
+                    } else {
+                        rEl.appendChild(existingRPr.cloneNode(true))
+                    }
+                }
+                val cleanCell = OfficePackageSecurity.stripIllegalXmlChars(cellText)
                 val tEl = doc.createElementNS(A_NS, "a:t")
-                tEl.appendChild(doc.createTextNode(OfficePackageSecurity.stripIllegalXmlChars(cellText)))
+                if (cleanCell.firstOrNull()?.isWhitespace() == true || cleanCell.lastOrNull()?.isWhitespace() == true) {
+                    tEl.setAttributeNS("http://www.w3.org/XML/1998/namespace", "xml:space", "preserve")
+                }
+                tEl.appendChild(doc.createTextNode(cleanCell))
                 rEl.appendChild(tEl)
                 pEl.appendChild(rEl)
                 txBody.appendChild(pEl)
@@ -851,7 +865,13 @@ object PptxEngine {
 
             val rEl = doc.createElementNS(A_NS, "a:r")
             if (existingRPr != null) {
-                rEl.appendChild(existingRPr.cloneNode(true))
+                val cloned = existingRPr.cloneNode(true) as? Element
+                if (cloned != null) {
+                    applyLanguageToDrawingRPr(doc, cloned, lineRtl)
+                    rEl.appendChild(cloned)
+                } else {
+                    rEl.appendChild(existingRPr.cloneNode(true))
+                }
             } else {
                 val rPr = doc.createElementNS(A_NS, "a:rPr")
                 rPr.setAttribute("lang", if (lineRtl) "ar-SA" else "en-US")
@@ -863,11 +883,24 @@ object PptxEngine {
                 }
                 rEl.appendChild(rPr)
             }
+            val cleanLine = OfficePackageSecurity.stripIllegalXmlChars(lineText)
             val tEl = doc.createElementNS(A_NS, "a:t")
-            tEl.appendChild(doc.createTextNode(OfficePackageSecurity.stripIllegalXmlChars(lineText)))
+            if (cleanLine.firstOrNull()?.isWhitespace() == true || cleanLine.lastOrNull()?.isWhitespace() == true) {
+                tEl.setAttributeNS("http://www.w3.org/XML/1998/namespace", "xml:space", "preserve")
+            }
+            tEl.appendChild(doc.createTextNode(cleanLine))
             rEl.appendChild(tEl)
             pEl.appendChild(rEl)
             txBody.appendChild(pEl)
+        }
+    }
+
+    private fun applyLanguageToDrawingRPr(doc: Document, rPr: Element, isRtl: Boolean) {
+        rPr.setAttribute("lang", if (isRtl) "ar-SA" else "en-US")
+        if (isRtl && firstDirectChild(rPr, A_NS, "cs") == null) {
+            val cs = doc.createElementNS(A_NS, "a:cs")
+            cs.setAttribute("typeface", "Arial")
+            rPr.appendChild(cs)
         }
     }
 
@@ -1174,7 +1207,7 @@ object PptxEngine {
                 }
             }
         }
-        val bodyRtl = slide.rtl ?: defaultRtl ?: bodyLines.any { OfficePackageSecurity.containsArabicScript(it) }
+        val explicitBodyRtl = slide.rtl ?: defaultRtl
         val isBullets = slide.bullets.isNotEmpty()
 
         val accentBarXml = "<p:sp>" +
@@ -1195,7 +1228,7 @@ object PptxEngine {
                 lines = bodyLines,
                 isBullets = isBullets,
                 colorHex = bodyColorHex,
-                rtl = bodyRtl,
+                rtl = explicitBodyRtl,
             )
         } else {
             ""
@@ -1212,22 +1245,41 @@ object PptxEngine {
             "</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>"
     }
 
+    private fun buildDrawingRunsXml(rawText: String, rPrXml: String): String {
+        val normalized = rawText.replace("\r\n", "\n").replace('\r', '\n')
+        val parts = normalized.split('\n')
+        val sb = StringBuilder()
+        parts.forEachIndexed { idx, part ->
+            if (idx > 0) sb.append("<a:br>").append(rPrXml).append("</a:br>")
+            val preserve = if (part.firstOrNull()?.isWhitespace() == true || part.lastOrNull()?.isWhitespace() == true) {
+                " xml:space=\"preserve\""
+            } else {
+                ""
+            }
+            sb.append("<a:r>").append(rPrXml)
+                .append("<a:t").append(preserve).append(">")
+                .append(OfficePackageSecurity.escapeXml(part))
+                .append("</a:t></a:r>")
+        }
+        return sb.toString()
+    }
+
     private fun buildTitleShapeXml(shapeId: Int, title: String, colorHex: String, rtl: Boolean): String {
         val algn = if (rtl) "r" else "l"
         val rtlAttr = if (rtl) " rtl=\"1\"" else ""
         val lang = if (rtl) "ar-SA" else "en-US"
         val csFont = if (rtl) "<a:cs typeface=\"Arial\"/>" else ""
+        val rPrXml = "<a:rPr lang=\"$lang\" sz=\"3200\" b=\"1\" dirty=\"0\">" +
+            "<a:solidFill><a:srgbClr val=\"$colorHex\"/></a:solidFill>" +
+            "<a:latin typeface=\"Calibri\"/>$csFont</a:rPr>"
         return "<p:sp>" +
             "<p:nvSpPr><p:cNvPr id=\"$shapeId\" name=\"Title\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr>" +
             "<p:spPr><a:xfrm><a:off x=\"685800\" y=\"457200\"/><a:ext cx=\"10820400\" cy=\"860000\"/></a:xfrm>" +
             "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>" +
             "<p:txBody><a:bodyPr wrap=\"square\" anchor=\"ctr\"><a:normAutofit/></a:bodyPr><a:lstStyle/>" +
             "<a:p><a:pPr algn=\"$algn\"$rtlAttr/>" +
-            "<a:r><a:rPr lang=\"$lang\" sz=\"3200\" b=\"1\" dirty=\"0\">" +
-            "<a:solidFill><a:srgbClr val=\"$colorHex\"/></a:solidFill>" +
-            "<a:latin typeface=\"Calibri\"/>$csFont</a:rPr>" +
-            "<a:t>${OfficePackageSecurity.escapeXml(title)}</a:t></a:r></a:p>" +
-            "</p:txBody></p:sp>"
+            buildDrawingRunsXml(title, rPrXml) +
+            "</a:p></p:txBody></p:sp>"
     }
 
     private fun buildBodyShapeXml(
@@ -1235,20 +1287,21 @@ object PptxEngine {
         lines: List<String>,
         isBullets: Boolean,
         colorHex: String,
-        rtl: Boolean,
+        rtl: Boolean?,
     ): String {
         val parasXml = lines.joinToString("") { rawLine ->
-            val lineRtl = rtl || OfficePackageSecurity.containsArabicScript(rawLine)
+            val lineRtl = rtl ?: OfficePackageSecurity.containsArabicScript(rawLine)
             val algn = if (lineRtl) "r" else "l"
             val rtlAttr = if (lineRtl) " rtl=\"1\"" else ""
             val lang = if (lineRtl) "ar-SA" else "en-US"
             val csFont = if (lineRtl) "<a:cs typeface=\"Arial\"/>" else ""
             val text = if (isBullets && !rawLine.startsWith("• ")) "• $rawLine" else rawLine
-            "<a:p><a:pPr algn=\"$algn\"$rtlAttr><a:spcAft><a:spcPts val=\"1000\"/></a:spcAft></a:pPr>" +
-                "<a:r><a:rPr lang=\"$lang\" sz=\"2000\" dirty=\"0\">" +
+            val rPrXml = "<a:rPr lang=\"$lang\" sz=\"2000\" dirty=\"0\">" +
                 "<a:solidFill><a:srgbClr val=\"$colorHex\"/></a:solidFill>" +
-                "<a:latin typeface=\"Calibri\"/>$csFont</a:rPr>" +
-                "<a:t>${OfficePackageSecurity.escapeXml(text)}</a:t></a:r></a:p>"
+                "<a:latin typeface=\"Calibri\"/>$csFont</a:rPr>"
+            "<a:p><a:pPr algn=\"$algn\"$rtlAttr><a:spcAft><a:spcPts val=\"1000\"/></a:spcAft></a:pPr>" +
+                buildDrawingRunsXml(text, rPrXml) +
+                "</a:p>"
         }
         return "<p:sp>" +
             "<p:nvSpPr><p:cNvPr id=\"$shapeId\" name=\"Content\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr>" +

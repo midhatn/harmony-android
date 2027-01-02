@@ -1488,6 +1488,7 @@ object XlsxEngine {
         val out = ArrayList<String>()
         var inSi = false
         var inT = false
+        var rPhDepth = 0
         val cur = StringBuilder()
         OfficePackageSecurity.parseXmlSaxSafe(
             ssBytes,
@@ -1496,22 +1497,26 @@ object XlsxEngine {
                     when (saxLocalTag(localName, qName)) {
                         "si" -> {
                             inSi = true
+                            rPhDepth = 0
                             cur.setLength(0)
                         }
-                        "t" -> if (inSi) inT = true
+                        "rPh" -> if (inSi) rPhDepth++
+                        "t" -> if (inSi && rPhDepth == 0) inT = true
                     }
                 }
 
                 override fun characters(ch: CharArray?, start: Int, length: Int) {
-                    if (inT && ch != null && length > 0) cur.append(ch, start, length)
+                    if (inT && rPhDepth == 0 && ch != null && length > 0) cur.append(ch, start, length)
                 }
 
                 override fun endElement(uri: String?, localName: String?, qName: String?) {
                     when (saxLocalTag(localName, qName)) {
                         "t" -> inT = false
+                        "rPh" -> if (rPhDepth > 0) rPhDepth--
                         "si" -> {
                             out += cur.toString()
                             inSi = false
+                            rPhDepth = 0
                         }
                     }
                 }

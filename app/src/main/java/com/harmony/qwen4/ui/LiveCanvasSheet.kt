@@ -661,21 +661,7 @@ object LiveCanvasSandboxPolicy {
 
         var doc = sanitized
         if (htmlTagRange != null && useRtl) {
-            var openTag = doc.substring(htmlTagRange)
-            if (explicitDir == null) {
-                openTag = openTag.replaceFirst(Regex("""^<html\b""", RegexOption.IGNORE_CASE), """<html dir="rtl"""")
-            }
-            val langMatch = LANG_ATTR_RE.find(openTag)
-            openTag = when {
-                langMatch == null -> openTag.replaceFirst(
-                    Regex("""^<html\b""", RegexOption.IGNORE_CASE),
-                    """<html lang="ar"""",
-                )
-                langMatch.groupValues[1].equals("en", ignoreCase = true) && hasArabic ->
-                    openTag.replaceRange(langMatch.range, """lang="ar"""")
-                else -> openTag
-            }
-            doc = doc.replaceRange(htmlTagRange, openTag)
+            doc = applyArabicRtlToHtmlRootTag(doc, htmlTagRange = htmlTagRange, explicitDir = explicitDir, hasArabic = hasArabic)
         }
         val themeFallback = "\n<style>:root { color-scheme: $colorScheme; } :where(html, body) { color: $fg; }</style>"
         var finalDoc = ArtifactExtractor.injectSecurityHead(doc, "$securityHead$themeFallback$cssTag")
@@ -688,6 +674,39 @@ object LiveCanvasSandboxPolicy {
             }
         }
         return finalDoc
+    }
+
+    /**
+     * Injects `dir="rtl"` and `lang="ar"` onto the real `<html ...>` opening tag (strictly outside
+     * HTML comments / RCDATA) when an HTML document contains Arabic script and does not explicitly
+     * specify `dir="ltr"`. Shared by [LiveCanvasSandboxPolicy] and [ArtifactExtractor].
+     */
+    internal fun applyArabicRtlToHtmlRootTag(
+        doc: String,
+        htmlTagRange: IntRange? = findHtmlOpeningTagOutsideComments(doc),
+        explicitDir: String? = htmlTagRange?.let { range ->
+            DIR_ATTR_RE.find(doc.substring(range))?.groupValues?.getOrNull(1)?.lowercase()
+        },
+        hasArabic: Boolean = containsArabicScript(doc),
+    ): String {
+        if (htmlTagRange == null) return doc
+        if (!hasArabic && explicitDir != "rtl") return doc
+        if (explicitDir == "ltr") return doc
+        var openTag = doc.substring(htmlTagRange)
+        if (explicitDir == null) {
+            openTag = openTag.replaceFirst(Regex("""^<html\b""", RegexOption.IGNORE_CASE), """<html dir="rtl"""")
+        }
+        val langMatch = LANG_ATTR_RE.find(openTag)
+        openTag = when {
+            langMatch == null -> openTag.replaceFirst(
+                Regex("""^<html\b""", RegexOption.IGNORE_CASE),
+                """<html lang="ar"""",
+            )
+            langMatch.groupValues[1].equals("en", ignoreCase = true) && hasArabic ->
+                openTag.replaceRange(langMatch.range, """lang="ar"""")
+            else -> openTag
+        }
+        return doc.replaceRange(htmlTagRange, openTag)
     }
 
     /**
@@ -938,10 +957,16 @@ fun LiveCanvasSheet(
                         modifier = Modifier.semantics { heading() },
                     )
                     val subtitle = buildString {
-                        append(if (strings.isArabic) "معاينة محلية معزولة (0 شبكة)" else "Offline Sandboxed Canvas (0 network)")
-                        if (block.isRtl) append(" · RTL")
+                        append(
+                            if (strings.isArabic) {
+                                "معاينة محلية معزولة (\u20660\u2069 شبكة)"
+                            } else {
+                                "Offline Sandboxed Canvas (0 network)"
+                            },
+                        )
+                        if (block.isRtl) append(if (strings.isArabic) " · \u2066RTL\u2069" else " · RTL")
                         if (blockedCount > 0) {
-                            append(if (strings.isArabic) " · محجوب $blockedCount" else " · blocked $blockedCount")
+                            append(if (strings.isArabic) " · محجوب \u2066$blockedCount\u2069" else " · blocked $blockedCount")
                         }
                     }
                     Text(
@@ -1015,6 +1040,7 @@ fun LiveCanvasSheet(
                                 context = context,
                                 artifact = sourceArtifact,
                                 isIncognito = isIncognito,
+                                isArabic = strings.isArabic,
                                 onToast = onToast,
                             )
                         },
@@ -1176,7 +1202,7 @@ fun LiveCanvasSheet(
             }
 
             val errText = runtimeError
-            if (errText != null && sourceArtifact != null && onAskQwenToFix != null) {
+            if (errText != null) {
                 Surface(
                     color = Color(0xFF2B1216),
                     border = BorderStroke(1.dp, Color(0xFF7F1D1D)),
@@ -1201,25 +1227,27 @@ fun LiveCanvasSheet(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false),
                         )
-                        FilledTonalButton(
-                            onClick = {
-                                onDismiss()
-                                onAskQwenToFix(sourceArtifact, errText)
-                            },
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = Color(0xFF7F1D1D),
-                                contentColor = Color.White,
-                            ),
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        ) {
-                            Icon(
-                                Icons.Outlined.AutoFixHigh,
-                                contentDescription = null,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text(strings.askQwenToFixLabel)
+                        if (sourceArtifact != null && onAskQwenToFix != null) {
+                            FilledTonalButton(
+                                onClick = {
+                                    onDismiss()
+                                    onAskQwenToFix(sourceArtifact, errText)
+                                },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = Color(0xFF7F1D1D),
+                                    contentColor = Color.White,
+                                ),
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Icon(
+                                    Icons.Outlined.AutoFixHigh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(strings.askQwenToFixLabel)
+                            }
                         }
                     }
                 }

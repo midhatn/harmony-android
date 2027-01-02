@@ -573,15 +573,21 @@ internal class HarmonyCreativeMediaController(private val vm: HarmonyViewModel) 
                 var clearedReadingIndicator = false
                 try {
                     // retainInCache = false so final document read preserves speculative cache slots (#160 [PR157-9]).
+                    val isArabicUi = resolveIsArabic(_ui.value.appLanguage, java.util.Locale.getDefault())
                     val payload = attachmentPrewarmer.awaitOrCompute(docKey, retainInCache = false) {
                         val res = DocumentReader.readFromUri(
                             context = appContext,
                             uri = uri,
                             mimeHint = resolvedMime,
+                            isArabic = isArabicUi,
                             onOcrProgress = { prog ->
                                 _ui.update {
                                     it.copy(
-                                        waraqaOcrProgressLabel = "Waraqa OCR · page ${prog.completedPages}/${prog.totalPages}…",
+                                        waraqaOcrProgressLabel = if (isArabicUi) {
+                                            "ورقة \u2066OCR\u2069 · صفحة \u2066${prog.completedPages}/${prog.totalPages}\u2069…"
+                                        } else {
+                                            "Waraqa OCR · page ${prog.completedPages}/${prog.totalPages}…"
+                                        },
                                     )
                                 }
                             },

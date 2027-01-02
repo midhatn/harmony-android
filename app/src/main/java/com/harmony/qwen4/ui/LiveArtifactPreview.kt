@@ -551,12 +551,15 @@ object ArtifactExtractor {
         } else {
             ""
         }
+        val isArabicHtml = LiveCanvasSandboxPolicy.containsArabicScript(raw)
+        val htmlTagRange = LiveCanvasSandboxPolicy.findHtmlOpeningTagOutsideComments(raw)
         val lower = raw.lowercase()
-        val hasFullDoc = lower.contains("<html") || lower.contains("<!doctype")
+        val hasFullDoc = htmlTagRange != null || lower.contains("<!doctype")
         if (!hasFullDoc) {
+            val langAttr = if (isArabicHtml) """lang="ar" dir="rtl"""" else """lang="en""""
             return """
                 <!DOCTYPE html>
-                <html lang="en">
+                <html $langAttr>
                 <head>
                 <meta charset="utf-8">
                 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -570,7 +573,11 @@ object ArtifactExtractor {
                 </html>
             """.trimIndent()
         }
-        var doc = raw
+        var doc = if (isArabicHtml) {
+            LiveCanvasSandboxPolicy.applyArabicRtlToHtmlRootTag(raw, htmlTagRange = htmlTagRange, hasArabic = true)
+        } else {
+            raw
+        }
         if (cssTag.isNotBlank()) {
             val closeHeadIdx = doc.lowercase().indexOf("</head>")
             doc = if (closeHeadIdx >= 0) {
@@ -639,6 +646,7 @@ object ArtifactExtractor {
         desktopViewport: Boolean = false,
         isDarkTheme: Boolean = true,
         tashkeelStyleBlock: String = "",
+        isArabicUi: Boolean = false,
     ): String {
         val viewportContent = if (desktopViewport) {
             "width=1024, initial-scale=0.38, user-scalable=yes"
@@ -699,7 +707,7 @@ object ArtifactExtractor {
                 """.trimIndent()
             }
 
-            WebArtifact.Kind.CSV -> buildSortableCsvTableHtml(artifact, securityHead, bg, fg, sub, card, border)
+            WebArtifact.Kind.CSV -> buildSortableCsvTableHtml(artifact, securityHead, bg, fg, sub, card, border, isArabicUi = isArabicUi)
 
             WebArtifact.Kind.MARKDOWN -> buildMarkdownReaderHtml(artifact, securityHead, bg, fg, sub, card, border)
 
@@ -908,6 +916,11 @@ object ArtifactExtractor {
             """.trimIndent()
         }
 
+        val normalizedRaw = if (isArabicHtml) {
+            LiveCanvasSandboxPolicy.applyArabicRtlToHtmlRootTag(raw, hasArabic = true)
+        } else {
+            raw
+        }
         // Zero-specificity dark-mode readability fallback so full HTML documents without explicit
         // body colors remain readable on Harmony's dark WebView canvas while author CSS overrides freely.
         val darkFallbackStyle = if (isDarkTheme) {
@@ -915,7 +928,7 @@ object ArtifactExtractor {
         } else {
             ""
         }
-        var doc = injectSecurityHead(raw, "$securityHead$darkFallbackStyle$cssTag")
+        var doc = injectSecurityHead(normalizedRaw, "$securityHead$darkFallbackStyle$cssTag")
 
         if (jsTag.isNotBlank()) {
             val closeBodyIdx = doc.lowercase().lastIndexOf("</body>")
@@ -936,6 +949,7 @@ object ArtifactExtractor {
         sub: String,
         card: String,
         border: String,
+        isArabicUi: Boolean = false,
     ): String {
         val delim = if (artifact.languageHint == "tsv" || artifact.fileName.endsWith(".tsv", true)) '\t' else ','
         val rows = parseCsvRows(artifact.htmlBody, delim)
@@ -949,6 +963,11 @@ object ArtifactExtractor {
                 "<td>${escapeHtml(r.getOrElse(i) { "" })}</td>"
             }
             "<tr>$cells</tr>"
+        }
+        val metaSummary = if (isArabicUi) {
+            "${escapeHtml(artifact.title)} · \u2066${dataRows.size}\u2069 صف · اضغط على أي عنوان عمود للفرز"
+        } else {
+            "${escapeHtml(artifact.title)} · ${dataRows.size} rows · Tap any column header to sort"
         }
         return """
             <!DOCTYPE html>
@@ -967,7 +986,7 @@ object ArtifactExtractor {
             </style>
             </head>
             <body>
-            <div class="meta">${escapeHtml(artifact.title)} · ${dataRows.size} rows · Tap any column header to sort</div>
+            <div class="meta">$metaSummary</div>
             <div class="wrap"><table id="t"><thead><tr>$headHtml</tr></thead><tbody>$bodyHtml</tbody></table></div>
             <script>
               (function(){
@@ -1194,6 +1213,7 @@ fun shareArtifactExternally(
     context: Context,
     artifact: WebArtifact,
     isIncognito: Boolean = false,
+    isArabic: Boolean = false,
     onToast: (String) -> Unit = {},
 ) {
     runCatching {
@@ -1211,12 +1231,25 @@ fun shareArtifactExternally(
             clipData = ClipData.newRawUri(spec.fileName, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        context.startActivity(Intent.createChooser(shareIntent, "Share ${spec.fileName}"))
+        val chooserTitle = if (isArabic) "مشاركة \u2066${spec.fileName}\u2069" else "Share ${spec.fileName}"
+        context.startActivity(Intent.createChooser(shareIntent, chooserTitle))
         if (isIncognito) {
-            onToast("Shared ${spec.fileName} (temp file cleared on Temporary Chat exit)")
+            onToast(
+                if (isArabic) {
+                    "تمت مشاركة \u2066${spec.fileName}\u2069 (يُمسح الملف المؤقت عند إغلاق المحادثة المؤقتة)"
+                } else {
+                    "Shared ${spec.fileName} (temp file cleared on Temporary Chat exit)"
+                },
+            )
         }
     }.onFailure {
-        onToast("Unable to share ${artifact.resolvedFileName}")
+        onToast(
+            if (isArabic) {
+                "تعذّرت مشاركة \u2066${artifact.resolvedFileName}\u2069"
+            } else {
+                "Unable to share ${artifact.resolvedFileName}"
+            },
+        )
     }
 }
 
@@ -1345,12 +1378,13 @@ fun LiveArtifactPaneContent(
             modeOverride = canvasTashkeelMode,
         )
     }
-    val sandboxedHtml = remember(artifact, desktopMode, isDark, tashkeelStyleBlock) {
+    val sandboxedHtml = remember(artifact, desktopMode, isDark, tashkeelStyleBlock, strings.isArabic) {
         ArtifactExtractor.buildSandboxedHtml(
             artifact = artifact,
             desktopViewport = desktopMode,
             isDarkTheme = isDark,
             tashkeelStyleBlock = tashkeelStyleBlock,
+            isArabicUi = strings.isArabic,
         )
     }
     val exportableContent = remember(artifact) {
@@ -1374,7 +1408,13 @@ fun LiveArtifactPaneContent(
                 if (ok) {
                     onToast("${strings.artifactSavedPrefix} ${artifact.resolvedFileName}")
                 } else {
-                    onToast("Could not save ${artifact.resolvedFileName}")
+                    onToast(
+                        if (strings.isArabic) {
+                            "تعذّر حفظ \u2066${artifact.resolvedFileName}\u2069"
+                        } else {
+                            "Could not save ${artifact.resolvedFileName}"
+                        },
+                    )
                 }
             }
         }
@@ -1404,7 +1444,13 @@ fun LiveArtifactPaneContent(
     }
 
     val shareArtifact: () -> Unit = {
-        shareArtifactExternally(context, artifact, isIncognito = isIncognito, onToast = onToast)
+        shareArtifactExternally(
+            context = context,
+            artifact = artifact,
+            isIncognito = isIncognito,
+            isArabic = strings.isArabic,
+            onToast = onToast,
+        )
     }
 
     Surface(
@@ -1827,7 +1873,11 @@ fun LiveArtifactPaneContent(
                                                 webViewRef = null
                                             }
                                             rendererCrashed = true
-                                            runtimeError = "Preview renderer reclaimed by OS — tap Reload"
+                                            runtimeError = if (strings.isArabic) {
+                                                "أعاد النظام تشغيل العارض — اضغط إعادة التحميل"
+                                            } else {
+                                                "Preview renderer reclaimed by OS — tap Reload"
+                                            }
                                             return true
                                         }
                                     }
