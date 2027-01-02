@@ -63,12 +63,13 @@ data class EngineLkgConfigSnapshot(
     val moeCacheMode: MoeCacheMode = HarmonyPreferences.DEFAULT_MOE_CACHE_MODE,
     val aceColdMissSkipEnabled: Boolean = HarmonyPreferences.DEFAULT_ACE_COLD_MISS_SKIP,
     val aceGspPath: String = "",
-    val aceGspExpectedSha256: String = AceGspVerifier.EXPECTED_SHA256,
+    val aceGspExpectedSha256: String = "",
     val voiceHexagonNpuOffloadEnabled: Boolean = HarmonyPreferences.DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD,
 ) {
     fun clearMissingOptionalSidecars(isFileAvailable: (String) -> Boolean): EngineLkgConfigSnapshot {
         fun keepIfPresent(path: String): String =
             if (path.isNotBlank() && isFileAvailable(path)) path else ""
+        val keptAceGspPath = keepIfPresent(aceGspPath)
         return copy(
             engramPath = keepIfPresent(engramPath),
             dflash2Path = keepIfPresent(dflash2Path),
@@ -80,7 +81,8 @@ data class EngineLkgConfigSnapshot(
             frspecVocabPath = keepIfPresent(frspecVocabPath),
             expertPermPath = keepIfPresent(expertPermPath),
             expertProfilePath = keepIfPresent(expertProfilePath),
-            aceGspPath = keepIfPresent(aceGspPath),
+            aceGspPath = keptAceGspPath,
+            aceGspExpectedSha256 = if (keptAceGspPath.isNotEmpty()) aceGspExpectedSha256 else "",
         )
     }
 
@@ -227,7 +229,7 @@ data class EngineLkgConfigSnapshot(
                 moeCacheMode = MoeCacheMode.fromWire(obj.optString("moeCacheMode", "")),
                 aceColdMissSkipEnabled = obj.optBoolean("aceColdMissSkipEnabled", HarmonyPreferences.DEFAULT_ACE_COLD_MISS_SKIP),
                 aceGspPath = obj.optString("aceGspPath", ""),
-                aceGspExpectedSha256 = obj.optString("aceGspExpectedSha256", AceGspVerifier.EXPECTED_SHA256),
+                aceGspExpectedSha256 = obj.optString("aceGspExpectedSha256", ""),
                 voiceHexagonNpuOffloadEnabled = obj.optBoolean(
                     "voiceHexagonNpuOffloadEnabled",
                     HarmonyPreferences.DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD,

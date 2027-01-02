@@ -613,6 +613,66 @@ class V50ReleaseManifestUpgradeAndGateUnitTest {
                 onlyV4Dir.deleteRecursively()
             }
 
+            // 5b. Fail-closed unknown GSP filename & clean empty default SHA (PR #407 audit regression)
+            val unknownGspFile = File(dir, "custom_unpinned_gsp.bin").apply { writeBytes(q4acBytes) }
+            val defaultCfg = HarmonyEngineService.StartConfig(
+                modelPath = v50Trunk.absolutePath,
+                engramPath = "",
+                tokenizerPath = "",
+                dflash2Path = "",
+                visionPath = "",
+                bindHost = "127.0.0.1",
+                port = 8080,
+                apiKey = "",
+                maxContext = 32_768,
+                ramBudgetMb = 2800,
+                enableShortlist = true,
+                moeTier2Mode = "dma40",
+                aceGspPath = unknownGspFile.absolutePath,
+            )
+            assertEquals("", defaultCfg.aceGspExpectedSha256)
+            val envUnknownGsp = HarmonyEngineService.buildV11EnvPlan(defaultCfg, memTotalMb = 8_192L)
+            assertNull(
+                "Unknown GSP filename with empty expected SHA MUST fail closed (never bypass SHA-256)",
+                envUnknownGsp[HarmonyEngineService.ENV_ACE_GSP_PATH],
+            )
+            assertNull(envUnknownGsp[HarmonyEngineService.ENV_ACE_GSP_SHA256])
+            val defaultLkg = com.harmony.qwen4.engine.EngineLkgConfigSnapshot(
+                modelPath = v50Trunk.absolutePath,
+                engramPath = "",
+                tokenizerPath = "",
+                dflash2Path = "",
+                visionPath = "",
+                maxContext = 32_768,
+                ramBudgetMb = 2800,
+                enableShortlist = true,
+                moeTier2Mode = "dma40",
+            )
+            assertEquals("", defaultLkg.aceGspExpectedSha256)
+
+            // 5c. Partial v5.0 install MUST NOT cross-load legacy v7 .q4ep / .q4p sidecars
+            val partialV50Dir = Files.createTempDirectory("harmony-v5-partial-").toFile()
+            try {
+                val partialV50Trunk = File(partialV50Dir, ModelCatalog.V50_TRUNK_FILENAME).apply { writeBytes(ByteArray(128)) }
+                val legacyV7Perm = writeMagicHeader(partialV50Dir, "expert_perm_v7.q4ep", HarmonyBinaryValidator.MAGIC_Q4EP, 128)
+                val legacyV7Freq = writeMagicHeader(partialV50Dir, "expert_freq_v7_40x256.q4p", HarmonyBinaryValidator.MAGIC_Q4PR, 512)
+                val partialSidecars = ModelCatalog.resolveTrunkSidecarPaths(partialV50Trunk)
+                assertEquals("", partialSidecars.expertPermPath)
+                assertEquals("", partialSidecars.expertProfilePath)
+                val partialPaired = ModelRepository.resolvePairedLocalArtifacts(
+                    listOf(
+                        LocalModelFile(partialV50Trunk, ModelRole.TRUNK, partialV50Trunk.length(), false),
+                        LocalModelFile(legacyV7Perm, ModelRole.PROFILE, legacyV7Perm.length(), false),
+                        LocalModelFile(legacyV7Freq, ModelRole.PROFILE, legacyV7Freq.length(), false),
+                    ),
+                )
+                assertEquals(ModelGeneration.V50, partialPaired.trunkGeneration)
+                assertNull("Partial v5.0 install must never leak expert_perm_v7.q4ep", partialPaired.expertPerm)
+                assertNull("Partial v5.0 install must never leak expert_freq_v7_40x256.q4p", partialPaired.expertProfile)
+            } finally {
+                partialV50Dir.deleteRecursively()
+            }
+
             // 6. Verify StoragePreflight supersedes v4.1 GSP & FR-Spec sidecars on v5.0 upgrade
             assertTrue(ModelCatalog.V8_ACE_GSP_FILENAME in StoragePreflight.LEGACY_V4_SUPERSEDED_CORE_FILENAMES)
             assertTrue(ModelCatalog.V8_FRSPEC_VOCAB_FILENAME in StoragePreflight.LEGACY_V4_SUPERSEDED_CORE_FILENAMES)

@@ -1948,20 +1948,19 @@ class ModelRepository(private val context: Context) {
             } else {
                 null
             })
-                ?: (if (gen == ModelGeneration.V50) {
+                ?: if (gen == ModelGeneration.V50) {
                     permFiles.firstOrNull { it.file.name.equals(ModelCatalog.V50_EXPERT_PERM_FILENAME, ignoreCase = true) }
                         ?: permFiles.firstOrNull { ModelCatalog.isV50GenerationFilename(it.file.name) }
                 } else {
-                    null
-                })
-                ?: (if (trunk != null && ModelCatalog.isV41GenerationFilename(trunk.file.name)) {
-                    permFiles.firstOrNull { it.file.name.equals(ModelCatalog.V8_EXPERT_PERM_FILENAME, ignoreCase = true) }
-                } else {
-                    null
-                })
-                ?: permFiles.firstOrNull { it.file.name.equals("expert_perm_v7.q4ep", ignoreCase = true) }
-                ?: permFiles.firstOrNull { it.file.name.equals("expert_perm.q4ep", ignoreCase = true) }
-                ?: (if (gen == ModelGeneration.V50) null else permFiles.firstOrNull())
+                    (if (trunk != null && ModelCatalog.isV41GenerationFilename(trunk.file.name)) {
+                        permFiles.firstOrNull { it.file.name.equals(ModelCatalog.V8_EXPERT_PERM_FILENAME, ignoreCase = true) }
+                    } else {
+                        null
+                    })
+                        ?: permFiles.firstOrNull { it.file.name.equals("expert_perm_v7.q4ep", ignoreCase = true) }
+                        ?: permFiles.firstOrNull { it.file.name.equals("expert_perm.q4ep", ignoreCase = true) }
+                        ?: permFiles.firstOrNull { !ModelCatalog.isV50GenerationFilename(it.file.name) }
+                }
 
             val profileFiles = complete.filter {
                 it.role == ModelRole.PROFILE && it.file.name.endsWith(".q4p", ignoreCase = true)
@@ -1971,21 +1970,20 @@ class ModelRepository(private val context: Context) {
             } else {
                 null
             })
-                ?: (if (gen == ModelGeneration.V50) {
+                ?: if (gen == ModelGeneration.V50) {
                     profileFiles.firstOrNull { it.file.name.equals(ModelCatalog.V50_EXPERT_FREQ_FILENAME, ignoreCase = true) }
                         ?: profileFiles.firstOrNull { ModelCatalog.isV50GenerationFilename(it.file.name) }
                 } else {
-                    null
-                })
-                ?: (if (trunk != null && ModelCatalog.isV41GenerationFilename(trunk.file.name)) {
-                    profileFiles.firstOrNull { it.file.name.equals(ModelCatalog.V8_EXPERT_FREQ_FILENAME, ignoreCase = true) }
-                } else {
-                    null
-                })
-                ?: profileFiles.firstOrNull { it.file.name.equals("expert_freq_v7_40x256.q4p", ignoreCase = true) }
-                ?: profileFiles.firstOrNull { it.file.name.equals("expert_freq_40x256.q4p", ignoreCase = true) }
-                ?: profileFiles.firstOrNull { it.file.name.equals("expert_freq.q4p", ignoreCase = true) }
-                ?: (if (gen == ModelGeneration.V50) null else profileFiles.firstOrNull())
+                    (if (trunk != null && ModelCatalog.isV41GenerationFilename(trunk.file.name)) {
+                        profileFiles.firstOrNull { it.file.name.equals(ModelCatalog.V8_EXPERT_FREQ_FILENAME, ignoreCase = true) }
+                    } else {
+                        null
+                    })
+                        ?: profileFiles.firstOrNull { it.file.name.equals("expert_freq_v7_40x256.q4p", ignoreCase = true) }
+                        ?: profileFiles.firstOrNull { it.file.name.equals("expert_freq_40x256.q4p", ignoreCase = true) }
+                        ?: profileFiles.firstOrNull { it.file.name.equals("expert_freq.q4p", ignoreCase = true) }
+                        ?: profileFiles.firstOrNull { !ModelCatalog.isV50GenerationFilename(it.file.name) }
+                }
 
             return PairedLocalArtifacts(
                 trunk = trunk,

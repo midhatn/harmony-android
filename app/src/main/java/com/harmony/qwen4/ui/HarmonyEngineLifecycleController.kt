@@ -53,6 +53,7 @@ import com.harmony.qwen4.engine.ElasticTrimLevel
 import com.harmony.qwen4.engine.MemoryGuard
 import com.harmony.qwen4.engine.MoeCacheMode
 import com.harmony.qwen4.engine.SiliconSanityCheck
+import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelRole
 import com.harmony.qwen4.ocr.WaraqaOcrService
 import com.harmony.qwen4.service.HarmonyStreamKeepAliveService
@@ -69,6 +70,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.File
 import com.harmony.qwen4.ui.HarmonyViewModel.Companion.TYPING_COLD_WAKE_DEBOUNCE_MS
 import com.harmony.qwen4.ui.HarmonyViewModel.Companion.shouldAutoWakeColdEngineOnTyping
 
@@ -964,8 +966,12 @@ internal class HarmonyEngineLifecycleController(private val vm: HarmonyViewModel
     internal fun refreshAceGspVerificationStatus() {
         with(vm) {
             viewModelScope.launch(Dispatchers.IO) {
+                val activeTrunkGen = _ui.value.selectedModelFile
+                    .ifBlank { prefs.selectedModelFile }
+                    .takeIf { it.isNotBlank() }
+                    ?.let(ModelCatalog::detectGeneration)
                 val res = runCatching {
-                    repo.verifyAceGspArtifact(prefs.customExternalModelDir)
+                    repo.verifyAceGspArtifact(prefs.customExternalModelDir, trunkGeneration = activeTrunkGen)
                 }.getOrElse {
                     AceGspVerifier.VerificationResult(verified = false, reason = "io_error")
                 }
@@ -1004,23 +1010,35 @@ internal class HarmonyEngineLifecycleController(private val vm: HarmonyViewModel
                 }.getOrElse {
                     AceGspVerifier.VerificationResult(verified = false, reason = "io_error")
                 }
+                val activeTrunkGen = _ui.value.selectedModelFile
+                    .ifBlank { prefs.selectedModelFile }
+                    .takeIf { it.isNotBlank() }
+                    ?.let(ModelCatalog::detectGeneration)
+                val uiStatus = if (result.verified && activeTrunkGen != null) {
+                    runCatching {
+                        repo.verifyAceGspArtifact(prefs.customExternalModelDir, trunkGeneration = activeTrunkGen)
+                    }.getOrDefault(result)
+                } else {
+                    result
+                }
                 _ui.update {
                     it.copy(
-                        aceGspVerified = result.verified,
-                        aceGspStatusReason = result.reason,
+                        aceGspVerified = uiStatus.verified,
+                        aceGspStatusReason = uiStatus.reason,
                     )
                 }
+                val importedName = File(result.filePath).name.ifBlank { AceGspVerifier.V50_FILENAME }
                 val msg = if (result.verified) {
                     if (isArabic) {
-                        "تم التحقق من q4ac_v7_gsp.bin واستيراده بنجاح (SHA-256 + CRC32)"
+                        "تم التحقق من $importedName واستيراده بنجاح (SHA-256 + CRC32)"
                     } else {
-                        "Verified & imported q4ac_v7_gsp.bin (SHA-256 + CRC32 OK)"
+                        "Verified & imported $importedName (SHA-256 + CRC32 OK)"
                     }
                 } else {
                     if (isArabic) {
-                        "فشل التحقق من q4ac_v7_gsp.bin (${result.reason}) — تم الرفض بأمان"
+                        "فشل التحقق من q4ac_v50_gsp.bin / q4ac_v7_gsp.bin (${result.reason}) — تم الرفض بأمان"
                     } else {
-                        "Rejected q4ac_v7_gsp.bin (${result.reason}) — fail-closed"
+                        "Rejected q4ac_v50_gsp.bin / q4ac_v7_gsp.bin (${result.reason}) — fail-closed"
                     }
                 }
                 withContext(Dispatchers.Main) {

@@ -435,29 +435,38 @@ object ModelCatalog {
 
     /**
      * Resolves validated sibling `.q4ep` (Q4EP expert permutation) and `.q4p` (Q4PR expert routing
-     * frequency profile) sidecars alongside [modelFile] using the exact priority order implemented
-     * in `harmony-hexagon-v81/src/fastrpc_bridge.c`:
-     * - `.q4ep`: `<stem>.q4ep` -> `expert_perm_v7.q4ep` -> `expert_perm.q4ep` (min 64 B, magic `Q4EP`)
-     * - `.q4p`:  `<stem>.q4p` -> `expert_freq_v7_40x256.q4p` -> `expert_freq_40x256.q4p` -> `expert_freq.q4p` (min 256 B, magic `Q4PR`)
+     * frequency profile) sidecars alongside [modelFile], strictly generation-isolated so Harmony
+     * v5.0 trunks never cross-load legacy v4.1/V7 routing tables:
+     * - v5.0 `.q4ep`: `<stem>.q4ep` -> `expert_perm_v50.q4ep` (min 64 B, magic `Q4EP`)
+     * - v5.0 `.q4p`:  `<stem>.q4p` -> `expert_freq_v50.q4p` (min 256 B, magic `Q4PR`)
+     * - legacy `.q4ep`: `<stem>.q4ep` -> `expert_perm_v7.q4ep` -> `expert_perm.q4ep`
+     * - legacy `.q4p`:  `<stem>.q4p` -> `expert_freq_v7_40x256.q4p` -> `expert_freq_40x256.q4p` -> `expert_freq.q4p`
      */
     fun resolveTrunkSidecarPaths(modelFile: File): TrunkSidecarPaths {
         val dir = modelFile.parentFile ?: return TrunkSidecarPaths()
         if (!dir.isDirectory) return TrunkSidecarPaths()
         val stem = modelFile.name.removeSuffix(".q4rm").removeSuffix(".Q4RM")
+        val isV50 = isV50GenerationFilename(modelFile.name)
         val permCandidates = buildList {
             if (stem.isNotBlank() && stem != modelFile.name) add("$stem.q4ep")
-            if (isV50GenerationFilename(modelFile.name)) add(V50_EXPERT_PERM_FILENAME)
-            if (isV41GenerationFilename(modelFile.name)) add(V8_EXPERT_PERM_FILENAME)
-            add("expert_perm_v7.q4ep")
-            add("expert_perm.q4ep")
+            if (isV50) {
+                add(V50_EXPERT_PERM_FILENAME)
+            } else {
+                if (isV41GenerationFilename(modelFile.name)) add(V8_EXPERT_PERM_FILENAME)
+                add("expert_perm_v7.q4ep")
+                add("expert_perm.q4ep")
+            }
         }
         val profileCandidates = buildList {
             if (stem.isNotBlank() && stem != modelFile.name) add("$stem.q4p")
-            if (isV50GenerationFilename(modelFile.name)) add(V50_EXPERT_FREQ_FILENAME)
-            if (isV41GenerationFilename(modelFile.name)) add(V8_EXPERT_FREQ_FILENAME)
-            add("expert_freq_v7_40x256.q4p")
-            add("expert_freq_40x256.q4p")
-            add("expert_freq.q4p")
+            if (isV50) {
+                add(V50_EXPERT_FREQ_FILENAME)
+            } else {
+                if (isV41GenerationFilename(modelFile.name)) add(V8_EXPERT_FREQ_FILENAME)
+                add("expert_freq_v7_40x256.q4p")
+                add("expert_freq_40x256.q4p")
+                add("expert_freq.q4p")
+            }
         }
         val permPath = permCandidates
             .firstNotNullOfOrNull { name ->

@@ -2017,7 +2017,7 @@ class HarmonyEngineService : Service() {
         val moeCacheMode: MoeCacheMode = HarmonyPreferences.DEFAULT_MOE_CACHE_MODE,
         val aceColdMissSkipEnabled: Boolean = HarmonyPreferences.DEFAULT_ACE_COLD_MISS_SKIP,
         val aceGspPath: String = "",
-        val aceGspExpectedSha256: String = AceGspVerifier.EXPECTED_SHA256,
+        val aceGspExpectedSha256: String = "",
         val voiceHexagonNpuOffloadEnabled: Boolean = HarmonyPreferences.DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD,
         val horizonKvRefreshMode: HorizonKvRefreshMode = HarmonyPreferences.DEFAULT_HORIZON_KV_REFRESH_MODE,
         val kvAeadEncryptionEnabled: Boolean = HarmonyPreferences.DEFAULT_KV_AEAD_ENCRYPTION,
@@ -2509,8 +2509,8 @@ class HarmonyEngineService : Service() {
                         ""
                     }
                 }
-            val verifiedAcePath = if (cfg.aceColdMissSkipEnabled && cleanAcePath.isNotEmpty()) {
-                if (AceGspVerifier.isVerifiedFile(File(cleanAcePath), expectedAceSha.ifEmpty { null })) {
+            val verifiedAcePath = if (cfg.aceColdMissSkipEnabled && cleanAcePath.isNotEmpty() && expectedAceSha.isNotEmpty()) {
+                if (AceGspVerifier.isVerifiedFile(File(cleanAcePath), expectedAceSha)) {
                     cleanAcePath
                 } else {
                     null
@@ -2518,7 +2518,7 @@ class HarmonyEngineService : Service() {
             } else {
                 null
             }
-            val verifiedAceShaVal = if (verifiedAcePath != null && expectedAceSha.isNotEmpty()) {
+            val verifiedAceShaVal = if (verifiedAcePath != null) {
                 expectedAceSha
             } else {
                 null
