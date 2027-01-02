@@ -224,9 +224,12 @@ private class TilawaLiteRtStreamRunner(
         }
 
         val srcFbank = buffers[fbankIdx].duplicate()
-        fbankBuf.clear()
-        fbankBuf.put(srcFbank)
-        fbankBuf.rewind()
+        TilawaBufferCopyGuard.copyBoundedZeroPadded(
+            src = srcFbank,
+            dst = fbankBuf,
+            maxBytes = fbankBuf.capacity(),
+            zeroPage = ZERO_PAGE,
+        )
 
         slot.inMap["fbank"] = fbankBuf
         for (i in 0 until nStates) {
@@ -398,19 +401,17 @@ private class TilawaLiteRtVerifierRunner(
         val tReal = rawLen.coerceIn(1, maxSupported)
         val bucket = bucketFor(tReal)
 
-        val copyFrames = minOf(feedFrames, bucket.maxFrames10ms)
-        val copyBytes = copyFrames * bucket.featDim * 4
+        val copyFrames = minOf(feedFrames.coerceAtLeast(0), bucket.maxFrames10ms)
+        val requestedBytes = (copyFrames.toLong() * bucket.featDim.toLong() * 4L)
+            .coerceIn(0L, bucket.featsBuf.capacity().toLong())
+            .toInt()
         val src = buffers[featsIdx].duplicate()
-        src.limit(src.position() + copyBytes)
-        bucket.featsBuf.clear()
-        bucket.featsBuf.put(src)
-        var rem = bucket.featsBuf.capacity() - copyBytes
-        while (rem > 0) {
-            val step = minOf(ZERO_PAGE.size, rem)
-            bucket.featsBuf.put(ZERO_PAGE, 0, step)
-            rem -= step
-        }
-        bucket.featsBuf.rewind()
+        TilawaBufferCopyGuard.copyBoundedZeroPadded(
+            src = src,
+            dst = bucket.featsBuf,
+            maxBytes = requestedBytes,
+            zeroPage = ZERO_PAGE,
+        )
 
         bucket.lenInBuf.clear()
         bucket.lenInBuf.putInt(tReal)
@@ -458,5 +459,37 @@ private class TilawaLiteRtVerifierRunner(
 
     companion object {
         private val ZERO_PAGE = ByteArray(4096)
+    }
+}
+
+/**
+ * Pure-JVM testable bounded `ByteBuffer` transfer guard preventing `BufferOverflowException` and
+ * `IllegalArgumentException` when JS feeds oversized or truncated `fbank` / `feats_83` slices into
+ * LiteRT direct tensors.
+ */
+internal object TilawaBufferCopyGuard {
+    fun copyBoundedZeroPadded(
+        src: ByteBuffer,
+        dst: ByteBuffer,
+        maxBytes: Int = dst.capacity(),
+        zeroPage: ByteArray = ByteArray(4096),
+    ): Int {
+        val dstCap = dst.capacity().coerceAtLeast(0)
+        val clampedMax = maxBytes.coerceIn(0, dstCap)
+        val safeCopy = minOf(src.remaining().coerceAtLeast(0), clampedMax)
+        dst.clear()
+        if (safeCopy > 0) {
+            val slice = src.duplicate()
+            slice.limit(slice.position() + safeCopy)
+            dst.put(slice)
+        }
+        var rem = dstCap - safeCopy
+        while (rem > 0) {
+            val step = minOf(zeroPage.size, rem)
+            dst.put(zeroPage, 0, step)
+            rem -= step
+        }
+        dst.rewind()
+        return safeCopy
     }
 }

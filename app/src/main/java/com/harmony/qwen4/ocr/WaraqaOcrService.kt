@@ -278,11 +278,13 @@ class WaraqaOcrSessionManager(
                     error = initErr,
                 )
             }
-            // Enforce fail-closed Sacred Quran verbatim isolation in native layer as well
-            val allowNativeNorm = scriptPolicy == OcrScriptPolicy.ORDINARY_BOOK_IMLAI && !isVerifiedSacredQuran
-            val overrideNativeNorm = allowNativeNorm != uthmaniNormalizeEnabled
+            // Fail-closed Sacred Quran / Mushaf guard (B20): ALWAYS run native recognition with
+            // native Uthmani->Imla'i normalization OFF so raw Mushaf markers (U+06D6..U+06DE,
+            // U+06E9, ﴿..﴾) are NEVER stripped in C before Kotlin inspects the output. Ordinary
+            // books are normalized cleanly in a single pass via OrdinaryArabicScriptConverter.
+            val overrideNativeNorm = uthmaniNormalizeEnabled
             if (overrideNativeNorm) {
-                runCatching { backend.setUthmaniNormalize(handle, allowNativeNorm) }
+                runCatching { backend.setUthmaniNormalize(handle, false) }
             }
             val rawJson = try {
                 backend.recognizePageRgba(
@@ -305,10 +307,12 @@ class WaraqaOcrSessionManager(
             }
             val parsed = WaraqaNativeBridge.parseRecognitionJson(rawJson)
             if (!parsed.isSuccess) return@synchronized parsed
+            val detectedSacredQuran = isVerifiedSacredQuran ||
+                OrdinaryArabicScriptConverter.isDetectedSacredQuranOrMushafText(parsed.text)
             val normalizedText = OrdinaryArabicScriptConverter.convertIfPermitted(
                 text = parsed.text,
                 policy = scriptPolicy,
-                isVerifiedSacredQuran = isVerifiedSacredQuran,
+                isVerifiedSacredQuran = detectedSacredQuran,
             )
             val scriptAdjusted = if (normalizedText != parsed.text) {
                 parsed.copy(text = normalizedText)
@@ -917,6 +921,7 @@ object WaraqaOcrService {
             )
         } finally {
             if (!bmp.isRecycled) bmp.recycle()
+            runCatching { session.releaseHmxIfActive() }
         }
     }
 
@@ -1113,6 +1118,7 @@ object WaraqaOcrService {
                 if (!bmp.isRecycled) bmp.recycle()
             }
             reusableBitmap = null
+            runCatching { session.releaseHmxIfActive() }
         }
     }
 
@@ -1182,12 +1188,16 @@ object WaraqaOcrService {
             )
         }
         val dspDir = resolveHexagonDspLibDirIfIdle(context)
-        session.exportSearchablePdf(
-            modelPath = modelFile.absolutePath,
-            imageBytes = imageBytes,
-            outputPdfFile = outputPdfFile,
-            dspLibDir = dspDir,
-        )
+        try {
+            session.exportSearchablePdf(
+                modelPath = modelFile.absolutePath,
+                imageBytes = imageBytes,
+                outputPdfFile = outputPdfFile,
+                dspLibDir = dspDir,
+            )
+        } finally {
+            runCatching { session.releaseHmxIfActive() }
+        }
     }
 
     suspend fun exportBitmapToSearchablePdf(

@@ -1237,38 +1237,40 @@ fun DeveloperOptionsScreen(
                                 }
                             }
 
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(
-                                    text = strings.audioWorkflow.voicePresetLabel,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                                Text(
-                                    text = strings.audioWorkflow.voicePresetSyntheticCaption,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                FlowRow(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    NeuralVoicePreset.entries.forEach { preset ->
-                                        val label = "${preset.displayLabel(strings.isArabic)} · ${preset.displayPersona(strings.isArabic)}"
-                                        FilterChip(
-                                            selected = state.neuralVoicePreset == preset,
-                                            onClick = {
-                                                vm.setNeuralVoicePreset(preset)
-                                                onToast(label)
-                                            },
-                                            label = {
-                                                Text(
-                                                    text = preset.displayLabel(strings.isArabic),
-                                                    maxLines = 1,
-                                                    softWrap = false,
-                                                )
-                                            },
-                                        )
+                            if (state.audioTtsPackInstalled) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = strings.audioWorkflow.voicePresetLabel,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Text(
+                                        text = strings.audioWorkflow.voicePresetSyntheticCaption,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    FlowRow(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        NeuralVoicePreset.entries.forEach { preset ->
+                                            val label = "${preset.displayLabel(strings.isArabic)} · ${preset.displayPersona(strings.isArabic)}"
+                                            FilterChip(
+                                                selected = state.neuralVoicePreset == preset,
+                                                onClick = {
+                                                    vm.setNeuralVoicePreset(preset)
+                                                    onToast(label)
+                                                },
+                                                label = {
+                                                    Text(
+                                                        text = preset.displayLabel(strings.isArabic),
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                    )
+                                                },
+                                            )
+                                        }
                                     }
                                 }
                             }

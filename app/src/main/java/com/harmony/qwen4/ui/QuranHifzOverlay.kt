@@ -748,7 +748,7 @@ internal fun QuranHifzModeContent(
                 }
                 Switch(
                     checked = pronunciationMode,
-                    enabled = !isListening,
+                    enabled = !isListening && !isLoadingEngine && !isStopping,
                     onCheckedChange = { pronunciationMode = it },
                 )
             }
@@ -789,9 +789,9 @@ internal fun QuranHifzModeContent(
                     Spacer(Modifier.height(6.dp))
                     Text(
                         text = if (isArabic) {
-                            "حزمة الصوت (الخيار الثاني) تتضمن نموذج تلاوة \u2066\u200Ev6 LiteRT\u200E\u2069 (\u2066\u200E+41 MB\u200E\u2069) لتتبع الكلمات وكشف الأخطاء محلياً 100%."
+                            "حزمة الصوت (الخيار الثاني) تتضمن نموذج تلاوة \u2066\u200Ev3.2.0 LiteRT\u200E\u2069 (\u2066\u200E+41 MB\u200E\u2069) لتتبع الكلمات وكشف الأخطاء محلياً 100%."
                         } else {
-                            "Option 2 (Voice Pack) bundles Tilawa v6 LiteRT (+41 MB) for 100% offline word tracking and memorization verification."
+                            "Option 2 (Voice Pack) bundles Tilawa v3.2.0 LiteRT (+41 MB) for 100% offline word tracking and memorization verification."
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = Color(0xFFCBD5E1),
@@ -1008,6 +1008,8 @@ internal fun QuranHifzModeContent(
                 !isListening -> if (isArabic) "جاهز للاستماع محلياً 100%" else "Ready to listen 100% offline"
                 trackingState == "locked" -> if (isArabic) "متصل بالآية — يتتبع كلمة بكلمة" else "Locked — tracking word by word"
                 trackingState == "acquiring" -> if (isArabic) "يستمع ويحدد موضع التلاوة…" else "Listening & locating verse…"
+                trackingState == "ambiguous" -> if (isArabic) "تحديد الموضع بين آيات متشابهة…" else "Disambiguating similar verses…"
+                trackingState == "lost" -> if (isArabic) "فُقد التتبع — واصل التلاوة لإعادة التثبيت…" else "Tracking lost — keep reciting to re-lock…"
                 else -> if (isArabic) "جاري الاستماع…" else "Listening…"
             }
 

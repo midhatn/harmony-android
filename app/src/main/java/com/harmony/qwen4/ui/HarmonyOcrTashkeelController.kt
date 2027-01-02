@@ -134,6 +134,7 @@ internal class HarmonyOcrTashkeelController(private val vm: HarmonyViewModel) {
     ) {
         with(vm) {
             viewModelScope.launch(Dispatchers.IO) {
+                val isAr = resolveIsArabic(_ui.value.appLanguage)
                 _ui.update { it.copy(tashkeelBusy = true, tashkeelStatusMessage = "") }
                 val result = runCatching {
                     val fontsDir = TashkeelKitabEngine.fontsDir(appContext)
@@ -145,13 +146,13 @@ internal class HarmonyOcrTashkeelController(private val vm: HarmonyViewModel) {
                     } ?: com.harmony.qwen4.arabic.TashkeelFontVerificationResult(
                         valid = false,
                         format = TashkeelFontFormat.TTF,
-                        errorReason = "Unable to open selected file",
+                        errorReason = if (isAr) "تعذّر فتح الملف المحدد" else "Unable to open selected file",
                     )
                 }.getOrElse { err ->
                     com.harmony.qwen4.arabic.TashkeelFontVerificationResult(
                         valid = false,
                         format = TashkeelFontFormat.TTF,
-                        errorReason = err.message ?: "Import error",
+                        errorReason = err.message ?: if (isAr) "خطأ في الاستيراد" else "Import error",
                     )
                 }
                 if (result.valid) {
@@ -173,9 +174,15 @@ internal class HarmonyOcrTashkeelController(private val vm: HarmonyViewModel) {
                     )
                 }
                 val msg = if (result.valid) {
-                    "Verified & installed ${result.format.filename} (SHA-256 ${result.actualSha256.take(12)}…)"
+                    if (isAr) {
+                        "تم التحقق وتثبيت ${result.format.filename} (SHA-256 ${result.actualSha256.take(12)}…)"
+                    } else {
+                        "Verified & installed ${result.format.filename} (SHA-256 ${result.actualSha256.take(12)}…)"
+                    }
                 } else {
-                    result.errorReason.ifBlank { "Font SHA-256 verification failed" }
+                    result.errorReason.ifBlank {
+                        if (isAr) "فشل التحقق من بصمة SHA-256 للخط" else "Font SHA-256 verification failed"
+                    }
                 }
                 _ui.update {
                     it.copy(
@@ -392,13 +399,15 @@ internal class HarmonyOcrTashkeelController(private val vm: HarmonyViewModel) {
                                     lineCount = totalLines.coerceAtLeast(1),
                                     elapsedMs = totalElapsed,
                                     backend = backendName,
-                                    sourceLabel = refs.firstOrNull()?.first ?: "Photo",
+                                    sourceLabel = refs.firstOrNull()?.first ?: if (isAr) "صورة" else "Photo",
                                     sourceImageRef = refs.firstOrNull()?.second.orEmpty(),
                                 ),
                             )
                         }
                     }
                 } finally {
+                    // Release idle OCR_HMX NPU lease promptly at turn end so VOICE_NPU / :engine are never blocked.
+                    runCatching { WaraqaOcrService.releaseHmxIfActive() }
                     _ui.update {
                         it.copy(
                             waraqaOcrRunning = false,
@@ -467,6 +476,7 @@ internal class HarmonyOcrTashkeelController(private val vm: HarmonyViewModel) {
             }
             val launchEpoch = chatSessionEpoch.get()
             val launchIncognito = _ui.value.isIncognito
+            val isAr = resolveIsArabic(_ui.value.appLanguage)
             _ui.update { cur ->
                 cur.copy(waraqaOcrPreview = cur.waraqaOcrPreview?.copy(exportingPdf = true))
             }
@@ -477,7 +487,11 @@ internal class HarmonyOcrTashkeelController(private val vm: HarmonyViewModel) {
                             ?: return@withContext com.harmony.qwen4.ocr.WaraqaPdfExportResult(
                                 ok = false,
                                 rc = com.harmony.qwen4.ocr.WaraqaNativeBridge.RC_INVALID_ARGS,
-                                error = "Could not reload scanned image for PDF export.",
+                                error = if (isAr) {
+                                    "تعذّرت إعادة تحميل الصورة الممسوحة لتصدير PDF."
+                                } else {
+                                    "Could not reload scanned image for PDF export."
+                                },
                             )
                         try {
                             val exportDir = File(appContext.cacheDir, "exports").apply { mkdirs() }
@@ -489,6 +503,7 @@ internal class HarmonyOcrTashkeelController(private val vm: HarmonyViewModel) {
                             WaraqaOcrService.exportBitmapToSearchablePdf(appContext, bmp, outPdf)
                         } finally {
                             if (!bmp.isRecycled) bmp.recycle()
+                            runCatching { WaraqaOcrService.releaseHmxIfActive() }
                         }
                     }
                 } finally {

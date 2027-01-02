@@ -45,6 +45,7 @@ import com.harmony.qwen4.engine.NdGuardNpuLease
 import com.harmony.qwen4.engine.NpuTenant
 import com.harmony.qwen4.engine.MemoryGuard
 import com.harmony.qwen4.engine.PipelineBlackboard
+import com.harmony.qwen4.engine.VoiceTurnPhase
 import com.harmony.qwen4.image.ArabicPromptTypographyParser
 import com.harmony.qwen4.image.ArabicTypographyHarmonizer
 import com.harmony.qwen4.image.ArabicTypographyOptions
@@ -418,6 +419,20 @@ internal class HarmonyCreativeMediaController(private val vm: HarmonyViewModel) 
                         } else {
                             null
                         }
+                        val videoAsrLease = if (asrReady) {
+                            try {
+                                leaseScheduler.prepareForVoicePhase(
+                                    phase = VoiceTurnPhase.ASR_LISTENING,
+                                    threads = offlineAudioOrchestrator.configuredThreads,
+                                )
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (_: Throwable) {
+                                null
+                            }
+                        } else {
+                            null
+                        }
                         try {
                             MediaEncoder.encodeVideoFrames(
                                 context = appContext,
@@ -434,6 +449,11 @@ internal class HarmonyCreativeMediaController(private val vm: HarmonyViewModel) 
                             if (asrReady && (!_ui.value.isLiveVoiceActive || offlineAudioOrchestrator.isTurnTakingSingleComponentMode)) {
                                 withContext(NonCancellable + Dispatchers.IO) {
                                     runCatching { offlineAudioOrchestrator.releaseNativeWeightsOnly() }
+                                }
+                            }
+                            if (videoAsrLease != null) {
+                                withContext(NonCancellable + Dispatchers.IO) {
+                                    runCatching { leaseScheduler.completeVoicePhase(videoAsrLease) }
                                 }
                             }
                         }

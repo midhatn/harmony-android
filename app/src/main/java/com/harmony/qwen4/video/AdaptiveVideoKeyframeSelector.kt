@@ -2,6 +2,7 @@
 package com.harmony.qwen4.video
 
 import android.graphics.Bitmap
+import android.os.Build
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -302,13 +303,27 @@ object AdaptiveVideoKeyframeSelector {
     }
 
     /**
-     * Fast `< 0.05 ms` Android [Bitmap] signature extraction (256 pixel lookups, 0 extra allocations).
+     * Fast `< 0.05 ms` Android [Bitmap] signature extraction (256 pixel lookups, 0 extra allocations
+     * on software bitmaps; safely copies `Bitmap.Config.HARDWARE` OEM frames to software ARGB_8888).
      */
     fun computeSignatureFromBitmap(bitmap: Bitmap): FrameVisualSignature {
         if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
             return emptySignature()
         }
-        return computeSignatureFromArgb(bitmap.width, bitmap.height) { x, y -> bitmap.getPixel(x, y) }
+        val isHardware = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            bitmap.config == Bitmap.Config.HARDWARE
+        val readable = if (isHardware) {
+            bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return emptySignature()
+        } else {
+            bitmap
+        }
+        return try {
+            computeSignatureFromArgb(readable.width, readable.height) { x, y -> readable.getPixel(x, y) }
+        } finally {
+            if (readable !== bitmap && !readable.isRecycled) {
+                readable.recycle()
+            }
+        }
     }
 
     /**
