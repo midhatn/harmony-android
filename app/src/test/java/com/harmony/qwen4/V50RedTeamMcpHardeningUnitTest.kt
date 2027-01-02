@@ -484,4 +484,98 @@ class V50RedTeamMcpHardeningUnitTest {
         assertEquals(existing.pinnedToolHashes, after.pinnedToolHashes)
         assertEquals(listOf("https://pc.tail.ts.net/mcp"), after.fallbackEndpointUrls)
     }
+
+    @Test
+    fun oauthRefreshFailsOverFromTailscaleCgnatWhenVpnOffWithoutDuplicatingSubpath() = runBlocking {
+        val observedPaths = mutableListOf<String>()
+        val liveServer = startLoopbackServer { method, path, body ->
+            observedPaths += "$method $path"
+            if (path == "/harmony/oauth/token" && method == "POST" && body.contains("refresh_token=rt_cgnat_1")) {
+                200 to JSONObject()
+                    .put("access_token", "at_lan_recovered")
+                    .put("refresh_token", "rt_lan_rotated")
+                    .put("token_type", "Bearer")
+                    .put("expires_in", 900)
+                    .toString()
+            } else {
+                404 to "{}"
+            }
+        }
+        val prevDetector = McpNetworkSecurityGuard.tailscaleVpnDetectorForTest
+        try {
+            // Simulate user disabling Tailscale VPN after returning to home LAN
+            McpNetworkSecurityGuard.tailscaleVpnDetectorForTest = { false }
+            val lanBase = "http://127.0.0.1:${liveServer.port}/harmony"
+            val oauthClient = McpOAuthPkceClient()
+            val bundle = McpOAuthTokenBundle(
+                accessToken = "at_expired",
+                refreshToken = "rt_cgnat_1",
+                clientId = "hmcp_client_1",
+                tokenEndpoint = "https://100.64.10.20:8765/harmony/oauth/token",
+            )
+            val refreshed = oauthClient.refreshAccessTokenWithFallback(
+                current = bundle,
+                candidateEndpointUrls = listOf("$lanBase/mcp"),
+            )
+            assertEquals("at_lan_recovered", refreshed.accessToken)
+            assertEquals("rt_lan_rotated", refreshed.refreshToken)
+            assertEquals("$lanBase/oauth/token", refreshed.tokenEndpoint)
+            assertEquals(listOf("POST /harmony/oauth/token"), observedPaths)
+        } finally {
+            McpNetworkSecurityGuard.tailscaleVpnDetectorForTest = prevDetector
+            liveServer.close()
+        }
+    }
+
+    @Test
+    fun legacyPinFallbackBlocksCrossOriginAuthorizationEndpointAndDcrBlocksCleartextLan() = runBlocking {
+        val oauthClient = McpOAuthPkceClient()
+
+        // 1. Direct registerDynamicClient must reject non-loopback cleartext LAN HTTP
+        try {
+            oauthClient.registerDynamicClient(
+                registrationEndpoint = "http://192.168.1.42:8765/oauth/register",
+                networkTier = McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE,
+            )
+            fail("Expected registerDynamicClient to reject cleartext non-loopback HTTP")
+        } catch (e: IOException) {
+            assertTrue(e.message.orEmpty().contains("cleartext", ignoreCase = true))
+        }
+
+        // 2. Legacy PIN fallback (no pairing_endpoint, /oauth/pair 404) must block cross-origin authorization_endpoint
+        var port = 0
+        val srv = startLoopbackServer { method, path, _ ->
+            when {
+                method == "GET" && path.startsWith("/.well-known/oauth-protected-resource") ->
+                    200 to JSONObject()
+                        .put("resource", "http://127.0.0.1:$port/mcp")
+                        .put("authorization_servers", JSONArray().put("http://127.0.0.1:$port"))
+                        .toString()
+                method == "GET" && path.startsWith("/.well-known/oauth-authorization-server") ->
+                    200 to JSONObject()
+                        .put("issuer", "http://127.0.0.1:$port")
+                        .put("authorization_endpoint", "https://192.168.1.99:8765/oauth/authorize")
+                        .put("token_endpoint", "http://127.0.0.1:$port/oauth/token")
+                        .toString()
+                method == "POST" && path == "/oauth/pair" ->
+                    404 to """{"error":"not_found"}"""
+                else -> 404 to "{}"
+            }
+        }
+        port = srv.port
+        try {
+            try {
+                oauthClient.pairWithPinAndExchangeToken(
+                    mcpEndpointUrl = "http://127.0.0.1:$port/mcp",
+                    pairingPin = "123456",
+                    networkTier = McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE,
+                )
+                fail("Expected legacy PIN fallback to block cross-origin authorization_endpoint")
+            } catch (e: IOException) {
+                assertTrue(e.message.orEmpty().contains("cross-origin", ignoreCase = true))
+            }
+        } finally {
+            srv.close()
+        }
+    }
 }

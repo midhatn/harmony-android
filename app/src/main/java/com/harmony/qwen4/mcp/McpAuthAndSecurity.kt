@@ -32,6 +32,7 @@ import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.net.SocketException
 import java.net.URI
 import javax.security.auth.x500.X500Principal
 import java.security.KeyStore
@@ -1207,7 +1208,12 @@ class McpOAuthPkceClient(
         redirectUri: String = DEFAULT_REDIRECT_URI,
         networkTier: McpNetworkTier = McpNetworkSecurityGuard.inferNetworkTierForEndpoint(registrationEndpoint),
     ): String = withContext(Dispatchers.IO) {
-        McpNetworkSecurityGuard.validateUrlForNetworkTier(registrationEndpoint, networkTier)
+        validateAdvertisedOAuthEndpoint(
+            originUrl = registrationEndpoint,
+            candidateUrl = registrationEndpoint,
+            networkTier = networkTier,
+            requireSameOrigin = false,
+        )
         val bodyJson = JSONObject().apply {
             put("client_name", clientName)
             put("redirect_uris", JSONArray().put(redirectUri))
@@ -1291,6 +1297,12 @@ class McpOAuthPkceClient(
         if (authTarget.isBlank()) {
             throw IOException("Authorization server missing authorization_endpoint / pairing_endpoint")
         }
+        validateAdvertisedOAuthEndpoint(
+            originUrl = authServerUrl,
+            candidateUrl = authTarget,
+            networkTier = networkTier,
+            requireSameOrigin = true,
+        )
 
         val authCode = requestAuthorizationCodeWithPin(
             authEndpoint = authTarget,
@@ -1473,12 +1485,37 @@ class McpOAuthPkceClient(
         }
     }
 
+    private fun isRoamingFailoverEligible(t: Throwable): Boolean {
+        if (McpEndpointRoamer.isDefinitivePairingHostError(t) ||
+            McpEndpointRoamer.isDefinitiveAbortError(t)
+        ) {
+            return false
+        }
+        if (McpEndpointRoamer.isTransientReachabilityFailure(t)) {
+            return true
+        }
+        var cur: Throwable? = t
+        var depth = 0
+        while (cur != null && depth < 12) {
+            if (cur is SocketException) return true
+            if (cur is IOException &&
+                cur.message.orEmpty().contains("without active Tailscale VPN", ignoreCase = true)
+            ) {
+                return true
+            }
+            cur = cur.cause
+            depth++
+        }
+        return false
+    }
+
     /**
      * Refreshes an OAuth 2.1 token bundle with seamless LAN↔Tailscale roaming failover:
-     * tries [current.tokenEndpoint] first; ONLY on transient reachability errors (never on HTTP
-     * `400`/`401`/`403`/`429` or TLS TOFU mismatch, so rotating refresh tokens are never burned
-     * across hosts), sequentially attempts `<base>/oauth/token` derived from [candidateEndpointUrls]
-     * and returns the updated [McpOAuthTokenBundle] carrying the reachable `tokenEndpoint`.
+     * tries [current.tokenEndpoint] first; ONLY on transient reachability errors (including
+     * Tailscale-VPN-down CGNAT rejection and `SocketException`, never on HTTP `400`/`401`/`403`/`429`
+     * or TLS TOFU mismatch, so rotating refresh tokens are never burned across hosts), sequentially
+     * attempts `<base>/oauth/...` derived from [candidateEndpointUrls] and returns the updated
+     * [McpOAuthTokenBundle] carrying the reachable `tokenEndpoint`.
      */
     suspend fun refreshAccessTokenWithFallback(
         current: McpOAuthTokenBundle,
@@ -1494,18 +1531,15 @@ class McpOAuthPkceClient(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            if (McpEndpointRoamer.isDefinitivePairingHostError(t) ||
-                McpEndpointRoamer.isDefinitiveAbortError(t) ||
-                !McpEndpointRoamer.isTransientReachabilityFailure(t)
-            ) {
+            if (!isRoamingFailoverEligible(t)) {
                 throw t
             }
             t
         }
 
-        val tokenPath = initialEndpoint.toHttpUrlOrNull()?.encodedPath
-            ?.takeIf { it.isNotBlank() && it != "/" }
-            ?: "/oauth/token"
+        val rawTokenPath = initialEndpoint.toHttpUrlOrNull()?.encodedPath?.trimEnd('/').orEmpty()
+        val oauthIdx = rawTokenPath.lowercase(Locale.ROOT).indexOf("/oauth/")
+        val tokenPath = if (oauthIdx >= 0) rawTokenPath.substring(oauthIdx) else "/oauth/token"
 
         var lastErr: Throwable = firstError
         for (rawCandidate in candidateEndpointUrls) {
