@@ -407,16 +407,16 @@ class QaUiA11yAndContrastUnitTest {
         assertFalse("Assistant action buttons must not be cramped to 30.dp", chatSrc.contains("IconButton(onClick = onFlag, modifier = Modifier.size(30.dp))"))
         assertFalse("Assistant copy action must not be cramped to 30.dp", chatSrc.contains("IconButton(onClick = { onCopy(msg.content) }, modifier = Modifier.size(30.dp))"))
 
-        // 8. MCP display copy updates v1.0.0 -> v1.1.0 and gemini-pc-mcp -> harmony_mcp
+        // 8. MCP display copy updates v1.0.0/v1.1.0 -> v1.2.2 and gemini-pc-mcp -> harmony_mcp
         assertEquals(
-            "Companion harmony_mcp v1.1.0 Quick Setup",
+            "Companion harmony_mcp v1.2.2 Quick Setup",
             normalizeMcpDisplayCopy(EnglishStrings.audioWorkflow.mcpQuickSetupTitle),
         )
         val normPresetSub = normalizeMcpDisplayCopy(EnglishStrings.mcp.pcPresetSubtitle)
         assertFalse(normPresetSub.contains("gemini-pc-mcp"))
         assertTrue(normPresetSub.contains("harmony_mcp"))
         val mcpSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/McpServersSection.kt").readText()
-        assertTrue(mcpSrc.contains("harmony_mcp v1.1.0"))
+        assertTrue(mcpSrc.contains("harmony_mcp v1.2.2"))
         assertTrue(mcpSrc.contains("normalizeMcpDisplayCopy("))
 
         // 9. ModelsScreen wires live downloading progress on Image Studio pack card & formatDownloadEta

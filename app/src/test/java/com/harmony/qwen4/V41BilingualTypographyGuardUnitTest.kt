@@ -692,7 +692,7 @@ class V41BilingualTypographyGuardUnitTest {
         assertEquals(576 to 1024, ImageOrchestrator.referenceCardDimensionsForTarget("9:16", 720, 1280))
         assertEquals(512 to 512, ImageOrchestrator.referenceCardDimensionsForTarget("1:1", 512, 512))
 
-        // End-to-end check: ImageOrchestrator passes 768x768 to renderArabicReferenceCard on 1:1 target!
+        // End-to-end check: ImageOrchestrator passes default 512x512 bucket to renderArabicReferenceCard on 1:1 target!
         var seenRefW = 0
         var seenRefH = 0
         val exec = object : HardwareLeaseExecutor {
@@ -711,7 +711,7 @@ class V41BilingualTypographyGuardUnitTest {
                 ImageRenderSlotResult(
                     jobs.first().slotId,
                     success = true,
-                    savedMediaRef = "bakery_768.png",
+                    savedMediaRef = "bakery_512.png",
                     pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A),
                 ),
             )
@@ -723,7 +723,7 @@ class V41BilingualTypographyGuardUnitTest {
             renderArabicReferenceCard = { _, _, w, h ->
                 seenRefW = w
                 seenRefH = h
-                "/cache/exports/arabic_ref_768.png"
+                "/cache/exports/arabic_ref_512.png"
             },
             readF2OcrText = { "مخبز الياسمين\nJasmine Bakery" },
         )
@@ -735,8 +735,8 @@ class V41BilingualTypographyGuardUnitTest {
         )
         val res = HardwareLeaseScheduler(exec).run(stages, bb)
         assertTrue(res.success)
-        assertEquals(768, seenRefW)
-        assertEquals(768, seenRefH)
+        assertEquals(512, seenRefW)
+        assertEquals(512, seenRefH)
         assertEquals(true, bb.extras["arabicF2BilingualOcrAccepted"])
     }
 

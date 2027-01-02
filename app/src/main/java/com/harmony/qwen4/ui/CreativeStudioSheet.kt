@@ -467,14 +467,17 @@ fun CreativeStudioSheetContent(
                             onCheckedChange = null,
                         )
                     }
-                    OutlinedTextField(
-                        value = webBriefInput,
-                        onValueChange = { webBriefInput = it },
-                        label = { Text(st.briefInputLabel) },
-                        minLines = 2,
-                        maxLines = 4,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    DynamicBidiInputScope(webBriefInput) { inputDir ->
+                        OutlinedTextField(
+                            value = webBriefInput,
+                            onValueChange = { webBriefInput = it },
+                            textStyle = dynamicInputTextStyle(inputDir),
+                            label = { Text(st.briefInputLabel) },
+                            minLines = 2,
+                            maxLines = 4,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                     if (visualFirstMode) {
                         Button(
                             enabled = !studioUi.isBusy && webBriefInput.isNotBlank(),
@@ -665,13 +668,16 @@ fun CreativeStudioSheetContent(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    OutlinedTextField(
-                        value = riggingSubjectHint,
-                        onValueChange = { riggingSubjectHint = it },
-                        label = { Text(if (isAr) "ملاحظة اختيارية للشخصية" else "Optional character focus note") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    DynamicBidiInputScope(riggingSubjectHint) { inputDir ->
+                        OutlinedTextField(
+                            value = riggingSubjectHint,
+                            onValueChange = { riggingSubjectHint = it },
+                            textStyle = dynamicInputTextStyle(inputDir),
+                            label = { Text(if (isAr) "ملاحظة اختيارية للشخصية" else "Optional character focus note") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -735,13 +741,16 @@ fun CreativeStudioSheetContent(
                             label = { Text(if (isAr) "اليمين" else "Right", style = MaterialTheme.typography.labelSmall) },
                         )
                     }
-                    OutlinedTextField(
-                        value = bboxTargetLabel,
-                        onValueChange = { bboxTargetLabel = it },
-                        label = { Text(if (isAr) "وصف العنصر الأمامي" else "Foreground target label") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    DynamicBidiInputScope(bboxTargetLabel) { inputDir ->
+                        OutlinedTextField(
+                            value = bboxTargetLabel,
+                            onValueChange = { bboxTargetLabel = it },
+                            textStyle = dynamicInputTextStyle(inputDir),
+                            label = { Text(if (isAr) "وصف العنصر الأمامي" else "Foreground target label") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                     // 2x2 LTR coordinate layout prevents 4-column crush at 200% font scale and preserves x1,y1,x2,y2 order in RTL!
                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {

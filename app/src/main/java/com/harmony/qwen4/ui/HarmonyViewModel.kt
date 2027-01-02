@@ -571,6 +571,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     internal val _ui = MutableStateFlow(
         run {
+            com.harmony.qwen4.data.WebResearchEngine.activeEngineLoopbackPort = prefs.port
             val initMode = ThinkingMode.fromWire(prefs.reasoningEffort)
             val initRamBytes = HardwareCompatibility.readTotalPhysicalRamBytes(appContext)
             val initSoc = DspSkelExtractor.detectFastBuildSocProfile()

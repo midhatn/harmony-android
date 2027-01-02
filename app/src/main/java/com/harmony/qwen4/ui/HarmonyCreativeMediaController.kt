@@ -940,9 +940,18 @@ internal class HarmonyCreativeMediaController(private val vm: HarmonyViewModel) 
                 }
 
                 val effectiveSteps = stepsOverride?.coerceIn(1, 32) ?: installedPack.defaultSteps
+                val extractedArabicText = ImageOrchestrator.extractRequestedArabicText(rawPrompt).orEmpty()
+                val promptDraftingPolicy = resolveImagePromptDraftingPolicy(
+                    packId = installedPack.packId,
+                    isLocalNpuRunning = _ui.value.endpointMode == EndpointMode.LOCAL_NPU && _ui.value.telemetry.running,
+                    isPhotoEdit = isPhotoEdit,
+                    isMingRiggingRun = isMingRiggingRun,
+                    expectedArabicText = extractedArabicText,
+                    mingPromptEnhanceSetting = enableMingPromptEnhanceOverride ?: _ui.value.mingPromptEnhanceEnabled,
+                )
                 val initialGenUi = ImageGenerationUiState(
                     jobId = jobId,
-                    phase = if (_ui.value.endpointMode == EndpointMode.LOCAL_NPU && _ui.value.telemetry.running) {
+                    phase = if (promptDraftingPolicy.includePromptDrafting) {
                         ImageGenPhase.DRAFTING_SCENE
                     } else {
                         ImageGenPhase.PREPARING_ENGINE
@@ -988,7 +997,7 @@ internal class HarmonyCreativeMediaController(private val vm: HarmonyViewModel) 
                     referenceMediaRef = referenceMediaRef,
                     referenceImagePath = refPath,
                 ).apply {
-                    expectedArabicText = ImageOrchestrator.extractRequestedArabicText(userPrompt).orEmpty()
+                    expectedArabicText = extractedArabicText
                     extras["assistantMsgId"] = assistantMsgId
                     extras["activeModelId"] = installedPack.packId
                     extras["preferredImagePackId"] = installedPack.packId
@@ -1000,13 +1009,13 @@ internal class HarmonyCreativeMediaController(private val vm: HarmonyViewModel) 
                 val stages = ImageOrchestrator.buildImageStudioPipeline(
                     defaultSteps = effectiveSteps,
                     requiredMemMb = installedPack.requiredRamMb,
-                    includePromptDrafting = _ui.value.endpointMode == EndpointMode.LOCAL_NPU && _ui.value.telemetry.running,
+                    includePromptDrafting = promptDraftingPolicy.includePromptDrafting,
                     enableArabicTypographyHarmonizer = shouldEnableArabicTypographyHarmonizer(
                         settingEnabled = _ui.value.arabicTypographyHarmonizerEnabled,
                         rawPrompt = rawPrompt,
                         expectedArabicText = blackboard.expectedArabicText,
                     ),
-                    enableMingPromptEnhance = (enableMingPromptEnhanceOverride ?: _ui.value.mingPromptEnhanceEnabled) && !isPhotoEdit,
+                    enableMingPromptEnhance = promptDraftingPolicy.enableMingPromptEnhance,
                     transparentRgba = transparentRgbaOverride ?: _ui.value.imageTransparentRgbaEnabled,
                     readThermalPolicy = {
                         ImageOrchestrator.evaluateThermalAndBatteryPolicy(
@@ -2940,4 +2949,32 @@ internal class HarmonyCreativeMediaController(private val vm: HarmonyViewModel) 
         oriented
         }.getOrNull()
     }
+}
+
+internal data class ImagePromptDraftingPolicy(
+    val includePromptDrafting: Boolean,
+    val enableMingPromptEnhance: Boolean,
+)
+
+/**
+ * Gates legacy `Ming-Image` Figma-JSON prompt expansion strictly to legacy `ming_image*` packs and
+ * skips LLM `prompt_architect` drafting for standard `FLUX.2-klein-4B` prompts unless legacy Ming,
+ * 2D rigging, or explicit Arabic sign typography is requested (eliminates the ~34 s Figma-JSON stall).
+ */
+internal fun resolveImagePromptDraftingPolicy(
+    packId: String,
+    isLocalNpuRunning: Boolean,
+    isPhotoEdit: Boolean,
+    isMingRiggingRun: Boolean,
+    expectedArabicText: String,
+    mingPromptEnhanceSetting: Boolean,
+): ImagePromptDraftingPolicy {
+    val isLegacyMingPack = packId.startsWith("ming_image", ignoreCase = true)
+    val enableMingEnhance = isLegacyMingPack && mingPromptEnhanceSetting && !isPhotoEdit
+    val includeDrafting = isLocalNpuRunning &&
+        (isLegacyMingPack || isMingRiggingRun || expectedArabicText.isNotBlank())
+    return ImagePromptDraftingPolicy(
+        includePromptDrafting = includeDrafting,
+        enableMingPromptEnhance = enableMingEnhance,
+    )
 }

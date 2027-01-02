@@ -1248,13 +1248,32 @@ internal fun sanitizeManifestNotice(raw: String, isArabic: Boolean): String {
         t.contains("ConnectException", ignoreCase = true) ||
         t.contains("SocketTimeoutException", ignoreCase = true) ||
         t.contains("No address associated with hostname", ignoreCase = true) ||
-        t.contains("IOException", ignoreCase = true)
-    if (!isNetException) return t
-    return if (isArabic) {
-        "وضع عدم الاتصال — يتم استخدام قائمة الحزم المدمجة الموثّقة."
-    } else {
-        "Offline — using verified built-in catalog."
+        t.contains("IOException", ignoreCase = true) ||
+        t.contains("Offline or unreachable", ignoreCase = true)
+    if (isNetException) {
+        return if (isArabic) {
+            "وضع عدم الاتصال — يتم استخدام قائمة الحزم المدمجة الموثّقة."
+        } else {
+            "Offline — using verified built-in catalog."
+        }
     }
+    if (t.contains("using built-in catalog", ignoreCase = true)) {
+        val httpCode = Regex("""HTTP\s+(\d{3})""", RegexOption.IGNORE_CASE).find(t)?.groupValues?.getOrNull(1)
+        return if (isArabic) {
+            if (httpCode != null) {
+                "تعذّر تحديث الفهرس (\u2066HTTP $httpCode\u2069) — يتم استخدام القائمة المدمجة الموثّقة."
+            } else {
+                "يتم استخدام قائمة الحزم المدمجة الموثّقة."
+            }
+        } else {
+            if (httpCode != null) {
+                "Manifest sync unavailable (HTTP $httpCode) — using verified built-in catalog."
+            } else {
+                "Using verified built-in catalog."
+            }
+        }
+    }
+    return t
 }
 
 internal fun formatModelsStorageSummary(usedGb: Double, freeGb: Double, isArabic: Boolean): String {
@@ -1786,13 +1805,16 @@ private fun LoadCustomModelDialog(
                     }
                 }
 
-                OutlinedTextField(
-                    value = profileName,
-                    onValueChange = { profileName = it },
-                    label = { Text(strings.byomProfileNameLabel) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                DynamicBidiInputScope(profileName) { inputDir ->
+                    OutlinedTextField(
+                        value = profileName,
+                        onValueChange = { profileName = it },
+                        textStyle = dynamicInputTextStyle(inputDir),
+                        label = { Text(strings.byomProfileNameLabel) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
 
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),

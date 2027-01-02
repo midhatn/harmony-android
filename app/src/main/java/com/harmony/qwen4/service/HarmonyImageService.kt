@@ -158,8 +158,8 @@ class HarmonyImageService : Service() {
                 val outPngPath = args.getString(KEY_OUT_PNG_PATH).orEmpty()
                 val batchJson = args.getString(KEY_BATCH_JSON).orEmpty()
                 val modelLabel = args.getString(KEY_MODEL_LABEL).orEmpty().ifBlank { "Harmony Image Studio" }
-                val width = args.getInt(KEY_WIDTH, 1024).coerceIn(256, 1536)
-                val height = args.getInt(KEY_HEIGHT, 1024).coerceIn(256, 1536)
+                val width = args.getInt(KEY_WIDTH, DeviceMemoryTierPolicy.IMAGE_GEN_DEFAULT_BASE_RESOLUTION).coerceIn(256, 1536)
+                val height = args.getInt(KEY_HEIGHT, DeviceMemoryTierPolicy.IMAGE_GEN_DEFAULT_BASE_RESOLUTION).coerceIn(256, 1536)
                 val steps = args.getInt(KEY_STEPS, 4).coerceIn(1, 32)
                 val seed = args.getLong(KEY_SEED, System.currentTimeMillis())
                 val outputRgba = args.getBoolean(KEY_OUTPUT_RGBA, false)

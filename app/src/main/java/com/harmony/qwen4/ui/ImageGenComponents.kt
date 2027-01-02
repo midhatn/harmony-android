@@ -573,14 +573,17 @@ fun ArabicTypographyAdjustDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                OutlinedTextField(
-                    value = textValue,
-                    onValueChange = { textValue = it },
-                    label = { Text(ig.arabicTypographyTextFieldLabel) },
-                    singleLine = false,
-                    maxLines = 3,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                DynamicBidiInputScope(textValue) { inputDir ->
+                    OutlinedTextField(
+                        value = textValue,
+                        onValueChange = { textValue = it },
+                        textStyle = dynamicInputTextStyle(inputDir),
+                        label = { Text(ig.arabicTypographyTextFieldLabel) },
+                        singleLine = false,
+                        maxLines = 3,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
                 Text(
                     text = ig.arabicTypographyPresetLabel,
                     style = MaterialTheme.typography.labelMedium,
@@ -829,13 +832,16 @@ fun BboxLayerPresetDialog(
                         label = { Text(if (isAr) "العنوان العلوي" else "Top Banner", style = MaterialTheme.typography.labelSmall) },
                     )
                 }
-                OutlinedTextField(
-                    value = targetLabel,
-                    onValueChange = { targetLabel = it },
-                    label = { Text(if (isAr) "وصف العنصر الأمامي" else "Foreground target label") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                DynamicBidiInputScope(targetLabel) { inputDir ->
+                    OutlinedTextField(
+                        value = targetLabel,
+                        onValueChange = { targetLabel = it },
+                        textStyle = dynamicInputTextStyle(inputDir),
+                        label = { Text(if (isAr) "وصف العنصر الأمامي" else "Foreground target label") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
                 // Always lay out x1, y1, x2, y2 strictly LTR in a 2x2 grid (200% font scale & RTL safe)
                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {

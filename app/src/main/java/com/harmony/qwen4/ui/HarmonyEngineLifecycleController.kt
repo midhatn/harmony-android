@@ -1377,6 +1377,7 @@ internal class HarmonyEngineLifecycleController(private val vm: HarmonyViewModel
             val parsed = portText.toIntOrNull() ?: return
             if (parsed in 1024..65535) {
                 prefs.port = parsed
+                com.harmony.qwen4.data.WebResearchEngine.activeEngineLoopbackPort = parsed
                 _ui.update { it.copy(port = parsed) }
                 reconfigureRunningEngineLocalApi()
             }

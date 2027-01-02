@@ -23,6 +23,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -33,6 +35,7 @@ import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 @Immutable
 data class LocalModelFile(
@@ -134,6 +137,7 @@ class ModelRepository(private val context: Context) {
         HarmonyApiClient.sharedBaseOkHttpClient.newBuilder()
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
+            .dns(ResumableHttpDownloader.buildValidatedDns(network = null, allowLoopback = false))
             .followRedirects(false)
             .followSslRedirects(false)
             .build()
@@ -150,36 +154,41 @@ class ModelRepository(private val context: Context) {
                 ModelCatalog.SHA256SUMS_URL to ModelCatalog.HF_V4_LEGACY_REPO_ID,
             )
             var lastCode = 0
+            val currentJob = currentCoroutineContext().job
             for ((manifestUrl, fallbackRepo) in candidates) {
                 if (!ModelCatalog.isAllowedDownloadUrl(manifestUrl)) continue
-                val req = Request.Builder()
-                    .url(manifestUrl)
-                    .header("User-Agent", "HarmonyQwen4-Android/5.0")
-                    .get()
-                    .build()
-                val call = httpClient.newCall(req)
-                val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
-                    if (cause != null) call.cancel()
+                val activeCall = AtomicReference<Call?>(null)
+                val cancelHandle = currentJob.invokeOnCompletion { cause ->
+                    if (cause != null) activeCall.get()?.cancel()
                 }
                 try {
-                    call.execute().use { resp ->
-                        if (resp.isSuccessful) {
-                            val body = HarmonyApiClient.readBoundedBodyString(resp, MAX_MANIFEST_BODY_BYTES).orEmpty()
-                            if (body.isNotBlank()) {
-                                val parsed = ModelCatalog.parseManifestJson(body, fallbackHfRepoId = fallbackRepo)
-                                if (parsed.isNotEmpty()) {
-                                    return@withContext parsed to null
-                                }
-                            }
-                        } else {
-                            lastCode = resp.code
+                    val (code, body) = fetchManifestBodyWithValidatedRedirects(
+                        client = httpClient,
+                        initialUrl = manifestUrl,
+                        maxBytes = MAX_MANIFEST_BODY_BYTES,
+                        allowLoopback = false,
+                        onCallCreated = { call ->
+                            activeCall.set(call)
+                            if (!currentJob.isActive) call.cancel()
+                        },
+                    )
+                    if (code in 200..299 && !body.isNullOrBlank()) {
+                        val parsed = ModelCatalog.parseManifestJson(body, fallbackHfRepoId = fallbackRepo)
+                        if (parsed.isNotEmpty()) {
+                            return@withContext parsed to null
                         }
+                    } else if (code != 0) {
+                        lastCode = code
                     }
                 } finally {
                     cancelHandle.dispose()
                 }
             }
-            val detail = if (lastCode > 0) "Manifest HTTP $lastCode" else "Empty manifest"
+            val detail = when {
+                lastCode > 0 -> "Manifest HTTP $lastCode"
+                lastCode == -1 -> "Blocked unsafe manifest redirect"
+                else -> "Empty manifest"
+            }
             ModelCatalog.defaultArtifacts to "$detail; using built-in catalog."
         } catch (e: CancellationException) {
             throw e
@@ -191,28 +200,30 @@ class ModelRepository(private val context: Context) {
     /**
      * Fetches and fail-closed validates `MidhatN/Harmony-v5/harmony_v5_core_pack.json`
      * (`harmony_core_pack_manifest_v2`), returning `null` if offline, 404, or incompatible with
-     * this APK's `min_engine_version` / `format_features` so callers keep the live `v4.1` fallback.
+     * this APK's `min_engine_version` / `format_features` so callers keep the live fallback.
      */
     suspend fun fetchV5CorePackManifest(): HarmonyCorePackSpec? = withContext(Dispatchers.IO) {
         try {
             val manifestUrl = HarmonyPackCatalog.V5_TARGET_MANIFEST_URL
             if (!ModelCatalog.isAllowedDownloadUrl(manifestUrl)) return@withContext null
-            val req = Request.Builder()
-                .url(manifestUrl)
-                .header("User-Agent", "HarmonyQwen4-Android/5.0")
-                .get()
-                .build()
-            val call = httpClient.newCall(req)
-            val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
-                if (cause != null) call.cancel()
+            val currentJob = currentCoroutineContext().job
+            val activeCall = AtomicReference<Call?>(null)
+            val cancelHandle = currentJob.invokeOnCompletion { cause ->
+                if (cause != null) activeCall.get()?.cancel()
             }
             try {
-                call.execute().use { resp ->
-                    if (!resp.isSuccessful) return@withContext null
-                    val body = HarmonyApiClient.readBoundedBodyString(resp, MAX_MANIFEST_BODY_BYTES).orEmpty()
-                    if (body.isBlank()) return@withContext null
-                    HarmonyPackCatalog.parseCorePackManifestJson(body)?.takeIf { it.isLiveDownloadable }
-                }
+                val (code, body) = fetchManifestBodyWithValidatedRedirects(
+                    client = httpClient,
+                    initialUrl = manifestUrl,
+                    maxBytes = MAX_MANIFEST_BODY_BYTES,
+                    allowLoopback = false,
+                    onCallCreated = { call ->
+                        activeCall.set(call)
+                        if (!currentJob.isActive) call.cancel()
+                    },
+                )
+                if (code !in 200..299 || body.isNullOrBlank()) return@withContext null
+                HarmonyPackCatalog.parseCorePackManifestJson(body)?.takeIf { it.isLiveDownloadable }
             } finally {
                 cancelHandle.dispose()
             }
@@ -1321,7 +1332,97 @@ class ModelRepository(private val context: Context) {
     companion object {
         const val WORK_TAG_MODEL_DL = "harmony_model_download"
         const val MAX_MANIFEST_BODY_BYTES: Int = 2 * 1024 * 1024
+        internal const val MAX_MANIFEST_REDIRECT_HOPS: Int = 5
+        private val MANIFEST_REDIRECT_CODES: Set<Int> = setOf(301, 302, 303, 307, 308)
+        private val ALLOWED_MANIFEST_EXACT_HOSTS: Set<String> = setOf(
+            "huggingface.co",
+            "hf-mirror.com",
+            "github.com",
+            "raw.githubusercontent.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+        )
+        private val ALLOWED_MANIFEST_HOST_SUFFIXES: List<String> = listOf(
+            ".huggingface.co",
+            ".hf.co",
+            ".hf-mirror.com",
+            ".githubusercontent.com",
+        )
         const val STORAGE_SAFETY_FLOOR_BYTES: Long = 2L * 1024L * 1024L * 1024L // Required + 2 GiB safety margin
+
+        /**
+         * Strictly validates every manifest redirect hop (`301/302/303/307/308`): blocks cleartext
+         * downgrade, userinfo, control chars, trailing-dot spoofs, SSRF / private / loopback IPs,
+         * and any host outside Harmony's official Hugging Face / CDN / GitHub release allowlist.
+         */
+        internal fun isAllowedManifestRedirectUrl(
+            url: String,
+            allowLoopback: Boolean = false,
+        ): Boolean {
+            if (!ResumableHttpDownloader.isAllowedRedirectUrl(url, allowLoopback)) return false
+            val parsed = url.trim().toHttpUrlOrNull() ?: return false
+            val host = parsed.host.lowercase(Locale.ROOT).trimStart('[').trimEnd(']')
+            if (host.isBlank() || host.endsWith(".")) return false
+            if (allowLoopback && (host == "localhost" || host == "127.0.0.1" || host == "::1")) {
+                return true
+            }
+            if (parsed.scheme != "https") return false
+            return host in ALLOWED_MANIFEST_EXACT_HOSTS ||
+                ALLOWED_MANIFEST_HOST_SUFFIXES.any { suffix ->
+                    host.endsWith(suffix) && host.length > suffix.length
+                }
+        }
+
+        /**
+         * Executes an HTTP GET for a model catalog / Core Pack manifest with bounded (`<= 5` hops)
+         * fail-closed HTTPS redirect resolution so Hugging Face `HTTP 307` redirects to
+         * `/api/resolve-cache/...` or `cas-bridge.xethub.hf.co` / `cdn-lfs*.hf.co` succeed cleanly
+         * while preserving SSRF, DNS-rebinding, and bounded-body (`MAX_MANIFEST_BODY_BYTES`) guards.
+         *
+         * Returns `(httpStatusCode, boundedBody)` or `(-1, null)` when an unsafe redirect is blocked.
+         */
+        internal fun fetchManifestBodyWithValidatedRedirects(
+            client: OkHttpClient,
+            initialUrl: String,
+            maxBytes: Int = MAX_MANIFEST_BODY_BYTES,
+            allowLoopback: Boolean = false,
+            onCallCreated: ((Call) -> Unit)? = null,
+        ): Pair<Int, String?> {
+            var curUrl = initialUrl
+            for (hop in 0..MAX_MANIFEST_REDIRECT_HOPS) {
+                if (!isAllowedManifestRedirectUrl(curUrl, allowLoopback)) {
+                    return -1 to null
+                }
+                val req = Request.Builder()
+                    .url(curUrl)
+                    .header("User-Agent", "HarmonyQwen4-Android/5.0")
+                    .get()
+                    .build()
+                val call = client.newCall(req)
+                onCallCreated?.invoke(call)
+                call.execute().use { resp ->
+                    if (resp.code in MANIFEST_REDIRECT_CODES) {
+                        if (hop >= MAX_MANIFEST_REDIRECT_HOPS) {
+                            return resp.code to null
+                        }
+                        val loc = resp.header("Location")?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: return resp.code to null
+                        val nextUrl = resp.request.url.resolve(loc)?.toString()
+                            ?: return -1 to null
+                        if (!isAllowedManifestRedirectUrl(nextUrl, allowLoopback)) {
+                            return -1 to null
+                        }
+                        curUrl = nextUrl
+                    } else if (resp.isSuccessful) {
+                        val body = HarmonyApiClient.readBoundedBodyString(resp, maxBytes)
+                        return resp.code to body
+                    } else {
+                        return resp.code to null
+                    }
+                }
+            }
+            return -1 to null
+        }
         private val SHA256_HEX_64_RE = Regex("^[0-9a-f]{64}$")
         private val BLOCKED_EXTERNAL_SCAN_PREFIXES: List<String> = listOf(
             "/etc",

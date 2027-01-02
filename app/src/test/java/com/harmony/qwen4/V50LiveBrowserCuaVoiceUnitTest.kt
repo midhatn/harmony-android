@@ -592,11 +592,48 @@ class V50LiveBrowserCuaVoiceUnitTest {
             LiveBrowserUrlPolicy.isAllowedMainFrameUrl("https://10.42.0.50:9000/internal", lanSearx),
         )
 
-        // 4) Blank / invalid / cleartext HTTP / loopback SearXNG URLs safely fall back to DuckDuckGo & stay blocked!
+        // 4) Safe local on-device SearXNG (http://127.0.0.1:8888 & http://localhost:8888) allowed for
+        //    both AUTO and SEARXNG modes (and same-origin subresources), while :engine port 8080 and
+        //    other local ports remain hard-blocked!
+        val localSearx = "http://127.0.0.1:8888"
+        assertEquals(localSearx, LiveBrowserUrlPolicy.normalizeSearxngBaseUrl("http://127.0.0.1:8888/search/"))
+        assertEquals("http://localhost:8888", LiveBrowserUrlPolicy.normalizeSearxngBaseUrl("http://localhost:8888"))
+        assertTrue(LiveBrowserUrlPolicy.isAllowedMainFrameUrl("http://127.0.0.1:8888/search?q=harmony", localSearx))
+        assertTrue(LiveBrowserUrlPolicy.isAllowedSubresourceUrl("http://127.0.0.1:8888/static/themes/simple/css/ltr.css", localSearx))
+        assertFalse(
+            "Harmony :engine loopback port 8080 must stay hard-blocked",
+            LiveBrowserUrlPolicy.isAllowedMainFrameUrl("http://127.0.0.1:8080/v1/models", localSearx),
+        )
+        assertFalse(
+            "Different loopback port must stay hard-blocked",
+            LiveBrowserUrlPolicy.isAllowedMainFrameUrl("http://127.0.0.1:9000/admin", localSearx),
+        )
+        val autoDetectedUrl = LiveBrowserUrlPolicy.resolveStartUrl(
+            goal = "أخبار التقنية",
+            searchProvider = WebSearchProvider.AUTO,
+            searxngUrl = "",
+            preferArabic = true,
+            detectedLocalSearxngUrl = localSearx,
+        )
+        assertTrue("AUTO with detected local SearXNG must use it, got: $autoDetectedUrl", autoDetectedUrl.startsWith("http://127.0.0.1:8888/search?q="))
+        assertTrue("Arabic query must append &language=ar, got: $autoDetectedUrl", autoDetectedUrl.endsWith("&language=ar"))
+
+        val autoFallbackDdg = LiveBrowserUrlPolicy.resolveStartUrl(
+            goal = "latest benchmarks",
+            searchProvider = WebSearchProvider.AUTO,
+            searxngUrl = "",
+            detectedLocalSearxngUrl = null,
+        )
+        assertTrue("AUTO with no SearXNG must fall back to DuckDuckGo, got: $autoFallbackDdg", autoFallbackDdg.startsWith("https://html.duckduckgo.com/html/?q="))
+
+        // 5) Blank / invalid / cleartext LAN/public HTTP / :engine 8080 / IPv6 loopback / metadata URLs
+        //    safely fall back to DuckDuckGo & stay blocked!
         listOf(
             "",
             "http://search.example.org",
             "http://10.42.0.50:8080",
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
             "https://127.0.0.1:8080",
             "https://localhost:8443",
             "https://[::1]:8443",

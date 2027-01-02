@@ -241,7 +241,7 @@ data class ImageCapabilityDecision(
     val ditCacheMb: Int = 0,
     val pathAStrict: Boolean = false,
     val enableGpuVae: Boolean = true,
-    val recommendedBaseResolution: Int = 1024,
+    val recommendedBaseResolution: Int = DeviceMemoryTierPolicy.IMAGE_GEN_DEFAULT_BASE_RESOLUTION,
 ) {
     fun localizedMessage(isArabic: Boolean): String = if (isArabic) messageAr else messageEn
 }
@@ -290,8 +290,12 @@ object DeviceMemoryTierPolicy {
     /** Default base resolution for 8 GB Path-A-strict (Gate 2B verified `512×512` in `52.15 s`). */
     const val IMAGE_GEN_8GB_BASE_RESOLUTION: Int = 512
 
-    /** Default flagship base resolution for `>= 10 GB` devices (`12 GB / 16 GB+`). */
-    const val IMAGE_GEN_DEFAULT_BASE_RESOLUTION: Int = 1024
+    /**
+     * Default base resolution for `>= 10 GB` devices (`12 GB / 16 GB+`): `512×512` finishes
+     * 4-step `FLUX.2-klein-4B` in `~22–26 s` with live `TAEF2` step previews and 1-tap
+     * `QuickSRNetLarge 4×` upscale to `2048×2048` in `~6.5 s`.
+     */
+    const val IMAGE_GEN_DEFAULT_BASE_RESOLUTION: Int = 512
 
     /**
      * Verified Harmony v5.0 component peak memory footprints:

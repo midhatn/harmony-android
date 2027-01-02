@@ -4,6 +4,7 @@ package com.harmony.qwen4.data
 import android.content.Context
 import android.os.PowerManager
 import com.harmony.qwen4.engine.AgentStage
+import com.harmony.qwen4.engine.DeviceMemoryTierPolicy
 import com.harmony.qwen4.engine.EarnedRecoveryThermalGate
 import com.harmony.qwen4.engine.HardwareLeaseScheduler
 import com.harmony.qwen4.engine.ImageHandoffLeasePolicy
@@ -295,10 +296,13 @@ object ImageOrchestrator {
     }
 
     /**
-     * Maps [aspectRatio] + [baseRes] to the exact officially trained `Ming-Image-0.2-Design`
-     * `(width, height)` buckets (`ASPECT_RATIO_512`, `ASPECT_RATIO_672`, `ASPECT_RATIO_1024`).
+     * Maps [aspectRatio] + [baseRes] to trained 16-pixel-aligned `(width, height)` buckets
+     * (`512`, `672`, `1024`), defaulting to [DeviceMemoryTierPolicy.IMAGE_GEN_DEFAULT_BASE_RESOLUTION] (`512`).
      */
-    fun dimensionsForAspectRatio(aspectRatio: String, baseRes: Int = 1024): Pair<Int, Int> {
+    fun dimensionsForAspectRatio(
+        aspectRatio: String,
+        baseRes: Int = DeviceMemoryTierPolicy.IMAGE_GEN_DEFAULT_BASE_RESOLUTION,
+    ): Pair<Int, Int> {
         val ratio = aspectRatio.trim()
         return when {
             baseRes >= 900 -> when (ratio) {

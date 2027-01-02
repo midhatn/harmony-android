@@ -140,15 +140,15 @@ class V301UiRtlA11yUnitTest {
         assertFalse(ArabicStrings.memory.contentPlaceholder.contains('\u20C1'))
         assertTrue(EnglishStrings.memory.contentPlaceholder.contains("SAR"))
 
-        // #39, #103: Zero obsolete gemini-pc-mcp branding rendered in UI; harmony_mcp v1.1.0 present
+        // #39, #103: Zero obsolete gemini-pc-mcp branding rendered in UI; harmony_mcp v1.2.2 present
         assertFalse(normalizeMcpDisplayCopy(EnglishStrings.mcp.sectionSubtitle).contains("gemini-pc-mcp"))
         assertFalse(normalizeMcpDisplayCopy(EnglishStrings.mcp.pcPresetSubtitle).contains("gemini-pc-mcp"))
         assertFalse(normalizeMcpDisplayCopy(ArabicStrings.mcp.sectionSubtitle).contains("gemini-pc-mcp"))
         assertFalse(normalizeMcpDisplayCopy(ArabicStrings.mcp.pcPresetSubtitle).contains("gemini-pc-mcp"))
         assertTrue(normalizeMcpDisplayCopy(EnglishStrings.mcp.pcPresetSubtitle).contains("harmony_mcp"))
         assertTrue(normalizeMcpDisplayCopy(ArabicStrings.mcp.pcPresetSubtitle).contains("harmony_mcp"))
-        assertTrue(EnglishStrings.audioWorkflow.mcpQuickSetupTitle.contains("harmony_mcp v1.1.0"))
-        assertTrue(ArabicStrings.audioWorkflow.mcpQuickSetupTitle.contains("harmony_mcp v1.1.0"))
+        assertTrue(EnglishStrings.audioWorkflow.mcpQuickSetupTitle.contains("harmony_mcp v1.2.2"))
+        assertTrue(ArabicStrings.audioWorkflow.mcpQuickSetupTitle.contains("harmony_mcp v1.2.2"))
 
         // #36, #40: Day-1 Harmony V8 Core onboarding, honest non-Hexagon copy, and no misleading "(Built-In)" on Image Studio Models title
         assertTrue(EnglishStrings.onboardingSubtitle.contains("Harmony V8 Core"))

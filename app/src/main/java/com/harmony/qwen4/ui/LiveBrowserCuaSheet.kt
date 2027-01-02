@@ -87,6 +87,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -134,6 +135,7 @@ import com.harmony.qwen4.data.FullDuplexState
 import com.harmony.qwen4.data.FullDuplexTurnCallbacks
 import com.harmony.qwen4.data.FullDuplexVoiceSession
 import com.harmony.qwen4.data.OfflineTtsController
+import com.harmony.qwen4.data.WebResearchEngine
 import com.harmony.qwen4.data.WebSearchProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -1112,13 +1114,27 @@ fun LiveBrowserCuaDialog(
 
     val searchProvider = vmState.webSearchProvider
     val searxngUrl = vmState.searxngUrl
-    val allowedSearxngBase = remember(searchProvider, searxngUrl) {
-        if (searchProvider == WebSearchProvider.SEARXNG) {
-            LiveBrowserUrlPolicy.normalizeSearxngBaseUrl(searxngUrl)
+    val usesOptionalSearxng = searchProvider == WebSearchProvider.SEARXNG || searchProvider == WebSearchProvider.AUTO
+    val configuredSearxngBase = remember(usesOptionalSearxng, searxngUrl) {
+        if (usesOptionalSearxng) LiveBrowserUrlPolicy.normalizeSearxngBaseUrl(searxngUrl) else null
+    }
+    val detectedLocalSearxngBase by produceState<String?>(
+        initialValue = null,
+        key1 = usesOptionalSearxng,
+        key2 = configuredSearxngBase,
+    ) {
+        value = if (usesOptionalSearxng && configuredSearxngBase == null) {
+            if (WebResearchEngine.probeLocalSearxngReachable()) {
+                WebResearchEngine.DEFAULT_LOCAL_SEARXNG_URL
+            } else {
+                null
+            }
         } else {
             null
         }
     }
+    val allowedSearxngBase = configuredSearxngBase ?: detectedLocalSearxngBase
+    val effectiveSearxngUrl = allowedSearxngBase.orEmpty()
 
     var goalInput by remember { mutableStateOf(initialGoal.trim()) }
     var loadProgress by remember { mutableIntStateOf(0) }
@@ -1154,14 +1170,14 @@ fun LiveBrowserCuaDialog(
         )
     }
 
-    val controller = remember(driver, searchProvider, searxngUrl, isArabic) {
+    val controller = remember(driver, searchProvider, effectiveSearxngUrl, isArabic) {
         LiveBrowserCuaController(
             scope = scope,
             driver = driver,
             completeLlm = { messages -> vm.runLiveBrowserCuaCompletion(messages) },
             maxSteps = LiveBrowserCuaController.DEFAULT_MAX_STEPS,
             searchProvider = searchProvider,
-            searxngUrl = searxngUrl,
+            searxngUrl = effectiveSearxngUrl,
             preferArabic = isArabic,
         ).also { controllerRef.set(it) }
     }
@@ -1487,30 +1503,35 @@ fun LiveBrowserCuaDialog(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    OutlinedTextField(
-                        value = goalInput,
-                        onValueChange = { goalInput = it },
-                        modifier = Modifier.weight(1f),
-                        singleLine = true,
-                        placeholder = {
-                            Text(
-                                text = strings.liveBrowserInputPlaceholder,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                    Box(modifier = Modifier.weight(1f)) {
+                        DynamicBidiInputScope(goalInput) { inputDir ->
+                            OutlinedTextField(
+                                value = goalInput,
+                                onValueChange = { goalInput = it },
+                                textStyle = dynamicInputTextStyle(inputDir),
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                placeholder = {
+                                    Text(
+                                        text = strings.liveBrowserInputPlaceholder,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                                keyboardActions = KeyboardActions(
+                                    onGo = {
+                                        val g = goalInput.trim()
+                                        if (g.isNotEmpty()) {
+                                            dismissImeKeyboard()
+                                            controller.startTask(g, mode = uiState.mode)
+                                        }
+                                    },
+                                ),
+                                shape = RoundedCornerShape(14.dp),
                             )
-                        },
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                        keyboardActions = KeyboardActions(
-                            onGo = {
-                                val g = goalInput.trim()
-                                if (g.isNotEmpty()) {
-                                    dismissImeKeyboard()
-                                    controller.startTask(g, mode = uiState.mode)
-                                }
-                            },
-                        ),
-                        shape = RoundedCornerShape(14.dp),
-                    )
+                        }
+                    }
                     Button(
                         onClick = {
                             val g = goalInput.trim()

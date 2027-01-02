@@ -171,6 +171,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -1170,9 +1171,11 @@ fun ChatScreen(
                                     val idx = feedItem.msgIndex
                                     val isLast = idx == state.messages.lastIndex
                                     val isStreamingMsg = state.isGenerating && isLast && msg.role == "assistant"
-                                    val prevUserHadMedia = idx > 0 && state.messages.getOrNull(idx - 1)?.let { prev ->
-                                        prev.role == "user" && (prev.attachments.isNotEmpty() || prev.mediaRefs.isNotEmpty() || prev.attachmentLabels.isNotEmpty())
+                                    val prevUserMsg = if (idx > 0) state.messages.getOrNull(idx - 1)?.takeIf { it.role == "user" } else null
+                                    val prevUserHadMedia = prevUserMsg?.let { prev ->
+                                        prev.attachments.isNotEmpty() || prev.mediaRefs.isNotEmpty() || prev.attachmentLabels.isNotEmpty()
                                     } == true
+                                    val prevUserContent = prevUserMsg?.content.orEmpty()
                                     val showCompactedDividerAfter = feedItem.renderMode != AssistantRenderMode.HEADER_ONLY &&
                                         state.compactedSummary.isNotBlank() &&
                                         state.compactedUpToSeq >= 0 &&
@@ -1187,6 +1190,7 @@ fun ChatScreen(
                                             isGeneratingAny = state.isGenerating,
                                             isLatestAssistant = isLast && msg.role == "assistant",
                                             prevUserHadMedia = prevUserHadMedia,
+                                            prevUserContent = prevUserContent,
                                             isSpeaking = state.speakingMessageId == msg.id,
                                             showPerformanceStats = state.showPerformanceStats,
                                             onCopy = { text ->
@@ -2343,14 +2347,17 @@ fun ChatScreen(
                         Icon(Icons.Default.Close, contentDescription = strings.closeLabel)
                     }
                 }
-                OutlinedTextField(
-                    value = state.voiceNoteSearchQuery,
-                    onValueChange = { vm.updateVoiceNoteSearchQuery(it) },
-                    label = { Text(if (isArabic) "ابحث داخل النص الصوتي…" else "Search transcript segments…") },
-                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                DynamicBidiInputScope(state.voiceNoteSearchQuery) { inputDir ->
+                    OutlinedTextField(
+                        value = state.voiceNoteSearchQuery,
+                        onValueChange = { vm.updateVoiceNoteSearchQuery(it) },
+                        label = { Text(if (isArabic) "ابحث داخل النص الصوتي…" else "Search transcript segments…") },
+                        textStyle = dynamicInputTextStyle(inputDir),
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
                 val visibleIndices = remember(note.segments, state.voiceNoteSearchQuery, searchHits) {
                     if (state.voiceNoteSearchQuery.isBlank()) {
                         note.segments.indices.toList()
@@ -4306,43 +4313,46 @@ private fun UnifiedComposerBar(
                 ) {
                 Box(modifier = Modifier.weight(1f)) {
                 IncognitoKeyboardScope(enabled = state.isIncognito) {
-                    BasicTextField(
-                        state = composerFieldState,
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(
-                            color = MaterialTheme.colorScheme.onSurface,
-                            textDirection = TextDirection.Content,
-                        ),
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                        keyboardOptions = composerKeyboardOptions,
-                        lineLimits = TextFieldLineLimits.MultiLine(
-                            minHeightInLines = 1,
-                            maxHeightInLines = if (adaptive.isCompactHeight || isNarrowComposer) 3 else 6,
-                        ),
-                        onTextLayout = { getResult ->
-                            composerVisualLines = getResult()?.lineCount ?: 1
-                        },
-                        decorator = { innerTextField ->
-                            Box(modifier = Modifier.fillMaxWidth()) {
-                                if (composerFieldState.text.isEmpty()) {
-                                    Text(
-                                        text = when {
-                                            hasDocuments -> strings.composerFilePlaceholder
-                                            hasAttachments -> strings.composerPhotoPlaceholder
-                                            else -> strings.composerPlaceholder
-                                        },
-                                        style = MaterialTheme.typography.bodyLarge.copy(
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        ),
-                                    )
+                    DynamicBidiInputScope(composerFieldState.text) { inputDir ->
+                        BasicTextField(
+                            state = composerFieldState,
+                            textStyle = dynamicTextStyleForDirection(
+                                MaterialTheme.typography.bodyLarge.copy(
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                ),
+                                inputDir,
+                            ),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            keyboardOptions = composerKeyboardOptions,
+                            lineLimits = TextFieldLineLimits.MultiLine(
+                                minHeightInLines = 1,
+                                maxHeightInLines = if (adaptive.isCompactHeight || isNarrowComposer) 3 else 6,
+                            ),
+                            onTextLayout = { getResult ->
+                                composerVisualLines = getResult()?.lineCount ?: 1
+                            },
+                            decorator = { innerTextField ->
+                                Box(modifier = Modifier.fillMaxWidth()) {
+                                    if (composerFieldState.text.isEmpty()) {
+                                        Text(
+                                            text = when {
+                                                hasDocuments -> strings.composerFilePlaceholder
+                                                hasAttachments -> strings.composerPhotoPlaceholder
+                                                else -> strings.composerPlaceholder
+                                            },
+                                            style = MaterialTheme.typography.bodyLarge.copy(
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            ),
+                                        )
+                                    }
+                                    innerTextField()
                                 }
-                                innerTextField()
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .focusRequester(focusRequester)
-                            .contentReceiver(receiveImageListener)
-                            .onPreviewKeyEvent { keyEvent ->
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(focusRequester)
+                                .contentReceiver(receiveImageListener)
+                                .onPreviewKeyEvent { keyEvent ->
                                 if (keyEvent.type != KeyEventType.KeyDown) {
                                     false
                                 } else if (
@@ -4376,7 +4386,8 @@ private fun UnifiedComposerBar(
                                     false
                                 }
                             },
-                    )
+                        )
+                    }
                 }
                 }
                 if (showExpandDraftButton) {
@@ -4740,22 +4751,24 @@ internal fun ChatHistoryDrawerSheet(
 
     @Composable
     fun DrawerSearchField() {
-        OutlinedTextField(
-            value = state.historySearchQuery,
-            onValueChange = onSearchChange,
-            placeholder = { Text(strings.searchChatsPlaceholder, fontSize = 13.sp) },
-            textStyle = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
-            leadingIcon = {
-                Icon(
-                    Icons.Default.Search,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-            },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(50),
-        )
+        DynamicBidiInputScope(state.historySearchQuery) { inputDir ->
+            OutlinedTextField(
+                value = state.historySearchQuery,
+                onValueChange = onSearchChange,
+                placeholder = { Text(strings.searchChatsPlaceholder, fontSize = 13.sp) },
+                textStyle = dynamicTextStyleForDirection(MaterialTheme.typography.bodyMedium, inputDir),
+                leadingIcon = {
+                    Icon(
+                        Icons.Default.Search,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(50),
+            )
+        }
     }
 
     @Composable
@@ -4953,7 +4966,10 @@ internal fun ChatHistoryDrawerSheet(
                                     }
                                     Text(
                                         text = conv.title,
-                                        style = MaterialTheme.typography.bodyMedium,
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            textDirection = TextDirection.Content,
+                                            textAlign = TextAlign.Start,
+                                        ),
                                         fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
@@ -5330,6 +5346,7 @@ private fun ChatMessageCard(
     isGeneratingAny: Boolean,
     isLatestAssistant: Boolean,
     prevUserHadMedia: Boolean,
+    prevUserContent: String = "",
     isSpeaking: Boolean,
     showPerformanceStats: Boolean,
     onCopy: (String) -> Unit,
@@ -5541,17 +5558,25 @@ private fun ChatMessageCard(
                     }
 
                     if (msg.content.isNotBlank()) {
-                        val baseUserStyle = MaterialTheme.typography.bodyLarge.copy(
-                            color = bubbleFg,
-                            textDirection = TextDirection.Content,
+                        val userTextDir = remember(msg.content) {
+                            if (containsFirstStrongRtl(msg.content)) LayoutDirection.Rtl else LayoutDirection.Ltr
+                        }
+                        val baseUserStyle = dynamicTextStyleForDirection(
+                            MaterialTheme.typography.bodyLarge.copy(color = bubbleFg),
+                            userTextDir,
                         )
                         val userTextStyle = remember(baseUserStyle, msg.content, tashkeelState) {
                             TashkeelKitabEngine.resolveTextStyle(baseUserStyle, msg.content, tashkeelState)
                         }
-                        Text(
-                            text = msg.content,
-                            style = userTextStyle,
-                        )
+                        CompositionLocalProvider(LocalLayoutDirection provides userTextDir) {
+                            Text(
+                                text = msg.content,
+                                style = userTextStyle,
+                                modifier = Modifier.align(
+                                    if (userTextDir == LayoutDirection.Rtl) AbsoluteAlignment.Right else AbsoluteAlignment.Left,
+                                ),
+                            )
+                        }
                     }
                 }
             }
@@ -5997,19 +6022,32 @@ private fun ChatMessageCard(
                     )
                 }
                 if (followUps.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(top = 2.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        followUps.forEach { label ->
-                            val localizedLabel = strings.localizeFollowUp(label)
-                            QuickPhotoChip(
-                                label = localizedLabel,
-                                onClick = { onFollowUpClick(localizedLabel) },
-                            )
+                    val preferArabicFollowUps = remember(strings.isArabic, msg.content, prevUserContent) {
+                        resolveFollowUpPreferArabic(
+                            isArabicUi = strings.isArabic,
+                            assistantContent = msg.content,
+                            previousUserContent = prevUserContent,
+                        )
+                    }
+                    val followUpDir = if (preferArabicFollowUps) LayoutDirection.Rtl else LocalLayoutDirection.current
+                    CompositionLocalProvider(LocalLayoutDirection provides followUpDir) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(top = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            followUps.forEach { label ->
+                                val localizedLabel = strings.localizeFollowUp(
+                                    raw = label,
+                                    forceArabic = preferArabicFollowUps,
+                                )
+                                QuickPhotoChip(
+                                    label = localizedLabel,
+                                    onClick = { onFollowUpClick(localizedLabel) },
+                                )
+                            }
                         }
                     }
                 }
@@ -6152,13 +6190,16 @@ private fun EditPromptDialog(
         text = {
             Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                 IncognitoKeyboardScope(enabled = isIncognito) {
-                    OutlinedTextField(
-                        value = draft,
-                        onValueChange = { draft = it },
-                        keyboardOptions = keyboardOptions,
-                        maxLines = 6,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    DynamicBidiInputScope(draft) { inputDir ->
+                        OutlinedTextField(
+                            value = draft,
+                            onValueChange = { draft = it },
+                            textStyle = dynamicInputTextStyle(inputDir),
+                            keyboardOptions = keyboardOptions,
+                            maxLines = 6,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
             }
         },
@@ -6587,13 +6628,16 @@ internal fun RenameConversationDialog(
         title = { Text(strings.renameDialogTitle) },
         text = {
             Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                OutlinedTextField(
-                    value = draft,
-                    onValueChange = { draft = it },
-                    singleLine = true,
-                    placeholder = { Text(strings.renameDialogTitle) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                DynamicBidiInputScope(draft) { inputDir ->
+                    OutlinedTextField(
+                        value = draft,
+                        onValueChange = { draft = it },
+                        textStyle = dynamicInputTextStyle(inputDir),
+                        singleLine = true,
+                        placeholder = { Text(strings.renameDialogTitle) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         },
         confirmButton = {
@@ -6926,13 +6970,16 @@ internal fun FlagOutputDialog(
                         Text(strings.localizeFlagCategory(cat), style = MaterialTheme.typography.bodySmall)
                     }
                 }
-                OutlinedTextField(
-                    value = note,
-                    onValueChange = { note = it },
-                    label = { Text(strings.optionalNoteLabel) },
-                    maxLines = 2,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                DynamicBidiInputScope(note) { inputDir ->
+                    OutlinedTextField(
+                        value = note,
+                        onValueChange = { note = it },
+                        textStyle = dynamicInputTextStyle(inputDir),
+                        label = { Text(strings.optionalNoteLabel) },
+                        maxLines = 2,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier

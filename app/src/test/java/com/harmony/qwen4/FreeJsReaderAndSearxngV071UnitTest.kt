@@ -117,10 +117,14 @@ class FreeJsReaderAndSearxngV071UnitTest {
                 .contains("HTTPS", ignoreCase = true),
         )
 
-        // Strictly BLOCKED: loopback, unspecified, link-local (protects Harmony :engine 127.0.0.1:8080!)
+        // Safe local on-device SearXNG loopback (non-engine port, e.g., 8888) allowed with zero root
+        assertTrue(WebResearchEngine.isValidSearxngBaseUrl("http://127.0.0.1:8888"))
+        assertTrue(WebResearchEngine.isValidSearxngBaseUrl("http://localhost:8888"))
+
+        // Strictly BLOCKED: Harmony :engine port (8080), unspecified, link-local, obfuscated/IPv6 loopback
         assertFalse(WebResearchEngine.isValidSearxngBaseUrl("http://127.0.0.1:8080"))
-        assertFalse(WebResearchEngine.isValidSearxngBaseUrl("http://127.0.0.1:8888"))
         assertFalse(WebResearchEngine.isValidSearxngBaseUrl("http://localhost:8080"))
+        assertFalse(WebResearchEngine.isValidSearxngBaseUrl("http://127.0.0.1:80"))
         assertFalse(WebResearchEngine.isValidSearxngBaseUrl("https://sub.localhost/search"))
         assertFalse(WebResearchEngine.isValidSearxngBaseUrl("http://0.0.0.0:8080"))
         assertFalse(WebResearchEngine.isValidSearxngBaseUrl("http://[::1]:8080"))
@@ -232,18 +236,18 @@ class FreeJsReaderAndSearxngV071UnitTest {
             WebSource(1, "DDG Result", "https://example.org/free", "example.org", "Free snippet", "", WebResearchEngine.PROVIDER_DUCKDUCKGO),
         )
         var tavilyCalled = false
-        var searxngCalled = false
+        var searxngCalledUrl = ""
         val outcome = WebResearchEngine.searchHybrid(
             query = "offline ai",
             provider = WebSearchProvider.AUTO,
             tavilyApiKey = "",
             customSearchEndpoint = "",
-            searxngExecutor = { _, _, _ -> searxngCalled = true; emptyList() },
+            searxngExecutor = { url, _, _ -> searxngCalledUrl = url; emptyList() },
             tavilyExecutor = { _, _, _, _, _ -> tavilyCalled = true; TavilySearchResponse(emptyList()) },
             ddgExecutor = { _, _, _ -> ddgSample },
         )
         assertFalse(tavilyCalled)
-        assertFalse(searxngCalled)
+        assertEquals(WebResearchEngine.DEFAULT_LOCAL_SEARXNG_URL, searxngCalledUrl)
         assertEquals(WebResearchEngine.PROVIDER_DUCKDUCKGO, outcome.activeProvider)
         assertEquals(ddgSample, outcome.sources)
     }
@@ -282,23 +286,51 @@ class FreeJsReaderAndSearxngV071UnitTest {
     }
 
     @Test
-    fun hybridSearchSearxngOnlySurfacesClearErrorWhenUnconfiguredOrEmpty(): Unit = runBlocking {
+    fun hybridSearchSearxngFallsBackSeamlesslyToDuckDuckGoWhenUnconfiguredOrOffline(): Unit = runBlocking {
+        val ddgSample = listOf(
+            WebSource(1, "DDG Fallback", "https://example.org/ddg", "example.org", "DDG hit", "", WebResearchEngine.PROVIDER_DUCKDUCKGO),
+        )
+        val localSxSample = listOf(
+            WebSource(1, "Local SearXNG", "https://example.org/local-sx", "example.org", "Local hit", "", WebResearchEngine.PROVIDER_SEARXNG),
+        )
+
+        // 1. Blank URL + live local SearXNG -> automatically uses http://127.0.0.1:8888 with zero config!
+        val localUp = WebResearchEngine.searchHybrid(
+            query = "hexagon",
+            provider = WebSearchProvider.SEARXNG,
+            customSearchEndpoint = "",
+            searxngExecutor = { url, _, _ ->
+                if (url == WebResearchEngine.DEFAULT_LOCAL_SEARXNG_URL) localSxSample else emptyList()
+            },
+            ddgExecutor = { _, _, _ -> ddgSample },
+        )
+        assertEquals(WebResearchEngine.PROVIDER_SEARXNG, localUp.activeProvider)
+        assertEquals(localSxSample, localUp.sources)
+        assertEquals("", localUp.errorMessage)
+
+        // 2. Blank URL + offline local SearXNG -> seamlessly falls back to DuckDuckGo (NEVER dead-ends!)
         val missing = WebResearchEngine.searchHybrid(
             query = "hexagon",
             provider = WebSearchProvider.SEARXNG,
             customSearchEndpoint = "",
+            searxngExecutor = { _, _, _ -> emptyList() },
+            ddgExecutor = { _, _, _ -> ddgSample },
         )
-        assertTrue(missing.sources.isEmpty())
-        assertTrue(missing.errorMessage.contains("SearXNG", ignoreCase = true))
+        assertEquals(WebResearchEngine.PROVIDER_DUCKDUCKGO, missing.activeProvider)
+        assertEquals(ddgSample, missing.sources)
+        assertEquals("", missing.errorMessage)
 
+        // 3. Valid custom HTTPS URL returning empty -> seamlessly falls back to DuckDuckGo!
         val emptyResp = WebResearchEngine.searchHybrid(
             query = "hexagon",
             provider = WebSearchProvider.SEARXNG,
             customSearchEndpoint = "https://search.example.org",
             searxngExecutor = { _, _, _ -> emptyList() },
+            ddgExecutor = { _, _, _ -> ddgSample },
         )
-        assertTrue(emptyResp.sources.isEmpty())
-        assertTrue(emptyResp.errorMessage.contains("JSON", ignoreCase = true))
+        assertEquals(WebResearchEngine.PROVIDER_DUCKDUCKGO, emptyResp.activeProvider)
+        assertEquals(ddgSample, emptyResp.sources)
+        assertEquals("", emptyResp.errorMessage)
     }
 
     @Test

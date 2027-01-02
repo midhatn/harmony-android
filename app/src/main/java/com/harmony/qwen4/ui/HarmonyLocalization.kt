@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.ui
 
+import androidx.compose.material3.LocalTextStyle
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.unit.LayoutDirection
 import com.harmony.qwen4.data.AgentMode
 import com.harmony.qwen4.data.AppLanguage
 import com.harmony.qwen4.data.FeatureConsentType
@@ -837,7 +845,7 @@ data class AppStrings(
         }
     }
 
-    fun localizeFollowUp(raw: String): String = if (!isArabic) {
+    fun localizeFollowUp(raw: String, forceArabic: Boolean = false): String = if (!isArabic && !forceArabic) {
         raw
     } else {
         when (raw) {
@@ -1115,7 +1123,7 @@ val EnglishStrings = AppStrings(
     privacyPolicyLabel = "Privacy Policy",
     continueLabel = "Continue",
     onboardingTitle = "Harmony v5 Setup",
-    onboardingSubtitle = "Download Harmony V8 Core ($CATALOG_CORE_GIB_LABEL) once to chat offline with Vision, Nuqta Arabic/Uthmani OCR, Canonical Quran verification & bilingual speed boost. Add optional Voice ($CATALOG_VOICE_GIB_LABEL) or Image Generation ($CATALOG_IMAGE_GIB_LABEL) anytime.",
+    onboardingSubtitle = "Download Harmony V8 Core ($CATALOG_CORE_GIB_LABEL) once to chat offline with Vision, Waraqa Arabic/Uthmani OCR, Canonical Quran verification & bilingual speed boost. Add optional Voice ($CATALOG_VOICE_GIB_LABEL) or Image Generation ($CATALOG_IMAGE_GIB_LABEL) anytime.",
     qualityRecommendedTitle = "$CATALOG_ENGRAM_Q4_GB_LABEL Q4 Engram · Default",
     qualityRecommendedBadge = "Recommended · Fastest",
     qualityRecommendedMetric = "99.81% intelligence retention",
@@ -1129,7 +1137,7 @@ val EnglishStrings = AppStrings(
     includedCoreAiChip = "Core AI (Qwen4-35B)",
     includedVisionChip = "Vision (Camera & Photos)",
     includedVoiceChip = "Full-Duplex Voice",
-    includedFastBoostChip = "DFlash2 + Reflex & OCR Pro",
+    includedFastBoostChip = "DFlash2 & Waraqa OCR",
     wifiOnlyLabel = "Download over Wi-Fi only",
     downloadAndStartCta = "Download Core AI ($CATALOG_CORE_GIB_LABEL)",
     downloadAndStart21GbCta = "Download Core AI ($CATALOG_CORE_GIB_LABEL)",
@@ -1454,7 +1462,7 @@ val EnglishStrings = AppStrings(
         pictureToCodeTitle = "Picture → Live Code (HTML/CSS/JS)",
         pictureToCodeSubtitle = "Crops real visual assets into assets/*.png and compiles responsive EN/Arabic RTL HTML5 + CSS + JS with live preview.",
         visualFirstToggleTitle = "Visual-First Prompt → Code",
-        visualFirstToggleSubtitle = "Plan visual direction via Ming-Image before generating responsive web code.",
+        visualFirstToggleSubtitle = "Plan visual direction via Image Studio before generating responsive web code.",
         briefInputLabel = "Optional brief or app description",
         pickUiScreenshotBtn = "Pick Screenshot or Sketch",
         generateVisualFirstBtn = "Generate Visual-First Web UI",
@@ -1474,7 +1482,7 @@ val EnglishStrings = AppStrings(
         workflowsCardTitle = "Cross-Device Workflows (Phone ↔ PC/Mac)",
         workflowsCardSubtitle = "Multi-step resumable workflows across your phone and paired harmony_mcp desktop — always confirms before writing to your computer",
         wfScanToPcTitle = "Scan & Send to PC",
-        wfScanToPcDesc = "Nuqta/Waraqa OCR → Qwen4 bilingual summary → Push Markdown/Slides to paired PC/Mac",
+        wfScanToPcDesc = "Waraqa OCR → Qwen4 bilingual summary → Push Markdown/Slides to paired PC/Mac",
         wfVoiceToActionsTitle = "Voice Note to Action Plan",
         wfVoiceToActionsDesc = "Offline Cohere Transcribe 2.0 → Structured EN/AR action tasks → Push to PC or local Notes",
         wfResearchToDesktopTitle = "Deep Local Research → Desktop Brief",
@@ -1484,7 +1492,7 @@ val EnglishStrings = AppStrings(
         wfConfirmPushBodyPrefix = "Harmony prepared the output below and is ready to push it to",
         wfConfirmPushBtn = "Confirm & Push",
         wfKeepLocalBtn = "Keep Local Only",
-        mcpQuickSetupTitle = "Companion harmony_mcp v1.1.0 Quick Setup",
+        mcpQuickSetupTitle = "Companion harmony_mcp v1.2.2 Quick Setup",
         mcpQuickSetupSubtitle = "Download prebuilt Windows, macOS, or Linux binary from github.com/midhatn/harmony_mcp/releases and run:",
         mcpCopyCmdToastPrefix = "Copied command for",
         fullDuplexBadge = "Full-Duplex Barge-In",
@@ -1513,18 +1521,18 @@ val EnglishStrings = AppStrings(
     webResearchSectionTitle = "Web Research",
     webResearchSectionSubtitle = "100% free, zero-key, instant out of the box — strictly opt-in",
     webResearchToggleTitle = "Web Research (DuckDuckGo + Wikipedia · Free)",
-    webResearchToggleSubtitle = "Search the live web when you tap Search, Deep Research, or Read Link — zero accounts",
+    webResearchToggleSubtitle = "Search the live web automatically via local SearXNG or DuckDuckGo + Wikipedia — zero setup or accounts",
     smartPageReaderTitle = "Smart Page Reader (for modern JS websites · Free)",
     smartPageReaderSubtitle = "Reads modern JavaScript pages as clean Markdown automatically — free, no account needed.",
     advancedSearchProvidersTitle = "Advanced Search Providers (Optional)",
-    advancedSearchProvidersSubtitle = "BYO self-hosted SearXNG URL or optional Tavily key",
+    advancedSearchProvidersSubtitle = "Auto-detects local SearXNG or falls back to DuckDuckGo automatically (custom URL & Tavily optional)",
     searchProviderLabel = "Search Provider",
     providerAutoLabel = "Auto (Recommended)",
     providerSearxngLabel = "SearXNG (Free)",
     providerTavilyLabel = "Tavily",
     providerDuckDuckGoLabel = "DuckDuckGo",
     searxngUrlTitle = "Self-Hosted SearXNG URL (100% Free)",
-    searxngUrlHelper = "Optional custom SearXNG instance URL with JSON enabled (e.g., https://search.example.org)",
+    searxngUrlHelper = "Auto-detects local SearXNG (http://127.0.0.1:8888) or custom HTTPS instance — automatically falls back to DuckDuckGo + Wikipedia.",
     tavilyApiKeyTitle = "Tavily API Key (Optional)",
     tavilyApiKeyHelper = "Optional free key from tavily.com for agentic AI search & Serial Agents — stored hardware-encrypted on device, auto-falls back to DuckDuckGo.",
     tavilyKeySavedPrefix = "Saved securely:",
@@ -1662,11 +1670,11 @@ val ArabicStrings = AppStrings(
     disclosureOffline = "يشغّل هارموني نماذج الذكاء الاصطناعي بخصوصية تامة على هاتفك — يعمل بدون إنترنت افتراضياً دون رفع محادثاتك أو تتبعك.",
     disclosureConsents = "الميزات الاختيارية مثل الكاميرا والصوت وبحث الويب تطلب موافقتك الواضحة أولاً قبل الاستخدام.",
     disclosureAccuracy = "قد تكون إجابات الذكاء الاصطناعي غير دقيقة أحياناً. اضغط على أيقونة الإبلاغ في أي رد لإخفائه محلياً.",
-    disclosureNonAffiliation = "هارموني تطبيق مستقل مفتوح المصدر وليس تابعاً أو معتمداً من Alibaba Cloud أو Qwen أو Qualcomm أو Hugging Face.",
+    disclosureNonAffiliation = "هارموني تطبيق مستقل مفتوح المصدر وليس تابعاً أو معتمداً من \u2066Alibaba Cloud\u2069 أو \u2066Qwen\u2069 أو \u2066Qualcomm\u2069 أو \u2066Hugging Face\u2069\u200F.",
     privacyPolicyLabel = "سياسة الخصوصية",
     continueLabel = "متابعة",
     onboardingTitle = "إعداد هارموني v5",
-    onboardingSubtitle = "حمّل نواة هارموني V8 (\u2066$CATALOG_CORE_GIB_LABEL\u2069) مرة واحدة للمحادثة بدون إنترنت مع الرؤية وقارئ نقطة للمصحف والعربية والتحقق القرآني والمسرّع. أضف حزمة الصوت (\u2066$CATALOG_VOICE_GIB_LABEL\u2069) أو توليد الصور (\u2066$CATALOG_IMAGE_GIB_LABEL\u2069) اختيارياً في أي وقت.",
+    onboardingSubtitle = "حمّل نواة هارموني V8 (\u2066$CATALOG_CORE_GIB_LABEL\u2069) مرة واحدة للمحادثة بدون إنترنت مع الرؤية وقارئ ورقة للمصحف والعربية والتحقق القرآني والمسرّع. أضف حزمة الصوت (\u2066$CATALOG_VOICE_GIB_LABEL\u2069) أو توليد الصور (\u2066$CATALOG_IMAGE_GIB_LABEL\u2069) اختيارياً في أي وقت.",
     qualityRecommendedTitle = "ذاكرة \u2066$CATALOG_ENGRAM_Q4_GB_LABEL\u2069 · الافتراضية",
     qualityRecommendedBadge = "موصى به · الأسرع",
     qualityRecommendedMetric = "احتفاظ بالذكاء \u206699.81%\u2069",
@@ -1680,7 +1688,7 @@ val ArabicStrings = AppStrings(
     includedCoreAiChip = "الذكاء الأساسي (Qwen4-35B)",
     includedVisionChip = "الرؤية والكاميرا",
     includedVoiceChip = "الصوت التفاعلي المباشر",
-    includedFastBoostChip = "التسريع الذكي + Reflex وورقة Pro",
+    includedFastBoostChip = "التسريع الذكي وورقة \u2066OCR\u2069",
     wifiOnlyLabel = "التحميل عبر Wi-Fi فقط",
     downloadAndStartCta = "تحميل الذكاء الأساسي (\u2066$CATALOG_CORE_GIB_LABEL\u2069)",
     downloadAndStart21GbCta = "تحميل الذكاء الأساسي (\u2066$CATALOG_CORE_GIB_LABEL\u2069)",
@@ -2005,7 +2013,7 @@ val ArabicStrings = AppStrings(
         pictureToCodeTitle = "صورة ← كود ويب تفاعلي (\u2066HTML/CSS/JS\u2069)",
         pictureToCodeSubtitle = "يقص الأصول الحقيقية داخل \u2066assets/*.png\u2069 ويولّد \u2066HTML5 + CSS + JS\u2069 متجاوباً يدعم العربية \u2066RTL\u2069 مع معاينة حية.",
         visualFirstToggleTitle = "توليد بصري أولاً (وصف ← كود)",
-        visualFirstToggleSubtitle = "تخطيط التصميم البصري عبر \u2066Ming-Image\u2069 قبل توليد كود الويب المتجاوب.",
+        visualFirstToggleSubtitle = "تخطيط التصميم البصري عبر استوديو الصور قبل توليد كود الويب المتجاوب.",
         briefInputLabel = "وصف اختياري للتطبيق أو الواجهة",
         pickUiScreenshotBtn = "اختيار لقطة شاشة أو رسم أولي",
         generateVisualFirstBtn = "توليد واجهة ويب بصرية",
@@ -2025,7 +2033,7 @@ val ArabicStrings = AppStrings(
         workflowsCardTitle = "مسارات العمل بين الأجهزة (الهاتف ↔ الحاسوب)",
         workflowsCardSubtitle = "مهام متعددة الخطوات قابلة للاستئناف بين هاتفك وحاسوبك المقترن عبر harmony_mcp — تطلب تأكيدك دائماً قبل الكتابة على الحاسوب",
         wfScanToPcTitle = "مسح وإرسال إلى الحاسوب",
-        wfScanToPcDesc = "مسح نقطة/ورقة OCR ← تلخيص Qwen4 ← إرسال ملف Markdown أو الشرائح إلى الحاسوب المقترن",
+        wfScanToPcDesc = "مسح ورقة \u2066OCR\u2069 ← تلخيص Qwen4 ← إرسال ملف Markdown أو الشرائح إلى الحاسوب المقترن",
         wfVoiceToActionsTitle = "مذكرة صوتية إلى خطة عمل",
         wfVoiceToActionsDesc = "تفريغ Cohere Transcribe 2.0 المحلي ← استخراج مهام منظّمة بالعربية/الإنجليزية ← إرسال للحاسوب أو الملاحظات",
         wfResearchToDesktopTitle = "بحث محلي عميق ← تقرير للحاسوب",
@@ -2035,7 +2043,7 @@ val ArabicStrings = AppStrings(
         wfConfirmPushBodyPrefix = "جهّزت هارموني المخرجات التالية وهي جاهزة لإرسالها إلى",
         wfConfirmPushBtn = "تأكيد وإرسال",
         wfKeepLocalBtn = "حفظ محلياً فقط",
-        mcpQuickSetupTitle = "إعداد سريع لرفيق الحاسوب \u2066harmony_mcp v1.1.0\u2069",
+        mcpQuickSetupTitle = "إعداد سريع لرفيق الحاسوب \u2066harmony_mcp v1.2.2\u2069",
         mcpQuickSetupSubtitle = "نزّل الملف الجاهز لأنظمة Windows أو macOS أو Linux من github.com/midhatn/harmony_mcp/releases وشغّله:",
         mcpCopyCmdToastPrefix = "تم نسخ أمر التشغيل لنظام",
         fullDuplexBadge = "مقاطعة فورية",
@@ -2064,18 +2072,18 @@ val ArabicStrings = AppStrings(
     webResearchSectionTitle = "بحث الويب",
     webResearchSectionSubtitle = "مجاني بالكامل بدون مفتاح أو حساب — اختياري بالكامل",
     webResearchToggleTitle = "بحث الويب (\u2066DuckDuckGo + Wikipedia\u2069 · مجاني)",
-    webResearchToggleSubtitle = "ابحث في الويب عند اختيار البحث أو البحث العميق أو قراءة رابط — دون أي حساب",
+    webResearchToggleSubtitle = "يبحث في الويب تلقائياً عبر \u2066SearXNG\u2069 المحلي أو \u2066DuckDuckGo + Wikipedia\u2069 — دون إعداد أو حسابات",
     smartPageReaderTitle = "قارئ الصفحات الذكي للمواقع الحديثة · مجاني",
     smartPageReaderSubtitle = "يقرأ صفحات JavaScript الحديثة بتنسيق واضح تلقائياً — مجاناً ودون حساب.",
     advancedSearchProvidersTitle = "مزوّدو البحث المتقدمون (اختياري)",
-    advancedSearchProvidersSubtitle = "رابط خادم SearXNG الخاص بك أو مفتاح Tavily اختياري",
+    advancedSearchProvidersSubtitle = "يكتشف \u2066SearXNG\u2069 المحلي أو يتبدل تلقائياً إلى \u2066DuckDuckGo\u2069 دون إعداد (الرابط المخصص و \u2066Tavily\u2069 اختياريان)",
     searchProviderLabel = "مزوّد البحث",
     providerAutoLabel = "تلقائي (موصى به)",
     providerSearxngLabel = "SearXNG (مجاني)",
     providerTavilyLabel = "Tavily",
     providerDuckDuckGoLabel = "DuckDuckGo",
     searxngUrlTitle = "رابط خادم SearXNG الخاص (مجاني 100%)",
-    searxngUrlHelper = "رابط اختياري لخادم SearXNG مفعّل به JSON (مثل https://search.example.org)",
+    searxngUrlHelper = "يكتشف \u2066SearXNG\u2069 المحلي (\u2066http://127.0.0.1:8888\u2069) أو رابط \u2066https://\u2069 مخصص تلقائياً — ويتبدل بسلاسة إلى \u2066DuckDuckGo + Wikipedia\u2069.",
     tavilyApiKeyTitle = "مفتاح Tavily API (اختياري)",
     tavilyApiKeyHelper = "مفتاح مجاني اختياري من tavily.com لبحث الذكاء الاصطناعي والوكلاء — يُحفظ مشفراً بالعتاد على جهازك مع التبديل التلقائي إلى DuckDuckGo.",
     tavilyKeySavedPrefix = "محفوظ بأمان:",
@@ -2207,9 +2215,9 @@ fun AppStrings.linesCountLabel(count: Int): String =
 // Simplified 3-Option Download UX (1. Harmony V8 Core Required, 2. Voice Pack Optional, 3. Image Generation Optional)
 val AppStrings.packCoreTitle: String get() = if (isArabic) "نواة هارموني V8" else "Harmony V8 Core"
 val AppStrings.packCoreSubtitle: String get() = if (isArabic) {
-    "النموذج اللغوي وذاكرة Engram والرؤية وقارئ نقطة للمصحف والعربية والتحقق القرآني والمسرّع — كل ما تحتاجه للمحادثة بدون إنترنت."
+    "النموذج اللغوي وذاكرة \u2066Engram\u2069 والرؤية وقارئ ورقة (\u200F\u2066Waraqa\u2069) للمصحف والعربية والتحقق القرآني والمسرّع — كل ما تحتاجه للمحادثة بدون إنترنت."
 } else {
-    "LLM, Engram memory, Vision, Nuqta Arabic/Uthmani OCR, Quran verifier & bilingual speed booster — everything needed offline."
+    "LLM, Engram memory, Vision, Waraqa Arabic/Uthmani OCR, Quran verifier & bilingual speed booster — everything needed offline."
 }
 val AppStrings.packImageTitle: String get() = if (isArabic) "توليد الصور" else "Image Generation"
 val AppStrings.packImageSubtitle: String get() = if (isArabic) {
@@ -2219,7 +2227,7 @@ val AppStrings.packImageSubtitle: String get() = if (isArabic) {
 }
 val AppStrings.packVoiceTitle: String get() = if (isArabic) "حزمة الصوت" else "Voice Pack"
 val AppStrings.packVoiceSubtitle: String get() = if (isArabic) {
-    "محادثة صوتية فورية وتسميع القرآن الحي بدون إنترنت (\u2066Cohere Transcribe 2.0 Nano\u2069 و \u2066Smart Turn v3.2\u2069 و \u2066Tilawa v3.2.0\u2069 ونطق أندرويد المحلي)."
+    "محادثة صوتية فورية وتسميع القرآن الحي بدون إنترنت (\u200F\u2066Cohere Transcribe 2.0 Nano\u2069 و \u2066Smart Turn v3.2\u2069 و \u2066Tilawa v3.2.0\u2069 ونطق أندرويد المحلي)."
 } else {
     "Offline full-duplex voice & live Quran Hifz (Cohere Transcribe 2.0 Nano ASR, Smart Turn v3.2, Tilawa v3.2.0 & Android native offline TTS)."
 }
@@ -3060,7 +3068,7 @@ fun AppStrings.copiedItemToast(label: String): String = if (isArabic) {
 // Developer Options & Hardware Diagnostics Localization (complete EN + AR parity)
 val AppStrings.devSearxngClearedToast: String get() = if (isArabic) "تم مسح رابط \u2066SearXNG\u2069" else "SearXNG URL cleared"
 val AppStrings.devSearxngSavedToast: String get() = if (isArabic) "تم حفظ رابط \u2066SearXNG\u2069" else "SearXNG URL saved"
-val AppStrings.devSearxngInvalidToast: String get() = if (isArabic) "أدخل رابط \u2066http://\u2069 أو \u2066https://\u2069 صالحاً لـ \u2066SearXNG\u2069" else "Enter a valid http:// or https:// SearXNG URL"
+val AppStrings.devSearxngInvalidToast: String get() = if (isArabic) "أدخل رابط \u2066https://\u2069 صالحاً أو \u2066http://127.0.0.1:8888\u2069 محلياً لـ \u2066SearXNG\u2069" else "Enter a valid https:// URL or local http://127.0.0.1:8888 SearXNG URL"
 val AppStrings.devTavilySavedToast: String get() = if (isArabic) "تم حفظ مفتاح \u2066Tavily\u2069 بأمان" else "Tavily key saved securely"
 val AppStrings.devTavilySaveFailedToast: String get() = if (isArabic) "تعذّر حفظ المفتاح بأمان" else "Could not store key securely"
 val AppStrings.devTavilyClearedToast: String get() = if (isArabic) "تم مسح مفتاح \u2066Tavily\u2069" else "Tavily key cleared"
@@ -3449,7 +3457,7 @@ fun AppStrings.bannerOverflowPillDesc(extraCount: Int): String = if (isArabic) {
 } else {
     "Show $extraCount more notices"
 }
-val AppStrings.devOpsSearchPlaceholder: String get() = if (isArabic) "البحث في خيارات المطوّرين (تشكيل، ذاكرة، منفذ، MCP…)" else "Search Developer Options (NPU, MCP, port, memory, voice…)"
+val AppStrings.devOpsSearchPlaceholder: String get() = if (isArabic) "بحث خيارات المطوّر (تشكيل، منفذ، MCP…)" else "Search Dev Options (NPU, MCP, port…)"
 val AppStrings.devOpsSearchClearDesc: String get() = if (isArabic) "مسح البحث" else "Clear search"
 val AppStrings.devOpsSearchEmptyTitle: String get() = if (isArabic) "لا توجد إعدادات مطابقة لبحثك" else "No matching developer options"
 val AppStrings.devOpsSearchResetBtn: String get() = if (isArabic) "إظهار جميع الخيارات" else "Show all options"
@@ -3837,4 +3845,126 @@ val AppStrings.liveBrowserVoiceHintBanner: String get() = if (isArabic) {
     "قل «توقف» أو «تحكم» أو «أكمل» أو وجّه الوكيل بصوتك."
 } else {
     "Say \"Stop\", \"Pause\", \"Resume\", or speak a new goal anytime."
+}
+
+private val DYNAMIC_BIDI_FENCED_CODE_RE = Regex("```[\\s\\S]*?```")
+
+/**
+ * Unicode UAX #9 first-strong BiDi character direction detector for text inputs and chat bubbles:
+ * skips leading whitespace, digits (`0-9`, `٠-٩`), punctuation, and neutral symbols, returning
+ * `true` iff the first strong directional code point is RTL (Arabic/Hebrew/etc.).
+ */
+internal fun containsFirstStrongRtl(text: CharSequence): Boolean {
+    var i = 0
+    val len = text.length
+    while (i < len) {
+        val cp = Character.codePointAt(text, i)
+        when (Character.getDirectionality(cp)) {
+            Character.DIRECTIONALITY_RIGHT_TO_LEFT,
+            Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC,
+            Character.DIRECTIONALITY_RIGHT_TO_LEFT_EMBEDDING,
+            Character.DIRECTIONALITY_RIGHT_TO_LEFT_OVERRIDE,
+            -> return true
+            Character.DIRECTIONALITY_LEFT_TO_RIGHT,
+            Character.DIRECTIONALITY_LEFT_TO_RIGHT_EMBEDDING,
+            Character.DIRECTIONALITY_LEFT_TO_RIGHT_OVERRIDE,
+            -> return false
+        }
+        i += Character.charCount(cp)
+    }
+    return false
+}
+
+/**
+ * Resolves dynamic [LayoutDirection] for a live text field:
+ * - First strong RTL char -> [LayoutDirection.Rtl]
+ * - First strong LTR char -> [LayoutDirection.Ltr]
+ * - Empty or neutral-only text (e.g. blank, digits, punctuation) -> [fallback] (outer UI direction)
+ */
+internal fun resolveDynamicInputLayoutDirection(
+    text: CharSequence,
+    fallback: LayoutDirection,
+): LayoutDirection {
+    var i = 0
+    val len = text.length
+    while (i < len) {
+        val cp = Character.codePointAt(text, i)
+        when (Character.getDirectionality(cp)) {
+            Character.DIRECTIONALITY_RIGHT_TO_LEFT,
+            Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC,
+            Character.DIRECTIONALITY_RIGHT_TO_LEFT_EMBEDDING,
+            Character.DIRECTIONALITY_RIGHT_TO_LEFT_OVERRIDE,
+            -> return LayoutDirection.Rtl
+            Character.DIRECTIONALITY_LEFT_TO_RIGHT,
+            Character.DIRECTIONALITY_LEFT_TO_RIGHT_EMBEDDING,
+            Character.DIRECTIONALITY_LEFT_TO_RIGHT_OVERRIDE,
+            -> return LayoutDirection.Ltr
+        }
+        i += Character.charCount(cp)
+    }
+    return fallback
+}
+
+/**
+ * Returns `true` when [text] is Arabic prose (starts with a strong RTL character outside fenced
+ * code blocks, or contains at least 4 Arabic letters with Arabic letters >= Latin letters outside
+ * fenced code blocks). Drives Arabic follow-up chips even when the app UI is in English.
+ */
+internal fun isArabicContent(text: CharSequence): Boolean {
+    if (text.isBlank()) return false
+    val prose = DYNAMIC_BIDI_FENCED_CODE_RE.replace(text, " ")
+    if (containsFirstStrongRtl(prose)) return true
+    var arabicLetters = 0
+    var latinLetters = 0
+    var i = 0
+    val len = prose.length
+    while (i < len) {
+        val cp = Character.codePointAt(prose, i)
+        if (Character.getDirectionality(cp) == Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC &&
+            Character.isLetter(cp)
+        ) {
+            arabicLetters++
+        } else if (cp in 'A'.code..'Z'.code || cp in 'a'.code..'z'.code) {
+            latinLetters++
+        }
+        i += Character.charCount(cp)
+    }
+    return arabicLetters >= 4 && arabicLetters >= latinLetters
+}
+
+internal fun resolveFollowUpPreferArabic(
+    isArabicUi: Boolean,
+    assistantContent: String,
+    previousUserContent: String = "",
+): Boolean = isArabicUi || isArabicContent(assistantContent) || isArabicContent(previousUserContent)
+
+internal fun dynamicTextStyleForDirection(
+    baseStyle: TextStyle,
+    direction: LayoutDirection,
+): TextStyle = baseStyle.copy(
+    textDirection = if (direction == LayoutDirection.Rtl) TextDirection.Rtl else TextDirection.Ltr,
+    textAlign = TextAlign.Start,
+)
+
+@Composable
+internal fun dynamicInputTextStyle(
+    direction: LayoutDirection,
+    baseStyle: TextStyle = LocalTextStyle.current,
+): TextStyle = dynamicTextStyleForDirection(baseStyle, direction)
+
+/**
+ * Wraps user-facing Compose text inputs so typing Arabic immediately switches BOTH
+ * [LocalLayoutDirection] and `TextStyle(textDirection = Rtl, textAlign = Start)` to true RTL
+ * even in English app UI, while cleanly inheriting the outer layout direction when empty.
+ */
+@Composable
+internal fun DynamicBidiInputScope(
+    text: CharSequence,
+    content: @Composable (resolvedDirection: LayoutDirection) -> Unit,
+) {
+    val outerDir = LocalLayoutDirection.current
+    val resolvedDir = resolveDynamicInputLayoutDirection(text, fallback = outerDir)
+    CompositionLocalProvider(LocalLayoutDirection provides resolvedDir) {
+        content(resolvedDir)
+    }
 }

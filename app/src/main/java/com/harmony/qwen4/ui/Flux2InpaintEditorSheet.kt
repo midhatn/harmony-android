@@ -514,15 +514,18 @@ fun Flux2InpaintEditorDialog(
                     }
 
                     // Edit prompt field
-                    OutlinedTextField(
-                        value = editPrompt,
-                        onValueChange = { editPrompt = it },
-                        label = { Text(ig.flux2InpaintPromptLabel) },
-                        placeholder = { Text(ig.flux2InpaintPromptHint) },
-                        minLines = 2,
-                        maxLines = 3,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    DynamicBidiInputScope(editPrompt) { inputDir ->
+                        OutlinedTextField(
+                            value = editPrompt,
+                            onValueChange = { editPrompt = it },
+                            textStyle = dynamicInputTextStyle(inputDir),
+                            label = { Text(ig.flux2InpaintPromptLabel) },
+                            placeholder = { Text(ig.flux2InpaintPromptHint) },
+                            minLines = 2,
+                            maxLines = 3,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 

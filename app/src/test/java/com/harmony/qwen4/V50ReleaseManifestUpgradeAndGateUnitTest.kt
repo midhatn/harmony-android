@@ -1,10 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4
 
+import androidx.compose.ui.unit.LayoutDirection
 import com.harmony.qwen4.data.HarmonyPreferences
+import com.harmony.qwen4.data.ImageOrchestrator
+import com.harmony.qwen4.data.SlashCommand
+import com.harmony.qwen4.data.WebResearchEngine
+import com.harmony.qwen4.data.WebSearchProvider
 import com.harmony.qwen4.engine.AceGspVerifier
+import com.harmony.qwen4.engine.AgentStage
+import com.harmony.qwen4.engine.DeviceMemoryTierPolicy
+import com.harmony.qwen4.engine.HardwareLeaseScheduler
 import com.harmony.qwen4.engine.HarmonyEngineService
 import com.harmony.qwen4.engine.MoeCacheMode
+import com.harmony.qwen4.image.Flux2InpaintCanvasPlanner
 import com.harmony.qwen4.models.HarmonyBinaryValidator
 import com.harmony.qwen4.models.HarmonyPackCatalog
 import com.harmony.qwen4.models.HarmonyPackId
@@ -18,6 +27,18 @@ import com.harmony.qwen4.models.ModelRole
 import com.harmony.qwen4.models.ModelTransferJobService
 import com.harmony.qwen4.models.StoragePreflight
 import com.harmony.qwen4.models.V4ToV5UpgradeStrategy
+import com.harmony.qwen4.ui.ArabicStrings
+import com.harmony.qwen4.ui.EnglishStrings
+import com.harmony.qwen4.ui.containsFirstStrongRtl
+import com.harmony.qwen4.ui.devSearxngInvalidToast
+import com.harmony.qwen4.ui.isArabicContent
+import com.harmony.qwen4.ui.packCoreSubtitle
+import com.harmony.qwen4.ui.packVoiceSubtitle
+import com.harmony.qwen4.ui.resolveDynamicInputLayoutDirection
+import com.harmony.qwen4.ui.resolveFollowUpPreferArabic
+import com.harmony.qwen4.ui.resolveImagePromptDraftingPolicy
+import com.harmony.qwen4.ui.sanitizeManifestNotice
+import okhttp3.OkHttpClient
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -25,11 +46,17 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.BufferedReader
 import java.io.File
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class V50ReleaseManifestUpgradeAndGateUnitTest {
 
@@ -868,6 +895,529 @@ class V50ReleaseManifestUpgradeAndGateUnitTest {
             }
         } finally {
             tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun manifestRedirectAllowlistAllowsHfCdnAndBlocksDowngradeSpoofAndSsrf() {
+        // Real Hugging Face 307 / CDN redirect targets must pass (incl. verbatim live resolve-cache query)
+        assertTrue(
+            ModelRepository.isAllowedManifestRedirectUrl(
+                "https://huggingface.co/api/resolve-cache/models/MidhatN/Harmony-v5/94a316646e509c1eacdfaefabb1ca871c3f1b272/manifest.json?%2FMidhatN%2FHarmony-v5%2Fresolve%2Fmain%2Fmanifest.json=&etag=%225ef7080ab1fd96f68a7b675fd5cabc0ac8884f0d%22",
+            ),
+        )
+        assertTrue(
+            ModelRepository.isAllowedManifestRedirectUrl(
+                "https://cas-bridge.xethub.hf.co/xet-bridge-us/manifest.json",
+            ),
+        )
+        assertTrue(
+            ModelRepository.isAllowedManifestRedirectUrl(
+                "https://cdn-lfs-us-1.hf.co/repos/MidhatN/Harmony-v5/manifest.json",
+            ),
+        )
+        assertTrue(
+            ModelRepository.isAllowedManifestRedirectUrl(
+                "https://cdn-lfs.huggingface.co/repos/MidhatN/Harmony-v5/manifest.json",
+            ),
+        )
+        assertTrue(
+            ModelRepository.isAllowedManifestRedirectUrl(
+                "https://hf-mirror.com/MidhatN/Harmony-v5/resolve/main/manifest.json",
+            ),
+        )
+
+        // Unsafe / SSRF / cleartext / spoofed redirect targets must fail closed
+        assertFalse(
+            ModelRepository.isAllowedManifestRedirectUrl(
+                "http://huggingface.co/MidhatN/Harmony-v5/resolve/main/manifest.json",
+            ),
+        )
+        assertFalse(
+            ModelRepository.isAllowedManifestRedirectUrl(
+                "https://huggingface.co.evil.example/manifest.json",
+            ),
+        )
+        assertFalse(
+            ModelRepository.isAllowedManifestRedirectUrl(
+                "https://huggingface.co./MidhatN/Harmony-v5/resolve/main/manifest.json",
+            ),
+        )
+        assertFalse(
+            ModelRepository.isAllowedManifestRedirectUrl(
+                "https://evil.example/manifest.json",
+            ),
+        )
+        assertFalse(
+            ModelRepository.isAllowedManifestRedirectUrl(
+                "https://127.0.0.1/manifest.json",
+            ),
+        )
+        assertFalse(
+            ModelRepository.isAllowedManifestRedirectUrl(
+                "https://169.254.169.254/latest/meta-data/",
+            ),
+        )
+        assertFalse(
+            ModelRepository.isAllowedManifestRedirectUrl(
+                "https://10.1.2.3/manifest.json",
+            ),
+        )
+        assertFalse(
+            ModelRepository.isAllowedManifestRedirectUrl(
+                "https://user:pass@huggingface.co/manifest.json",
+            ),
+        )
+    }
+
+    @Test
+    fun manifestFetcherFollowsHttp307RedirectChainTo200AndRejectsExcessiveHops() {
+        val manifestBody = """
+            {
+              "schema": "harmony_v5_manifest_v2",
+              "repository": "MidhatN/Harmony-v5",
+              "files": [
+                {
+                  "id": "trunk_v50_202bpw",
+                  "filename": "${ModelCatalog.V50_TRUNK_RELPATH}",
+                  "role": "trunk",
+                  "pack": "core",
+                  "size_bytes": ${ModelCatalog.V50_TRUNK_SIZE_BYTES},
+                  "sha256": "${ModelCatalog.V50_TRUNK_SHA256}"
+                }
+              ]
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val running = AtomicBoolean(true)
+        val serverThread = Thread {
+            while (running.get()) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                try {
+                    sock.soTimeout = 3_000
+                    val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.ISO_8859_1))
+                    val reqLine = reader.readLine().orEmpty()
+                    while (true) {
+                        val hdr = reader.readLine()
+                        if (hdr.isNullOrEmpty()) break
+                    }
+                    val reqPath = reqLine.split(' ').getOrNull(1).orEmpty()
+                    val out = sock.getOutputStream()
+                    val responseBytes: ByteArray = when {
+                        reqPath.startsWith("/MidhatN/Harmony-v5/resolve/main/manifest.json") ->
+                            (
+                                "HTTP/1.1 307 Temporary Redirect\r\n" +
+                                    "Location: /api/resolve-cache/models/MidhatN/Harmony-v5/rev1/manifest.json?etag=test\r\n" +
+                                    "Content-Length: 0\r\nConnection: close\r\n\r\n"
+                                ).toByteArray(Charsets.ISO_8859_1)
+                        reqPath.startsWith("/api/resolve-cache/models/MidhatN/Harmony-v5/rev1/manifest.json") ->
+                            (
+                                "HTTP/1.1 302 Found\r\n" +
+                                    "Location: /cdn/final/manifest.json\r\n" +
+                                    "Content-Length: 0\r\nConnection: close\r\n\r\n"
+                                ).toByteArray(Charsets.ISO_8859_1)
+                        reqPath.startsWith("/cdn/final/manifest.json") ->
+                            (
+                                "HTTP/1.1 200 OK\r\n" +
+                                    "Content-Type: application/json\r\n" +
+                                    "Content-Length: ${manifestBody.size}\r\nConnection: close\r\n\r\n"
+                                ).toByteArray(Charsets.ISO_8859_1) + manifestBody
+                        reqPath.startsWith("/loop") ->
+                            (
+                                "HTTP/1.1 307 Temporary Redirect\r\n" +
+                                    "Location: /loop\r\n" +
+                                    "Content-Length: 0\r\nConnection: close\r\n\r\n"
+                                ).toByteArray(Charsets.ISO_8859_1)
+                        reqPath.startsWith("/unsafe-redirect") ->
+                            (
+                                "HTTP/1.1 307 Temporary Redirect\r\n" +
+                                    "Location: https://evil.example/manifest.json\r\n" +
+                                    "Content-Length: 0\r\nConnection: close\r\n\r\n"
+                                ).toByteArray(Charsets.ISO_8859_1)
+                        else ->
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .toByteArray(Charsets.ISO_8859_1)
+                    }
+                    out.write(responseBytes)
+                    out.flush()
+                } catch (_: Throwable) {
+                } finally {
+                    runCatching { sock.close() }
+                }
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+        try {
+            val port = server.localPort
+            val client = OkHttpClient.Builder()
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(5, TimeUnit.SECONDS)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build()
+
+            val (code, body) = ModelRepository.fetchManifestBodyWithValidatedRedirects(
+                client = client,
+                initialUrl = "http://127.0.0.1:$port/MidhatN/Harmony-v5/resolve/main/manifest.json",
+                allowLoopback = true,
+            )
+            assertEquals(200, code)
+            assertNotNull(body)
+            val parsed = ModelCatalog.parseManifestJson(body!!, fallbackHfRepoId = ModelCatalog.HF_V5_REPO_ID)
+            assertEquals(1, parsed.size)
+            assertEquals(ModelCatalog.V50_TRUNK_FILENAME, parsed[0].filename)
+            assertEquals(ModelCatalog.HF_V5_REPO_ID, parsed[0].hfRepoId)
+
+            val (loopCode, loopBody) = ModelRepository.fetchManifestBodyWithValidatedRedirects(
+                client = client,
+                initialUrl = "http://127.0.0.1:$port/loop",
+                allowLoopback = true,
+            )
+            assertEquals(307, loopCode)
+            assertNull(loopBody)
+
+            val (unsafeCode, unsafeBody) = ModelRepository.fetchManifestBodyWithValidatedRedirects(
+                client = client,
+                initialUrl = "http://127.0.0.1:$port/unsafe-redirect",
+                allowLoopback = true,
+            )
+            assertEquals(-1, unsafeCode)
+            assertNull(unsafeBody)
+        } finally {
+            running.set(false)
+            runCatching { server.close() }
+            runCatching { serverThread.join(1_000) }
+        }
+    }
+
+    @Test
+    fun consumerUiStringsHaveZeroStalePurgedModelNames() {
+        val enStrings = listOf(
+            EnglishStrings.packCoreSubtitle,
+            EnglishStrings.onboardingSubtitle,
+            EnglishStrings.includedFastBoostChip,
+            EnglishStrings.audioWorkflow.wfScanToPcDesc,
+            EnglishStrings.studio.visualFirstToggleSubtitle,
+        )
+        val arStrings = listOf(
+            ArabicStrings.packCoreSubtitle,
+            ArabicStrings.onboardingSubtitle,
+            ArabicStrings.includedFastBoostChip,
+            ArabicStrings.audioWorkflow.wfScanToPcDesc,
+            ArabicStrings.studio.visualFirstToggleSubtitle,
+        )
+        val bannedEn = listOf("Nuqta", "Supertonic", "Reflex", "YuNet", "BigScience", "RAIL-M", "Ming-Image")
+        for (s in enStrings) {
+            for (bad in bannedEn) {
+                assertFalse("Stale '$bad' found in EN UI string: $s", s.contains(bad, ignoreCase = true))
+            }
+        }
+        val bannedAr = listOf("نقطة", "سوبرتونيك", "Supertonic", "Reflex", "YuNet", "BigScience", "RAIL-M", "Ming-Image")
+        for (s in arStrings) {
+            for (bad in bannedAr) {
+                assertFalse("Stale '$bad' found in AR UI string: $s", s.contains(bad, ignoreCase = true))
+            }
+        }
+        assertTrue(EnglishStrings.packCoreSubtitle.contains("Waraqa Arabic/Uthmani OCR"))
+        assertTrue(ArabicStrings.packCoreSubtitle.contains("ورقة"))
+        assertTrue(EnglishStrings.onboardingSubtitle.contains("Waraqa Arabic/Uthmani OCR"))
+        assertTrue(ArabicStrings.onboardingSubtitle.contains("ورقة"))
+
+        // B7/B9: SearXNG invalid URL toast reflects https:// + local http://127.0.0.1:8888 (never Play-sensitive Termux copy)
+        assertTrue(EnglishStrings.devSearxngInvalidToast.contains("https://"))
+        assertTrue(EnglishStrings.devSearxngInvalidToast.contains("http://127.0.0.1:8888"))
+        assertTrue(ArabicStrings.devSearxngInvalidToast.contains("https://"))
+        assertTrue(ArabicStrings.devSearxngInvalidToast.contains("http://127.0.0.1:8888"))
+        for (copy in listOf(
+            EnglishStrings.devSearxngInvalidToast,
+            ArabicStrings.devSearxngInvalidToast,
+            EnglishStrings.searxngUrlHelper,
+            ArabicStrings.searxngUrlHelper,
+            EnglishStrings.webResearchToggleSubtitle,
+            ArabicStrings.webResearchToggleSubtitle,
+            EnglishStrings.advancedSearchProvidersSubtitle,
+            ArabicStrings.advancedSearchProvidersSubtitle,
+        )) {
+            assertFalse("Play-neutral copy must not mention Termux: $copy", copy.contains("Termux", ignoreCase = true))
+            assertFalse("Play-neutral copy must not mention F-Droid: $copy", copy.contains("F-Droid", ignoreCase = true))
+        }
+
+        // B10/B11: Arabic Models & Storage copy, localized manifest fallback notice, and concise /hifz EN subtitle
+        assertTrue(ArabicStrings.packCoreSubtitle.contains("ورقة"))
+        assertTrue(ArabicStrings.packCoreSubtitle.contains("Waraqa"))
+        assertTrue(ArabicStrings.packVoiceSubtitle.contains("(\u200F\u2066Cohere"))
+        assertTrue(ArabicStrings.disclosureNonAffiliation.contains("\u2066Hugging Face\u2069\u200F."))
+        assertEquals("Live offline Quran recitation & Hifz check", SlashCommand.HIFZ.subtitle)
+        val localizedAr307 = sanitizeManifestNotice("Manifest HTTP 307; using built-in catalog.", isArabic = true)
+        assertFalse("Arabic manifest notice must not leak raw English: $localizedAr307", localizedAr307.contains("using built-in catalog"))
+        assertTrue(localizedAr307.contains("HTTP 307"))
+    }
+
+    @Test
+    fun searxngLocalLoopbackHtmlFallbackAndEnginePortProtection() {
+        // 1. Safe local loopback SearXNG validation vs strict :engine (8080) & SSRF blocking
+        assertTrue(WebResearchEngine.isSafeLocalLoopbackSearxngUrl("http://127.0.0.1:8888"))
+        assertTrue(WebResearchEngine.isSafeLocalLoopbackSearxngUrl("http://localhost:8888"))
+        assertFalse(WebResearchEngine.isSafeLocalLoopbackSearxngUrl("http://127.0.0.1:8080"))
+        assertFalse(WebResearchEngine.isSafeLocalLoopbackSearxngUrl("http://localhost:8080"))
+        assertFalse(WebResearchEngine.isSafeLocalLoopbackSearxngUrl("http://10.20.30.40:8888"))
+        assertFalse(WebResearchEngine.isSafeLocalLoopbackSearxngUrl("http://169.254.169.254:8888"))
+        assertFalse(WebResearchEngine.isSafeLocalLoopbackSearxngUrl("http://0.0.0.0:8888"))
+        assertFalse(WebResearchEngine.isSafeLocalLoopbackSearxngUrl("http://127.0.0.1:8888", blockedEnginePort = 8888))
+
+        // 2. Stock SearXNG HTML <article class="result"> parser (EN + AR + strict SSRF filter on results!)
+        val stockSearxngHtml = """
+            <html><body><div id="urls">
+              <article class="result result-default category-general">
+                <h3><a href="https://en.wikipedia.org/wiki/Snapdragon">Snapdragon <b>8 Elite</b></a></h3>
+                <p class="content">Qualcomm flagship mobile SoC with Hexagon NPU.</p>
+              </article>
+              <article class="result result-default category-general">
+                <h3><a href="http://127.0.0.1:8080/v1/models">Blocked Loopback Result</a></h3>
+                <p class="content">Must never leak into sources.</p>
+              </article>
+              <article class="result result-default category-general">
+                <h3><a href="https://ar.wikipedia.org/wiki/%D8%A7%D9%84%D8%B1%D9%8A%D8%A7%D8%B6">الرياض — ويكيبيديا</a></h3>
+                <p class="content">عاصمة المملكة العربية السعودية وأكبر مدنها.</p>
+              </article>
+            </div></body></html>
+        """.trimIndent()
+        val htmlHits = WebResearchEngine.parseSearxngHtml(stockSearxngHtml, maxResults = 5)
+        assertEquals(2, htmlHits.size)
+        assertEquals("https://en.wikipedia.org/wiki/Snapdragon", htmlHits[0].url)
+        assertEquals("Snapdragon 8 Elite", htmlHits[0].title)
+        assertTrue(htmlHits[0].snippet.contains("Hexagon NPU"))
+        assertEquals("https://ar.wikipedia.org/wiki/%D8%A7%D9%84%D8%B1%D9%8A%D8%A7%D8%B6", htmlHits[1].url)
+        assertEquals("الرياض — ويكيبيديا", htmlHits[1].title)
+        assertTrue(htmlHits[1].snippet.contains("المملكة العربية السعودية"))
+
+        // 3. End-to-end loopback stock SearXNG stub: 403 on format=json -> automatic HTML fallback -> 200 parsed!
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val running = AtomicBoolean(true)
+        val htmlBytes = stockSearxngHtml.toByteArray(Charsets.UTF_8)
+        val srvThread = Thread {
+            while (running.get()) {
+                val sock = runCatching { server.accept() }.getOrNull() ?: break
+                try {
+                    sock.soTimeout = 3_000
+                    val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.ISO_8859_1))
+                    val reqLine = reader.readLine().orEmpty()
+                    while (true) {
+                        val hdr = reader.readLine()
+                        if (hdr.isNullOrEmpty()) break
+                    }
+                    val reqPath = reqLine.split(' ').getOrNull(1).orEmpty()
+                    val out = sock.getOutputStream()
+                    if (reqPath.contains("format=json")) {
+                        out.write(
+                            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .toByteArray(Charsets.ISO_8859_1),
+                        )
+                    } else {
+                        val headers = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n" +
+                            "Content-Length: ${htmlBytes.size}\r\nConnection: close\r\n\r\n"
+                        out.write(headers.toByteArray(Charsets.ISO_8859_1))
+                        out.write(htmlBytes)
+                    }
+                    out.flush()
+                } catch (_: Throwable) {
+                } finally {
+                    runCatching { sock.close() }
+                }
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+        try {
+            val localUrl = "http://127.0.0.1:${server.localPort}"
+            kotlinx.coroutines.runBlocking {
+                assertTrue(WebResearchEngine.probeLocalSearxngReachable(localUrl))
+                val results = WebResearchEngine.searchSearxng(localUrl, "Snapdragon")
+                assertEquals(2, results.size)
+                assertEquals("https://en.wikipedia.org/wiki/Snapdragon", results[0].url)
+
+                // Zero-config searchHybrid uses live local SearXNG automatically
+                val outcome = WebResearchEngine.searchHybrid(
+                    query = "Snapdragon",
+                    provider = WebSearchProvider.AUTO,
+                    customSearchEndpoint = "",
+                    localSearxngUrl = localUrl,
+                    ddgExecutor = { _, _, _ -> emptyList() },
+                )
+                assertEquals(WebResearchEngine.PROVIDER_SEARXNG, outcome.activeProvider)
+                assertEquals(2, outcome.sources.size)
+            }
+        } finally {
+            running.set(false)
+            runCatching { server.close() }
+            runCatching { srvThread.join(1_000) }
+        }
+    }
+
+    @Test
+    fun flux2SkipsLegacyMingPromptEnhancerAndPromptDraftingByDefault() {
+        // Standard FLUX.2 prompt: even with mingPromptEnhanceSetting=true and NPU running, NEVER run Ming Figma-JSON!
+        val flux2Default = resolveImagePromptDraftingPolicy(
+            packId = "flux2_klein_4b",
+            isLocalNpuRunning = true,
+            isPhotoEdit = false,
+            isMingRiggingRun = false,
+            expectedArabicText = "",
+            mingPromptEnhanceSetting = true,
+        )
+        assertFalse("FLUX.2 must skip prompt_architect drafting on normal prompts", flux2Default.includePromptDrafting)
+        assertFalse("FLUX.2 must NEVER invoke legacy Ming Figma-JSON enhancer", flux2Default.enableMingPromptEnhance)
+
+        // FLUX.2 with explicit Arabic sign typography: runs light drafting for clean surface, still ZERO Ming Figma-JSON!
+        val flux2ArabicSign = resolveImagePromptDraftingPolicy(
+            packId = "flux2_klein_4b",
+            isLocalNpuRunning = true,
+            isPhotoEdit = false,
+            isMingRiggingRun = false,
+            expectedArabicText = "أهلاً بكم",
+            mingPromptEnhanceSetting = true,
+        )
+        assertTrue(flux2ArabicSign.includePromptDrafting)
+        assertFalse(flux2ArabicSign.enableMingPromptEnhance)
+
+        // FLUX.2 with 2D rigging mode: runs rigging prompt drafting, still ZERO Ming Figma-JSON!
+        val flux2Rigging = resolveImagePromptDraftingPolicy(
+            packId = "flux2_klein_4b",
+            isLocalNpuRunning = true,
+            isPhotoEdit = false,
+            isMingRiggingRun = true,
+            expectedArabicText = "",
+            mingPromptEnhanceSetting = true,
+        )
+        assertTrue(flux2Rigging.includePromptDrafting)
+        assertFalse(flux2Rigging.enableMingPromptEnhance)
+
+        // Legacy Ming pack keeps Ming prompt enhancement when enabled and not photo edit
+        val legacyMing = resolveImagePromptDraftingPolicy(
+            packId = "ming_image_02_design",
+            isLocalNpuRunning = true,
+            isPhotoEdit = false,
+            isMingRiggingRun = false,
+            expectedArabicText = "",
+            mingPromptEnhanceSetting = true,
+        )
+        assertTrue(legacyMing.includePromptDrafting)
+        assertTrue(legacyMing.enableMingPromptEnhance)
+
+        val legacyMingPhotoEdit = resolveImagePromptDraftingPolicy(
+            packId = "ming_image_02_design",
+            isLocalNpuRunning = true,
+            isPhotoEdit = true,
+            isMingRiggingRun = false,
+            expectedArabicText = "",
+            mingPromptEnhanceSetting = true,
+        )
+        assertTrue(legacyMingPhotoEdit.includePromptDrafting)
+        assertFalse(legacyMingPhotoEdit.enableMingPromptEnhance)
+
+        // Verify pipeline constructed with flux2Default has ZERO prompt_architect LLM stage before render_initial
+        val stages = ImageOrchestrator.buildImageStudioPipeline(
+            defaultSteps = 4,
+            includePromptDrafting = flux2Default.includePromptDrafting,
+            enableArabicTypographyHarmonizer = false,
+            enableMingPromptEnhance = flux2Default.enableMingPromptEnhance,
+            transparentRgba = false,
+        )
+        assertTrue(stages.none { it is AgentStage.LlmStage && it.stageId == "prompt_architect" })
+        assertTrue(stages.first() is AgentStage.ImageT2iStage)
+        assertEquals("render_initial", stages.first().stageId)
+    }
+
+    @Test
+    fun flux2DefaultResolutionIs512AndPipelineBudgetIs240s() {
+        assertEquals(512, DeviceMemoryTierPolicy.IMAGE_GEN_DEFAULT_BASE_RESOLUTION)
+        assertEquals(512 to 512, ImageOrchestrator.dimensionsForAspectRatio("1:1"))
+        assertEquals(672 to 384, ImageOrchestrator.dimensionsForAspectRatio("16:9"))
+        assertEquals(576 to 416, ImageOrchestrator.dimensionsForAspectRatio("4:3"))
+
+        val spec1x1 = Flux2InpaintCanvasPlanner.resolveTargetSpec(1024, 1024)
+        assertEquals("1:1", spec1x1.aspectRatio)
+        assertEquals(512, spec1x1.targetWidth)
+        assertEquals(512, spec1x1.targetHeight)
+
+        val spec4x3 = Flux2InpaintCanvasPlanner.resolveTargetSpec(1000, 750)
+        assertEquals("4:3", spec4x3.aspectRatio)
+        assertEquals(576, spec4x3.targetWidth)
+        assertEquals(416, spec4x3.targetHeight)
+
+        assertEquals(240_000L, HardwareLeaseScheduler.DEFAULT_IMAGE_PIPELINE_BUDGET_MS)
+        assertEquals(240_000L, HardwareLeaseScheduler.recommendedImagePipelineBudgetMs(steps = 4))
+        assertEquals(360_000L, HardwareLeaseScheduler.recommendedImagePipelineBudgetMs(steps = 8))
+    }
+
+    @Test
+    fun dynamicBidiDirectionDetectsArabicWithLeadingPunctuationAndFallsBackCleanly() {
+        assertTrue(containsFirstStrongRtl("مرحبا"))
+        assertTrue(containsFirstStrongRtl("   123. (مرحباً بكم)"))
+        assertTrue(containsFirstStrongRtl("«سورة الإخلاص»"))
+        assertFalse(containsFirstStrongRtl("Hello مرحبا"))
+        assertFalse(containsFirstStrongRtl("12345 !@#"))
+        assertFalse(containsFirstStrongRtl(""))
+
+        // Typing Arabic in English (LTR) UI immediately flips to LayoutDirection.Rtl
+        assertEquals(LayoutDirection.Rtl, resolveDynamicInputLayoutDirection("مرحبا", LayoutDirection.Ltr))
+        assertEquals(LayoutDirection.Rtl, resolveDynamicInputLayoutDirection("1. أهلاً", LayoutDirection.Ltr))
+        // Typing English in Arabic (RTL) UI immediately flips to LayoutDirection.Ltr
+        assertEquals(LayoutDirection.Ltr, resolveDynamicInputLayoutDirection("Hello world", LayoutDirection.Rtl))
+        // Empty or neutral-only inputs inherit outer app UI layout direction
+        assertEquals(LayoutDirection.Ltr, resolveDynamicInputLayoutDirection("", LayoutDirection.Ltr))
+        assertEquals(LayoutDirection.Rtl, resolveDynamicInputLayoutDirection("", LayoutDirection.Rtl))
+        assertEquals(LayoutDirection.Ltr, resolveDynamicInputLayoutDirection("12345", LayoutDirection.Ltr))
+        assertEquals(LayoutDirection.Rtl, resolveDynamicInputLayoutDirection("١٢٣٤٥", LayoutDirection.Rtl))
+
+        // Static wiring check across all key user-facing text input screens
+        for (relPath in listOf(
+            "app/src/main/java/com/harmony/qwen4/ui/ChatScreen.kt",
+            "app/src/main/java/com/harmony/qwen4/ui/PocketAgentUxComponents.kt",
+            "app/src/main/java/com/harmony/qwen4/ui/LiveBrowserCuaSheet.kt",
+            "app/src/main/java/com/harmony/qwen4/ui/Flux2InpaintEditorSheet.kt",
+            "app/src/main/java/com/harmony/qwen4/ui/ImageGenComponents.kt",
+            "app/src/main/java/com/harmony/qwen4/ui/CreativeStudioSheet.kt",
+            "app/src/main/java/com/harmony/qwen4/ui/ApiIntegrationsScreen.kt",
+            "app/src/main/java/com/harmony/qwen4/ui/ModelsScreen.kt",
+        )) {
+            val src = resolveRepoFile(relPath).readText(Charsets.UTF_8)
+            assertTrue("$relPath must wire DynamicBidiInputScope", src.contains("DynamicBidiInputScope("))
+        }
+    }
+
+    @Test
+    fun followUpChipsLocalizeToArabicForArabicConversationInEnglishUi() {
+        assertTrue(isArabicContent("مرحباً، إليك الشرح بالتفصيل."))
+        assertTrue(isArabicContent("Kotlin هي لغة برمجة حديثة لتطوير تطبيقات أندرويد."))
+        assertTrue(isArabicContent("```python\ndef add(a, b):\n    return a + b\n```\nهذه الدالة تجمع رقمين."))
+        assertFalse(isArabicContent("What does مرحبا mean in English?"))
+        assertFalse(isArabicContent("Here is a concise explanation in English."))
+        assertFalse(isArabicContent(""))
+
+        assertTrue(resolveFollowUpPreferArabic(isArabicUi = false, assistantContent = "إجابة عربية مفصلة", previousUserContent = "Hello"))
+        assertTrue(resolveFollowUpPreferArabic(isArabicUi = false, assistantContent = "Short English reply", previousUserContent = "اشرح لي هذا المفهوم"))
+        assertFalse(resolveFollowUpPreferArabic(isArabicUi = false, assistantContent = "Short English reply", previousUserContent = "Explain this concept"))
+        assertTrue(resolveFollowUpPreferArabic(isArabicUi = true, assistantContent = "Short English reply", previousUserContent = "Explain this concept"))
+
+        val expectedArabicMap = mapOf(
+            "Translate any text" to "ترجم النص",
+            "Tell me more" to "أخبرني المزيد",
+            "Improve the design" to "حسّن التصميم",
+            "Add dark mode" to "أضف الوضع الداكن",
+            "Explain this code" to "اشرح هذا الكود",
+            "Add error handling" to "أضف معالجة الأخطاء",
+            "Make it shorter" to "اختصر الإجابة",
+            "Explain simpler" to "اشرح ببساطة",
+        )
+        for ((en, ar) in expectedArabicMap) {
+            assertEquals(en, EnglishStrings.localizeFollowUp(en, forceArabic = false))
+            assertEquals(ar, EnglishStrings.localizeFollowUp(en, forceArabic = true))
+            assertEquals(ar, ArabicStrings.localizeFollowUp(en, forceArabic = false))
         }
     }
 }

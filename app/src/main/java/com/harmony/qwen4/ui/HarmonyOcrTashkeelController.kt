@@ -516,7 +516,7 @@ internal class HarmonyOcrTashkeelController(private val vm: HarmonyViewModel) {
         with(vm) {
             val preview = _ui.value.waraqaOcrPreview ?: return
             val extracted = preview.extractedText.trim()
-            val modelLabel = preview.badgeLabel.ifBlank { "waraqa-nuqta-ocr" }
+            val modelLabel = preview.badgeLabel.ifBlank { "waraqa-turath-ocr" }
             val incognitoSnapshot = _ui.value.isIncognito
             if (redactLocally) {
                 dismissWaraqaOcrPreview()
