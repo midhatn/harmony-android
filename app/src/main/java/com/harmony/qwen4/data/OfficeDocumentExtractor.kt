@@ -10,6 +10,7 @@ import java.io.ByteArrayOutputStream
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.PushbackInputStream
 import java.net.URLDecoder
 import java.util.Locale
 import java.util.zip.ZipInputStream
@@ -57,8 +58,9 @@ object OfficeDocumentExtractor {
     private val DOCX_HEADER_RE = Regex("^word/header(\\d*)\\.xml$", RegexOption.IGNORE_CASE)
     private val DOCX_FOOTER_RE = Regex("^word/footer(\\d*)\\.xml$", RegexOption.IGNORE_CASE)
     private val SLIDE_NUM_RE = Regex("^ppt/slides/slide(\\d+)\\.xml$", RegexOption.IGNORE_CASE)
-    private val SLIDE_RELS_RE = Regex("^ppt/slides/_rels/slide(\\d+)\\.xml\\.rels$", RegexOption.IGNORE_CASE)
-    private val NOTES_SLIDE_RE = Regex("^ppt/notesslides/notesslide(\\d+)\\.xml$", RegexOption.IGNORE_CASE)
+    private val SLIDE_XML_RE = Regex("^ppt/slides/[^/]+\\.xml$", RegexOption.IGNORE_CASE)
+    private val SLIDE_RELS_RE = Regex("^ppt/slides/_rels/[^/]+\\.xml\\.rels$", RegexOption.IGNORE_CASE)
+    private val NOTES_SLIDE_RE = Regex("^ppt/notesslides/[^/]+\\.xml$", RegexOption.IGNORE_CASE)
     private val SHEET_NUM_RE = Regex("^xl/worksheets/sheet(\\d+)\\.xml$", RegexOption.IGNORE_CASE)
     private val SHEET_XML_RE = Regex("^xl/worksheets/[^/]+\\.xml$", RegexOption.IGNORE_CASE)
     private val CELL_COL_RE = Regex("^([A-Z]+)(\\d+)$")
@@ -121,7 +123,7 @@ object OfficeDocumentExtractor {
                 SHEET_XML_RE.matches(lower)
             Format.PPTX -> lower == "ppt/presentation.xml" ||
                 lower == "ppt/_rels/presentation.xml.rels" ||
-                SLIDE_NUM_RE.matches(lower) ||
+                SLIDE_XML_RE.matches(lower) ||
                 SLIDE_RELS_RE.matches(lower) ||
                 NOTES_SLIDE_RE.matches(lower)
             Format.ODT -> lower == "content.xml"
@@ -172,6 +174,32 @@ object OfficeDocumentExtractor {
         maxEntries: Int,
     ): Map<String, ByteArray> {
         val bounded = BoundedCountingInputStream(input, maxCompressedBytes)
+        val pushback = PushbackInputStream(bounded, 4)
+        val magic = ByteArray(4)
+        var magicRead = 0
+        while (magicRead < 4) {
+            val n = pushback.read(magic, magicRead, 4 - magicRead)
+            if (n <= 0) break
+            magicRead += n
+        }
+        val isOle2 = magicRead == 4 &&
+            (magic[0].toInt() and 0xFF) == 0xD0 &&
+            (magic[1].toInt() and 0xFF) == 0xCF &&
+            (magic[2].toInt() and 0xFF) == 0x11 &&
+            (magic[3].toInt() and 0xFF) == 0xE0
+        if (isOle2) {
+            throw IOException("This ${format.label} file is password-protected or uses legacy binary format and cannot be opened.")
+        }
+        val isZipMagic = magicRead == 4 &&
+            (magic[0].toInt() and 0xFF) == 0x50 &&
+            (magic[1].toInt() and 0xFF) == 0x4B &&
+            (magic[2].toInt() and 0xFF) == 0x03 &&
+            (magic[3].toInt() and 0xFF) == 0x04
+        if (!isZipMagic) {
+            throw UnsafeArchiveException("Invalid or non-ZIP ${format.label} archive (missing ZIP PK header)")
+        }
+        pushback.unread(magic, 0, magicRead)
+
         val kept = LinkedHashMap<String, ByteArray>()
         var entryCount = 0
         var retainedDecompressed = 0L
@@ -179,7 +207,7 @@ object OfficeDocumentExtractor {
         val maxTotalScanBytes = maxOf(maxDecompressedBytes, maxCompressedBytes * 2L)
         val buf = ByteArray(8192)
 
-        ZipInputStream(bounded).use { zis ->
+        ZipInputStream(pushback).use { zis ->
             while (true) {
                 val compressedBefore = bounded.bytesRead
                 val entry = zis.nextEntry ?: break
@@ -492,14 +520,18 @@ object OfficeDocumentExtractor {
                             val activePara = paraStack.lastOrNull()
                             if (activeTable == null && activePara != null) {
                                 val v = findAttrByLocal(attributes, "val").orEmpty()
-                                val m = Regex("(?i)Heading([1-6])").find(v)
-                                if (m != null) activePara.headingLevel = m.groupValues[1].toIntOrNull() ?: 0
+                                if (v.equals("Title", ignoreCase = true)) {
+                                    activePara.headingLevel = 1
+                                } else {
+                                    val m = Regex("(?i)Heading([1-6])").find(v)
+                                    if (m != null) activePara.headingLevel = m.groupValues[1].toIntOrNull() ?: 0
+                                }
                             }
                         }
                         "numPr" -> if (activeTable == null) paraStack.lastOrNull()?.isListItem = true
                         "t" -> textRunDepth++
                         "tab" -> (activeTable?.curCell ?: paraStack.lastOrNull()?.text)?.append('\t')
-                        "br" -> (activeTable?.curCell ?: paraStack.lastOrNull()?.text)?.append(if (activeTable != null) " " else "\n")
+                        "br", "cr" -> (activeTable?.curCell ?: paraStack.lastOrNull()?.text)?.append(if (activeTable != null) " " else "\n")
                     }
                 }
 
@@ -656,6 +688,7 @@ object OfficeDocumentExtractor {
         entries.entries.firstOrNull { it.key.equals("xl/sharedStrings.xml", ignoreCase = true) }?.value?.let { ssBytes ->
             var inSi = false
             var inT = false
+            var rPhDepth = 0
             val cur = StringBuilder()
             parseXmlSafe(
                 ssBytes,
@@ -664,22 +697,26 @@ object OfficeDocumentExtractor {
                         when (localTag(localName, qName)) {
                             "si" -> {
                                 inSi = true
+                                rPhDepth = 0
                                 cur.setLength(0)
                             }
-                            "t" -> if (inSi) inT = true
+                            "rPh" -> if (inSi) rPhDepth++
+                            "t" -> if (inSi && rPhDepth == 0) inT = true
                         }
                     }
 
                     override fun characters(ch: CharArray?, start: Int, length: Int) {
-                        if (inT && ch != null && length > 0) cur.append(ch, start, length)
+                        if (inT && rPhDepth == 0 && ch != null && length > 0) cur.append(ch, start, length)
                     }
 
                     override fun endElement(uri: String?, localName: String?, qName: String?) {
                         when (localTag(localName, qName)) {
                             "t" -> inT = false
+                            "rPh" -> if (rPhDepth > 0) rPhDepth--
                             "si" -> {
                                 sharedStrings += cur.toString()
                                 inSi = false
+                                rPhDepth = 0
                             }
                         }
                     }

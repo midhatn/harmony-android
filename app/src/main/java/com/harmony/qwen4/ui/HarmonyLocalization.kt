@@ -949,7 +949,7 @@ data class AppStrings(
 
     val bannerDisableApiBeforeClearKey: String
         get() = if (isArabic) {
-            "عطّل واجهة \u2066OpenAI API\u2069 المحلية ووضع \u2066LAN\u2069 قبل مسح مفتاح \u2066Bearer\u2069."
+            "عطّل واجهة \u2066OpenAI API\u2069 المحلية ووضع \u2066LAN\u2069 قبل مسح مفتاح \u2066Bearer\u2069.\u200F"
         } else {
             "Disable Local OpenAI API and LAN mode before clearing the Bearer API key."
         }
@@ -1365,7 +1365,7 @@ val EnglishStrings = AppStrings(
         flux2DiffDiffusionChipLabel = "Diff. Diffusion",
         flux2ApplyInpaintBtn = "Apply Inpaint",
         flux2InpaintStartedToast = "FLUX.2 brush inpaint started",
-        flux2DevSectionTitle = "FLUX.2 v4.2 Engine Controls",
+        flux2DevSectionTitle = "FLUX.2 Engine Controls",
         flux2FacefixTitle = "Face-Crop Refine (--facefix)",
         flux2FacefixSubtitle = "Refines detected faces locally while preserving outside pixels bit-exact (PSNR = ∞).",
         flux2Stream2SlotTitle = "2-Slot Overlapped Streaming (--stream-2slot)",
@@ -1380,7 +1380,7 @@ val EnglishStrings = AppStrings(
         sectionTitle = "MCP Servers (PC Control & Tools)",
         sectionSubtitle = "Connect harmony_mcp or custom Streamable HTTP MCP servers with risk-tier approval firewall.",
         pcPresetTitle = "Quick Connect Device (@pc · @mac · @server)",
-        pcPresetSubtitle = "1-click presets for Windows/Linux (@pc via gemini-pc-mcp), Mac (@mac), or Server (@server) on :8765/mcp — or add any custom @handle.",
+        pcPresetSubtitle = "1-click presets for Windows/Linux (@pc via harmony_mcp), Mac (@mac), or Server (@server) on :8765/mcp — or add any custom @handle.",
         pcPresetHostLabel = "Host / LAN IP / Tailscale (or 127.0.0.1)",
         pcPresetConnectBtn = "Add Preset",
         serverHandleLabel = "Short @handle",
@@ -1916,7 +1916,7 @@ val ArabicStrings = AppStrings(
         flux2DiffDiffusionChipLabel = "انتشار متدرّج",
         flux2ApplyInpaintBtn = "تطبيق التعديل",
         flux2InpaintStartedToast = "بدأ تعديل \u2066FLUX.2\u2069 بالفرشاة",
-        flux2DevSectionTitle = "عناصر تحكم محرك \u2066FLUX.2 v4.2\u2069",
+        flux2DevSectionTitle = "عناصر تحكم محرك \u2066FLUX.2\u2069",
         flux2FacefixTitle = "تحسين ملامح الوجه (\u2066--facefix\u2069)",
         flux2FacefixSubtitle = "يحسّن الوجوه محلياً مع الحفاظ على باقي الصورة مطابقةً تماماً (\u2066PSNR = ∞\u2069).",
         flux2Stream2SlotTitle = "بث مزدوج متداخل (\u2066--stream-2slot\u2069)",
@@ -1931,7 +1931,7 @@ val ArabicStrings = AppStrings(
         sectionTitle = "خوادم \u2066MCP\u2069 (التحكم بالحاسوب والأدوات)",
         sectionSubtitle = "اربط \u2066harmony_mcp\u2069 أو أي خادم \u2066MCP\u2069 عبر \u2066Streamable HTTP\u2069 مع جدار حماية وموافقة حسب المخاطر.",
         pcPresetTitle = "ربط سريع لجهاز (\u2066@pc\u2069 · \u2066@mac\u2069 · \u2066@server\u2069)",
-        pcPresetSubtitle = "إعدادات بنقرة واحدة لحاسوب \u2066Windows/Linux\u2069 (\u2066@pc\u2069 عبر \u2066gemini-pc-mcp\u2069) أو \u2066Mac\u2069 (\u2066@mac\u2069) أو خادم (\u2066@server\u2069) على المنفذ \u20668765/mcp\u2069 — أو أي اسم مختصر (\u2066@handle\u2069).",
+        pcPresetSubtitle = "إعدادات بنقرة واحدة لحاسوب \u2066Windows/Linux\u2069 (\u2066@pc\u2069 عبر \u2066harmony_mcp\u2069) أو \u2066Mac\u2069 (\u2066@mac\u2069) أو خادم (\u2066@server\u2069) على المنفذ \u20668765/mcp\u2069 — أو أي اسم مختصر (\u2066@handle\u2069).",
         pcPresetHostLabel = "عنوان الجهاز (LAN / Tailscale أو 127.0.0.1)",
         pcPresetConnectBtn = "إضافة الإعداد",
         serverHandleLabel = "الاسم المختصر \u2066@handle\u2069",
@@ -2083,9 +2083,9 @@ val ArabicStrings = AppStrings(
     providerTavilyLabel = "Tavily",
     providerDuckDuckGoLabel = "DuckDuckGo",
     searxngUrlTitle = "رابط خادم SearXNG الخاص (مجاني 100%)",
-    searxngUrlHelper = "يكتشف \u2066SearXNG\u2069 المحلي (\u2066http://127.0.0.1:8888\u2069) أو رابط \u2066https://\u2069 مخصص تلقائياً — ويتبدل بسلاسة إلى \u2066DuckDuckGo + Wikipedia\u2069.",
+    searxngUrlHelper = "يكتشف \u2066SearXNG\u2069 المحلي (\u2066http://127.0.0.1:8888\u2069) أو رابط \u2066https://\u2069 مخصص تلقائياً — ويتبدل بسلاسة إلى \u2066DuckDuckGo + Wikipedia\u2069.\u200F",
     tavilyApiKeyTitle = "مفتاح Tavily API (اختياري)",
-    tavilyApiKeyHelper = "مفتاح مجاني اختياري من tavily.com لبحث الذكاء الاصطناعي والوكلاء — يُحفظ مشفراً بالعتاد على جهازك مع التبديل التلقائي إلى DuckDuckGo.",
+    tavilyApiKeyHelper = "مفتاح مجاني اختياري من \u2066tavily.com\u2069 لبحث الذكاء الاصطناعي والوكلاء — يُحفظ مشفراً بالعتاد على جهازك مع التبديل التلقائي إلى \u2066DuckDuckGo\u2069.\u200F",
     tavilyKeySavedPrefix = "محفوظ بأمان:",
     clearLabel = "مسح",
     tavilyDepthTitle = "عمق البحث المتعمق",
@@ -2414,7 +2414,7 @@ val AppStrings.reportIncognitoNotedToast: String get() = if (isArabic) {
 
 // Classical Arabic Poetry (علم العروض) Couplet Card & TalkBack Semantics
 val AppStrings.poetryCardDefaultTitle: String get() = if (isArabic) "شعر عربي" else "Arabic Poetry"
-val AppStrings.poetryBrokenPillLabel: String get() = "مكسور"
+val AppStrings.poetryBrokenPillLabel: String get() = if (isArabic) "مكسور" else "Broken"
 val AppStrings.poetryCopyPoemDesc: String get() = if (isArabic) "نسخ الأبيات الشعرية" else "Copy Arabic poetry verses"
 
 fun AppStrings.poetryMeterPillLabel(arabicMeterName: String, englishMeterName: String): String =
@@ -2670,9 +2670,9 @@ val AppStrings.autoTashkeelToggleDesc: String get() = if (isArabic) {
 // =========================================================================
 
 val AppStrings.devV41SectionTitle: String get() = if (isArabic) {
-    "أدوات محرك Harmony v4.1 والذاكرة العصبية"
+    "أدوات محرك \u2066Harmony v5.0\u2069 والذاكرة العصبية"
 } else {
-    "Harmony v4.1 Engine & NPU Controls"
+    "Harmony v5.0 Engine & NPU Controls"
 }
 
 val AppStrings.devV41SectionSubtitle: String get() = if (isArabic) {
@@ -2765,9 +2765,9 @@ fun AppStrings.aceGspStatusLabel(enabled: Boolean, verified: Boolean, reason: St
 }
 
 val AppStrings.devV41AceImportBtn: String get() = if (isArabic) {
-    "استيراد q4ac_v7_gsp.bin"
+    "استيراد \u2066q4ac_v50_gsp.bin\u2069"
 } else {
-    "Import q4ac_v7_gsp.bin"
+    "Import q4ac_v50_gsp.bin"
 }
 
 val AppStrings.devV41VoiceNpuTitle: String get() = if (isArabic) {
@@ -2777,7 +2777,7 @@ val AppStrings.devV41VoiceNpuTitle: String get() = if (isArabic) {
 }
 
 val AppStrings.devV41VoiceNpuSubtitle: String get() = if (isArabic) {
-    "يعمل محرك الصوت (\u2066Cohere ASR\u2069 و \u2066TinyASR\u2069 و \u2066Smart Turn\u2069) محلياً بالكامل على معالج \u2066ARM64 NEON/i8mm\u2069 بدون حجز مشترك مع \u2066Hexagon NPU\u2069."
+    "يعمل محرك الصوت (\u2066Cohere ASR\u2069 و \u2066TinyASR\u2069 و \u2066Smart Turn\u2069) محلياً بالكامل على معالج \u2066ARM64 NEON/i8mm\u2069 بدون حجز مشترك مع \u2066Hexagon NPU\u2069.\u200F"
 } else {
     "Runs offline voice engines (Cohere ASR, TinyASR, Smart Turn) strictly on ARM64 NEON/i8mm CPU with zero Hexagon NPU contention."
 }
@@ -3166,7 +3166,7 @@ val AppStrings.devLanAccessSubtitle: String get() = if (isArabic) "خيار ثا
 val AppStrings.devLanActiveWarning: String get() = if (isArabic) "⚠ الوصول عبر الشبكة المحلية نشط — يظهر إشعار تحذيري دائم أثناء التشغيل." else "⚠ LAN Access active — persistent notification warning shown while serving."
 val AppStrings.devLanEndpointPrefix: String get() = if (isArabic) "نقطة الاتصال:" else "Endpoint:"
 val AppStrings.devLanWifiUnavailable: String get() = if (isArabic) "عنوان \u2066Wi-Fi IPv4\u2069 غير متاح (اتصل بشبكة \u2066Wi-Fi\u2069)" else "Wi-Fi IPv4 unavailable (connect to Wi-Fi)"
-val AppStrings.devInvalidPortError: String get() = if (isArabic) "أدخل منفذ \u2066TCP\u2069 صالحاً بين \u20661024\u2069 و \u206665535\u2069." else "Enter a valid TCP port between 1024 and 65535."
+val AppStrings.devInvalidPortError: String get() = if (isArabic) "أدخل منفذ \u2066TCP\u2069 صالحاً بين \u20661024\u2069 و \u206665535\u2069.\u200F" else "Enter a valid TCP port between 1024 and 65535."
 val AppStrings.devBearerKeyDisabled: String get() = if (isArabic) "مفتاح \u2066Bearer\u2069: معطّل (محلي \u2066127.0.0.1\u2069 فقط)" else "Bearer Key: disabled (loopback 127.0.0.1 only)"
 fun AppStrings.devBearerKeyMasked(prefix12: String): String = if (isArabic) {
     "مفتاح \u2066Bearer (256-bit)\u2069: \u2066${prefix12}••••••••\u2069"

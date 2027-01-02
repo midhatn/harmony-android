@@ -273,7 +273,11 @@ object DocumentReader {
                 val csvRes = csvToMarkdownTableDetailed(decoded, delimiter = delimiter, maxRows = MAX_CSV_ROWS)
                 sectionCount = csvRes.rowCount
                 if (csvRes.truncated) {
-                    csvWarning = "Large CSV capped at ${csvRes.rowCount} of ${csvRes.totalRowsSeen} rows."
+                    csvWarning = if (isArabic) {
+                        "تم اقتصار ملف \u2066CSV\u2069 الكبير على \u2066${csvRes.rowCount}\u2069 من \u2066${csvRes.totalRowsSeen}\u2069 صفاً."
+                    } else {
+                        "Large CSV capped at ${csvRes.rowCount} of ${csvRes.totalRowsSeen} rows."
+                    }
                 }
                 badgeOverride = if (isArabic) {
                     val unit = when {
@@ -303,7 +307,13 @@ object DocumentReader {
         val tokens = ContextMeter.estimateTokens(formatted)
         val badge = badgeOverride ?: buildBadgeText(kind.label, wordCount = words, isArabic = isArabic)
         val warnings = ArrayList<String>(2)
-        if (truncated) warnings += "Truncated at 2 MiB text limit."
+        if (truncated) {
+            warnings += if (isArabic) {
+                "تم اقتصار النص عند حد \u20662 MiB\u2069."
+            } else {
+                "Truncated at 2 MiB text limit."
+            }
+        }
         if (csvWarning.isNotEmpty()) warnings += csvWarning
         return AttachedDocument(
             displayName = displayName,
@@ -671,7 +681,11 @@ object DocumentReader {
             wordCount = words,
             isLargeDocument = tokens > SMALL_DOC_MAX_TOKENS,
             warningNote = if (result.truncated) {
-                "Large spreadsheet capped at ${OfficeDocumentExtractor.MAX_XLSX_ROWS_PER_SHEET} rows per sheet."
+                if (isArabic) {
+                    "تم اقتصار جدول البيانات الكبير على \u2066${OfficeDocumentExtractor.MAX_XLSX_ROWS_PER_SHEET}\u2069 صف لكل ورقة."
+                } else {
+                    "Large spreadsheet capped at ${OfficeDocumentExtractor.MAX_XLSX_ROWS_PER_SHEET} rows per sheet."
+                }
             } else {
                 ""
             },
@@ -708,9 +722,14 @@ object DocumentReader {
                 val badge = WaraqaOcrSessionManager.formatScannedPdfOcrBadge(
                     pageCount = ocrRes.processedPages.coerceAtLeast(1),
                     elapsedMs = ocrRes.totalElapsedMs,
+                    isArabic = isArabic,
                 )
                 val warning = if (ocrRes.truncatedByPageCap) {
-                    "Waraqa OCR processed first ${ocrRes.processedPages} of ${ocrRes.totalPdfPages} scanned pages offline."
+                    if (isArabic) {
+                        "عالجت ورقة \u2066OCR\u2069 أول \u2066${ocrRes.processedPages}\u2069 من \u2066${ocrRes.totalPdfPages}\u2069 صفحة ممسوحة محلياً."
+                    } else {
+                        "Waraqa OCR processed first ${ocrRes.processedPages} of ${ocrRes.totalPdfPages} scanned pages offline."
+                    }
                 } else {
                     ""
                 }
@@ -749,9 +768,17 @@ object DocumentReader {
         )
         val warning = when {
             scannedCount > MAX_SCANNED_VISION_PAGES ->
-                "Attached first $MAX_SCANNED_VISION_PAGES of $scannedCount scanned pages for Vision."
+                if (isArabic) {
+                    "تم إرفاق أول \u2066$MAX_SCANNED_VISION_PAGES\u2069 من \u2066$scannedCount\u2069 صفحة ممسوحة للرؤية."
+                } else {
+                    "Attached first $MAX_SCANNED_VISION_PAGES of $scannedCount scanned pages for Vision."
+                }
             totalPages > MAX_PDF_TEXT_PAGES ->
-                "Indexed first $MAX_PDF_TEXT_PAGES of $totalPages pages."
+                if (isArabic) {
+                    "تمت فهرسة أول \u2066$MAX_PDF_TEXT_PAGES\u2069 من \u2066$totalPages\u2069 صفحة."
+                } else {
+                    "Indexed first $MAX_PDF_TEXT_PAGES of $totalPages pages."
+                }
             else -> ""
         }
         return AttachedDocument(

@@ -1027,7 +1027,7 @@ class McpClientAndServerV110UnitTest {
         val en = stringsForLanguage(isArabic = false).mcp
         val ar = stringsForLanguage(isArabic = true).mcp
         assertTrue(en.sectionTitle.isNotBlank() && ar.sectionTitle.isNotBlank() && en.sectionTitle != ar.sectionTitle)
-        assertTrue(en.pcPresetSubtitle.contains("gemini-pc-mcp") && ar.pcPresetSubtitle.contains("gemini-pc-mcp"))
+        assertTrue(en.pcPresetSubtitle.contains("harmony_mcp") && ar.pcPresetSubtitle.contains("harmony_mcp"))
         assertTrue(en.pcPresetTitle.contains("@pc") && ar.pcPresetTitle.contains("@pc"))
         assertTrue(en.approvalAllowOnceBtn.isNotBlank() && ar.approvalAllowOnceBtn.isNotBlank())
         assertTrue(en.approvalAlwaysAllowBtn.isNotBlank() && ar.approvalAlwaysAllowBtn.isNotBlank())
