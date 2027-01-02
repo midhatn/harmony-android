@@ -116,11 +116,14 @@
     <string name="creative_studio_slide_to_pptx">Slide → Editable PowerPoint (.pptx)</string>
     <string name="creative_studio_picture_to_code">Picture → Live Code (HTML/CSS/JS)</string>
     <string name="office_doc_ready_label">Office Document Ready</string>
+    <string name="office_doc_open_btn">Open</string>
     <string name="office_doc_share_btn">Share</string>
     <string name="office_doc_save_folder_btn">Save to Folder</string>
     <string name="office_doc_word_label">Word (.docx)</string>
     <string name="office_doc_excel_label">Excel (.xlsx)</string>
     <string name="office_doc_powerpoint_label">PowerPoint (.pptx)</string>
+    <string name="office_doc_pdf_label">PDF (.pdf)</string>
+    <string name="office_doc_open_failed_toast">No app found to open this file</string>
     <string name="office_doc_share_failed_toast">Unable to share Office document</string>
     <string name="shortcut_recent_chat_fallback">Recent Chat</string>
     <string name="widget_harmony_label">Harmony Quick Actions</string>

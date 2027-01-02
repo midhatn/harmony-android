@@ -569,6 +569,7 @@ internal data class PendingEphemeralBatch(
     val aspectRatio: String,
     val resultDeferred: CompletableDeferred<Intent>,
     val onProgress: (step: Int, totalSteps: Int, rgb: ByteArray?, w: Int, h: Int) -> Unit,
+    val isUpscaleOnly: Boolean = false,
 )
 
 internal fun ChatMessage.toStoredMessage(convId: String, seq: Int): StoredMessage = StoredMessage(

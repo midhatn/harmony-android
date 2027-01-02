@@ -22,9 +22,11 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
@@ -236,8 +238,11 @@ fun Flux2InpaintEditorDialog(
             tonalElevation = 4.dp,
             modifier = Modifier
                 .fillMaxWidth(0.95f)
-                .heightIn(max = 760.dp)
-                .navigationBarsPadding(),
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(vertical = 8.dp)
+                .heightIn(max = 760.dp),
         ) {
             Column(
                 modifier = Modifier
@@ -277,7 +282,8 @@ fun Flux2InpaintEditorDialog(
                 Column(
                     modifier = Modifier
                         .weight(1f, fill = false)
-                        .verticalScroll(rememberScrollState()),
+                        .verticalScroll(rememberScrollState())
+                        .padding(bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     // Interactive Brush-Mask Canvas (exact targetAspect via BoxWithConstraints + ContentScale.Crop)
@@ -285,7 +291,7 @@ fun Flux2InpaintEditorDialog(
                         modifier = Modifier.fillMaxWidth(),
                         contentAlignment = Alignment.Center,
                     ) {
-                        val maxPreviewHeight = 320.dp
+                        val maxPreviewHeight = 250.dp
                         val fitWidth = if (maxWidth / maxPreviewHeight > targetAspect) {
                             maxPreviewHeight * targetAspect
                         } else {
@@ -529,17 +535,19 @@ fun Flux2InpaintEditorDialog(
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-                    // Snapback Background Pixel Lock switch
+                    // Keep Background Unchanged switch
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
+                            .padding(vertical = 4.dp)
                             .toggleable(
                                 value = snapbackLock,
                                 role = Role.Switch,
                                 onValueChange = { snapbackLock = it },
                             ),
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
@@ -630,6 +638,8 @@ fun Flux2InpaintEditorDialog(
                         }
                     }
                 }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
                 // Bottom action row
                 Row(

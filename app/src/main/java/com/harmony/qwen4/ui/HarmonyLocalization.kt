@@ -95,8 +95,10 @@ data class FileReaderStrings(
     val artifactSavedPrefix: String,
     val artifactCopiedToast: String,
     val officeDocReadyLabel: String,
+    val officeDocOpenBtn: String,
     val officeDocShareBtn: String,
     val officeDocSaveFolderBtn: String,
+    val officeDocOpenFailedToast: String,
     val officeDocShareFailedToast: String,
 )
 
@@ -389,13 +391,13 @@ data class ImageGenStrings(
         val bgStr = if (tinyMask) ">99%" else "${100 - clamped}%"
         return if (isArabic) {
             if (snapbackLocked) {
-                "محدّد ${isolateLtr(maskStr)} · خلفية مقفلة ${isolateLtr(bgStr)} (\u2066PSNR = ∞\u2069)"
+                "محدّد ${isolateLtr(maskStr)} · خلفية محفوظة ${isolateLtr(bgStr)}"
             } else {
                 "منطقة التعديل ${isolateLtr(maskStr)}"
             }
         } else {
             if (snapbackLocked) {
-                "$maskStr masked · $bgStr Snapback locked (PSNR = ∞)"
+                "$maskStr masked · $bgStr unchanged"
             } else {
                 "$maskStr edit area masked"
             }
@@ -1253,8 +1255,10 @@ val EnglishStrings = AppStrings(
         artifactSavedPrefix = "Saved",
         artifactCopiedToast = "Copied to clipboard",
         officeDocReadyLabel = "Office Document Ready",
+        officeDocOpenBtn = "Open",
         officeDocShareBtn = "Share",
         officeDocSaveFolderBtn = "Save to Folder",
+        officeDocOpenFailedToast = "No app found to open this file",
         officeDocShareFailedToast = "Unable to share Office document",
     ),
     voicePrivacy = VoicePrivacyStrings(
@@ -1347,8 +1351,8 @@ val EnglishStrings = AppStrings(
         transparentRgbaTitle = "Transparent PNG (RGBA)",
         transparentRgbaSubtitle = "Generates isolated 4-channel transparent RGBA cutouts for local Image Generation (FLUX.2 and compatible local packs).",
         flux2InpaintActionLabel = "Inpaint",
-        flux2InpaintTitle = "FLUX.2 Brush Inpaint",
-        flux2InpaintSubtitle = "Paint only what you want to change. Unpainted pixels stay locked.",
+        flux2InpaintTitle = "Brush Inpaint",
+        flux2InpaintSubtitle = "Paint only what you want to change. Unpainted areas stay untouched.",
         flux2InpaintCanvasDesc = "Interactive brush-mask inpaint canvas",
         flux2BrushLabel = "Brush",
         flux2EraserLabel = "Eraser",
@@ -1357,14 +1361,14 @@ val EnglishStrings = AppStrings(
         flux2BrushSizeLabel = "Brush size",
         flux2InpaintPromptLabel = "Describe the change inside the painted area",
         flux2InpaintPromptHint = "e.g., replace jacket with a dark wool coat",
-        flux2SnapbackTitle = "Snapback Background Lock",
-        flux2SnapbackSubtitle = "Locks 100% of unpainted pixels bit-exact (PSNR = ∞) with inward raised-cosine feathering.",
-        flux2DenoiseLabel = "Edit strength (--denoise)",
-        flux2FeatherLabel = "Mask edge feather (--mask-feather)",
+        flux2SnapbackTitle = "Keep unpainted areas unchanged",
+        flux2SnapbackSubtitle = "Preserves unpainted areas as-is with smooth edge blending.",
+        flux2DenoiseLabel = "Edit strength",
+        flux2FeatherLabel = "Edge softness",
         flux2FacefixChipLabel = "Face Refine",
-        flux2DiffDiffusionChipLabel = "Diff. Diffusion",
+        flux2DiffDiffusionChipLabel = "Smooth Blend",
         flux2ApplyInpaintBtn = "Apply Inpaint",
-        flux2InpaintStartedToast = "FLUX.2 brush inpaint started",
+        flux2InpaintStartedToast = "Brush inpaint started",
         flux2DevSectionTitle = "FLUX.2 Engine Controls",
         flux2FacefixTitle = "Face-Crop Refine (--facefix)",
         flux2FacefixSubtitle = "Refines detected faces locally while preserving outside pixels bit-exact (PSNR = ∞).",
@@ -1804,8 +1808,10 @@ val ArabicStrings = AppStrings(
         artifactSavedPrefix = "تم الحفظ",
         artifactCopiedToast = "تم النسخ إلى الحافظة",
         officeDocReadyLabel = "مستند أوفيس جاهز",
+        officeDocOpenBtn = "فتح",
         officeDocShareBtn = "مشاركة",
         officeDocSaveFolderBtn = "حفظ في المجلد",
+        officeDocOpenFailedToast = "لم يُعثر على تطبيق لفتح هذا الملف",
         officeDocShareFailedToast = "تعذّرت مشاركة مستند أوفيس",
     ),
     voicePrivacy = VoicePrivacyStrings(
@@ -1898,8 +1904,8 @@ val ArabicStrings = AppStrings(
         transparentRgbaTitle = "صورة PNG شفافة (RGBA)",
         transparentRgbaSubtitle = "توليد عنصر معزول بخلفية شفافة من 4 قنوات \u2066RGBA\u2069 لتوليد الصور محلياً (\u2066FLUX.2\u2069 والحزم المحلية المتوافقة).",
         flux2InpaintActionLabel = "تعديل بالفرشاة",
-        flux2InpaintTitle = "تعديل \u2066FLUX.2\u2069 بالفرشاة",
-        flux2InpaintSubtitle = "لوّن المنطقة المطلوب تعديلها فقط، وتبقى بكسلات الخلفية مقفلة بدقة تامة.",
+        flux2InpaintTitle = "تعديل بالفرشاة",
+        flux2InpaintSubtitle = "لوّن المنطقة المطلوب تعديلها فقط، وتبقى المناطق الأخرى كما هي.",
         flux2InpaintCanvasDesc = "لوحة تحديد قناع التعديل بالفرشاة",
         flux2BrushLabel = "فرشاة",
         flux2EraserLabel = "ممحاة",
@@ -1908,14 +1914,14 @@ val ArabicStrings = AppStrings(
         flux2BrushSizeLabel = "حجم الفرشاة",
         flux2InpaintPromptLabel = "صف التعديل داخل المنطقة الملوّنة",
         flux2InpaintPromptHint = "مثال: استبدل السترة بمعطف صوفي داكن",
-        flux2SnapbackTitle = "قفل الخلفية (\u2066Snapback\u2069)",
-        flux2SnapbackSubtitle = "يحافظ على \u2066100%\u2069 من بكسلات الخلفية مطابقةً تماماً (\u2066PSNR = ∞\u2069) مع تنعيم الحواف.",
-        flux2DenoiseLabel = "قوة التعديل (\u2066--denoise\u2069)",
-        flux2FeatherLabel = "تنعيم حافة القناع (\u2066--mask-feather\u2069)",
+        flux2SnapbackTitle = "الحفاظ على المناطق غير المحددة كما هي",
+        flux2SnapbackSubtitle = "يحافظ على المناطق غير المحددة دون تغيير مع دمج ناعم للحواف.",
+        flux2DenoiseLabel = "قوة التعديل",
+        flux2FeatherLabel = "تنعيم الحواف",
         flux2FacefixChipLabel = "تحسين الوجه",
-        flux2DiffDiffusionChipLabel = "انتشار متدرّج",
+        flux2DiffDiffusionChipLabel = "دمج سلس",
         flux2ApplyInpaintBtn = "تطبيق التعديل",
-        flux2InpaintStartedToast = "بدأ تعديل \u2066FLUX.2\u2069 بالفرشاة",
+        flux2InpaintStartedToast = "بدأ التعديل بالفرشاة",
         flux2DevSectionTitle = "عناصر تحكم محرك \u2066FLUX.2\u2069",
         flux2FacefixTitle = "تحسين ملامح الوجه (\u2066--facefix\u2069)",
         flux2FacefixSubtitle = "يحسّن الوجوه محلياً مع الحفاظ على باقي الصورة مطابقةً تماماً (\u2066PSNR = ∞\u2069).",
@@ -3667,21 +3673,88 @@ val AppStrings.voiceNoteCopyWithTimestampsBtn: String get() = if (isArabic) {
 }
 
 val AppStrings.devV5Taef2PreviewTitle: String get() = if (isArabic) {
-    "معاينة حيّة خطوة بخطوة (\u2066TAEF2\u2069)"
+    "معاينة مباشرة خطوة بخطوة"
 } else {
-    "TAEF2 Live Step-by-Step Preview"
+    "Live Step-by-Step Image Preview"
 }
 
 val AppStrings.devV5Taef2PreviewSubtitle: String get() = if (isArabic) {
-    "يعرض معاينة واضحة لكل خطوة توليد صور عبر \u2066madebyollin/taef2\u2069 (\u20662.71 MiB\u2069، \u2066MIT\u2069) عند تثبيته."
+    "يعرض معاينة واضحة لكل خطوة أثناء توليد الصور عند التثبيت."
 } else {
-    "Streams sharp per-step denoising previews via madebyollin/taef2 (2.71 MiB, MIT) when installed."
+    "Streams clear step-by-step previews during offline image generation when installed."
 }
 
 val AppStrings.imageLivePreviewTaef2Badge: String get() = if (isArabic) {
-    "معاينة حيّة · TAEF2"
+    "معاينة"
 } else {
-    "Live Preview · TAEF2"
+    "Preview"
+}
+
+// B28: Flagship 2x2 Welcome Screen starter tiles (extension properties keep AppStrings < 255 JVM constructor args)
+val AppStrings.starterPptxTitle: String get() = if (isArabic) {
+    "إنشاء عرض \u2066PowerPoint\u2069"
+} else {
+    "Create PowerPoint"
+}
+
+val AppStrings.starterPptxSubtitle: String get() = if (isArabic) {
+    "أنشئ شرائح \u2066PowerPoint\u2069 بدون إنترنت"
+} else {
+    "Build offline .pptx slides in seconds"
+}
+
+val AppStrings.starterPptxPrefix: String get() = if (isArabic) {
+    "أنشئ عرض PowerPoint (.pptx) عن "
+} else {
+    "Create a PowerPoint presentation (.pptx) about "
+}
+
+val AppStrings.starterDocsTitle: String get() = if (isArabic) {
+    "إنشاء \u2066PDF\u2069 أو \u2066Word\u2069 أو \u2066Excel\u2069"
+} else {
+    "Create PDF, Word & Excel"
+}
+
+val AppStrings.starterDocsSubtitle: String get() = if (isArabic) {
+    "أنشئ ملفات \u2066.pdf\u2069 و\u2066.docx\u2069 و\u2066.xlsx\u2069 محلياً"
+} else {
+    "Generate .pdf, .docx & .xlsx offline"
+}
+
+val AppStrings.starterDocsPrefix: String get() = if (isArabic) {
+    "أنشئ ملف PDF عن "
+} else {
+    "Create a PDF document about "
+}
+
+val AppStrings.starterQuranTitle: String get() = if (isArabic) {
+    "القرآن والتسميع"
+} else {
+    "Quran & Hifz"
+}
+
+val AppStrings.starterQuranSubtitle: String get() = if (isArabic) {
+    "مصحف وتجويد وتسميع حافظ بدون إنترنت"
+} else {
+    "Offline Mushaf, Tajweed & Hifz check"
+}
+
+val AppStrings.starterImageTitle: String get() = if (isArabic) {
+    "توليد صورة"
+} else {
+    "Create Image"
+}
+
+val AppStrings.starterImageSubtitle: String get() = if (isArabic) {
+    "ولّد وعدّل الصور بالذكاء الاصطناعي محلياً"
+} else {
+    "Generate & edit art 100% offline"
+}
+
+val AppStrings.starterImagePrefix: String get() = if (isArabic) {
+    "ارسم صورة "
+} else {
+    "Create an image of "
 }
 
 val AppStrings.devV5UpscalerTitle: String get() = if (isArabic) {
