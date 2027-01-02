@@ -102,8 +102,8 @@ class V50McpMemoryUiScriptsHardeningUnitTest {
         val roamer = McpEndpointRoamer(lanHeadStartMs = 0L)
         val job = launch {
             roamer.executeWithHappyEyeballs(
-                primaryUrl = "https://192.168.1.50:8765/mcp",
-                fallbackUrls = listOf("https://192.168.1.51:8765/mcp"),
+                primaryUrl = "https://10.1.2.50:8765/mcp",
+                fallbackUrls = listOf("https://10.1.2.51:8765/mcp"),
                 operation = { url ->
                     val idx = callCount.incrementAndGet()
                     if (idx == 1) started.complete(Unit)
