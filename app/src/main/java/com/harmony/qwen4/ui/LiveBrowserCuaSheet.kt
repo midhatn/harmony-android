@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.http.SslError
 import android.os.Build
+import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
@@ -94,6 +95,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -999,17 +1001,10 @@ fun LiveBrowserCuaDialog(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val focusManager = LocalFocusManager.current
-    val keyboardController = LocalSoftwareKeyboardController.current
     val strings = LocalAppStrings.current
     val isArabic = strings.isArabic
     val scope = rememberCoroutineScope()
     val vmState by vm.ui.collectAsState()
-
-    val dismissImeKeyboard: () -> Unit = {
-        focusManager.clearFocus(force = true)
-        keyboardController?.hide()
-    }
 
     val searchProvider = vmState.webSearchProvider
     val searxngUrl = vmState.searxngUrl
@@ -1147,19 +1142,9 @@ fun LiveBrowserCuaDialog(
             val cleanInitial = initialGoal.trim()
             if (cleanInitial.isNotEmpty() && controller.state.value.phase == LiveBrowserCuaPhase.IDLE) {
                 goalInput = cleanInitial
-                dismissImeKeyboard()
                 controller.startTask(cleanInitial, mode = controller.state.value.mode)
             }
             requestEnableHandsFreeVoice()
-        }
-    }
-
-    // Auto-dismiss soft keyboard when starting a run or finishing a task so full viewport is visible (#4396/#4398).
-    LaunchedEffect(uiState.phase) {
-        if (uiState.phase == LiveBrowserCuaPhase.LOADING_PAGE ||
-            uiState.phase == LiveBrowserCuaPhase.COMPLETED
-        ) {
-            dismissImeKeyboard()
         }
     }
 
@@ -1204,6 +1189,31 @@ fun LiveBrowserCuaDialog(
             dismissOnClickOutside = false,
         ),
     ) {
+        // Capture FocusManager, SoftwareKeyboardController, and View STRICTLY INSIDE the Dialog's
+        // own Window/ComposeView so clearFocus() & InputMethodManager hide the Dialog IME cleanly.
+        val dialogFocusManager = LocalFocusManager.current
+        val dialogKeyboardController = LocalSoftwareKeyboardController.current
+        val dialogView = LocalView.current
+        val dismissImeKeyboard: () -> Unit = {
+            dialogFocusManager.clearFocus(force = true)
+            dialogKeyboardController?.hide()
+            runCatching {
+                val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.hideSoftInputFromWindow(dialogView.windowToken, 0)
+            }
+        }
+
+        // Auto-dismiss soft keyboard when browsing starts/plans/finishes, while NEVER interfering
+        // with user keyboard entry during IDLE or USER_TAKEOVER (login/password/CAPTCHA handoff).
+        LaunchedEffect(uiState.phase) {
+            if (uiState.phase == LiveBrowserCuaPhase.LOADING_PAGE ||
+                uiState.phase == LiveBrowserCuaPhase.THINKING ||
+                uiState.phase == LiveBrowserCuaPhase.COMPLETED
+            ) {
+                dismissImeKeyboard()
+            }
+        }
+
         Surface(
             modifier = Modifier
                 .fillMaxSize()
@@ -1424,9 +1434,9 @@ fun LiveBrowserCuaDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 10.dp, vertical = 2.dp),
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     FilterChip(
                         selected = uiState.mode == LiveBrowserCuaMode.AUTONOMOUS,
@@ -1449,17 +1459,17 @@ fun LiveBrowserCuaDialog(
 
                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             if (uiState.isRunning && uiState.phase != LiveBrowserCuaPhase.USER_TAKEOVER) {
                                 OutlinedButton(
                                     onClick = { controller.pauseForTakeOver() },
                                     modifier = Modifier.heightIn(min = 48.dp),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                                 ) {
                                     Icon(Icons.Default.PanTool, contentDescription = null, modifier = Modifier.size(15.dp))
-                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Spacer(modifier = Modifier.width(3.dp))
                                     Text(strings.liveBrowserTakeOverBtn, maxLines = 1)
                                 }
                             }
@@ -1467,10 +1477,10 @@ fun LiveBrowserCuaDialog(
                                 Button(
                                     onClick = { controller.resumeFromTakeOver() },
                                     modifier = Modifier.heightIn(min = 48.dp),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                                 ) {
                                     Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(15.dp))
-                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Spacer(modifier = Modifier.width(3.dp))
                                     Text(strings.liveBrowserResumeBtn, maxLines = 1)
                                 }
                             }
@@ -1481,13 +1491,13 @@ fun LiveBrowserCuaDialog(
                                         controller.stop()
                                     },
                                     modifier = Modifier.heightIn(min = 48.dp),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                                     colors = ButtonDefaults.outlinedButtonColors(
                                         contentColor = MaterialTheme.colorScheme.error,
                                     ),
                                 ) {
                                     Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(15.dp))
-                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Spacer(modifier = Modifier.width(3.dp))
                                     Text(strings.liveBrowserStopBtn, maxLines = 1)
                                 }
                             }

@@ -3762,7 +3762,7 @@ val AppStrings.liveBrowserInputPlaceholder: String get() = if (isArabic) {
 
 val AppStrings.liveBrowserRunBtn: String get() = if (isArabic) "تشغيل" else "Run"
 val AppStrings.liveBrowserModeAuto: String get() = if (isArabic) "تلقائي" else "Auto"
-val AppStrings.liveBrowserModeGuide: String get() = if (isArabic) "إرشاد فقط" else "Guide Only"
+val AppStrings.liveBrowserModeGuide: String get() = if (isArabic) "إرشاد فقط" else "Guide"
 val AppStrings.liveBrowserTakeOverBtn: String get() = if (isArabic) "تحكّم" else "Take Over"
 val AppStrings.liveBrowserResumeBtn: String get() = if (isArabic) "استئناف" else "Resume"
 val AppStrings.liveBrowserStopBtn: String get() = if (isArabic) "إيقاف" else "Stop"
