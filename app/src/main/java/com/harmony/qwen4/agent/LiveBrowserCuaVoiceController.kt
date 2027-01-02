@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -380,7 +381,7 @@ class LiveBrowserCuaVoiceController(
     private val disposed = AtomicBoolean(false)
     private val lastObservedCuaState = AtomicReference<LiveBrowserCuaUiState?>(null)
     private var stateObserverJob: Job? = null
-    private var narrationSeq: Long = 0L
+    private val narrationSeq = AtomicLong(0L)
 
     fun enableHandsFreeVoice(): Boolean {
         if (disposed.get()) return false
@@ -714,7 +715,7 @@ class LiveBrowserCuaVoiceController(
             }
             return false
         }
-        val seq = ++narrationSeq
+        val seq = narrationSeq.incrementAndGet()
         val key = "cua_narration_$seq"
         if (_voiceState.value.handsFreeEnabled) {
             captureSink.notifyNarrationSpeaking(true)
@@ -728,7 +729,7 @@ class LiveBrowserCuaVoiceController(
         }
         try {
             narrationSpeaker.speak(key, safeText) {
-                if (!disposed.get() && narrationSeq == seq) {
+                if (!disposed.get() && narrationSeq.get() == seq) {
                     _voiceState.update { cur ->
                         cur.copy(
                             isSpeakingNarration = false,
@@ -769,7 +770,7 @@ class LiveBrowserCuaVoiceController(
         }
         stateObserverJob?.cancel()
         stateObserverJob = null
-        narrationSeq++
+        narrationSeq.incrementAndGet()
         narrationSpeaker.stop()
         captureSink.stopListening()
         _voiceState.update {
@@ -809,7 +810,7 @@ class LiveBrowserCuaVoiceController(
     }
 
     private fun stopNarrationInternal(notifyDucking: Boolean) {
-        narrationSeq++
+        narrationSeq.incrementAndGet()
         narrationSpeaker.stop()
         _voiceState.update { cur ->
             cur.copy(

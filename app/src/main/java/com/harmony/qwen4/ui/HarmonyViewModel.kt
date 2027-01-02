@@ -1908,11 +1908,29 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     internal fun isLastTurnArabic(): Boolean = voiceSessionController.isLastTurnArabic()
 
+    internal val liveBrowserVoiceActive = AtomicBoolean(false)
+
     fun startFullDuplexLiveVoice(): Boolean = voiceSessionController.startFullDuplexLiveVoice()
 
-    fun stopFullDuplexLiveVoice() = voiceSessionController.stopFullDuplexLiveVoice()
+    fun stopFullDuplexLiveVoice() {
+        if (liveBrowserVoiceActive.get()) {
+            // Preserve shared offlineAudioOrchestrator session while Live Browser CUA voice owns it.
+            fullDuplexWarmupJob?.cancel()
+            fullDuplexWarmupJob = null
+            fullDuplexSession.stop()
+            completeActiveFullDuplexTtsLease()
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { fullDuplexDriver.stopAndRelease() }
+            }
+            return
+        }
+        voiceSessionController.stopFullDuplexLiveVoice()
+    }
 
-    fun releaseAudioNativeSession() = voiceSessionController.releaseAudioNativeSession()
+    fun releaseAudioNativeSession() {
+        if (liveBrowserVoiceActive.get()) return
+        voiceSessionController.releaseAudioNativeSession()
+    }
 
     fun hasBuiltInOfflineAsrReady(): Boolean = voiceSessionController.hasBuiltInOfflineAsrReady()
 
@@ -2874,9 +2892,15 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     ) {
         val st = _ui.value
         if (st.isIncognito || !st.webResearchConsentAccepted) return
-        if (autoStartVoice && st.showLiveVoice) {
-            stopFullDuplexLiveVoice()
-            stopSpeaking()
+        if (autoStartVoice) {
+            liveBrowserVoiceActive.set(true)
+            if (st.showLiveVoice) {
+                fullDuplexWarmupJob?.cancel()
+                fullDuplexWarmupJob = null
+                fullDuplexSession.stop()
+                completeActiveFullDuplexTtsLease()
+                stopSpeaking()
+            }
         }
         _ui.update {
             it.copy(
@@ -2890,6 +2914,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun closeLiveBrowserCua() {
+        liveBrowserVoiceActive.set(false)
         _ui.update {
             it.copy(
                 showLiveBrowserCua = false,

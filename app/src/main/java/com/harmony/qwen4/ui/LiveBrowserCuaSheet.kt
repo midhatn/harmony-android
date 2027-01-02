@@ -753,6 +753,7 @@ private class AndroidOfflineTtsNarrationSpeaker(
 private class AndroidLiveBrowserVoiceCaptureSink(
     private val context: Context,
     private val vm: HarmonyViewModel,
+    private val mainScope: CoroutineScope,
     private val isArabicProvider: () -> Boolean,
 ) : LiveBrowserVoiceCaptureSink {
 
@@ -776,12 +777,19 @@ private class AndroidLiveBrowserVoiceCaptureSink(
         callbacks = object : FullDuplexTurnCallbacks {
             override fun onBargeIn(newEpoch: Long, interruptedSnippet: String) {
                 activeNarrationEpoch.set(0L)
-                bargeInCbRef.get()?.invoke()
+                mainScope.launch(Dispatchers.Main.immediate) {
+                    if (active.get()) {
+                        bargeInCbRef.get()?.invoke()
+                    }
+                }
             }
 
             override fun onPartialUserTranscript(epoch: Long, partialText: String) {
-                if (active.get()) {
-                    partialCbRef.get()?.invoke(partialText)
+                if (!active.get()) return
+                mainScope.launch(Dispatchers.Main.immediate) {
+                    if (active.get()) {
+                        partialCbRef.get()?.invoke(partialText)
+                    }
                 }
             }
 
@@ -790,7 +798,11 @@ private class AndroidLiveBrowserVoiceCaptureSink(
                 val heardAr = language.equals("ar", ignoreCase = true) ||
                     OfflineTtsController.containsArabicScript(transcript)
                 updateLangHint(heardAr)
-                finalCbRef.get()?.invoke(transcript, language)
+                mainScope.launch(Dispatchers.Main.immediate) {
+                    if (active.get()) {
+                        finalCbRef.get()?.invoke(transcript, language)
+                    }
+                }
             }
 
             override fun onFallbackToSystemTts(epoch: Long, clauseText: String) {
@@ -823,6 +835,7 @@ private class AndroidLiveBrowserVoiceCaptureSink(
         ) == PackageManager.PERMISSION_GRANTED
         if (!granted) return false
         if (!active.compareAndSet(false, true)) return true
+        vm.liveBrowserVoiceActive.set(true)
 
         partialCbRef.set(onPartial)
         finalCbRef.set(onFinal)
@@ -835,8 +848,8 @@ private class AndroidLiveBrowserVoiceCaptureSink(
         vadCollectJob?.cancel()
         startupJob = ioScope.launch {
             try {
-                // Ensure LiveVoiceDialog's AudioRecord is fully released before acquiring mic HAL.
-                vm.stopFullDuplexLiveVoice()
+                // Synchronously stop LiveVoice's AudioRecord without tearing down offlineAudioOrchestrator.
+                vm.fullDuplexSession.stop()
                 runCatching { vm.fullDuplexDriver.stopAndRelease() }
                 if (!active.get()) return@launch
 
@@ -844,7 +857,11 @@ private class AndroidLiveBrowserVoiceCaptureSink(
                     mediaFriendlyMode = mediaFriendly,
                     onCaptureError = { code ->
                         if (active.get()) {
-                            onError("Mic capture interrupted ($code)")
+                            mainScope.launch(Dispatchers.Main.immediate) {
+                                if (active.get()) {
+                                    onError("Mic capture interrupted ($code)")
+                                }
+                            }
                         }
                     },
                 ) { frame ->
@@ -855,7 +872,10 @@ private class AndroidLiveBrowserVoiceCaptureSink(
                 if (!started || !active.get()) {
                     runCatching { audioDriver.stopAndRelease() }
                     if (active.compareAndSet(true, false)) {
-                        onError("Could not start microphone capture")
+                        vm.liveBrowserVoiceActive.set(false)
+                        mainScope.launch(Dispatchers.Main.immediate) {
+                            onError("Could not start microphone capture")
+                        }
                     }
                     return@launch
                 }
@@ -874,7 +894,11 @@ private class AndroidLiveBrowserVoiceCaptureSink(
             } catch (t: Throwable) {
                 runCatching { audioDriver.stopAndRelease() }
                 if (active.compareAndSet(true, false)) {
-                    onError(t.message?.take(80) ?: "Voice startup error")
+                    vm.liveBrowserVoiceActive.set(false)
+                    val msg = t.message?.take(80) ?: "Voice startup error"
+                    mainScope.launch(Dispatchers.Main.immediate) {
+                        onError(msg)
+                    }
                 }
             }
         }
@@ -914,6 +938,7 @@ private class AndroidLiveBrowserVoiceCaptureSink(
 
     override fun stopListening() {
         active.set(false)
+        vm.liveBrowserVoiceActive.set(false)
         activeNarrationEpoch.set(0L)
         partialCbRef.set(null)
         finalCbRef.set(null)
@@ -925,7 +950,7 @@ private class AndroidLiveBrowserVoiceCaptureSink(
         fdSession.stop()
         ioScope.launch {
             runCatching { audioDriver.stopAndRelease() }
-            if (!vm.ui.value.isLiveVoiceActive) {
+            if (!vm.ui.value.isLiveVoiceActive && !vm.liveBrowserVoiceActive.get()) {
                 runCatching { vm.offlineAudioOrchestrator.releaseNativeSession() }
             }
         }
@@ -933,6 +958,7 @@ private class AndroidLiveBrowserVoiceCaptureSink(
 
     fun shutdownScope() {
         active.set(false)
+        vm.liveBrowserVoiceActive.set(false)
         activeNarrationEpoch.set(0L)
         partialCbRef.set(null)
         finalCbRef.set(null)
@@ -945,7 +971,7 @@ private class AndroidLiveBrowserVoiceCaptureSink(
         ioScope.launch {
             try {
                 runCatching { audioDriver.stopAndRelease() }
-                if (!vm.ui.value.isLiveVoiceActive) {
+                if (!vm.ui.value.isLiveVoiceActive && !vm.liveBrowserVoiceActive.get()) {
                     runCatching { vm.offlineAudioOrchestrator.releaseNativeSession() }
                 }
             } finally {
@@ -1048,10 +1074,11 @@ fun LiveBrowserCuaDialog(
         )
     }
 
-    val voiceCaptureSink = remember(context, vm) {
+    val voiceCaptureSink = remember(context, vm, scope) {
         AndroidLiveBrowserVoiceCaptureSink(
             context = context,
             vm = vm,
+            mainScope = scope,
             isArabicProvider = { isArabic },
         )
     }
@@ -1149,14 +1176,20 @@ fun LiveBrowserCuaDialog(
         }
     }
 
-    DisposableEffect(driver, controller, voiceController, voiceCaptureSink, narrationSpeaker) {
-        onDispose {
-            voiceController.dispose()
-            voiceCaptureSink.shutdownScope()
-            narrationSpeaker.shutdown()
-            controller.disposeSession()
-            driver.destroyWebViewAndWipeStorage()
-        }
+    DisposableEffect(driver) {
+        onDispose { driver.destroyWebViewAndWipeStorage() }
+    }
+    DisposableEffect(controller) {
+        onDispose { controller.disposeSession() }
+    }
+    DisposableEffect(voiceController) {
+        onDispose { voiceController.dispose() }
+    }
+    DisposableEffect(voiceCaptureSink) {
+        onDispose { voiceCaptureSink.shutdownScope() }
+    }
+    DisposableEffect(narrationSpeaker) {
+        onDispose { narrationSpeaker.shutdown() }
     }
 
     Dialog(
