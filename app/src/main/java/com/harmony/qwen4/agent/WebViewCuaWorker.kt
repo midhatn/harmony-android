@@ -8,6 +8,8 @@ import android.os.Handler
 import android.os.Looper
 import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.ServiceWorkerClient
+import android.webkit.ServiceWorkerController
 import android.webkit.SslErrorHandler
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -937,6 +939,14 @@ class AndroidSandboxedWebViewDriver(
                 cm.setAcceptCookie(false)
                 cm.setAcceptThirdPartyCookies(this, false)
             }
+            runCatching {
+                val swc = ServiceWorkerController.getInstance()
+                swc.serviceWorkerWebSettings.apply {
+                    allowFileAccess = false
+                    allowContentAccess = false
+                }
+                swc.setServiceWorkerClient(createServiceWorkerClient(envelope))
+            }
             settings.apply {
                 javaScriptEnabled = true // Strictly sandboxed inside envelope-allowlisted read/SoM tab
                 domStorageEnabled = false
@@ -1069,6 +1079,30 @@ class AndroidSandboxedWebViewDriver(
     companion object {
         private const val TAB_LOAD_TIMEOUT_MS = 15_000L
         private const val POST_ACTION_SETTLE_MS = 350L
+
+        /**
+         * Static factory (never captures `this@AndroidSandboxedWebViewDriver` or `WebView`) for the
+         * process-wide [ServiceWorkerController] singleton.
+         */
+        internal fun createServiceWorkerClient(envelope: TaskCapabilityEnvelope): ServiceWorkerClient {
+            val env = envelope
+            return object : ServiceWorkerClient() {
+                override fun shouldInterceptRequest(request: WebResourceRequest?): WebResourceResponse? {
+                    val target = request?.url?.toString().orEmpty()
+                    if (WebViewCuaSecurity.isAllowedCuaNavigationUrl(target, env)) {
+                        return null
+                    }
+                    return WebResourceResponse(
+                        "text/plain",
+                        "UTF-8",
+                        403,
+                        "Forbidden",
+                        emptyMap(),
+                        ByteArrayInputStream(ByteArray(0)),
+                    )
+                }
+            }
+        }
 
         internal fun parseActionFailureReason(rawEvaluated: String?): String? {
             val s = rawEvaluated?.trim().orEmpty()

@@ -12,6 +12,8 @@ import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.ServiceWorkerClient
+import android.webkit.ServiceWorkerController
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -138,10 +140,13 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
@@ -250,10 +255,16 @@ class AndroidVisibleWebViewDriver(
 
     val jsBridge: LiveBrowserCuaJsBridge = LiveBrowserCuaJsBridge()
     private val destroyed = AtomicBoolean(false)
-    private val pageFinishedWaiter = AtomicReference<CompletableDeferred<String>?>(null)
+    private val pageFinishedWaiter = AtomicReference<CompletableDeferred<Pair<Boolean, String>>?>(null)
     private val navigationObserved = AtomicBoolean(false)
+    private val mainFrameErrorObserved = AtomicBoolean(false)
     private val lastUrlRef = AtomicReference("")
     private val lastTitleRef = AtomicReference("")
+    private val agentSlotName: String = run {
+        val bytes = ByteArray(16)
+        SecureRandom().nextBytes(bytes)
+        "__hpa_" + bytes.joinToString("") { String.format("%02x", it.toInt() and 0xFF) }
+    }
 
     private val pageAgentBundleJs: String by lazy {
         runCatching {
@@ -299,6 +310,14 @@ class AndroidVisibleWebViewDriver(
             // and all cookies are wiped via WebViewCuaSecurity.clearProcessWebViewStorage() on exit.
             cm.setAcceptCookie(true)
             cm.setAcceptThirdPartyCookies(wv, false)
+        }
+        runCatching {
+            val swc = ServiceWorkerController.getInstance()
+            swc.serviceWorkerWebSettings.apply {
+                allowFileAccess = false
+                allowContentAccess = false
+            }
+            swc.setServiceWorkerClient(createServiceWorkerClient(allowedSearxngBaseUrl))
         }
         wv.addJavascriptInterface(jsBridge, LiveBrowserCuaJsBridge.JS_INTERFACE_NAME)
         wv.webChromeClient = object : WebChromeClient() {
@@ -352,6 +371,7 @@ class AndroidVisibleWebViewDriver(
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 val cleanUrl = url?.trim().orEmpty()
                 if (cleanUrl.startsWith("https://", ignoreCase = true)) {
+                    mainFrameErrorObserved.set(false)
                     lastUrlRef.set(cleanUrl)
                     navigationObserved.set(true)
                     jsBridge.onMainFrameNavigationStarted(cleanUrl)
@@ -363,17 +383,20 @@ class AndroidVisibleWebViewDriver(
                 if (destroyed.get()) return
                 val cleanUrl = url?.trim().orEmpty()
                 val title = view?.title?.trim().orEmpty()
-                if (cleanUrl.startsWith("https://", ignoreCase = true)) {
+                val okPage = !mainFrameErrorObserved.get() && cleanUrl.startsWith("https://", ignoreCase = true)
+                if (okPage) {
                     lastUrlRef.set(cleanUrl)
                     if (title.isNotEmpty()) lastTitleRef.set(title)
                     onLocationChanged(cleanUrl, title.ifBlank { null })
                     injectBundleIfPresent(view)
                 }
-                pageFinishedWaiter.getAndSet(null)?.complete(cleanUrl)
+                pageFinishedWaiter.getAndSet(null)?.complete(okPage to if (okPage) cleanUrl else "")
             }
 
             override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
                 // Fail-closed on any TLS/SSL error — never ignore certificate errors.
+                mainFrameErrorObserved.set(true)
+                pageFinishedWaiter.getAndSet(null)?.complete(false to "")
                 handler?.cancel()
             }
 
@@ -383,13 +406,15 @@ class AndroidVisibleWebViewDriver(
                 error: WebResourceError?,
             ) {
                 if (request?.isForMainFrame == true) {
-                    pageFinishedWaiter.getAndSet(null)?.complete(lastUrlRef.get())
+                    mainFrameErrorObserved.set(true)
+                    pageFinishedWaiter.getAndSet(null)?.complete(false to "")
                 }
             }
 
             override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                mainFrameErrorObserved.set(true)
                 jsBridge.cancelAll("webview_render_process_gone")
-                pageFinishedWaiter.getAndSet(null)?.complete("")
+                pageFinishedWaiter.getAndSet(null)?.complete(false to "")
                 onRenderCrash()
                 return true
             }
@@ -397,16 +422,20 @@ class AndroidVisibleWebViewDriver(
         return wv
     }
 
+    private fun buildInjectBundleScript(): String {
+        val quotedSlot = JSONObject.quote(agentSlotName)
+        return "(function(){ try { if (typeof window[$quotedSlot] === 'undefined') {\n$pageAgentBundleJs\n if (typeof HarmonyPageAgent !== 'undefined' && typeof HarmonyPageAgent.invoke === 'function') { Object.defineProperty(window, $quotedSlot, { value: Object.freeze(HarmonyPageAgent), writable: false, configurable: false, enumerable: false }); } } return typeof window[$quotedSlot] !== 'undefined' && typeof window[$quotedSlot].invoke === 'function'; } catch (_) { return false; } })();"
+    }
+
     private fun injectBundleIfPresent(view: WebView?) {
         if (destroyed.get() || view == null || pageAgentBundleJs.isBlank()) return
-        val bootstrap = "if (typeof window.HarmonyPageAgent === 'undefined') {\n$pageAgentBundleJs\n}"
-        runCatching { view.evaluateJavascript(bootstrap, null) }
+        runCatching { view.evaluateJavascript(buildInjectBundleScript(), null) }
     }
 
     private suspend fun ensureBundleInjectedOnMain(): Boolean = withContext(Dispatchers.Main) {
         if (destroyed.get() || pageAgentBundleJs.isBlank()) return@withContext false
         val ready = CompletableDeferred<Boolean>()
-        val script = "(function(){ if (typeof window.HarmonyPageAgent === 'undefined') { $pageAgentBundleJs } return typeof window.HarmonyPageAgent !== 'undefined'; })();"
+        val script = buildInjectBundleScript()
         runCatching {
             webView.evaluateJavascript(script) { raw ->
                 ready.complete(raw?.trim() == "true")
@@ -431,7 +460,8 @@ class AndroidVisibleWebViewDriver(
             return JSONObject().put("ok", false).put("error", "page_agent_bundle_unavailable")
         }
         val (callId, deferred) = jsBridge.registerCall(completeOnNavigation = completeOnNavigation)
-        val jsCall = "window.HarmonyPageAgent.invoke(${JSONObject.quote(callId)}, ${JSONObject.quote(cmd)}, $params);"
+        val quotedSlot = JSONObject.quote(agentSlotName)
+        val jsCall = "(function(){ var a = window[$quotedSlot]; if (a && typeof a.invoke === 'function') { a.invoke(${JSONObject.quote(callId)}, ${JSONObject.quote(cmd)}, $params); } })();"
         withContext(Dispatchers.Main) {
             if (!destroyed.get()) {
                 webView.evaluateJavascript(jsCall, null)
@@ -455,25 +485,39 @@ class AndroidVisibleWebViewDriver(
         if (destroyed.get()) {
             return LiveBrowserActionResult(success = false, message = "Browser closed.")
         }
-        val waiter = CompletableDeferred<String>()
+        val waiter = CompletableDeferred<Pair<Boolean, String>>()
         pageFinishedWaiter.getAndSet(waiter)?.cancel()
         navigationObserved.set(false)
+        mainFrameErrorObserved.set(false)
         withContext(Dispatchers.Main) {
             if (!destroyed.get()) {
                 webView.loadUrl(url)
             } else {
-                waiter.complete("")
+                waiter.complete(false to "")
             }
         }
-        val loadedUrl = withTimeoutOrNull(16_000L) { waiter.await() }
-            ?: withContext(Dispatchers.Main) { webView.url.orEmpty() }
+        val (loadedOk, finalUrl) = withTimeoutOrNull(16_000L) { waiter.await() }
+            ?: run {
+                val fallbackUrl = withContext(Dispatchers.Main) {
+                    if (destroyed.get()) "" else webView.url.orEmpty()
+                }
+                val ok = !destroyed.get() && !mainFrameErrorObserved.get() &&
+                    fallbackUrl.startsWith("https://", ignoreCase = true)
+                ok to if (ok) fallbackUrl else ""
+            }
+        if (!loadedOk || finalUrl.isBlank()) {
+            return LiveBrowserActionResult(
+                success = false,
+                message = "Failed to load page.",
+                navigatedUrl = "",
+            )
+        }
         // Brief DOM settle so dynamic content & layout rectangles stabilize before indexing.
         delay(350L)
         ensureBundleInjectedOnMain()
-        val finalUrl = loadedUrl.ifBlank { url }
         return LiveBrowserActionResult(
-            success = finalUrl.startsWith("https://", ignoreCase = true),
-            message = if (finalUrl.startsWith("https://", ignoreCase = true)) "Loaded $finalUrl" else "Failed to load page.",
+            success = true,
+            message = "Loaded $finalUrl",
             navigatedUrl = finalUrl,
         )
     }
@@ -654,6 +698,11 @@ class AndroidVisibleWebViewDriver(
             webView.removeAllViews()
             webView.destroy()
         }
+        runCatching {
+            // Reset process-wide ServiceWorkerClient to fail-closed public-HTTPS-only policy so
+            // no per-session configuration is retained after teardown.
+            ServiceWorkerController.getInstance().setServiceWorkerClient(createServiceWorkerClient(null))
+        }
         WebViewCuaSecurity.clearProcessWebViewStorage()
     }
 
@@ -663,7 +712,8 @@ class AndroidVisibleWebViewDriver(
     ): LiveBrowserActionResult {
         val preUrl = lastUrlRef.get()
         navigationObserved.set(false)
-        val navWaiter = CompletableDeferred<String>()
+        mainFrameErrorObserved.set(false)
+        val navWaiter = CompletableDeferred<Pair<Boolean, String>>()
         pageFinishedWaiter.getAndSet(navWaiter)?.cancel()
 
         val resp = invokeJsCommand(
@@ -703,6 +753,32 @@ class AndroidVisibleWebViewDriver(
             navigatedUrl = if (postUrl != preUrl) postUrl else "",
         )
     }
+
+    companion object {
+        /**
+         * Static factory (never captures `this@AndroidVisibleWebViewDriver`, `WebView`, or Activity
+         * `Context`) for the process-wide [ServiceWorkerController] singleton.
+         */
+        internal fun createServiceWorkerClient(allowedSearxngBaseUrl: String?): ServiceWorkerClient {
+            val allowedBase = allowedSearxngBaseUrl
+            return object : ServiceWorkerClient() {
+                override fun shouldInterceptRequest(request: WebResourceRequest?): WebResourceResponse? {
+                    val reqUrl = request?.url?.toString()?.trim().orEmpty()
+                    if (reqUrl.isEmpty() || !LiveBrowserUrlPolicy.isAllowedSubresourceUrl(reqUrl, allowedBase)) {
+                        return WebResourceResponse(
+                            "text/plain",
+                            "utf-8",
+                            403,
+                            "Blocked by Harmony WebView SSRF Policy",
+                            emptyMap(),
+                            ByteArrayInputStream(ByteArray(0)),
+                        )
+                    }
+                    return null
+                }
+            }
+        }
+    }
 }
 
 /**
@@ -718,17 +794,24 @@ private class AndroidOfflineTtsNarrationSpeaker(
     private val onFinishedRef = AtomicReference<(() -> Unit)?>(null)
     private val tts = OfflineTtsController(
         context = context.applicationContext,
-        onStateChanged = {},
+        onStateChanged = { msgId ->
+            if (msgId == null) {
+                onFinishedRef.getAndSet(null)?.invoke()
+            }
+        },
         onAllSpoken = {
             onFinishedRef.getAndSet(null)?.invoke()
         },
     )
 
     override fun speak(utteranceKey: String, safeText: String, onFinished: () -> Unit) {
-        if (OfflineTtsController.prepareTextForSpeech(safeText).isBlank()) {
+        val prepared = OfflineTtsController.prepareTextForSpeech(safeText)
+        if (prepared.isBlank() || !OfflineTtsController.hasSpokenText(prepared)) {
             onFinished()
             return
         }
+        onFinishedRef.set(null)
+        tts.stop()
         onFinishedRef.set(onFinished)
         tts.setSpeechRate(speechRateProvider())
         tts.speak(utteranceKey, safeText)
@@ -761,6 +844,7 @@ private class AndroidLiveBrowserVoiceCaptureSink(
 
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val audioDriver = AndroidFullDuplexAudioDriver(context.applicationContext)
+    private val audioDriverMutex = Mutex()
     private val active = AtomicBoolean(false)
     private val activeNarrationEpoch = AtomicLong(0L)
     private val partialCbRef = AtomicReference<((String) -> Unit)?>(null)
@@ -850,37 +934,41 @@ private class AndroidLiveBrowserVoiceCaptureSink(
         vadCollectJob?.cancel()
         startupJob = ioScope.launch {
             try {
-                // Synchronously stop LiveVoice's AudioRecord without tearing down offlineAudioOrchestrator.
-                vm.fullDuplexSession.stop()
-                runCatching { vm.fullDuplexDriver.stopAndRelease() }
-                if (!active.get()) return@launch
+                val startedOk = audioDriverMutex.withLock {
+                    // Synchronously stop LiveVoice's AudioRecord without tearing down offlineAudioOrchestrator.
+                    vm.fullDuplexSession.stop()
+                    runCatching { vm.fullDuplexDriver.stopAndRelease() }
+                    if (!active.get()) return@withLock false
 
-                val started = audioDriver.startForegroundCapture(
-                    mediaFriendlyMode = mediaFriendly,
-                    onCaptureError = { code ->
-                        if (active.get()) {
-                            mainScope.launch(Dispatchers.Main.immediate) {
-                                if (active.get()) {
-                                    onError("Mic capture interrupted ($code)")
+                    val started = audioDriver.startForegroundCapture(
+                        mediaFriendlyMode = mediaFriendly,
+                        onCaptureError = { code ->
+                            if (active.get()) {
+                                mainScope.launch(Dispatchers.Main.immediate) {
+                                    if (active.get()) {
+                                        onError("Mic capture interrupted ($code)")
+                                    }
                                 }
                             }
-                        }
-                    },
-                ) { frame ->
-                    if (active.get()) {
-                        fdSession.processMicFrame(frame, FullDuplexVoiceSession.CAPTURE_SAMPLE_RATE)
-                    }
-                }
-                if (!started || !active.get()) {
-                    runCatching { audioDriver.stopAndRelease() }
-                    if (active.compareAndSet(true, false)) {
-                        vm.liveBrowserVoiceActive.set(false)
-                        mainScope.launch(Dispatchers.Main.immediate) {
-                            onError("Could not start microphone capture")
+                        },
+                    ) { frame ->
+                        if (active.get()) {
+                            fdSession.processMicFrame(frame, FullDuplexVoiceSession.CAPTURE_SAMPLE_RATE)
                         }
                     }
-                    return@launch
+                    if (!started || !active.get()) {
+                        runCatching { audioDriver.stopAndRelease() }
+                        if (active.compareAndSet(true, false)) {
+                            vm.liveBrowserVoiceActive.set(false)
+                            mainScope.launch(Dispatchers.Main.immediate) {
+                                onError("Could not start microphone capture")
+                            }
+                        }
+                        return@withLock false
+                    }
+                    true
                 }
+                if (!startedOk || !active.get()) return@launch
 
                 fdSession.startFullDuplex(
                     aecActive = audioDriver.isAecEnabled,
@@ -894,9 +982,18 @@ private class AndroidLiveBrowserVoiceCaptureSink(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                runCatching { audioDriver.stopAndRelease() }
-                if (active.compareAndSet(true, false)) {
+                val wasActive = active.compareAndSet(true, false)
+                if (wasActive) {
                     vm.liveBrowserVoiceActive.set(false)
+                }
+                withContext(NonCancellable) {
+                    audioDriverMutex.withLock {
+                        if (!active.get()) {
+                            runCatching { audioDriver.stopAndRelease() }
+                        }
+                    }
+                }
+                if (wasActive) {
                     val msg = t.message?.take(80) ?: "Voice startup error"
                     mainScope.launch(Dispatchers.Main.immediate) {
                         onError(msg)
@@ -928,7 +1025,9 @@ private class AndroidLiveBrowserVoiceCaptureSink(
         } else {
             val snapState = fdSession.snapshot.value.state
             val prevEp = activeNarrationEpoch.getAndSet(0L)
-            if (snapState == FullDuplexState.THINKING_AND_SPEAKING) {
+            if (snapState == FullDuplexState.THINKING_AND_SPEAKING ||
+                snapState == FullDuplexState.TENTATIVE_BARGE_IN
+            ) {
                 val ep = if (prevEp != 0L) prevEp else fdSession.currentEpoch
                 fdSession.onAssistantStreamDone(ep)
             } else if (snapState == FullDuplexState.TRANSCRIBING) {
@@ -951,9 +1050,12 @@ private class AndroidLiveBrowserVoiceCaptureSink(
         vadCollectJob = null
         fdSession.stop()
         ioScope.launch {
-            runCatching { audioDriver.stopAndRelease() }
-            if (!vm.ui.value.isLiveVoiceActive && !vm.liveBrowserVoiceActive.get()) {
-                runCatching { vm.offlineAudioOrchestrator.releaseNativeSession() }
+            audioDriverMutex.withLock {
+                if (active.get()) return@withLock
+                runCatching { audioDriver.stopAndRelease() }
+                if (!vm.ui.value.isLiveVoiceActive && !vm.liveBrowserVoiceActive.get()) {
+                    runCatching { vm.offlineAudioOrchestrator.releaseNativeSession() }
+                }
             }
         }
     }
@@ -972,9 +1074,11 @@ private class AndroidLiveBrowserVoiceCaptureSink(
         fdSession.stop()
         ioScope.launch {
             try {
-                runCatching { audioDriver.stopAndRelease() }
-                if (!vm.ui.value.isLiveVoiceActive && !vm.liveBrowserVoiceActive.get()) {
-                    runCatching { vm.offlineAudioOrchestrator.releaseNativeSession() }
+                audioDriverMutex.withLock {
+                    runCatching { audioDriver.stopAndRelease() }
+                    if (!vm.ui.value.isLiveVoiceActive && !vm.liveBrowserVoiceActive.get()) {
+                        runCatching { vm.offlineAudioOrchestrator.releaseNativeSession() }
+                    }
                 }
             } finally {
                 ioScope.cancel()

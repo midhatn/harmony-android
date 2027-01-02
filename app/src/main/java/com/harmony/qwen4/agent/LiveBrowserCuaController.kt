@@ -425,8 +425,12 @@ enum class LiveBrowserPreActionDecision {
  */
 object LiveBrowserSafetyEvaluator {
 
+    private val SEARCH_NAME_RE = Regex(
+        """(?i)^(q|s|query|search)$""",
+    )
+
     private val SEARCH_FIELD_RE = Regex(
-        """(?i)(^q$|^s$|^query$|^search$|search|find|lookup|filter|بحث|ابحث)""",
+        """(?i)(\b(?:search|find|lookup|filter)\b|بحث|ابحث)""",
     )
 
     private val WRITE_OR_SUBMIT_LABEL_RE = Regex(
@@ -504,8 +508,13 @@ object LiveBrowserSafetyEvaluator {
         action: LiveBrowserAction,
         element: LiveBrowserElementInfo,
     ): Boolean {
-        val searchHint = "${element.inputType} ${element.nameAttr} ${element.label} ${element.formAction}"
+        val hasWriteVerb = WRITE_OR_SUBMIT_LABEL_RE.containsMatchIn(element.label)
+        if (hasWriteVerb && (action is LiveBrowserAction.ClickElement || element.isSubmit || (action is LiveBrowserAction.InputText && action.pressEnter))) {
+            return true
+        }
+        val searchHint = "${element.inputType} ${element.nameAttr} ${element.label}"
         val isSearchControl = element.inputType.equals("search", ignoreCase = true) ||
+            SEARCH_NAME_RE.matches(element.nameAttr.trim()) ||
             SEARCH_FIELD_RE.containsMatchIn(searchHint)
         if (isSearchControl) return false
 
@@ -513,9 +522,6 @@ object LiveBrowserSafetyEvaluator {
             return true
         }
         if (element.isSubmit) {
-            return true
-        }
-        if (action is LiveBrowserAction.ClickElement && WRITE_OR_SUBMIT_LABEL_RE.containsMatchIn(element.label)) {
             return true
         }
         return false
@@ -989,7 +995,9 @@ class LiveBrowserCuaController(
             takeoverDeferred = CompletableDeferred()
         }
         approvalDeferred?.complete(false)
+        approvalDeferred = null
         guideDeferred?.complete(Unit)
+        guideDeferred = null
         scope.launch {
             runDriverSafe { driver.hideMask() }
         }
@@ -1258,6 +1266,10 @@ class LiveBrowserCuaController(
                 } else {
                     null
                 }
+                if (_state.value.phase == LiveBrowserCuaPhase.USER_TAKEOVER) {
+                    awaitTakeOverResumeIfPaused()
+                    continue
+                }
 
                 val (actionDecision, actionReason) = LiveBrowserSafetyEvaluator.evaluatePreAction(
                     action = action,
@@ -1291,6 +1303,10 @@ class LiveBrowserCuaController(
                     LiveBrowserPreActionDecision.REQUIRE_APPROVAL -> {
                         val approved = requestUserApproval(action, inspected, pageState.url)
                         if (!approved) {
+                            if (_state.value.phase == LiveBrowserCuaPhase.USER_TAKEOVER) {
+                                awaitTakeOverResumeIfPaused()
+                                continue
+                            }
                             val breaker = loopBreaker.recordTurnOutcome(activeTaskId, succeeded = false, reason = "user_denied_action")
                             recordStep(
                                 step = step,
@@ -1334,6 +1350,10 @@ class LiveBrowserCuaController(
                     }
                     waiter.await()
                     _state.update { it.copy(pendingGuideStep = null) }
+                    if (_state.value.phase == LiveBrowserCuaPhase.USER_TAKEOVER) {
+                        awaitTakeOverResumeIfPaused()
+                        continue
+                    }
                     loopBreaker.recordTurnOutcome(activeTaskId, succeeded = true)
                     recordStep(
                         step = step,
@@ -1347,6 +1367,10 @@ class LiveBrowserCuaController(
                 }
 
                 // Autonomous execution!
+                if (_state.value.phase == LiveBrowserCuaPhase.USER_TAKEOVER) {
+                    awaitTakeOverResumeIfPaused()
+                    continue
+                }
                 val (actStatusEn, actStatusAr) = describeActionStatus(step, safeMaxSteps, action, inspected)
                 _state.update {
                     it.copy(
