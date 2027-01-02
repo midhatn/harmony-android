@@ -18,6 +18,7 @@ import org.json.JSONObject
 import java.net.URI
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 enum class LiveBrowserCuaMode {
@@ -879,16 +880,32 @@ class LiveBrowserCuaController(
     private val searchProvider: WebSearchProvider = WebSearchProvider.AUTO,
     private val searxngUrl: String = "",
     private val preferArabic: Boolean = false,
+    private val localSearxngProbe: (suspend () -> String?)? = null,
+    private val onDetectedLocalSearxng: (String?) -> Unit = {},
 ) {
     private val _state = MutableStateFlow(LiveBrowserCuaUiState(maxSteps = maxSteps.coerceIn(1, MAX_ALLOWED_STEPS)))
     val state: StateFlow<LiveBrowserCuaUiState> = _state.asStateFlow()
 
-    private val allowedSearxngBaseUrl: String? = if (
+    private val usesOptionalSearxng: Boolean =
         searchProvider == WebSearchProvider.SEARXNG || searchProvider == WebSearchProvider.AUTO
-    ) {
+
+    private val configuredAllowedSearxngBaseUrl: String? = if (usesOptionalSearxng) {
         LiveBrowserUrlPolicy.normalizeSearxngBaseUrl(searxngUrl)
     } else {
         null
+    }
+
+    private val detectedLocalSearxngRef = AtomicReference<String?>(null)
+    private val localSearxngProbed = AtomicBoolean(false)
+
+    private fun currentAllowedSearxngBaseUrl(): String? =
+        configuredAllowedSearxngBaseUrl ?: detectedLocalSearxngRef.get()
+
+    fun updateDetectedLocalSearxngUrl(rawUrl: String?) {
+        val normalized = LiveBrowserUrlPolicy.normalizeSearxngBaseUrl(rawUrl)
+        detectedLocalSearxngRef.set(normalized)
+        localSearxngProbed.set(true)
+        onDetectedLocalSearxng(configuredAllowedSearxngBaseUrl ?: normalized)
     }
 
     private val activeGoalRef = AtomicReference("")
@@ -904,7 +921,8 @@ class LiveBrowserCuaController(
 
     fun updateBrowserLocation(url: String, title: String? = null) {
         _state.update { cur ->
-            val nextVisited = if (url.startsWith("https://", ignoreCase = true) && !cur.visitedUrls.contains(url)) {
+            val allowed = LiveBrowserUrlPolicy.isAllowedMainFrameUrl(url, currentAllowedSearxngBaseUrl())
+            val nextVisited = if (allowed && !cur.visitedUrls.contains(url)) {
                 cur.visitedUrls + url
             } else {
                 cur.visitedUrls
@@ -930,15 +948,58 @@ class LiveBrowserCuaController(
         activeTaskId = "live_cua_${System.nanoTime()}"
         loopBreaker.reset(activeTaskId)
 
+        val safeMaxSteps = maxSteps.coerceIn(1, MAX_ALLOWED_STEPS)
+        activeGoalRef.set(cleanGoal)
+
+        val needsDeferredLocalProbe = usesOptionalSearxng &&
+            configuredAllowedSearxngBaseUrl == null &&
+            localSearxngProbe != null &&
+            !localSearxngProbed.get()
+
+        if (needsDeferredLocalProbe) {
+            _state.value = LiveBrowserCuaUiState(
+                phase = LiveBrowserCuaPhase.LOADING_PAGE,
+                mode = mode,
+                goal = cleanGoal,
+                currentUrl = "",
+                stepIndex = 0,
+                maxSteps = safeMaxSteps,
+                statusEn = "Preparing search…",
+                statusAr = "جارٍ تجهيز البحث…",
+                visitedUrls = emptyList(),
+            )
+            activeJob = scope.launch {
+                val detected = runCatching { localSearxngProbe.invoke() }.getOrNull()
+                updateDetectedLocalSearxngUrl(detected)
+                val startUrl = LiveBrowserUrlPolicy.resolveStartUrl(
+                    goal = cleanGoal,
+                    explicitUrl = explicitStartUrl,
+                    searchProvider = searchProvider,
+                    searxngUrl = searxngUrl,
+                    preferArabic = preferArabic,
+                    detectedLocalSearxngUrl = detectedLocalSearxngRef.get(),
+                )
+                _state.update {
+                    it.copy(
+                        currentUrl = startUrl,
+                        statusEn = "Opening ${WebResearchEngine.domainFromUrl(startUrl)}…",
+                        statusAr = "جارٍ فتح ${WebResearchEngine.domainFromUrl(startUrl)}…",
+                        visitedUrls = listOf(startUrl),
+                    )
+                }
+                runLoop(startUrl, safeMaxSteps)
+            }
+            return
+        }
+
         val startUrl = LiveBrowserUrlPolicy.resolveStartUrl(
             goal = cleanGoal,
             explicitUrl = explicitStartUrl,
             searchProvider = searchProvider,
             searxngUrl = searxngUrl,
             preferArabic = preferArabic,
+            detectedLocalSearxngUrl = detectedLocalSearxngRef.get(),
         )
-        val safeMaxSteps = maxSteps.coerceIn(1, MAX_ALLOWED_STEPS)
-        activeGoalRef.set(cleanGoal)
 
         _state.value = LiveBrowserCuaUiState(
             phase = LiveBrowserCuaPhase.LOADING_PAGE,
@@ -969,7 +1030,7 @@ class LiveBrowserCuaController(
         if (cur.phase == LiveBrowserCuaPhase.USER_TAKEOVER && cur.isSecurityHandoff) {
             return false
         }
-        val explicitTarget = LiveBrowserUrlPolicy.extractExplicitTargetUrl(cleanGoal, allowedSearxngBaseUrl)
+        val explicitTarget = LiveBrowserUrlPolicy.extractExplicitTargetUrl(cleanGoal, currentAllowedSearxngBaseUrl())
         if (!cur.isRunning || explicitTarget != null) {
             startTask(goal = cleanGoal, explicitStartUrl = explicitTarget, mode = cur.mode)
             return true
@@ -1288,7 +1349,7 @@ class LiveBrowserCuaController(
                     action = action,
                     currentUrl = pageState.url,
                     element = inspected,
-                    allowedSearxngBaseUrl = allowedSearxngBaseUrl,
+                    allowedSearxngBaseUrl = currentAllowedSearxngBaseUrl(),
                 )
 
                 when (actionDecision) {

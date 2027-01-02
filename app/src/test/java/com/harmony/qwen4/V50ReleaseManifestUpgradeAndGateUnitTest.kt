@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4
 
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.LayoutDirection
 import com.harmony.qwen4.data.HarmonyPreferences
 import com.harmony.qwen4.data.ImageOrchestrator
@@ -27,6 +28,8 @@ import com.harmony.qwen4.models.ModelRole
 import com.harmony.qwen4.models.ModelTransferJobService
 import com.harmony.qwen4.models.StoragePreflight
 import com.harmony.qwen4.models.V4ToV5UpgradeStrategy
+import com.harmony.qwen4.quran.QuranWordSpanMapper
+import com.harmony.qwen4.quran.TajweedPaletteTheme
 import com.harmony.qwen4.ui.ArabicStrings
 import com.harmony.qwen4.ui.EnglishStrings
 import com.harmony.qwen4.ui.containsFirstStrongRtl
@@ -1419,5 +1422,65 @@ class V50ReleaseManifestUpgradeAndGateUnitTest {
             assertEquals(ar, EnglishStrings.localizeFollowUp(en, forceArabic = true))
             assertEquals(ar, ArabicStrings.localizeFollowUp(en, forceArabic = false))
         }
+    }
+
+    @Test
+    fun quranHifzRendersAyahEndMarkerWithoutMutatingUthmaniWordRanges() {
+        assertEquals("١", QuranWordSpanMapper.toArabicIndicDigits(1))
+        assertEquals("٥", QuranWordSpanMapper.toArabicIndicDigits(5))
+        assertEquals("٢٨٦", QuranWordSpanMapper.toArabicIndicDigits(286))
+        assertEquals(" \u06DD\u0665", QuranWordSpanMapper.formatAyahEndMarker(5))
+        assertEquals("", QuranWordSpanMapper.formatAyahEndMarker(0))
+
+        val uthmani = "تَنزِيلَ الْعَزِيزِ الرَّحِيمِ"
+        val origRanges = QuranWordSpanMapper.lexicalWordRanges(uthmani)
+        assertEquals(3, origRanges.size)
+
+        val goldColor = Color(0xFFD4AF37)
+        val activeBg = Color(0x4010B981)
+        val rendered = QuranWordSpanMapper.renderLiveRecitationAyah(
+            uthmaniText = uthmani,
+            tajweedSpans = emptyList(),
+            theme = TajweedPaletteTheme.DARK,
+            baseColor = Color(0xFFF8FAFC),
+            activeWordIndex1Based = 2,
+            completedUpToWord1Based = 1,
+            mistakeWordIndices1Based = setOf(3),
+            activeHighlightBg = activeBg,
+            ayahNumber = 5,
+            ayahMarkerColor = goldColor,
+        )
+
+        // Exact verbatim Uthmani prefix preserved + gold " ۝٥" appended strictly after word ranges
+        assertTrue(rendered.text.startsWith(uthmani))
+        assertEquals("$uthmani \u06DD\u0665", rendered.text)
+        assertEquals(origRanges, QuranWordSpanMapper.lexicalWordRanges(rendered.text))
+
+        val word2Range = origRanges[1]
+        assertTrue(
+            "Active word 2 highlight range must stay exact on uthmaniText",
+            rendered.spanStyles.any {
+                it.start == word2Range.first &&
+                    it.end == word2Range.last + 1 &&
+                    it.item.background == activeBg
+            },
+        )
+        assertTrue(
+            "End-of-ayah marker must be styled in gold strictly after uthmaniText",
+            rendered.spanStyles.any {
+                it.start == uthmani.length &&
+                    it.end == rendered.text.length &&
+                    it.item.color == goldColor
+            },
+        )
+        // Without ayahNumber -> exact original Uthmani string with zero marker
+        val withoutMarker = QuranWordSpanMapper.renderLiveRecitationAyah(
+            uthmaniText = uthmani,
+            tajweedSpans = emptyList(),
+            theme = TajweedPaletteTheme.DARK,
+            baseColor = Color(0xFFF8FAFC),
+            activeWordIndex1Based = null,
+        )
+        assertEquals(uthmani, withoutMarker.text)
     }
 }

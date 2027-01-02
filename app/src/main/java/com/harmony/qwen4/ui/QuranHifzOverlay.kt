@@ -892,6 +892,7 @@ internal fun QuranHifzModeContent(
                                         .toSet()
 
                                     val annotated = remember(
+                                        ayahNum,
                                         uthmani,
                                         spans,
                                         activeWord,
@@ -906,6 +907,7 @@ internal fun QuranHifzModeContent(
                                             activeWordIndex1Based = activeWord,
                                             completedUpToWord1Based = completedUpTo,
                                             mistakeWordIndices1Based = mistakeWords,
+                                            ayahNumber = ayahNum,
                                         )
                                     }
                                     Text(
