@@ -69,6 +69,7 @@ data class MemoryUndoToken(
     val createdId: String = "",
     val previousId: String = "",
     val summary: String = "",
+    val unpinId: String = "",
 )
 
 /**
@@ -313,7 +314,16 @@ class MemoryRepository(private val store: MemoryStoreBackend) {
             if (pinned && !exact.pinned) {
                 val updated = exact.copy(pinned = true, updatedAtMs = nowMs)
                 store.upsertMemory(updated)
-                return@synchronized MemoryMutationResult(MemoryMutationKind.UPDATED, item = updated, summary = cleaned)
+                if (recordUndo) {
+                    lastUndo = MemoryUndoToken(
+                        kind = MemoryMutationKind.UPDATED,
+                        createdId = "",
+                        previousId = "",
+                        summary = cleaned.take(72),
+                        unpinId = exact.id,
+                    )
+                }
+                return@synchronized MemoryMutationResult(MemoryMutationKind.UPDATED, item = updated, summary = cleaned.take(72))
             }
             return@synchronized MemoryMutationResult(MemoryMutationKind.NOOP, item = exact)
         }
@@ -504,6 +514,12 @@ class MemoryRepository(private val store: MemoryStoreBackend) {
                 true
             }
             MemoryMutationKind.UPDATED -> {
+                if (token.unpinId.isNotBlank()) {
+                    val existing = store.getMemoryById(token.unpinId)?.takeIf { it.active }
+                        ?: return@synchronized false
+                    store.upsertMemory(existing.copy(pinned = false, updatedAtMs = nowMs))
+                    return@synchronized true
+                }
                 if (token.createdId.isNotBlank()) {
                     store.softInvalidateMemory(token.createdId, supersededBy = "user_undo", nowMs = nowMs)
                 }

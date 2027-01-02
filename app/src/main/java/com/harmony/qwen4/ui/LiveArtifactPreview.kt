@@ -1381,12 +1381,6 @@ fun LiveArtifactPaneContent(
     }
 
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    DisposableEffect(showCode, renderGeneration) {
-        onDispose {
-            destroyWebViewSafely(webViewRef, isIncognito = isIncognito)
-            webViewRef = null
-        }
-    }
 
     val reloadPreview: () -> Unit = {
         runtimeError = null
@@ -1398,7 +1392,9 @@ fun LiveArtifactPaneContent(
     }
 
     val copyArtifact: () -> Unit = {
-        clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText("artifact", exportableContent))
+        clipboard.nativeClipboard.setPrimaryClip(
+            createSensitiveClipData("artifact", exportableContent, sensitive = isIncognito),
+        )
         onToast(strings.artifactCopiedToast)
     }
 

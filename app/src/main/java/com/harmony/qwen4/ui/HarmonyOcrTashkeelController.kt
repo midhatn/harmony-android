@@ -305,6 +305,8 @@ internal class HarmonyOcrTashkeelController(private val vm: HarmonyViewModel) {
         with(vm) {
             val attachments = _ui.value.pendingAttachments
             if (attachments.isEmpty() || _ui.value.waraqaOcrRunning) return
+            val launchEpoch = chatSessionEpoch.get()
+            val launchIncognito = _ui.value.isIncognito
             val isAr = resolveIsArabic(_ui.value.appLanguage)
             val strings = stringsForLanguage(isAr)
             viewModelScope.launch {
@@ -314,81 +316,95 @@ internal class HarmonyOcrTashkeelController(private val vm: HarmonyViewModel) {
                         waraqaOcrProgressLabel = strings.waraqaOcrRunningLabel,
                     )
                 }
-                val refs = attachments.mapNotNull { att ->
-                    att.dataUris.firstOrNull()?.let { ref -> att.label to ref }
-                }
-                val pageTexts = ArrayList<String>(refs.size)
-                var totalLines = 0
-                var totalElapsed = 0.0
-                var backendName = ""
-                var unavailableError: String? = null
+                try {
+                    val refs = attachments.mapNotNull { att ->
+                        att.dataUris.firstOrNull()?.let { ref -> att.label to ref }
+                    }
+                    val pageTexts = ArrayList<String>(refs.size)
+                    var totalLines = 0
+                    var totalElapsed = 0.0
+                    var backendName = ""
+                    var unavailableError: String? = null
 
-                for ((idx, pair) in refs.withIndex()) {
-                    val (label, ref) = pair
-                    val bmp = MediaCache.loadFullBitmapAsync(appContext, ref, maxDim = 2048) ?: continue
-                    val pageRes = try {
-                        WaraqaOcrService.recognizeBitmap(appContext, bmp, autoOrient = true)
-                    } finally {
-                        if (!bmp.isRecycled) bmp.recycle()
-                    }
-                    if (!pageRes.available) {
-                        unavailableError = pageRes.error.ifBlank { strings.waraqaOcrUnavailableToast }
-                        break
-                    }
-                    totalElapsed += pageRes.elapsedMs
-                    if (pageRes.backend.isNotBlank()) backendName = pageRes.backend
-                    if (pageRes.text.isNotBlank()) {
-                        totalLines += pageRes.lines.size.coerceAtLeast(1)
-                        pageTexts += if (refs.size > 1) {
-                            "${WaraqaOcrSessionManager.formatPageMarkdownHeading(idx + 1)}\n${pageRes.text}"
-                        } else {
-                            pageRes.text
+                    for ((idx, pair) in refs.withIndex()) {
+                        if (chatSessionEpoch.get() != launchEpoch || _ui.value.isIncognito != launchIncognito) {
+                            return@launch
+                        }
+                        val (label, ref) = pair
+                        val bmp = MediaCache.loadFullBitmapAsync(appContext, ref, maxDim = 2048) ?: continue
+                        val pageRes = try {
+                            WaraqaOcrService.recognizeBitmap(appContext, bmp, autoOrient = true)
+                        } finally {
+                            if (!bmp.isRecycled) bmp.recycle()
+                        }
+                        if (!pageRes.available) {
+                            unavailableError = pageRes.error.ifBlank { strings.waraqaOcrUnavailableToast }
+                            break
+                        }
+                        totalElapsed += pageRes.elapsedMs
+                        if (pageRes.backend.isNotBlank()) backendName = pageRes.backend
+                        if (pageRes.text.isNotBlank()) {
+                            totalLines += pageRes.lines.size.coerceAtLeast(1)
+                            pageTexts += if (refs.size > 1) {
+                                "${WaraqaOcrSessionManager.formatPageMarkdownHeading(idx + 1)}\n${pageRes.text}"
+                            } else {
+                                pageRes.text
+                            }
                         }
                     }
-                }
 
-                if (unavailableError != null) {
-                    _ui.update {
-                        it.copy(
-                            waraqaOcrRunning = false,
-                            waraqaOcrProgressLabel = "",
-                            engineStatusBanner = unavailableError,
-                        )
+                    if (chatSessionEpoch.get() != launchEpoch || _ui.value.isIncognito != launchIncognito) {
+                        return@launch
                     }
-                    return@launch
-                }
 
-                val combined = pageTexts.joinToString("\n\n").trim()
-                if (combined.isBlank()) {
-                    _ui.update {
-                        it.copy(
-                            waraqaOcrRunning = false,
-                            waraqaOcrProgressLabel = "",
-                            engineStatusBanner = strings.waraqaOcrEmptyToast,
-                        )
+                    if (unavailableError != null) {
+                        _ui.update {
+                            it.copy(
+                                engineStatusBanner = unavailableError,
+                            )
+                        }
+                        return@launch
                     }
-                    return@launch
-                }
 
-                val badge = WaraqaOcrSessionManager.formatImageOcrBadge(
-                    lineCount = totalLines.coerceAtLeast(1),
-                    elapsedMs = totalElapsed,
-                    isArabic = isAr,
-                )
-                _ui.update {
-                    it.copy(
-                        waraqaOcrRunning = false,
-                        waraqaOcrProgressLabel = "",
-                        waraqaOcrPreview = WaraqaOcrPreviewState(
-                            extractedText = combined,
-                            badgeLabel = badge,
-                            lineCount = totalLines.coerceAtLeast(1),
-                            elapsedMs = totalElapsed,
-                            backend = backendName,
-                            sourceLabel = refs.firstOrNull()?.first ?: "Photo",
-                            sourceImageRef = refs.firstOrNull()?.second.orEmpty(),
-                        ),
+                    val combined = pageTexts.joinToString("\n\n").trim()
+                    if (combined.isBlank()) {
+                        _ui.update {
+                            it.copy(
+                                engineStatusBanner = strings.waraqaOcrEmptyToast,
+                            )
+                        }
+                        return@launch
+                    }
+
+                    val badge = WaraqaOcrSessionManager.formatImageOcrBadge(
+                        lineCount = totalLines.coerceAtLeast(1),
+                        elapsedMs = totalElapsed,
+                        isArabic = isAr,
                     )
+                    _ui.update {
+                        if (chatSessionEpoch.get() != launchEpoch || it.isIncognito != launchIncognito) {
+                            it
+                        } else {
+                            it.copy(
+                                waraqaOcrPreview = WaraqaOcrPreviewState(
+                                    extractedText = combined,
+                                    badgeLabel = badge,
+                                    lineCount = totalLines.coerceAtLeast(1),
+                                    elapsedMs = totalElapsed,
+                                    backend = backendName,
+                                    sourceLabel = refs.firstOrNull()?.first ?: "Photo",
+                                    sourceImageRef = refs.firstOrNull()?.second.orEmpty(),
+                                ),
+                            )
+                        }
+                    }
+                } finally {
+                    _ui.update {
+                        it.copy(
+                            waraqaOcrRunning = false,
+                            waraqaOcrProgressLabel = "",
+                        )
+                    }
                 }
             }
         }
@@ -449,33 +465,40 @@ internal class HarmonyOcrTashkeelController(private val vm: HarmonyViewModel) {
                 )
                 return
             }
+            val launchEpoch = chatSessionEpoch.get()
+            val launchIncognito = _ui.value.isIncognito
             _ui.update { cur ->
                 cur.copy(waraqaOcrPreview = cur.waraqaOcrPreview?.copy(exportingPdf = true))
             }
             viewModelScope.launch {
-                val res = withContext(Dispatchers.IO) {
-                    val bmp = MediaCache.loadFullBitmapAsync(appContext, imageRef, maxDim = 2048)
-                        ?: return@withContext com.harmony.qwen4.ocr.WaraqaPdfExportResult(
-                            ok = false,
-                            rc = com.harmony.qwen4.ocr.WaraqaNativeBridge.RC_INVALID_ARGS,
-                            error = "Could not reload scanned image for PDF export.",
-                        )
-                    try {
-                        val exportDir = File(appContext.cacheDir, "exports").apply { mkdirs() }
-                        val safeStem = preview.sourceLabel
-                            .replace(Regex("[^A-Za-z0-9._-]"), "_")
-                            .take(40)
-                            .ifBlank { "waraqa_ocr" }
-                        val outPdf = File(exportDir, "${safeStem}_searchable_${System.currentTimeMillis()}.pdf")
-                        WaraqaOcrService.exportBitmapToSearchablePdf(appContext, bmp, outPdf)
-                    } finally {
-                        if (!bmp.isRecycled) bmp.recycle()
+                val res = try {
+                    withContext(Dispatchers.IO) {
+                        val bmp = MediaCache.loadFullBitmapAsync(appContext, imageRef, maxDim = 2048)
+                            ?: return@withContext com.harmony.qwen4.ocr.WaraqaPdfExportResult(
+                                ok = false,
+                                rc = com.harmony.qwen4.ocr.WaraqaNativeBridge.RC_INVALID_ARGS,
+                                error = "Could not reload scanned image for PDF export.",
+                            )
+                        try {
+                            val exportDir = File(appContext.cacheDir, "exports").apply { mkdirs() }
+                            val safeStem = preview.sourceLabel
+                                .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                                .take(40)
+                                .ifBlank { "waraqa_ocr" }
+                            val outPdf = File(exportDir, "${safeStem}_searchable_${System.currentTimeMillis()}.pdf")
+                            WaraqaOcrService.exportBitmapToSearchablePdf(appContext, bmp, outPdf)
+                        } finally {
+                            if (!bmp.isRecycled) bmp.recycle()
+                        }
+                    }
+                } finally {
+                    _ui.update { cur ->
+                        cur.copy(waraqaOcrPreview = cur.waraqaOcrPreview?.copy(exportingPdf = false))
                     }
                 }
-                _ui.update { cur ->
-                    cur.copy(waraqaOcrPreview = cur.waraqaOcrPreview?.copy(exportingPdf = false))
+                if (chatSessionEpoch.get() == launchEpoch && _ui.value.isIncognito == launchIncognito) {
+                    onResult(res)
                 }
-                onResult(res)
             }
         }
     }

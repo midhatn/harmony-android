@@ -557,7 +557,9 @@ fun CreativeStudioSheetContent(
                             OutlinedButton(
                                 onClick = {
                                     // Copy complete self-contained previewHtml (with inlined CSS, JS & data-URI assets!)
-                                    clipboard.nativeClipboard.setPrimaryClip(ClipData.newPlainText("html", previewHtml))
+                                    clipboard.nativeClipboard.setPrimaryClip(
+                                        createSensitiveClipData("html", previewHtml, sensitive = state.isIncognito),
+                                    )
                                     onToast(st.copiedCodeToast)
                                 },
                             ) {

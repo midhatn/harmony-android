@@ -1007,6 +1007,8 @@ class McpEndpointRoamer(
 
         val headStart = lanHeadStartMs.coerceAtLeast(0L)
         return supervisorScope {
+            val commitLock = Any()
+            var raceCancelled = false
             val winnerClaimed = AtomicBoolean(false)
             val committedValueRef = AtomicReference<T?>(null)
             val returnedToCaller = AtomicBoolean(false)
@@ -1048,8 +1050,15 @@ class McpEndpointRoamer(
                 usedFallback: Boolean,
                 refreshedViaMdns: Boolean,
             ) {
-                if (winnerClaimed.compareAndSet(false, true)) {
-                    committedValueRef.set(value)
+                val won = synchronized(commitLock) {
+                    if (!raceCancelled && winnerClaimed.compareAndSet(false, true)) {
+                        committedValueRef.set(value)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (won) {
                     runCatching { notifyPromoted(winnerUrl, usedFallback, refreshedViaMdns) }
                     winnerDeferred.complete(
                         McpRoamedEndpointResult(
@@ -1147,15 +1156,19 @@ class McpEndpointRoamer(
 
             try {
                 val res = winnerDeferred.await()
-                returnedToCaller.set(true)
+                synchronized(commitLock) {
+                    returnedToCaller.set(true)
+                }
                 res
             } finally {
                 completionWatcher.cancel()
                 cancelAllJobs()
-                if (!returnedToCaller.get()) {
-                    committedValueRef.getAndSet(null)?.let { unreturned ->
-                        runCatching { onDiscardLoser(unreturned) }
-                    }
+                val unreturned = synchronized(commitLock) {
+                    raceCancelled = true
+                    if (!returnedToCaller.get()) committedValueRef.getAndSet(null) else null
+                }
+                if (unreturned != null) {
+                    runCatching { onDiscardLoser(unreturned) }
                 }
             }
         }
@@ -1942,7 +1955,7 @@ class McpStreamableHttpClient(
                         )
                         return@use
                     }
-                    val reader = BufferedReader(InputStreamReader(resp.body!!.byteStream(), Charsets.UTF_8))
+                    val source = resp.body!!.source()
                     var currentEvent = ""
                     val dataLines = mutableListOf<String>()
                     var bufferedEventChars = 0
@@ -1987,7 +2000,7 @@ class McpStreamableHttpClient(
                         }
                     }
 
-                    var line = reader.readLine()
+                    var line = readBoundedUtf8Line(source, MAX_SSE_EVENT_BYTES.toLong())
                     while (line != null) {
                         when {
                             line.isEmpty() -> dispatchEvent()
@@ -2002,7 +2015,7 @@ class McpStreamableHttpClient(
                                 dataLines += v
                             }
                         }
-                        line = reader.readLine()
+                        line = readBoundedUtf8Line(source, MAX_SSE_EVENT_BYTES.toLong())
                     }
                     dispatchEvent()
                     if (!endpointFuture.isDone) {
@@ -2651,6 +2664,7 @@ class McpStreamableHttpClient(
             val legacyChannel = sessions[sessionKey]?.legacySse
             val legacyFuture = legacyChannel?.registerPending(id)
 
+            var postAcceptedByServer = false
             try {
                 val httpResp = try {
                     executeWithAuthRetry(
@@ -2669,6 +2683,7 @@ class McpStreamableHttpClient(
                     legacyChannel?.unregisterPending(id)
                     throw t
                 }
+                postAcceptedByServer = true
                 if (!httpResp.sessionId.isNullOrBlank()) {
                     val prev = sessions[sessionKey]
                     sessions[sessionKey] = (prev ?: SessionState(baseEndpointUrl = baseEndpointUrl)).copy(sessionId = httpResp.sessionId)
@@ -2685,7 +2700,11 @@ class McpStreamableHttpClient(
                     }
                     httpResp.streamedRpcResponse
                 } else if (legacyChannel != null && (httpResp.code == 202 || httpResp.body.isBlank())) {
-                    val msg = legacyChannel.awaitResponse(id, preRegistered = legacyFuture)
+                    val msg = legacyChannel.awaitResponse(
+                        id = id,
+                        timeoutMs = callTimeoutSec.coerceAtLeast(1L) * 1000L,
+                        preRegistered = legacyFuture,
+                    )
                     val err = msg.optJSONObject("error")
                     if (err != null) {
                         throw McpProtocolException(
@@ -2715,10 +2734,13 @@ class McpStreamableHttpClient(
                 }
                 throw e
             } catch (e: IOException) {
-                // Dead Legacy SSE channel or mid-await channel close -> single re-init & retry
+                // Dead Legacy SSE channel or mid-await channel close -> single re-init & retry,
+                // EXCEPT never re-POST non-idempotent tools/call after the server already accepted HTTP 202.
+                val safeToReplay = !(postAcceptedByServer && method == "tools/call")
                 if (
                     canRetrySession &&
                     hadLegacySse &&
+                    safeToReplay &&
                     e !is SSLException &&
                     e !is SocketTimeoutException &&
                     e !is InterruptedIOException
@@ -3036,7 +3058,7 @@ class McpStreamableHttpClient(
 
         try {
             while (true) {
-                val line = source.readUtf8Line() ?: break
+                val line = readBoundedUtf8Line(source, MAX_SSE_EVENT_BYTES.toLong()) ?: break
                 when {
                     line.isEmpty() -> {
                         if (processBufferedEvent()) {
@@ -3073,6 +3095,25 @@ class McpStreamableHttpClient(
             ioError = ioError,
             mismatchedIdSeen = mismatchedIdSeen,
         )
+    }
+
+    private fun readBoundedUtf8Line(source: okio.BufferedSource, maxBytes: Long): String? {
+        if (source.exhausted()) return null
+        val newlineIdx = source.indexOf('\n'.code.toByte(), 0L, maxBytes + 1L)
+        if (newlineIdx != -1L) {
+            return if (newlineIdx > 0L && source.buffer[newlineIdx - 1L] == '\r'.code.toByte()) {
+                source.readUtf8(newlineIdx - 1L).also { source.skip(2L) }
+            } else {
+                source.readUtf8(newlineIdx).also { source.skip(1L) }
+            }
+        }
+        if (!source.request(maxBytes + 1L)) {
+            val rem = source.buffer.size
+            if (rem == 0L) return null
+            val tail = source.readUtf8(rem)
+            return if (tail.endsWith('\r')) tail.dropLast(1) else tail
+        }
+        throw McpProtocolException("MCP SSE line exceeded $maxBytes byte safety cap")
     }
 
     private fun readBoundedResponseBody(body: okhttp3.ResponseBody?, maxBytes: Int): String {
@@ -3208,19 +3249,34 @@ class McpStreamableHttpClient(
  * server-initiated `elicitation/create` requests via [elicitationHandler].
  */
 class McpWebSocketRpcClient(
-    private val httpClient: OkHttpClient = McpNetworkSecurityGuard.buildSecureOkHttpClient(
-        tier = McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE,
-        connectTimeoutSec = 8L,
-        readTimeoutSec = 0L, // WebSocket long-lived stream
-        writeTimeoutSec = 15L,
-        callTimeoutSec = 0L,
-    ),
+    private val httpClient: OkHttpClient? = null,
     private val clientName: String = McpProtocolConstants.DEFAULT_CLIENT_NAME,
     private val clientVersion: String = McpProtocolConstants.DEFAULT_CLIENT_VERSION,
     private val elicitationHandler: McpElicitationHandler? = null,
 ) : Closeable {
 
+    private val publicHttpClient: OkHttpClient by lazy {
+        McpNetworkSecurityGuard.buildSecureOkHttpClient(
+            tier = McpNetworkTier.PUBLIC_HTTPS,
+            connectTimeoutSec = 8L,
+            readTimeoutSec = 0L, // WebSocket long-lived stream
+            writeTimeoutSec = 15L,
+            callTimeoutSec = 0L,
+        )
+    }
+
+    private val privateHttpClient: OkHttpClient by lazy {
+        McpNetworkSecurityGuard.buildSecureOkHttpClient(
+            tier = McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE,
+            connectTimeoutSec = 8L,
+            readTimeoutSec = 0L, // WebSocket long-lived stream
+            writeTimeoutSec = 15L,
+            callTimeoutSec = 0L,
+        )
+    }
+
     private val requestIdSeq = AtomicLong(1L)
+    private val connectionGen = AtomicLong(0L)
     private val pending = ConcurrentHashMap<Long, CompletableFuture<JSONObject>>()
     private val openFlag = AtomicBoolean(false)
 
@@ -3233,6 +3289,14 @@ class McpWebSocketRpcClient(
     val isConnected: Boolean
         get() = openFlag.get() && webSocket != null
 
+    private fun selectHttpClientForEndpoint(normalizedHttpUrl: String): OkHttpClient {
+        if (httpClient != null) return httpClient
+        return when (McpNetworkSecurityGuard.inferNetworkTierForEndpoint(normalizedHttpUrl)) {
+            McpNetworkTier.PUBLIC_HTTPS -> publicHttpClient
+            McpNetworkTier.EXPLICIT_LOOPBACK, McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE -> privateHttpClient
+        }
+    }
+
     suspend fun connect(
         wsUrl: String,
         auth: McpAuthorizationProvider = NoAuthMcpProvider,
@@ -3241,6 +3305,7 @@ class McpWebSocketRpcClient(
     ): Unit = withContext(Dispatchers.IO) {
         val normalized = validateAndNormalizeWsUrl(wsUrl)
         close()
+        val myGen = connectionGen.incrementAndGet()
         val openFuture = CompletableFuture<Unit>()
         val reqBuilder = Request.Builder()
             .url(normalized)
@@ -3248,9 +3313,14 @@ class McpWebSocketRpcClient(
         for ((k, v) in customHeaders) {
             val ck = k.trim()
             val cv = v.trim()
-            if (ck.isNotEmpty() && cv.isNotEmpty() && ck.lowercase(Locale.ROOT) !in FORBIDDEN_WS_HEADERS) {
-                reqBuilder.header(ck, cv)
+            if (ck.isEmpty() || cv.isEmpty()) continue
+            if (ck.lowercase(Locale.ROOT) in FORBIDDEN_WS_HEADERS) continue
+            if (ck.any { it == '\r' || it == '\n' || it == '\u0000' } ||
+                cv.any { it == '\r' || it == '\n' || it == '\u0000' }
+            ) {
+                continue
             }
+            reqBuilder.header(ck, cv)
         }
         auth.authorizationHeader(forceRefresh = false)?.let {
             reqBuilder.header("Authorization", it)
@@ -3258,15 +3328,21 @@ class McpWebSocketRpcClient(
 
         val listener = object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
+                if (connectionGen.get() != myGen) {
+                    runCatching { ws.close(1000, "superseded") }
+                    return
+                }
                 openFlag.set(true)
                 openFuture.complete(Unit)
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
+                if (connectionGen.get() != myGen) return
                 handleIncomingMessage(ws, text)
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                if (connectionGen.get() != myGen) return
                 openFlag.set(false)
                 val err = McpProtocolException("MCP WebSocket failure: ${t.message ?: t.javaClass.simpleName}", cause = t)
                 if (!openFuture.isDone) openFuture.completeExceptionally(err)
@@ -3274,6 +3350,7 @@ class McpWebSocketRpcClient(
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                if (connectionGen.get() != myGen) return
                 openFlag.set(false)
                 val err = McpProtocolException("MCP WebSocket closed ($code): $reason")
                 if (!openFuture.isDone) openFuture.completeExceptionally(err)
@@ -3282,7 +3359,7 @@ class McpWebSocketRpcClient(
         }
 
         activeEndpointUrl = wsUrl.trim()
-        webSocket = httpClient.newWebSocket(reqBuilder.build(), listener)
+        webSocket = selectHttpClientForEndpoint(normalized).newWebSocket(reqBuilder.build(), listener)
         try {
             awaitCompletableFutureCancellable(openFuture, connectTimeoutMs) {
                 openFuture.cancel(false)
@@ -3492,6 +3569,14 @@ class McpWebSocketRpcClient(
     }
 
     private fun handleIncomingMessage(ws: WebSocket, rawText: String) {
+        if (rawText.length > MAX_WS_MESSAGE_CHARS) {
+            val err = McpProtocolException(
+                "MCP WebSocket message (${rawText.length} chars) exceeds $MAX_WS_MESSAGE_CHARS safety cap",
+            )
+            runCatching { ws.close(1009, "message_too_large") }
+            failAllPending(err)
+            return
+        }
         if (McpStreamableParser.exceedsJsonNestingDepth(rawText)) {
             failAllPending(
                 McpProtocolException(
@@ -3547,6 +3632,7 @@ class McpWebSocketRpcClient(
     }
 
     override fun close() {
+        connectionGen.incrementAndGet()
         openFlag.set(false)
         val ws = webSocket
         webSocket = null
@@ -3555,7 +3641,20 @@ class McpWebSocketRpcClient(
     }
 
     companion object {
-        private val FORBIDDEN_WS_HEADERS = setOf("host", "upgrade", "connection", "sec-websocket-key", "sec-websocket-version")
+        const val MAX_WS_MESSAGE_CHARS = McpStreamableHttpClient.MAX_HTTP_RESPONSE_BYTES
+        internal val FORBIDDEN_WS_HEADERS = setOf(
+            "host",
+            "upgrade",
+            "connection",
+            "sec-websocket-key",
+            "sec-websocket-version",
+            "sec-websocket-protocol",
+            "sec-websocket-extensions",
+            "authorization",
+            "content-length",
+            "transfer-encoding",
+            "cookie",
+        )
 
         /**
          * Validates `ws://` / `wss://` endpoints using [McpPolicyFirewall.validateEndpointUrl] and

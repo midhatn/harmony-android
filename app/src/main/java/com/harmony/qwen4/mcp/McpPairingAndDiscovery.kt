@@ -872,7 +872,7 @@ class McpPcControlClient(
         }
 
         while (!call.isCanceled() && !shouldStop()) {
-            val line = source.readUtf8Line() ?: break
+            val line = readBoundedControlSseLine(source, MAX_CONTROL_SSE_EVENT_BYTES.toLong()) ?: break
             onLineActivity()
             when {
                 line.isEmpty() -> flush()
@@ -889,6 +889,25 @@ class McpPcControlClient(
             }
         }
         flush()
+    }
+
+    private fun readBoundedControlSseLine(source: okio.BufferedSource, maxBytes: Long): String? {
+        if (source.exhausted()) return null
+        val newlineIdx = source.indexOf('\n'.code.toByte(), 0L, maxBytes + 1L)
+        if (newlineIdx != -1L) {
+            return if (newlineIdx > 0L && source.buffer[newlineIdx - 1L] == '\r'.code.toByte()) {
+                source.readUtf8(newlineIdx - 1L).also { source.skip(2L) }
+            } else {
+                source.readUtf8(newlineIdx).also { source.skip(1L) }
+            }
+        }
+        if (!source.request(maxBytes + 1L)) {
+            val rem = source.buffer.size
+            if (rem == 0L) return null
+            val tail = source.readUtf8(rem)
+            return if (tail.endsWith('\r')) tail.dropLast(1) else tail
+        }
+        throw IOException("PC control SSE line exceeded $maxBytes byte cap")
     }
 
     /**

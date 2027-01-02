@@ -712,6 +712,14 @@ class McpToolBridge(
                             postTaintApprovedTools[approvalKey(convId, freshServer.id, normToolName)] = curTaintGen
                         }
                     }
+                    McpApprovalChoice.REAPPROVE_SCHEMA_ONCE -> {
+                        if (isQuarantined && !isTaintEscalated) {
+                            store.reapproveQuarantinedTool(freshServer.id, target.tool.name)
+                            decisionLabel = "QUARANTINED_REAPPROVED_ONCE"
+                        } else {
+                            decisionLabel = if (isQuarantined) "QUARANTINED_ALLOW_ONCE" else "ALLOW_ONCE"
+                        }
+                    }
                     McpApprovalChoice.ALLOW_ONCE -> {
                         // ALLOW_ONCE permits ONLY this single execution; NEVER permanently lift
                         // rug-pull quarantine or re-pin the changed schema hash on ALLOW_ONCE (#202 item 2).
