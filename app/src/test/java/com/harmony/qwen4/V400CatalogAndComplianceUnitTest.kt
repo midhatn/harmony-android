@@ -138,7 +138,7 @@ class V400CatalogAndComplianceUnitTest {
 
         // Verify BuildConfig HF_BASE_URL in app/build.gradle.kts
         val gradle = resolveAppFile("build.gradle.kts").readText()
-        assertTrue(gradle.contains("https://huggingface.co/MidhatN/Harmony-v4/resolve/main/"))
+        assertTrue(gradle.contains("https://huggingface.co/MidhatN/Harmony-v5/resolve/main/"))
         assertFalse(gradle.contains("Qwen4-35B-A3B-HexagonV81"))
     }
 
@@ -290,8 +290,9 @@ class V400CatalogAndComplianceUnitTest {
     fun noticeBundledBigScienceRailMLicenseAndEngineVersionV400AreComplete() {
         val notice = resolveRepoFile("NOTICE").readText(Charsets.UTF_8)
         for (required in listOf(
+            "MidhatN/Harmony-v5",
             "MidhatN/Harmony-v4",
-            "80d322e0614e7d5310ae198e5f7c044722a016af",
+            "36deff031bc65f950c41e49f4f0c4ae97432efce",
             "Qwen4-35B-A3B",
             "Qwen/Qwen3-4B",
             "FLUX.2-klein-4B",
@@ -320,8 +321,8 @@ class V400CatalogAndComplianceUnitTest {
         val evAsset = resolveAppFile("src/main/assets/ENGINE_VERSION.json").readText(Charsets.UTF_8)
         assertEquals("ENGINE_VERSION.json and assets/ENGINE_VERSION.json must be byte-identical", evRoot, evAsset)
         val ev = JSONObject(evRoot)
-        assertEquals("v4.2.2", ev.getString("engine_release_tag"))
-        assertEquals("80d322e0614e7d5310ae198e5f7c044722a016af", ev.getString("engine_commit"))
-        assertEquals("https://huggingface.co/MidhatN/Harmony-v4", ev.getString("model_hub"))
+        assertEquals("v5.0.0", ev.getString("engine_release_tag"))
+        assertEquals("36deff031bc65f950c41e49f4f0c4ae97432efce", ev.getString("engine_commit"))
+        assertEquals("https://huggingface.co/MidhatN/Harmony-v5", ev.getString("model_hub"))
     }
 }

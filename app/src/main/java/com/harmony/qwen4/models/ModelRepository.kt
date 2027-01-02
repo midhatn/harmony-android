@@ -1855,7 +1855,8 @@ class ModelRepository(private val context: Context) {
 
             val drafters = complete.filter { it.role == ModelRole.DFLASH2 }
             val dflash = when (gen) {
-                ModelGeneration.V50 -> drafters.firstOrNull { ModelCatalog.isV50GenerationFilename(it.file.name) }
+                ModelGeneration.V50 -> drafters.firstOrNull { it.file.name.equals(ModelCatalog.V50_DFLASH2_FILENAME, ignoreCase = true) }
+                    ?: drafters.firstOrNull { ModelCatalog.isV50GenerationFilename(it.file.name) }
                     ?: drafters.firstOrNull { ModelCatalog.detectGeneration(it.file.name) == ModelGeneration.V50 }
                     ?: drafters.firstOrNull { it.file.name.equals(ModelCatalog.V8_DFLASH2_FILENAME, ignoreCase = true) }
                     ?: drafters.firstOrNull()

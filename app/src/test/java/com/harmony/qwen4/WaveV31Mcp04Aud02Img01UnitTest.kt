@@ -635,8 +635,8 @@ class WaveV31Mcp04Aud02Img01UnitTest {
         // Release signing hooks in app/build.gradle.kts (env/property driven, zero hardcoded secrets)
         val gradleFile = listOf(File("build.gradle.kts"), File("app/build.gradle.kts")).first { it.isFile }
         val gradleSrc = gradleFile.readText()
-        assertTrue(gradleSrc.contains("versionCode = 23"))
-        assertTrue(gradleSrc.contains("versionName = \"4.2.2\""))
+        assertTrue(gradleSrc.contains("versionCode = 24"))
+        assertTrue(gradleSrc.contains("versionName = \"5.0.0\""))
         assertTrue(gradleSrc.contains("HARMONY_KEYSTORE_FILE"))
         assertTrue(gradleSrc.contains("HARMONY_KEYSTORE_PASSWORD"))
         assertTrue(gradleSrc.contains("HARMONY_KEY_ALIAS"))

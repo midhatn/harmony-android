@@ -22,7 +22,7 @@ GPL, LGPL, AGPL, BUSL, or proprietary tracking/ad/analytics SDKs.
 
 1. Harmony Bare-Metal Hexagon Engine (midhatn/harmony-hexagon-v81)
    - Source:   https://github.com/midhatn/harmony-hexagon-v81
-   - Release:  v4.2.2 (`80d322e0614e7d5310ae198e5f7c044722a016af`; v5.0 staging)
+   - Release:  v5.0.0 (`36deff031bc65f950c41e49f4f0c4ae97432efce`)
    - License:  Apache License, Version 2.0
    - Role:     Produces 16 KB page-aligned ARM64 JNI engines
                (`libharmony_engine.so`, `libharmony_image_engine.so`,
@@ -47,7 +47,7 @@ GPL, LGPL, AGPL, BUSL, or proprietary tracking/ad/analytics SDKs.
 
 3. Harmony Desktop / Server MCP Companion (midhatn/harmony_mcp)
    - Source:   https://github.com/midhatn/harmony_mcp
-   - Release:  v1.2.1 (`9dbde23277edada09d013ad698a284b303c70ace`)
+   - Release:  v1.2.2 (`ba88c4ef02cd6ae3df5073a341d92932f6fbabf2`)
    - License:  MIT License (derived from Waddah0-0/gemini-pc-mcp)
    - Role:     Standalone zero-CGo Go desktop/server MCP companion (not bundled
                in Android `jniLibs`) pairing over LAN/Tailscale (128-bit Bearer +
@@ -60,29 +60,28 @@ GPL, LGPL, AGPL, BUSL, or proprietary tracking/ad/analytics SDKs.
    - License:  Apache License, Version 2.0 (clean-room pure-Kotlin OOXML
                ZIP/XML implementation with zero third-party Office binaries)
 
-4. Upstream Open-Weight LLM, Drafter & Vision Checkpoints (Option 1 — Harmony V8 Core)
+4. Upstream Open-Weight LLM, Drafter & Vision Checkpoints (Option 1 — Harmony v5.0 Core)
    - Qwen/Qwen4-35B-A3B (Qwen Team, Alibaba Cloud — Apache License, Version 2.0)
-     * Role: Locked v4.1.0 universal 8/12/16 GB `2.02 bpw s_row-180` FITQ 2.0 MoE LLM trunk
-       (`core/Qwen4-35B-A3B-Harmony-V41-2.02bpw-srow180.q4rm`, `9,683,927,040 B`,
-       SHA-256 `b47cce1a99540b466700001396a8f04a9cad02eecd5c49ecd2a8454003d5c764`),
-       paired `.q4ep` (`core/expert_perm_bpw20_srow180.q4ep`, `81,984 B`),
-       `.q4p` (`core/expert_freq_bpw20_srow180.q4p`, `123,136 B`),
-       canonical BF16-derived 2-bit FWHT-128 LM-head sidecar
-       (`core/lm_head_2bit_fwht128_v41_bpw225_canonical.q4sc`, `127,636,480 B` + `.json`;
-       shortlist design inspired by `abdelkareemkobo/hexengine`, MIT License),
-       ACE GSP prior (`core/q4ac_v7_gsp.bin`, `20,736 B`),
+     * Role: Locked v5.0.0 universal 8/12/16 GB `2.02 bpw` FITQ 2.0.7 + Dual-Regime Heal MoE LLM trunk
+       (`core/Qwen4-35B-A3B-Harmony-V50-2.02bpw.q4rm`, `9,687,793,664 B`,
+       SHA-256 `532415b56da61f0ddf7d67f842eead210c21692726ea796b1ac2b8a379e9c1be`),
+       paired `.q4ep` (`core/expert_perm_v50.q4ep`, `81,984 B`),
+       `.q4p` (`core/expert_freq_v50.q4p`, `123,136 B`),
+       2-bit FWHT-128 LM-head sidecar (`core/lm_head_2bit_fwht128_v50.q4sc`, `127,636,480 B` +
+       `.q4sc.json`, `1,152 B`; shortlist design inspired by `abdelkareemkobo/hexengine`, MIT License),
+       ACE GSP prior (`core/q4ac_v50_gsp.bin`, `20,736 B`),
        Engram (`core/engram_page4k_q4.q4e2`, `10,570,530,816 B`), 27L Vision encoder
        (`core/qwen4_vision_q8.q4v`, `480,382,976 B`), tokenizer (`core/tokenizer.q4t`,
        `6,074,368 B`), warmseed (`core/ple_warmseed_226k.bin`, `906,816 B`), and Uthmani-safe
-       FR-Spec vocabulary permutation (`core/frspec_vocab_perm_65536.q4vp`, `1,986,624 B`,
+       FR-Spec vocabulary permutation (`core/frspec_vocab_perm_65536_v50.q4vp`, `1,986,624 B`,
        SHA-256 `a2369e7830c09116c8481cee3cb9bcc7e81cb34dfddb4d71569a2beaeaf8e338`).
-       Local backwards compatibility retained for already-installed v4.0.0
-       `Qwen4-35B-A3B-Harmony-V7-FITQ2.q4rm` (`12,034,375,680 B`).
+       Read-only backwards compatibility retained for immutable MidhatN/Harmony-v4 v4.1.0
+       (`Qwen4-35B-A3B-Harmony-V41-2.02bpw-srow180.q4rm`) and local v4.0.0 V7 trunks.
    - OceanZ/Qwen4-35B-A3B-DFlash2 & RadixArk/Qwen4-35B-A3B-Dflash2 (OceanZ / RadixArk — Apache License, Version 2.0)
-     * Role: Locked v4.1.0 OceanZ GU64 DFlash2 speculative drafter
-       (`core/oceanz_dflash2_v41_gu64.q4d`, `275,714,048 B`,
-       SHA-256 `a783a778cdd03400963f01e26417c84f2876486be606f7f33406d4d1820e0a30`),
-       plus local compatibility for v4.0.0 `dflash2_harmony_v7_bilingual.q4d`.
+     * Role: Locked v5.0.0 Bilingual Arabic On-Policy DFlash-2 speculative drafter
+       (`core/dflash2_harmony_v50_ar_w4q8.q4d`, `275,714,048 B`,
+       SHA-256 `3f678913a7f31d29aa7469317a0c476d1f11ff93cc839b17fd9b9d598eece6a7`),
+       plus local compatibility for v4.1.0 `oceanz_dflash2_v41_gu64.q4d` and v4.0.0 `dflash2_harmony_v7_bilingual.q4d`.
    - FITQ (Morrowmake/fitq — Apache-2.0 / CC-BY-4.0)
 
 5. Upstream Open-Weight Image Generation Checkpoints (Option 3 — Image Generation Pack)
@@ -330,51 +329,30 @@ GPL, LGPL, AGPL, BUSL, or proprietary tracking/ad/analytics SDKs.
      guardrail code is 100% clean-room Apache-2.0 software with ZERO GPL-3.0,
      QFGPL-1.0, or CC BY-NC-ND code or databases bundled.
 
-12. v4.2.x / v5.0 Algorithmic & Technical Inspirations (Clean-Room Apache-2.0)
-   All algorithmic and systems references below are 100% clean-room Apache-2.0
-   re-implementations across `harmony-hexagon-v81` and `harmony-android` with
-   zero copied third-party code and zero GPL/AGPL/LGPL/BUSL/CC-BY-NC code:
-   - ashhart/HKV (HorizonKV v0.2.0–v0.9.0, MIT) — staggered KV refresh, layerwise
-     L4 spill, SBOX pruning, active `<think>` GC, AES-256-GCM AEAD + 0 ms
-     crypto-shred, append-only `.q4state` delta log, bounded `_L4FDPool`, and
-     zero-read-amp prefill inspiration
-   - IPADS-SAI/MobiInfer (Apache-2.0) — adaptive SpecMD (Least-Stale) speculative
-     decoding, single-pass fused BLOCK_PICK, HVX Bulk4 vgather/K64 prefetch,
-     2-bit k16/k32 HVX top-K, v85 12 MiB VTCM bootstrap, and 8 GB UFS O_DIRECT
-     per-layer floors inspiration
-   - IRIDIS — mobile off-Prime thermal affinity re-pinning with RLIMIT_NICE /
-     CAP_SYS_NICE guard, NDK `--gc-sections`/`--icf=safe` binary trimming, and
-     Adreno `clSetPerfHintQCOM` thermal step-down inspiration
-   - ik_llama.cpp (MIT) — sparse top-p/min-p sampling, DFlash-2 sparse verify,
-     and strict HTTP/JSON validation inspiration
-   - ggml-org/llama.cpp (MIT) — W8A8 DDR + `<512 B` strided output-burst 2D tile
-     cost model, 8 GB UFS zero-I/O harvest / `blk.39` pin, and strict HTTP
-     special-token / prompt-boundary hardening inspiration
-   - alibaba/MNN (Apache-2.0) — indirect `vmem`/`vmemu` live-`qf32` ELF hazard
-     check, speculative draft/budget guards, and ARM64 host math optimizations
-   - google-ai-edge/LiteRT-LM (Apache-2.0) — fail-closed checkpoint/rollback and
-     state corruption guard inspiration
-   - SuffixDecoding / FreeLong / DraftBridge — zero-malloc arena suffix decoding,
-     128K adaptive-stride anchor indexing, and neural-suffix draft merging
-   - sgl-project/sglang (Apache-2.0) — closed-`</think>` trailing-turn detection
-     for speculative/grammar state alignment inspiration
-   - NVIDIA/Model-Optimizer (Apache-2.0) — fail-closed DFlash-2 trained-vs-captured
-     tap-layer-ID validation inspiration
-   - ggml-org/whisper.cpp (MIT) — fail-closed non-finite/out-of-range audio float
-     metadata & CLI guard inspiration
-   - NexaAI (Apache-2.0) — strict OpenAI/Anthropic HTTP parameter &
-     `output_config.effort` parsing inspiration
-   - SalahAlHaismawi/nuqta-ocr (Apache-2.0) — ordinary Arabic Imla'i script
-     normalization (`H2`, strictly disabled on Sacred Quran Mushaf flows)
-   - Model Context Protocol (`2026-07-28` specification) & Ollama local API
-     interoperability — clean-room Android MCP client & loopback OpenAI-compatible
-     API with fail-closed auth and JSON depth/token hardening
+12. Android Client Standards, Clean-Room Inspirations & Cross-Repo References
+   All client inspirations below are 100% clean-room Apache-2.0 Kotlin
+   implementations inside `harmony-android` with zero copied third-party code
+   and zero GPL/AGPL/LGPL/BUSL/CC-BY-NC code:
    - NDGuard (`arXiv:2612.40881`, 2026, https://github.com/Shub-amG-upta/ndguard,
      MIT) — Shubham Gupta, Gagan Adithya Reddy, Aarav Muni, Pranav Gangwal,
      Aryama V Murthy, Priyesh Shukla, *NDGuard: Detecting and Fixing LLM Inference
      Nondeterminism on Edge NPUs* — clean-room research inspiration for Harmony's
      single-owner Hexagon NPU lease guard (`NdGuardNpuLease.kt`) and
      thermal/contention isolation (zero vendored code)
+   - SalahAlHaismawi/nuqta-ocr (Apache-2.0) — ordinary Arabic Imla'i script
+     normalization (`OrdinaryArabicScriptConverter`, `H2`, strictly disabled on
+     Sacred Quran Mushaf flows)
+   - Model Context Protocol (`2026-07-28` specification) & Ollama / OpenAI-compatible
+     local API interoperability — clean-room Android MCP client & loopback API with
+     fail-closed auth and JSON depth/token hardening
+   - Optional user-configured SearXNG HTTP JSON client interoperability —
+     clean-room HTTPS client supporting user-configured SearXNG instances (zero
+     SearXNG code embedded)
+   - Cross-Repository Attributions:
+     * Bare-metal C / Hexagon DSP engine algorithmic & systems references are
+       maintained in https://github.com/midhatn/harmony-hexagon-v81/blob/main/NOTICE
+     * Open-weight model & quantization provenance is maintained in
+       https://huggingface.co/MidhatN/Harmony-v5/blob/main/NOTICE
 
 ================================================================================
 COMMUNITY CONTRIBUTORS

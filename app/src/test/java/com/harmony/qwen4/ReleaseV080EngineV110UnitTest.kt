@@ -3,6 +3,7 @@ package com.harmony.qwen4
 
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -26,148 +27,136 @@ class ReleaseV080EngineV110UnitTest {
     }
 
     @Test
-    fun appBuildGradlePinsVersionCode23AndVersionName422() {
+    fun appBuildGradlePinsVersionCode24AndVersionName500() {
         val gradle = resolveAppFile("build.gradle.kts").readText()
-        assertTrue(gradle.contains("versionCode = 23"))
-        assertTrue(gradle.contains("versionName = \"4.2.2\""))
+        assertTrue(gradle.contains("versionCode = 24"))
+        assertTrue(gradle.contains("versionName = \"5.0.0\""))
         assertTrue(gradle.contains("enableSplit = false"))
     }
 
     @Test
-    fun engineVersionManifestPinsExactEngineV422ReleaseUrlAndAllArtifactSha256s() {
+    fun engineVersionManifestPinsExactEngineV500ReleaseUrlAndAllArtifactSha256s() {
         val json = JSONObject(resolveRepoFile("ENGINE_VERSION.json").readText())
-        assertEquals("v4.2.2", json.getString("engine_release_tag"))
-        assertEquals("80d322e0614e7d5310ae198e5f7c044722a016af", json.getString("engine_commit"))
+        assertEquals("v5.0.0", json.getString("engine_release_tag"))
+        assertEquals("36deff031bc65f950c41e49f4f0c4ae97432efce", json.getString("engine_commit"))
         assertEquals(
-            "https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v4.2.2",
+            "https://github.com/midhatn/harmony-hexagon-v81/releases/tag/v5.0.0",
             json.getString("engine_release_url"),
         )
-        assertEquals("https://huggingface.co/MidhatN/Harmony-v4", json.getString("model_hub"))
+        assertEquals("https://huggingface.co/MidhatN/Harmony-v5", json.getString("model_hub"))
 
         val arts = json.getJSONObject("artifacts")
-        assertEquals(14, arts.length())
+        assertEquals(12, arts.length())
+        assertFalse("Purged v4 reflex_jni_arm64 must not be present in v5.0.0 ENGINE_VERSION.json", arts.has("reflex_jni_arm64"))
+        assertFalse("Purged v4 waraqa_ocr_model must not be present in v5.0.0 ENGINE_VERSION.json", arts.has("waraqa_ocr_model"))
+        assertFalse("Purged v4 reflex_cli_reference must not be present in v5.0.0 ENGINE_VERSION.json", json.has("reflex_cli_reference"))
 
         val jni = arts.getJSONObject("jni_arm64")
         assertEquals("libharmony_engine.so", jni.getString("filename"))
         assertEquals("app/src/main/jniLibs/arm64-v8a/libharmony_engine.so", jni.getString("stage_relpath"))
-        assertEquals(4_542_736L, jni.getLong("size_bytes"))
-        assertEquals("e3fed5053e42e7ea7809011b9a6d8ce71b87d8772815d0bf09926525f0ee8adb", jni.getString("sha256"))
+        assertEquals(4_145_040L, jni.getLong("size_bytes"))
+        assertEquals("31522b6f96bf91410fd6f224cfd479de0a842779c6c876942ebcd56e826dbe3f", jni.getString("sha256"))
         assertTrue(jni.getBoolean("required"))
 
         val imgJni = arts.getJSONObject("img_jni_arm64")
         assertEquals("libharmony_image_engine.so", imgJni.getString("filename"))
         assertEquals("app/src/main/jniLibs/arm64-v8a/libharmony_image_engine.so", imgJni.getString("stage_relpath"))
-        assertEquals(670_648L, imgJni.getLong("size_bytes"))
-        assertEquals("a13cda6c757e6edf90e165235522f587cf5953b72772a137737db160bda71d26", imgJni.getString("sha256"))
+        assertEquals(588_360L, imgJni.getLong("size_bytes"))
+        assertEquals("ba50ddc1cb8e7fc5273a8a9c0d04d07e94f2912cbdd98347adadfd99b186ae75", imgJni.getString("sha256"))
         assertTrue(imgJni.getBoolean("required"))
 
         val ocrJni = arts.getJSONObject("ocr_jni_arm64")
         assertEquals("libharmony_ocr_engine.so", ocrJni.getString("filename"))
         assertEquals("app/src/main/jniLibs/arm64-v8a/libharmony_ocr_engine.so", ocrJni.getString("stage_relpath"))
-        assertEquals(716_528L, ocrJni.getLong("size_bytes"))
-        assertEquals("e78ac6a04c69f8f015aa7bd9aba888898207dcc6c9b3d68fccb494252dbc2db6", ocrJni.getString("sha256"))
+        assertEquals(426_808L, ocrJni.getLong("size_bytes"))
+        assertEquals("60c20075816a23e945481d248239f09ac2d7befd3daa1f875b4832550e67dcbe", ocrJni.getString("sha256"))
         assertTrue(ocrJni.getBoolean("required"))
-
-        val reflexJni = arts.getJSONObject("reflex_jni_arm64")
-        assertEquals("libharmony_reflex_engine.so", reflexJni.getString("filename"))
-        assertEquals("app/src/main/jniLibs/arm64-v8a/libharmony_reflex_engine.so", reflexJni.getString("stage_relpath"))
-        assertEquals(138_328L, reflexJni.getLong("size_bytes"))
-        assertEquals("772e08dd66ef9299bb6f47f504347ee757bd9a49d3181bbd6b39cd3f365f9055", reflexJni.getString("sha256"))
-        assertTrue(reflexJni.getBoolean("required"))
 
         val audioJni = arts.getJSONObject("audio_jni_arm64")
         assertEquals("libharmony_audio_engine.so", audioJni.getString("filename"))
         assertEquals("app/src/main/jniLibs/arm64-v8a/libharmony_audio_engine.so", audioJni.getString("stage_relpath"))
-        assertEquals(755_344L, audioJni.getLong("size_bytes"))
-        assertEquals("bceb1d235fae0b96878c386142962c2d886c291123901c11b7e7b28dc2e2cb4f", audioJni.getString("sha256"))
+        assertEquals(482_264L, audioJni.getLong("size_bytes"))
+        assertEquals("42a59db61a300c08e02856b629189864e04f1d94a2224e369d940c3bb1319f92", audioJni.getString("sha256"))
         assertTrue(audioJni.getBoolean("required"))
 
         val avVideoJni = arts.getJSONObject("av_video_jni_arm64")
         assertEquals("libharmony_av_video_engine.so", avVideoJni.getString("filename"))
         assertEquals("app/src/main/jniLibs/arm64-v8a/libharmony_av_video_engine.so", avVideoJni.getString("stage_relpath"))
-        assertEquals(226_728L, avVideoJni.getLong("size_bytes"))
-        assertEquals("0b9c163d49e0df88da0734523d295020a3faaf0f1e6e4e760b264257730af5fb", avVideoJni.getString("sha256"))
+        assertEquals(227_328L, avVideoJni.getLong("size_bytes"))
+        assertEquals("93969a1139a3950acf21f973a4a9eff0835b47387e1f74342959fc8ae6e73e20", avVideoJni.getString("sha256"))
         assertTrue(avVideoJni.getBoolean("required"))
 
         val v81 = arts.getJSONObject("dsp_v81")
         assertEquals("libq4_dsp_skel.so", v81.getString("filename"))
         assertEquals("app/src/main/assets/hexagon/v81/libq4_dsp_skel.so", v81.getString("stage_relpath"))
-        assertEquals(3_317_024L, v81.getLong("size_bytes"))
-        assertEquals("9b2ea936c21be1cefd56db7f820c35b69d70886722c8d5011d871da54b46adc7", v81.getString("sha256"))
+        assertEquals(3_105_632L, v81.getLong("size_bytes"))
+        assertEquals("cd9c2142bd4e38a8673e7a7329a098b7c4fe0bd4b19cc33d5b1e790acd7e9999", v81.getString("sha256"))
         assertTrue(v81.getBoolean("required"))
 
         val v79 = arts.getJSONObject("dsp_v79")
         assertEquals("libq4_dsp_skel_v79.so", v79.getString("filename"))
         assertEquals("app/src/main/assets/hexagon/v79/libq4_dsp_skel.so", v79.getString("stage_relpath"))
-        assertEquals(3_296_608L, v79.getLong("size_bytes"))
-        assertEquals("e87ddd849d63d81f23b68c51a7cdd08c4bd3d33e273fefbb2af7662be3379724", v79.getString("sha256"))
+        assertEquals(3_081_120L, v79.getLong("size_bytes"))
+        assertEquals("fb8ffbd6cda07a6a79a6c8efe2795f39ce7a2e3dbf5b83403fa7fd1db6d3f413", v79.getString("sha256"))
+        assertTrue(v79.getBoolean("required"))
 
         val v85 = arts.getJSONObject("dsp_v85")
         assertEquals("libq4_dsp_skel_v85.so", v85.getString("filename"))
         assertEquals("app/src/main/assets/hexagon/v85/libq4_dsp_skel_v85.so", v85.getString("stage_relpath"))
-        assertEquals(3_317_248L, v85.getLong("size_bytes"))
-        assertEquals("d642c3bc61a3a8e4d031502e9775a6923bc4a903e1747c7063bc6df8a710d7c8", v85.getString("sha256"))
+        assertEquals(3_105_856L, v85.getLong("size_bytes"))
+        assertEquals("75e24a91781c9d27048d91b714c0b714ea60f81e71cd80e125d7eedaf1721ae6", v85.getString("sha256"))
+        assertTrue(v85.getBoolean("required"))
 
         val imgV81 = arts.getJSONObject("img_dsp_v81")
         assertEquals("libq4_img_skel.so", imgV81.getString("filename"))
         assertEquals("app/src/main/assets/hexagon/v81/libq4_img_skel.so", imgV81.getString("stage_relpath"))
-        assertEquals(902_168L, imgV81.getLong("size_bytes"))
-        assertEquals("ae90616372517b7d70f8786f57be32374f6ebbdb255fdc65f2de4c5e23894204", imgV81.getString("sha256"))
+        assertEquals(837_144L, imgV81.getLong("size_bytes"))
+        assertEquals("d26551684e3ac29a5473adf43dfcc42184a5eeb612425c11893c2a9335abcec8", imgV81.getString("sha256"))
         assertTrue(imgV81.getBoolean("required"))
 
         val imgV79 = arts.getJSONObject("img_dsp_v79")
         assertEquals("libq4_img_skel_v79.so", imgV79.getString("filename"))
         assertEquals("app/src/main/assets/hexagon/v79/libq4_img_skel.so", imgV79.getString("stage_relpath"))
-        assertEquals(897_944L, imgV79.getLong("size_bytes"))
-        assertEquals("fe7dcac39b245713618be5f09639b4f9124c410ba2533d1b3455b4872ceb419e", imgV79.getString("sha256"))
+        assertEquals(832_952L, imgV79.getLong("size_bytes"))
+        assertEquals("67ecb2e578dea4ca80512e3d961240b909cea272bbc258d2292ab1246976faa4", imgV79.getString("sha256"))
+        assertTrue(imgV79.getBoolean("required"))
 
         val imgV85 = arts.getJSONObject("img_dsp_v85")
         assertEquals("libq4_img_skel_v85.so", imgV85.getString("filename"))
         assertEquals("app/src/main/assets/hexagon/v85/libq4_img_skel_v85.so", imgV85.getString("stage_relpath"))
-        assertEquals(902_168L, imgV85.getLong("size_bytes"))
-        assertEquals("2f164acc1254f4be601d1debe8909af4e13646ced31c485b3fa9a42eaf8b84b4", imgV85.getString("sha256"))
-
-        val waraqaModel = arts.getJSONObject("waraqa_ocr_model")
-        assertEquals("waraqa_v1_q8.q4ocr", waraqaModel.getString("filename"))
-        assertEquals("app/src/main/assets/waraqa/waraqa_v1_q8.q4ocr", waraqaModel.getString("stage_relpath"))
-        assertEquals(13_498_272L, waraqaModel.getLong("size_bytes"))
-        assertEquals("764b34cffdcbf8c542738409bee86b0568e49387a353e13feeae38615b514c7a", waraqaModel.getString("sha256"))
-        assertTrue(waraqaModel.getBoolean("required"))
+        assertEquals(837_144L, imgV85.getLong("size_bytes"))
+        assertEquals("7baea196dbddfdbdf9f9d87c68411283023b0e3d1bba2147e4fa797a71035247", imgV85.getString("sha256"))
+        assertTrue(imgV85.getBoolean("required"))
 
         val dbgSyms = arts.getJSONObject("native_debug_symbols")
         assertEquals("harmony-native-debug-symbols-arm64-v8a.zip", dbgSyms.getString("filename"))
-        assertEquals(1_742_786L, dbgSyms.getLong("size_bytes"))
-        assertEquals("310b25314e2a2e96556b0c85fb72c3c2eb8d6e158675d26d4762c7afa9ef7ec1", dbgSyms.getString("sha256"))
+        assertEquals(1_375_901L, dbgSyms.getLong("size_bytes"))
+        assertEquals("84c66520cfd06aa8109bc263c16c31d3af2c4be735104a7d3ccbf782231450e4", dbgSyms.getString("sha256"))
 
         val cli = json.getJSONObject("cli_reference")
         assertEquals("q4-npu", cli.getString("filename"))
-        assertEquals(4_595_344L, cli.getLong("size_bytes"))
-        assertEquals("b093d5e2e565e7f654a0d7e7cd7995dce772a30eda0b8168938068961a77c828", cli.getString("sha256"))
+        assertEquals(4_192_600L, cli.getLong("size_bytes"))
+        assertEquals("58eab5f627a3cbcdc223d366d1db21ed9631449e2d3310ff54a8c88e592190bd", cli.getString("sha256"))
 
         val imgCli = json.getJSONObject("img_cli_reference")
         assertEquals("q4-img", imgCli.getString("filename"))
-        assertEquals(673_528L, imgCli.getLong("size_bytes"))
-        assertEquals("c79b5232a76e90bfb28dd79ffa4d79a7f7a437cdda4bffbaf8dbc8a1a0290d5b", imgCli.getString("sha256"))
+        assertEquals(603_432L, imgCli.getLong("size_bytes"))
+        assertEquals("2d1d9defb5471639118e335b5f1f077f95adae9df456c21d53c43ca20fdd3f59", imgCli.getString("sha256"))
 
         val ocrCli = json.getJSONObject("ocr_cli_reference")
         assertEquals("q4-ocr", ocrCli.getString("filename"))
-        assertEquals(705_608L, ocrCli.getLong("size_bytes"))
-        assertEquals("598f6303cf640c1459c3a6f5584f3006bc603b81c6b9e76383396bf0fedb60bd", ocrCli.getString("sha256"))
-
-        val reflexCli = json.getJSONObject("reflex_cli_reference")
-        assertEquals("q4-reflex", reflexCli.getString("filename"))
-        assertEquals(149_088L, reflexCli.getLong("size_bytes"))
-        assertEquals("6aa84711806b18108ca96ec56074dea717516bc8b59a324d551a799810392800", reflexCli.getString("sha256"))
+        assertEquals(422_192L, ocrCli.getLong("size_bytes"))
+        assertEquals("e48479bfe80c14943df657a6c26487d67a63291ba24c5300e6a763b5fa22d22b", ocrCli.getString("sha256"))
 
         val audioCli = json.getJSONObject("audio_cli_reference")
         assertEquals("q4-audio", audioCli.getString("filename"))
-        assertEquals(754_808L, audioCli.getLong("size_bytes"))
-        assertEquals("48aabc3e24585c15bd1c8e55000c44b3e460a1e8f4573440db6d3387996c4840", audioCli.getString("sha256"))
+        assertEquals(463_328L, audioCli.getLong("size_bytes"))
+        assertEquals("5893960841920a93c125be45e984a638abe2a2bf5b4d1d909aadfa2a65825590", audioCli.getString("sha256"))
 
         val avVideoCli = json.getJSONObject("av_video_cli_reference")
         assertEquals("q4-av-video", avVideoCli.getString("filename"))
-        assertEquals(232_056L, avVideoCli.getLong("size_bytes"))
-        assertEquals("22d9c550fa3663df6cd080615c4872316696a1fe53790a6b6d546aa2a88b9c68", avVideoCli.getString("sha256"))
+        assertEquals(232_640L, avVideoCli.getLong("size_bytes"))
+        assertEquals("b874cd3db2ec69fb4654053bf5e8fbac84f57964c95c3784c8e9cbcf101b0fed", avVideoCli.getString("sha256"))
 
         // Confirm app/src/main/assets/ENGINE_VERSION.json mirrors root ENGINE_VERSION.json verbatim
         val assetsEv = resolveAppFile("src/main/assets/ENGINE_VERSION.json")

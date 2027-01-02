@@ -84,6 +84,11 @@ DEFAULT_FORMAT_FEATURES: List[str] = [
     "q4ws_v1",
     "hqur_v1",
     "q4ocr_v1",
+    "q4sc_w2_fwht128",
+    "q4vp_frspec",
+    "q4ac_v1",
+    "q4v_27l",
+    "q4e2_page4k_q4",
 ]
 
 DEFAULT_REPLACES_LEGACY_FILES: List[str] = [
@@ -341,11 +346,11 @@ def run_self_test() -> None:
         "min_engine_version": "5.0.0",
         "format_features": DEFAULT_FORMAT_FEATURES,
         "files": [
-            {"id": "trunk_v5", "relative_path": "core/Qwen4-35B-A3B-Harmony-V5-2.02bpw.q4rm", "role": "trunk", "core_manifest_role": "llm_trunk", "pack": "core", "size_bytes": 9_683_927_040, "sha256": sha, "license": "Apache-2.0"},
+            {"id": "trunk_v5", "relative_path": "core/Qwen4-35B-A3B-Harmony-V50-2.02bpw.q4rm", "role": "trunk", "core_manifest_role": "llm_trunk", "pack": "core", "size_bytes": 9_687_793_664, "sha256": sha, "license": "Apache-2.0"},
             {"id": "engram_q4", "relative_path": "core/engram_page4k_q4.q4e2", "role": "engram", "core_manifest_role": "engram_table", "pack": "core", "size_bytes": 10_570_530_816, "sha256": sha, "license": "Apache-2.0"},
             {"id": "vision_27l", "relative_path": "core/qwen4_vision_q8.q4v", "role": "vision", "core_manifest_role": "vision_vit", "pack": "core", "size_bytes": 480_382_976, "sha256": sha, "license": "Apache-2.0"},
             {"id": "waraqa_turath", "relative_path": "core/waraqa_turath_h96_q8.q4ocr", "role": "ocr_pack", "core_manifest_role": "arabic_ocr", "pack": "core", "size_bytes": 35_021_728, "sha256": sha, "license": "Apache-2.0"},
-            {"id": "dflash2_v5", "relative_path": "core/dflash2_v5_arabic_gu64.q4d", "role": "dflash2", "core_manifest_role": "speculative_drafter", "pack": "core", "size_bytes": 275_714_048, "sha256": sha, "license": "Apache-2.0"},
+            {"id": "dflash2_v5", "relative_path": "core/dflash2_harmony_v50_ar_w4q8.q4d", "role": "dflash2", "core_manifest_role": "speculative_drafter", "pack": "core", "size_bytes": 275_714_048, "sha256": sha, "license": "Apache-2.0"},
             {"id": "tokenizer", "relative_path": "core/tokenizer.q4t", "role": "tokenizer", "core_manifest_role": "tokenizer", "pack": "core", "size_bytes": 6_074_368, "sha256": sha, "license": "Apache-2.0"},
             {"id": "hqur_v1", "relative_path": "core/hqur_v1.q4qr", "role": "quran_db", "core_manifest_role": "quran_db", "pack": "core", "size_bytes": 321_532, "sha256": sha, "license": "CC-BY-3.0"},
             {"id": "lm_head_w2_v50", "relative_path": "core/lm_head_2bit_fwht128_v50.q4sc", "role": "overlay", "core_manifest_role": "lm_head_overlay", "pack": "core", "size_bytes": 127_636_480, "sha256": sha, "companion_filename": "lm_head_2bit_fwht128_v50.q4sc.json", "companion_size_bytes": 1_152, "companion_sha256": "b" * 64, "license": "Apache-2.0"},

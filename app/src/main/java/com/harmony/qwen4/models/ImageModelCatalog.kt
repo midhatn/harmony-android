@@ -602,6 +602,36 @@ object ImageModelCatalog {
     }
 
     /**
+     * Resolves the complete verified artifact list for [pack] by merging built-in pinned entries
+     * (`MidhatN/Harmony-v5` + immutable `MidhatN/Harmony-v4`) with any valid live remote overrides
+     * in [catalog]. Ensures cross-repo v5 manifests (where `MidhatN/Harmony-v5/manifest.json`
+     * lists only the 3 new v5 image files while unchanged DiT/TE/tokenizer remain on
+     * `MidhatN/Harmony-v4`) always resolve all 6/6 artifacts without dropping unchanged files.
+     */
+    fun resolveMergedArtifactsForPack(
+        pack: ImageModelPack,
+        catalog: List<ModelArtifact>,
+    ): List<ModelArtifact> {
+        if (!isEligibleForOfficialDownload(pack) || !pack.availableForDownload) return emptyList()
+        val builtIns = builtInVerifiedArtifactsForPack(pack)
+        val fromCatalog = catalogArtifactsForPack(pack, catalog)
+        if (builtIns.isEmpty()) return fromCatalog
+        val fromCatalogByName = fromCatalog.associateBy { it.filename.lowercase(Locale.ROOT) }
+        return builtIns.map { builtIn ->
+            val remote = fromCatalogByName[builtIn.filename.lowercase(Locale.ROOT)]
+            if (remote != null &&
+                remote.sha256.length == 64 &&
+                ModelCatalog.isAllowedDownloadUrl(remote.downloadUrl) &&
+                remote.hfRepoId.equals(builtIn.hfRepoId, ignoreCase = true)
+            ) {
+                remote
+            } else {
+                builtIn
+            }
+        }
+    }
+
+    /**
      * Returns all file names owned by [pack] (including optional tokenizer & legacy filenames).
      */
     fun allKnownFilenamesForPack(pack: ImageModelPack): Set<String> = buildSet {

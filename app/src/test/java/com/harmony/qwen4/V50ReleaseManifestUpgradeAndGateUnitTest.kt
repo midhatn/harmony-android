@@ -8,12 +8,14 @@ import com.harmony.qwen4.engine.MoeCacheMode
 import com.harmony.qwen4.models.HarmonyBinaryValidator
 import com.harmony.qwen4.models.HarmonyPackCatalog
 import com.harmony.qwen4.models.HarmonyPackId
+import com.harmony.qwen4.models.ImageModelCatalog
 import com.harmony.qwen4.models.LocalModelFile
 import com.harmony.qwen4.models.ModelArtifact
 import com.harmony.qwen4.models.ModelCatalog
 import com.harmony.qwen4.models.ModelGeneration
 import com.harmony.qwen4.models.ModelRepository
 import com.harmony.qwen4.models.ModelRole
+import com.harmony.qwen4.models.ModelTransferJobService
 import com.harmony.qwen4.models.StoragePreflight
 import com.harmony.qwen4.models.V4ToV5UpgradeStrategy
 import org.json.JSONObject
@@ -441,7 +443,7 @@ class V50ReleaseManifestUpgradeAndGateUnitTest {
         assertTrue("build_apk.ps1 must invoke verify_packaged_apk_elf.py", buildPs1.contains("verify_packaged_apk_elf.py"))
 
         val notice = resolveRepoFile("NOTICE").readText(Charsets.UTF_8)
-        assertTrue("NOTICE must credit midhatn/harmony_mcp v1.2.1", notice.contains("v1.2.1") && notice.contains("9dbde23277edada09d013ad698a284b303c70ace"))
+        assertTrue("NOTICE must credit midhatn/harmony_mcp v1.2.2", notice.contains("v1.2.2") && notice.contains("ba88c4ef02cd6ae3df5073a341d92932f6fbabf2"))
         assertTrue("NOTICE must credit LiteRT 2.5.0", notice.contains("com.google.ai.edge.litert:litert:2.5.0"))
         assertTrue("NOTICE must credit QuickJS", notice.contains("bellard/quickjs"))
         assertFalse("NOTICE must not reference removed libharmony_reflex_engine.so", notice.contains("libharmony_reflex_engine.so"))
@@ -678,6 +680,194 @@ class V50ReleaseManifestUpgradeAndGateUnitTest {
             assertTrue(ModelCatalog.V8_FRSPEC_VOCAB_FILENAME in StoragePreflight.LEGACY_V4_SUPERSEDED_CORE_FILENAMES)
         } finally {
             dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun v50BuiltInCorePackPinsAll14FrozenArtifactsAndArm2Dflash2() {
+        val spec = HarmonyPackCatalog.V50_CORE_PACK
+        assertTrue("HarmonyPackCatalog.V50_CORE_PACK must be 100% live downloadable", spec.isLiveDownloadable)
+        assertEquals(HarmonyPackCatalog.CORE_PACK_MANIFEST_SCHEMA_V2, spec.schema)
+        assertEquals(ModelCatalog.HF_V5_REPO_ID, spec.hfRepo)
+        assertEquals("v5.0.0", spec.version)
+        assertEquals("5.0.0", spec.minEngineVersion)
+        assertEquals(13, spec.artifacts.size)
+        assertEquals(ModelCatalog.V50_CORE_TOTAL_BYTES, spec.totalBytes)
+        assertTrue(spec.formatFeatures.containsAll(listOf("q4v_27l", "q4e2_page4k_q4", "q4sc_w2_fwht128", "q4vp_frspec", "q4ac_v1")))
+
+        val resolved = HarmonyPackCatalog.resolvePackArtifacts(
+            HarmonyPackId.CORE_AI,
+            v7CorePackOverride = spec,
+        )
+        assertEquals(13, resolved.size)
+        val byName = resolved.associateBy { it.filename }
+
+        // Verify all 8 frozen v5.0 Core trunk/drafter/sidecar SHA-256s + byte sizes
+        val trunk = byName[ModelCatalog.V50_TRUNK_FILENAME]!!
+        assertEquals(9_687_793_664L, trunk.sizeBytes)
+        assertEquals("532415b56da61f0ddf7d67f842eead210c21692726ea796b1ac2b8a379e9c1be", trunk.sha256)
+        assertEquals("${ModelCatalog.HF_V5_BASE_URL}core/Qwen4-35B-A3B-Harmony-V50-2.02bpw.q4rm", trunk.downloadUrl)
+
+        val drafter = byName[ModelCatalog.V50_DFLASH2_FILENAME]!!
+        assertEquals("dflash2_harmony_v50_ar_w4q8.q4d", drafter.filename)
+        assertEquals(275_714_048L, drafter.sizeBytes)
+        assertEquals("3f678913a7f31d29aa7469317a0c476d1f11ff93cc839b17fd9b9d598eece6a7", drafter.sha256)
+        assertEquals("${ModelCatalog.HF_V5_BASE_URL}core/dflash2_harmony_v50_ar_w4q8.q4d", drafter.downloadUrl)
+
+        val perm = byName[ModelCatalog.V50_EXPERT_PERM_FILENAME]!!
+        assertEquals(81_984L, perm.sizeBytes)
+        assertEquals("c9abddfa31fa6682d2670e51f43c75841516ca203159c70817cb366699514238", perm.sha256)
+
+        val freq = byName[ModelCatalog.V50_EXPERT_FREQ_FILENAME]!!
+        assertEquals(123_136L, freq.sizeBytes)
+        assertEquals("9fd9b0c35e5e13e91fb6229249e52d46428aca3ecf8a849f805b4de40d8e760e", freq.sha256)
+
+        val gsp = byName[ModelCatalog.V50_ACE_GSP_FILENAME]!!
+        assertEquals(20_736L, gsp.sizeBytes)
+        assertEquals("8d675b59084c27fddf6f25b16592985a1601cab4bb129f9239f4ac81cf33ac79", gsp.sha256)
+
+        val frspec = byName[ModelCatalog.V50_FRSPEC_VOCAB_FILENAME]!!
+        assertEquals(1_986_624L, frspec.sizeBytes)
+        assertEquals("a2369e7830c09116c8481cee3cb9bcc7e81cb34dfddb4d71569a2beaeaf8e338", frspec.sha256)
+
+        val lmHead = byName[ModelCatalog.V50_LM_HEAD_OVERLAY_FILENAME]!!
+        assertEquals(127_636_480L, lmHead.sizeBytes)
+        assertEquals("0ca136f529cb7afb7a897c8eb6f9efd2d52e4be22a912132a329d7ce4d61dd2e", lmHead.sha256)
+        assertEquals(ModelCatalog.V50_LM_HEAD_COMPANION_FILENAME, lmHead.companionFilename)
+        assertEquals(1_152L, lmHead.companionSizeBytes)
+        assertEquals("83387b612c6dbefb9b3510251d05ffdbc7abb321018131fc7ef4fb1fce69b99a", lmHead.companionSha256)
+
+        // Verify local discovery & pairing prefer winning Arm 2 dflash2_harmony_v50_ar_w4q8.q4d
+        val tmpDir = Files.createTempDirectory("harmony-v50-df2-").toFile()
+        try {
+            val fTrunk = File(tmpDir, ModelCatalog.V50_TRUNK_FILENAME).apply { writeBytes(ByteArray(64)) }
+            val fLegacyDf = File(tmpDir, ModelCatalog.V8_DFLASH2_FILENAME).apply { writeBytes(ByteArray(64)) }
+            val fV50Df = File(tmpDir, ModelCatalog.V50_DFLASH2_FILENAME).apply { writeBytes(ByteArray(64)) }
+            assertEquals(fV50Df.absolutePath, ModelCatalog.resolveDefaultLocalPaths(tmpDir).dflash2Path)
+            val paired = ModelRepository.resolvePairedLocalArtifacts(
+                listOf(
+                    LocalModelFile(fTrunk, ModelRole.TRUNK, fTrunk.length(), false),
+                    LocalModelFile(fLegacyDf, ModelRole.DFLASH2, fLegacyDf.length(), false),
+                    LocalModelFile(fV50Df, ModelRole.DFLASH2, fV50Df.length(), false),
+                ),
+            )
+            assertEquals(ModelCatalog.V50_DFLASH2_FILENAME, paired.dflash2?.file?.name)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun v50PartialImageManifestMergesAll6Flux2ArtifactsAcrossV5AndV4() {
+        val v5ManifestJson = """
+            {
+              "schema": "harmony_v5_manifest_v2",
+              "repository": "MidhatN/Harmony-v5",
+              "files": [
+                {
+                  "id": "img_vae_flux2_v5_small_dec_bf16",
+                  "filename": "${ImageModelCatalog.FLUX2_VAE_RELPATH}",
+                  "role": "image_pack",
+                  "pack": "image",
+                  "size_bytes": ${ImageModelCatalog.FLUX2_VAE_SIZE_BYTES},
+                  "sha256": "${ImageModelCatalog.FLUX2_VAE_SHA256}"
+                },
+                {
+                  "id": "img_taef2_flux2_dec_bf16",
+                  "filename": "${ImageModelCatalog.V5_TAEF2_PREVIEW_RELPATH}",
+                  "role": "image_pack",
+                  "pack": "image",
+                  "size_bytes": ${ImageModelCatalog.V5_TAEF2_PREVIEW_SIZE_BYTES},
+                  "sha256": "${ImageModelCatalog.V5_TAEF2_PREVIEW_SHA256}"
+                },
+                {
+                  "id": "img_upscaler_quicksrnet_large_4x_bf16",
+                  "filename": "${ImageModelCatalog.V5_UPSCALER_QUICKSRNET_RELPATH}",
+                  "role": "image_pack",
+                  "pack": "image",
+                  "size_bytes": ${ImageModelCatalog.V5_UPSCALER_QUICKSRNET_SIZE_BYTES},
+                  "sha256": "${ImageModelCatalog.V5_UPSCALER_QUICKSRNET_SHA256}"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = ModelCatalog.parseManifestJson(v5ManifestJson, fallbackHfRepoId = ModelCatalog.HF_V5_REPO_ID)
+        assertEquals(3, parsed.size)
+
+        val pack = ImageModelCatalog.defaultOfficialPack()
+        val merged = ImageModelCatalog.resolveMergedArtifactsForPack(pack, parsed)
+        val viaPackCatalog = HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.IMAGE_GENERATION, parsed)
+        val viaOnboarding = ModelCatalog.defaultBundleArtifacts(catalog = parsed, includeImagePack = true)
+            .filter { it.role == ModelRole.IMAGE_PACK }
+
+        for (list in listOf(merged, viaPackCatalog, viaOnboarding)) {
+            assertEquals("Must resolve all 6/6 FLUX.2 image pack files", 6, list.size)
+            val byName = list.associateBy { it.filename }
+            assertEquals(ModelCatalog.HF_V5_REPO_ID, byName[ImageModelCatalog.FLUX2_VAE_FILENAME]?.hfRepoId)
+            assertEquals(ModelCatalog.HF_V5_REPO_ID, byName[ImageModelCatalog.V5_TAEF2_PREVIEW_FILENAME]?.hfRepoId)
+            assertEquals(ModelCatalog.HF_V5_REPO_ID, byName[ImageModelCatalog.V5_UPSCALER_QUICKSRNET_FILENAME]?.hfRepoId)
+            assertEquals(ModelCatalog.HF_V4_LEGACY_REPO_ID, byName[ImageModelCatalog.FLUX2_DIT_FILENAME]?.hfRepoId)
+            assertEquals(ModelCatalog.HF_V4_LEGACY_REPO_ID, byName[ImageModelCatalog.FLUX2_TE_FILENAME]?.hfRepoId)
+            assertEquals(ModelCatalog.HF_V4_LEGACY_REPO_ID, byName[ImageModelCatalog.FLUX2_TOK_FILENAME]?.hfRepoId)
+            assertTrue(list.all { ModelCatalog.isAllowedDownloadUrl(it.downloadUrl) && it.sha256.length == 64 })
+        }
+    }
+
+    @Test
+    fun v50CorePackFilenamesAndJobIdsCoverAll14ArtifactsIncludingArm2Dflash2() {
+        val v50Names = HarmonyPackCatalog.V50_CORE_PACK.artifacts.flatMap { art ->
+            buildList {
+                add(ModelCatalog.sanitizeFilename(art.filename))
+                if (art.companionFilename.isNotBlank()) add(ModelCatalog.sanitizeFilename(art.companionFilename))
+            }
+        }
+        assertEquals(14, v50Names.size)
+        assertTrue(ModelCatalog.V50_DFLASH2_FILENAME in v50Names)
+        assertTrue(ModelCatalog.V50_LM_HEAD_COMPANION_FILENAME in v50Names)
+
+        val assignedIds = HashSet<Int>()
+        for (fname in v50Names) {
+            assertTrue("corePackFilenames missing $fname", fname in ModelTransferJobService.corePackFilenames)
+            val id = ModelTransferJobService.catalogJobIds[fname]
+            assertNotNull("catalogJobIds missing $fname", id)
+            assertTrue("Duplicate JobId for $fname", assignedIds.add(id!!))
+        }
+    }
+
+    @Test
+    fun resumableDownloadCatalogIncludesV50CorePackAndCompanionsOffline() {
+        // Offline / pre-manifest catalog still resolves paused v5.0 Core .part downloads (incl. companion)
+        val resumableCatalog = HarmonyPackCatalog.buildResumableDownloadCatalog(
+            coreSpec = HarmonyPackCatalog.V50_CORE_PACK,
+            catalog = ModelCatalog.defaultArtifacts,
+        )
+        val tmpDir = Files.createTempDirectory("harmony-v50-resume-").toFile()
+        try {
+            val pausedFiles = listOf(
+                ModelCatalog.V50_TRUNK_FILENAME,
+                ModelCatalog.V50_DFLASH2_FILENAME,
+                ModelCatalog.V50_LM_HEAD_COMPANION_FILENAME,
+            )
+            for (fname in pausedFiles) {
+                File(tmpDir, "$fname.part").writeBytes(ByteArray(128) { 0x42 })
+            }
+            val found = ModelRepository.scanPausedResumableDownloads(
+                dirs = listOf(tmpDir),
+                catalog = resumableCatalog,
+                activeFilenames = emptySet(),
+            )
+            assertEquals(3, found.size)
+            val byName = found.associateBy { it.filename }
+            for (fname in pausedFiles) {
+                val entry = byName[fname]
+                assertNotNull("Paused entry missing for $fname", entry)
+                val art = entry!!.artifact
+                assertNotNull("Resolved artifact missing for paused v5.0 file $fname", art)
+                assertEquals(ModelCatalog.HF_V5_REPO_ID, art!!.hfRepoId)
+            }
+        } finally {
+            tmpDir.deleteRecursively()
         }
     }
 }

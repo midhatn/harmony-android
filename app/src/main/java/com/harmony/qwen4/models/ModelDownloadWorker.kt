@@ -1388,8 +1388,8 @@ class ModelTransferJobService : JobService() {
         internal val scheduledActiveJobIds = LinkedHashSet<Int>()
         private var queueHydratedFromDisk: Boolean = false
 
-        private val corePackFilenames: Set<String> by lazy {
-            HarmonyPackCatalog.CORE_PACK.artifacts.flatMap { art ->
+        internal val corePackFilenames: Set<String> by lazy {
+            (HarmonyPackCatalog.CORE_PACK.artifacts + HarmonyPackCatalog.V50_CORE_PACK.artifacts).flatMap { art ->
                 buildList {
                     add(ModelCatalog.sanitizeFilename(art.filename))
                     if (art.companionFilename.isNotBlank()) add(ModelCatalog.sanitizeFilename(art.companionFilename))
@@ -1397,7 +1397,7 @@ class ModelTransferJobService : JobService() {
             }.toSet()
         }
 
-        private val catalogJobIds: Map<String, Int> by lazy {
+        internal val catalogJobIds: Map<String, Int> by lazy {
             val names = LinkedHashSet<String>()
             fun addName(raw: String) {
                 val clean = ModelCatalog.sanitizeFilename(raw)
@@ -1431,12 +1431,17 @@ class ModelTransferJobService : JobService() {
                 ModelCatalog.V50_TRUNK_FILENAME,
                 ModelCatalog.V50_EXPERT_PERM_FILENAME,
                 ModelCatalog.V50_EXPERT_FREQ_FILENAME,
+                ModelCatalog.V50_DFLASH2_FILENAME,
                 ModelCatalog.V50_LM_HEAD_OVERLAY_FILENAME,
                 ModelCatalog.V50_LM_HEAD_COMPANION_FILENAME,
                 ModelCatalog.V50_ACE_GSP_FILENAME,
                 ModelCatalog.V50_FRSPEC_VOCAB_FILENAME,
                 AudioModelCatalog.LEGACY_SMART_TURN_V3_FILENAME,
             ).forEach { addName(it) }
+            HarmonyPackCatalog.V50_CORE_PACK.artifacts.forEach { art ->
+                addName(art.filename)
+                if (art.companionFilename.isNotBlank()) addName(art.companionFilename)
+            }
             names.withIndex().associate { (idx, name) -> name to (7100 + idx) }
         }
 
