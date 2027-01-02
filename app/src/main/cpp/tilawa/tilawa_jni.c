@@ -254,13 +254,13 @@ static void fb_fft(double *re, double *im) {
 static JSValue js_fbank(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void) this_val;
     if (argc < 3) return JS_ThrowTypeError(ctx, "__fbank(buffer, byteOffset, byteLength)");
+    uint32_t byte_off = 0, byte_len = 0;
+    if (JS_ToUint32(ctx, &byte_off, argv[1]) || JS_ToUint32(ctx, &byte_len, argv[2])) return JS_EXCEPTION;
     size_t ab_len = 0;
     uint8_t *raw = JS_GetArrayBuffer(ctx, &ab_len, argv[0]);
     if (!raw) return JS_EXCEPTION;
-    uint32_t byte_off = 0, byte_len = 0;
-    if (JS_ToUint32(ctx, &byte_off, argv[1]) || JS_ToUint32(ctx, &byte_len, argv[2])) return JS_EXCEPTION;
     if ((byte_off & 3u) != 0u) return JS_ThrowRangeError(ctx, "fbank byteOffset must be 4-byte aligned");
-    if ((size_t) byte_off + (size_t) byte_len > ab_len) return JS_ThrowRangeError(ctx, "fbank slice out of bounds");
+    if ((size_t) byte_off > ab_len || (size_t) byte_len > ab_len - (size_t) byte_off) return JS_ThrowRangeError(ctx, "fbank slice out of bounds");
     size_t n_samples = byte_len / sizeof(float);
     size_t n_frames = n_samples >= FB_WIN ? ((n_samples - FB_WIN) / FB_HOP + 1) : 0;
     size_t out_bytes = n_frames * FB_MELS * sizeof(float);
@@ -454,7 +454,9 @@ static JSValue host_call(JSContext *ctx, JNIEnv *env, jobject self, int argc, JS
     jstring arg = NULL;
     if (argc > 1 && !JS_IsUndefined(argv[1]) && !(arg = java_string(ctx, env, argv[1]))) return failed(ctx, env);
     jobjectArray buffers = NULL;
-    if (argc > 2 && JS_IsArray(ctx, argv[2])) {
+    int is_buf_array = (argc > 2) ? JS_IsArray(ctx, argv[2]) : 0;
+    if (is_buf_array < 0) return JS_EXCEPTION;
+    if (is_buf_array) {
         uint32_t n = 0;
         JSValue length = JS_GetPropertyStr(ctx, argv[2], "length");
         int bad = JS_ToUint32(ctx, &n, length);

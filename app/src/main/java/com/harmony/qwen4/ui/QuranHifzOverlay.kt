@@ -379,6 +379,7 @@ internal fun QuranHifzModeContent(
         activeSession = null
         isListening = false
         isLoadingEngine = false
+        isStopping = false
         val eng = if (releaseEngine) {
             val e = engineRef
             engineRef = null
@@ -411,6 +412,7 @@ internal fun QuranHifzModeContent(
         activeSession = null
         isListening = false
         isLoadingEngine = false
+        isStopping = false
         val eng = if (releaseEngine) {
             val e = engineRef
             engineRef = null
@@ -494,9 +496,18 @@ internal fun QuranHifzModeContent(
                     if (sessionGen.get() != myGen || !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                         throw CancellationException("Recitation start superseded or backgrounded")
                     }
-                    val loadedEng = engineRef ?: TilawaRecitationEngine.create(context).also { engineRef = it }
+                    val newlyCreated = if (engineRef == null) TilawaRecitationEngine.create(context) else null
+                    val loadedEng = engineRef ?: newlyCreated!!
                     if (sessionGen.get() != myGen || !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                        if (newlyCreated != null) {
+                            withContext(NonCancellable) {
+                                runCatching { newlyCreated.dispose() }
+                            }
+                        }
                         throw CancellationException("Recitation start superseded after engine load")
+                    }
+                    if (newlyCreated != null) {
+                        engineRef = newlyCreated
                     }
                     val policy = TilawaSessionPolicy(
                         pronunciationEnabled = pronunciationMode,
