@@ -464,7 +464,10 @@ object HarmonyNotificationCenter {
     const val APPROVAL_CHANNEL_ID: String = "harmony_tool_approvals"
 
     private const val REPLY_NOTIF_BASE_ID: Int = 7020
+    private const val REPLY_NOTIF_MAX_ID: Int = 7399
     private const val APPROVAL_NOTIF_BASE_ID: Int = 7400
+    private val replyNotifIdSeq = java.util.concurrent.atomic.AtomicInteger(REPLY_NOTIF_BASE_ID)
+    private val replyNotifIdsByConv = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private val approvalNotifIdSeq = java.util.concurrent.atomic.AtomicInteger(APPROVAL_NOTIF_BASE_ID)
     private val approvalRequestCodeSeq = java.util.concurrent.atomic.AtomicInteger(100_000)
     private val approvalNotifIdsByRequest = java.util.concurrent.ConcurrentHashMap<String, Int>()
@@ -547,8 +550,18 @@ object HarmonyNotificationCenter {
 
     fun replyNotificationTag(convId: String): String = "harmony_reply|${convId.trim().ifEmpty { "default" }}"
 
-    fun replyNotificationId(convId: String): Int =
-        REPLY_NOTIF_BASE_ID + ((convId.hashCode() and 0x7FFF) % 300)
+    fun replyNotificationId(convId: String): Int {
+        val clean = convId.trim()
+        if (clean.isEmpty()) return REPLY_NOTIF_BASE_ID
+        return replyNotifIdsByConv.computeIfAbsent(clean) {
+            // Monotonic per-conversation allocation eliminates 300-bucket hash collisions (#4370 #10).
+            val next = replyNotifIdSeq.getAndIncrement()
+            if (next >= REPLY_NOTIF_MAX_ID) {
+                replyNotifIdSeq.compareAndSet(next + 1, REPLY_NOTIF_BASE_ID)
+            }
+            next
+        }
+    }
 
     fun approvalNotificationTag(requestId: String): String = "harmony_approval|${requestId.trim()}"
 

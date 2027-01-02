@@ -1143,6 +1143,24 @@ internal class HarmonyEngineLifecycleController(private val vm: HarmonyViewModel
         }
     }
 
+    internal suspend fun awaitEngineStopped(timeoutMs: Long = 8_500L): Boolean {
+        return with(vm) {
+            val cur = _ui.value
+            if (!cur.telemetry.running && !engineStartOrRunning.get()) return true
+            if (cur.telemetry.attachedExternal) return false
+            withContext(Dispatchers.Main) { stopEngine() }
+            val deadlineMs = SystemClock.elapsedRealtime() + timeoutMs.coerceAtLeast(500L)
+            while (SystemClock.elapsedRealtime() < deadlineMs) {
+                val st = _ui.value
+                if (!st.telemetry.running && !engineStartOrRunning.get()) {
+                    return true
+                }
+                delay(100L)
+            }
+            !_ui.value.telemetry.running && !engineStartOrRunning.get()
+        }
+    }
+
     internal fun clearSessionCache() {
         with(vm) {
             viewModelScope.launch(Dispatchers.IO) {
@@ -1152,9 +1170,8 @@ internal class HarmonyEngineLifecycleController(private val vm: HarmonyViewModel
                     _ui.update { it.copy(verifyBanner = msg, engineStatusBanner = msg) }
                     return@launch
                 }
-                if (cur.telemetry.running) {
-                    withContext(Dispatchers.Main) { stopEngine() }
-                    delay(600L)
+                if (cur.telemetry.running || engineStartOrRunning.get()) {
+                    awaitEngineStopped()
                 }
                 val (count, freed) = repo.clearSessionCache(prefs)
                 val mb = freed / (1024.0 * 1024.0)
@@ -1178,9 +1195,8 @@ internal class HarmonyEngineLifecycleController(private val vm: HarmonyViewModel
                     _ui.update { it.copy(verifyBanner = msg, engineStatusBanner = msg) }
                     return@launch
                 }
-                if (cur.telemetry.running) {
-                    withContext(Dispatchers.Main) { stopEngine() }
-                    delay(600L)
+                if (cur.telemetry.running || engineStartOrRunning.get()) {
+                    awaitEngineStopped()
                 }
                 val (count, freed) = repo.clearPrefixCache(prefs)
                 val mb = freed / (1024.0 * 1024.0)

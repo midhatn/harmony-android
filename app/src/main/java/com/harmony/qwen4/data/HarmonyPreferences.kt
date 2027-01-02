@@ -616,7 +616,6 @@ class HarmonyPreferences(context: Context) {
         const val DEFAULT_TYPING_PREWARM = true
         const val DEFAULT_STATE_CACHE_ENABLED = true
         const val DEFAULT_STATE_CACHE_MAX_MB = 2048
-        const val DEFAULT_STATE_CACHE_MAX_MB_128GB = 1024
         const val STATE_CACHE_MIN_FREE_BYTES: Long = 4L * 1024L * 1024L * 1024L
         const val DEFAULT_IMAGE_PACK_ID = "flux2_klein_4b_qmax"
         const val DEFAULT_TWO_PASS_PREFILL = true
@@ -638,7 +637,7 @@ class HarmonyPreferences(context: Context) {
         const val DEFAULT_MEMORY_AUTO_LEARN = true
         const val DEFAULT_HYBRID_ARABIC_VISION_GROUNDING = true
         const val DEFAULT_OCR_UTHMANI_NORMALIZE = false
-        const val DEFAULT_NEURAL_VOICE_TTS_ENABLED = true
+        const val DEFAULT_NEURAL_VOICE_TTS_ENABLED = false
         const val DEFAULT_ARABIC_TYPOGRAPHY_HARMONIZER = true
         val DEFAULT_AUTO_TASHKEEL_MODE: com.harmony.qwen4.arabic.AutoTashkeelMode =
             com.harmony.qwen4.arabic.AutoTashkeelMode.OFF

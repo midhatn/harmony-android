@@ -2,6 +2,7 @@
 package com.harmony.qwen4.data
 
 import androidx.compose.runtime.Immutable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -1402,7 +1403,7 @@ object WebResearchEngine {
             topic = effectiveTopic,
             timeRange = freshness.tavilyTimeRange,
         )
-        runCatching {
+        try {
             client.newCall(req).execute().use { resp ->
                 val code = resp.code
                 val cls = classifyTavilyHttpStatus(code)
@@ -1423,7 +1424,9 @@ object WebResearchEngine {
                 }
                 parseTavilySearchResponse(bounded.text, maxResults = maxResults)
             }
-        }.getOrElse {
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
             TavilySearchResponse(
                 sources = emptyList(),
                 httpCode = 503,
@@ -1454,7 +1457,7 @@ object WebResearchEngine {
             apiKey = cleanKey,
             chunksPerSource = chunksPerSource,
         )
-        runCatching {
+        try {
             client.newCall(req).execute().use { resp ->
                 val code = resp.code
                 val cls = classifyTavilyHttpStatus(code)
@@ -1477,7 +1480,9 @@ object WebResearchEngine {
                 }
                 parseTavilyExtractResponse(bounded.text, maxCharsPerUrl = maxCharsPerUrl)
             }
-        }.getOrElse {
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
             TavilyExtractResponse(
                 extracted = emptyMap(),
                 failedUrls = emptyMap(),
@@ -1800,14 +1805,18 @@ object WebResearchEngine {
             .get()
             .build()
 
-        runCatching {
+        try {
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 val rawMd = readBoundedTextFromBody(resp.body, resp.header("Content-Type"), MAX_JINA_READER_BYTES)
                 val page = cleanJinaMarkdown(rawMd, maxChars = maxChars)
                 if (page.cleanText.isBlank()) null else page
             }
-        }.getOrNull()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     /**
@@ -1830,7 +1839,7 @@ object WebResearchEngine {
             .header("Accept", "application/json")
             .get()
             .build()
-        runCatching {
+        try {
             searxngClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use emptyList()
                 val bounded = readBoundedTextFromBodyWithStatus(resp.body, resp.header("Content-Type"), MAX_PAGE_BYTES)
@@ -1840,7 +1849,11 @@ object WebResearchEngine {
                 }
                 deduplicateSources(parseSearxngJson(bounded.text, maxResults = maxResults), maxResults = maxResults)
             }
-        }.getOrDefault(emptyList())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            emptyList()
+        }
     }
 
     /**
@@ -2632,7 +2645,7 @@ object WebResearchEngine {
             if (bearerKey.isNotBlank() && currentHost == initialHost) {
                 reqBuilder.header("Authorization", "Bearer ${bearerKey.trim()}")
             }
-            val stepResult = runCatching {
+            val stepResult = try {
                 client.newCall(reqBuilder.build()).execute().use { resp ->
                     val code = resp.code
                     if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
@@ -2658,7 +2671,11 @@ object WebResearchEngine {
                     }
                     Pair<String?, Pair<String, String>?>(null, finalUrl to decoded)
                 }
-            }.getOrNull() ?: return null
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            } ?: return null
 
             val (nextHop, payload) = stepResult
             if (payload != null) return payload

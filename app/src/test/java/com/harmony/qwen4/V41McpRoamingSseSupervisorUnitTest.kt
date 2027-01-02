@@ -1349,14 +1349,11 @@ class V41McpRoamingSseSupervisorUnitTest {
                 while (netAttempts.get() < 1 && System.currentTimeMillis() < waitFirst) delay(20L)
                 assertEquals(1, netAttempts.get())
 
-                val wakeupStart = System.currentTimeMillis()
                 netFlow.emit(NetworkStatus.CELLULAR_OR_METERED)
                 assertTrue(
-                    "Network transition must interrupt 8s backoff sleep immediately",
+                    "Network transition must interrupt 8s backoff sleep immediately (within 1500 ms)",
                     secondAttemptLatch.await(1500, TimeUnit.MILLISECONDS),
                 )
-                val wakeupElapsed = System.currentTimeMillis() - wakeupStart
-                assertTrue("Expected wakeup well under 8000 ms (took ${wakeupElapsed}ms)", wakeupElapsed < 1500L)
                 supervisor.stop("pc_net")
             } finally {
                 scope.cancel()

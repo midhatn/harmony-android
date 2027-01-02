@@ -87,14 +87,13 @@ object AsrHotwordPolicy {
     const val MIN_HOTWORD_CHARS: Int = 2
     const val MAX_HOTWORD_CHARS: Int = 48
     const val MAX_CUSTOM_HOTWORDS_INPUT_CHARS: Int = 1_024
+    const val MAX_HOTWORDS_WIRE_UTF8_BYTES: Int = 1_800
     const val DEFAULT_PARTIAL_INTERVAL_MS: Int = 500
     const val MIN_PARTIAL_INTERVAL_MS: Int = 200
     const val MAX_PARTIAL_INTERVAL_MS: Int = 2_000
 
     const val ENV_ASR_HOTWORDS: String = "HARMONY_ASR_HOTWORDS"
     const val ENV_ASR_HOTWORDS_SCORE: String = "HARMONY_ASR_HOTWORDS_SCORE"
-    const val ENV_ASR_WORD_TIMESTAMPS: String = "HARMONY_ASR_WORD_TIMESTAMPS"
-    const val ENV_ASR_PARTIAL_MS: String = "HARMONY_ASR_PARTIAL_MS"
     const val DEFAULT_HOTWORD_SCORE: Float = 3.0f
 
     /**
@@ -195,45 +194,65 @@ object AsrHotwordPolicy {
 
     /**
      * Encodes sanitized hotwords into a single pipe-free, semicolon-free UTF-8 wire string
-     * (`word1,word2,...`) safe for both `HARMONY_ASR_HOTWORDS` env var and `langHint` suffixing.
+     * (`word1,word2,...`) capped cleanly at [MAX_HOTWORDS_WIRE_UTF8_BYTES] on whole-term comma
+     * boundaries so C11 hotword buffers never slice multi-byte UTF-8 Arabic characters.
      */
-    fun encodeHotwordsWire(words: List<String>): String =
-        words.asSequence()
-            .map { it.trim() }
-            .filter { it.length >= MIN_HOTWORD_CHARS }
-            .map { it.replace(",", " ").replace(";", " ").replace("|", " ").trim() }
-            .filter { it.length >= MIN_HOTWORD_CHARS }
-            .distinctBy { it.lowercase(Locale.ROOT) }
-            .take(MAX_HOTWORDS)
-            .joinToString(",")
+    fun encodeHotwordsWire(
+        words: List<String>,
+        maxUtf8Bytes: Int = MAX_HOTWORDS_WIRE_UTF8_BYTES,
+    ): String {
+        val budget = maxUtf8Bytes.coerceAtLeast(32)
+        val out = StringBuilder()
+        var usedBytes = 0
+        val seen = HashSet<String>()
+        var kept = 0
+        for (raw in words) {
+            if (kept >= MAX_HOTWORDS) break
+            val cleaned = raw.trim()
+                .replace(",", " ")
+                .replace(";", " ")
+                .replace("|", " ")
+                .trim()
+            if (cleaned.length < MIN_HOTWORD_CHARS) continue
+            val key = cleaned.lowercase(Locale.ROOT)
+            if (!seen.add(key)) continue
+            val termBytes = cleaned.toByteArray(Charsets.UTF_8).size
+            val sepBytes = if (out.isNotEmpty()) 1 else 0
+            if (usedBytes + sepBytes + termBytes > budget) break
+            if (sepBytes > 0) out.append(',')
+            out.append(cleaned)
+            usedBytes += sepBytes + termBytes
+            kept++
+        }
+        return out.toString()
+    }
 
     /**
-     * Appends zero-JNI-ABI-break Cohere 2.0 options (`;timestamps=1`, `;partial_ms=500`,
+     * Appends zero-JNI-ABI-break Cohere 2.0 options (`;timestamps=1`, `;hw_score=...`,
      * `;hotwords=...`) onto [baseLangHint] cleanly while preserving backwards compatibility with
      * older `.so` binaries that read only the prefix before `;`.
+     *
+     * Emits `hw_score` strictly BEFORE `hotwords=` so a long hotword list can never truncate the
+     * boost score in fixed-size C parsers.
      */
     fun buildEnhancedAsrLangHint(
         baseLangHint: String,
         wordTimestampsEnabled: Boolean = true,
-        partialIntervalMs: Int = 0,
+        @Suppress("UNUSED_PARAMETER") partialIntervalMs: Int = 0,
         hotwords: List<String> = emptyList(),
         hotwordScore: Float = DEFAULT_HOTWORD_SCORE,
     ): String {
         val base = baseLangHint.trim().ifBlank { "auto" }
-        val parts = ArrayList<String>(5)
+        val parts = ArrayList<String>(4)
         parts += base
         if (wordTimestampsEnabled) {
             parts += "timestamps=1"
         }
-        if (partialIntervalMs > 0) {
-            val clampedMs = partialIntervalMs.coerceIn(MIN_PARTIAL_INTERVAL_MS, MAX_PARTIAL_INTERVAL_MS)
-            parts += "partial_ms=$clampedMs"
-        }
         val hwWire = encodeHotwordsWire(hotwords)
         if (hwWire.isNotEmpty()) {
-            parts += "hotwords=$hwWire"
             val clampedScore = if (hotwordScore.isFinite()) hotwordScore.coerceIn(0.5f, 8.0f) else DEFAULT_HOTWORD_SCORE
             parts += String.format(Locale.US, "hw_score=%.1f", clampedScore)
+            parts += "hotwords=$hwWire"
         }
         return parts.joinToString(";")
     }

@@ -724,18 +724,8 @@ class IncrementalMarkdownParser {
     private fun matchesStablePrefix(raw: String): Boolean {
         val prefixLen = stablePrefixEnd
         if (raw.length < prefixLen || lastRaw.length < prefixLen) return false
-        if (raw.length <= lastRaw.length) {
-            return raw.regionMatches(0, lastRaw, 0, prefixLen)
-        }
-        // O(1) 8-point anchor validation for monotonically growing live streaming strings
-        if (raw[0] != lastRaw[0] || raw[prefixLen - 1] != lastRaw[prefixLen - 1]) return false
-        val step = (prefixLen / 8).coerceAtLeast(1)
-        var idx = step
-        while (idx < prefixLen) {
-            if (raw[idx] != lastRaw[idx]) return false
-            idx += step
-        }
-        return true
+        // Exact prefix comparison guarantees interior edits inside committed blocks always re-parse (#303).
+        return raw.regionMatches(0, lastRaw, 0, prefixLen)
     }
 
     private fun findSafeCommitEnd(raw: String, fromOffset: Int): Int {

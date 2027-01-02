@@ -502,11 +502,9 @@ class V400V8SuperAppIntegrationUnitTest {
         )
         val envOn = HarmonyEngineService.buildV11EnvPlan(enabledCfg, memTotalMb = 15_500L)
         assertEquals("1", envOn[HarmonyEngineService.ENV_V8_AUTO_EFFORT])
-        assertEquals("1", envOn[HarmonyEngineService.ENV_V8_NOISE_GATE])
 
         val cliOn = HarmonyEngineService.buildV8CliFlagsPreview(enabledCfg)
         assertTrue(cliOn.contains("--auto-effort"))
-        assertTrue(cliOn.contains("--v8-noise-gate"))
         val fullCliOn = HarmonyEngineService.buildFullCliFlagsPreview(enabledCfg)
         assertTrue(fullCliOn.containsAll(cliOn))
 
@@ -516,7 +514,6 @@ class V400V8SuperAppIntegrationUnitTest {
         )
         val envOff = HarmonyEngineService.buildV11EnvPlan(disabledCfg, memTotalMb = 15_500L)
         assertEquals("0", envOff[HarmonyEngineService.ENV_V8_AUTO_EFFORT])
-        assertEquals("0", envOff[HarmonyEngineService.ENV_V8_NOISE_GATE])
 
         val cliOff = HarmonyEngineService.buildV8CliFlagsPreview(disabledCfg)
         assertTrue(cliOff.isEmpty())
@@ -543,11 +540,11 @@ class V400V8SuperAppIntegrationUnitTest {
         val devBody = apiScr.substring(devStart)
         for (v8Token in listOf(
             "setV8AutoEffortEnabled(",
-            "setV8NoiseGateEnabled(",
         )) {
             assertFalse("Engine knob '$v8Token' must NOT clutter 5-item Settings", normalBody.contains(v8Token))
             assertTrue("Engine knob '$v8Token' must live inside DeveloperOptionsScreen", devBody.contains(v8Token))
         }
+        assertFalse("Placebo setV8NoiseGateEnabled toggle must be removed from UI", apiScr.contains("setV8NoiseGateEnabled("))
     }
 
     @Test

@@ -206,8 +206,8 @@ class QaLiveMediaAndIsaGuardUnitTest {
 
         val spoofedSubstringCpuInfo = """
             processor	: 0
-            Hardware	: arm64_asimddp_i8mm
-            Features	: fp asimd asimddp2 myi8mm
+            Hardware	: arm64_asimd_i8mm
+            Features	: fp myasimd asimd2 myi8mm
         """.trimIndent()
 
         val checkers = listOf(
@@ -216,17 +216,16 @@ class QaLiveMediaAndIsaGuardUnitTest {
         )
 
         for ((label, check) in checkers) {
-            // Supported flagship ARM64 ABIs
+            // Supported ARM64 ABIs (base ARMv8.0-A NEON `asimd` through flagship SM8850 `asimddp+i8mm`)
             assertTrue("$label must accept arm64-v8a with asimddp+i8mm", check(flagshipSnapdragonCpuInfo, "arm64-v8a"))
             assertTrue("$label must accept aarch64 with asimddp+i8mm", check(flagshipSnapdragonCpuInfo, "aarch64"))
             assertTrue("$label must accept arm64 with asimddp+i8mm", check(flagshipSnapdragonCpuInfo, "arm64"))
             assertTrue("$label must accept mixed-case ABI/Features", check("FEATURES : FP ASIMD ASIMDDP I8MM", "ARM64-V8A"))
-
-            // Unsupported ARM64 CPUs (missing asimddp, missing i8mm, or heterogeneous mismatch)
-            assertFalse("$label must reject ARMv8.0 lacking dotprod/i8mm", check(armv80NoDotProdCpuInfo, "arm64-v8a"))
-            assertFalse("$label must reject ARMv8.2 with asimddp only (missing i8mm)", check(armv82DotProdOnlyNoI8mm, "arm64-v8a"))
-            assertFalse("$label must reject missing asimddp", check(i8mmOnlyNoAsimddp, "arm64-v8a"))
-            assertFalse("$label must reject heterogeneous cores when any core lacks i8mm", check(heterogeneousCoreMismatch, "arm64-v8a"))
+            assertTrue("$label must accept ARMv8.0-A with standard NEON asimd (runtime dispatch)", check(armv80NoDotProdCpuInfo, "arm64-v8a"))
+            assertTrue("$label must accept ARMv8.2 Snapdragon 855/865/888 with asimd+asimddp", check(armv82DotProdOnlyNoI8mm, "arm64-v8a"))
+            assertTrue("$label must accept ARM64 with asimd+i8mm", check(i8mmOnlyNoAsimddp, "arm64-v8a"))
+            assertTrue("$label must accept heterogeneous ARM64 cores when all have asimd", check(heterogeneousCoreMismatch, "arm64-v8a"))
+            assertFalse("$label must reject ARM64 cpuinfo missing asimd", check("Features : fp evtstrm aes", "arm64-v8a"))
 
             // x86 / Berberis translated hosts (even when ABI is spoofed to arm64-v8a)
             assertFalse("$label must reject x86_64 ABI", check(flagshipSnapdragonCpuInfo, "x86_64"))

@@ -364,12 +364,13 @@ object WaraqaNativeBridge {
     }
 
     /**
-     * Pure JVM-testable ARM64 CPU ISA gate for `libharmony_ocr_engine.so`, which requires both
-     * ARMv8.2-A DotProd (`asimddp` / `SDOT`) and ARMv8.6-A Int8 Matrix Multiply (`i8mm`).
+     * Pure JVM-testable ARM64 CPU ISA gate for `libharmony_ocr_engine.so`.
      *
-     * Fails closed (`false`) on non-ARM64 ABIs, x86/Berberis translated environments lacking ARM
-     * `Features` lines, empty/unreadable `/proc/cpuinfo`, or any CPU core missing `asimddp` or
-     * `i8mm` — preventing in-process `SIGILL` crashes.
+     * The native OCR engine compiles base ARMv8.0-A (`-march=armv8-a`, `no-dotprod,no-i8mm`)
+     * and dispatches i8mm/sdot/NEON dynamically via `getauxval`, so any ARM64 CPU with standard
+     * NEON (`asimd`) is supported (including Snapdragon 855/865/870/888+). Fails closed (`false`)
+     * on non-ARM64 ABIs, x86/Berberis translated environments lacking ARM `Features` lines, or
+     * empty/unreadable `/proc/cpuinfo`.
      */
     fun hasRequiredSimdExtensions(cpuInfoText: String, abi: String): Boolean {
         if (!isArm64Abi(abi)) return false
@@ -385,7 +386,7 @@ object WaraqaNativeBridge {
                 .trim()
                 .split(Regex("\\s+"))
                 .mapTo(HashSet()) { it.lowercase(Locale.US) }
-            if ("asimddp" !in tokens || "i8mm" !in tokens) {
+            if ("asimd" !in tokens) {
                 return false
             }
         }

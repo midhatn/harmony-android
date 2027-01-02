@@ -86,7 +86,6 @@ class Wave13_14_15IntegrationUnitTest {
     fun defaultStateCacheEnabledIsTrueStorageGatedAndMaxMbIs2048() {
         assertTrue(HarmonyPreferences.DEFAULT_STATE_CACHE_ENABLED)
         assertEquals(2048, HarmonyPreferences.DEFAULT_STATE_CACHE_MAX_MB)
-        assertEquals(1024, HarmonyPreferences.DEFAULT_STATE_CACHE_MAX_MB_128GB)
     }
 
     @Test

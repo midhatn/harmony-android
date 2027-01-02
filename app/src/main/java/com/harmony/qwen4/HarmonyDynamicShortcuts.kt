@@ -125,13 +125,28 @@ object HarmonyDynamicShortcuts {
 
         return eligible.mapIndexed { idx, item ->
             PreparedDynamicShortcut(
-                shortcutId = "$SHORTCUT_ID_PREFIX${item.conversationId}".take(64),
+                shortcutId = buildCollisionSafeShortcutId(item.conversationId),
                 conversationId = item.conversationId,
                 shortLabel = clipLabelByCodePoints(item.title, MAX_SHORT_LABEL_CODE_POINTS, fallbackLabel),
                 longLabel = clipLabelByCodePoints(item.title, MAX_LONG_LABEL_CODE_POINTS, fallbackLabel),
                 rank = idx,
             )
         }
+    }
+
+    /**
+     * Builds a `<= 64`-char shortcut ID without truncating long conversation IDs into colliding
+     * prefixes (`#339`): when the raw ID exceeds 64 chars, appends a deterministic 16-hex SHA-256
+     * digest suffix of the full conversation ID.
+     */
+    internal fun buildCollisionSafeShortcutId(conversationId: String): String {
+        val raw = "$SHORTCUT_ID_PREFIX$conversationId"
+        if (raw.length <= 64) return raw
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(conversationId.toByteArray(Charsets.UTF_8))
+        val hex16 = digest.take(8).joinToString("") { String.format("%02x", it.toInt() and 0xFF) }
+        val maxPrefix = 64 - 1 - hex16.length // 47 chars + '_' + 16 hex = 64 chars exact
+        return "${raw.take(maxPrefix)}_$hex16"
     }
 
     /**

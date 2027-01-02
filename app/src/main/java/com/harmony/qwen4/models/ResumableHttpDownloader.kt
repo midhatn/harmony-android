@@ -381,15 +381,38 @@ object ResumableHttpDownloader {
             }
 
             fun save(metaFile: File, meta: ChunkMeta) {
-                val tmp = File(metaFile.parentFile, "${metaFile.name}.${UUID.randomUUID()}.tmp")
-                FileOutputStream(tmp).use { fos ->
-                    fos.write(meta.toJson().toByteArray(Charsets.UTF_8))
-                    fos.flush()
-                    runCatching { fos.fd.sync() }
-                }
-                if (!tmp.renameTo(metaFile)) {
-                    tmp.copyTo(metaFile, overwrite = true)
-                    tmp.delete()
+                val parentDir = metaFile.parentFile
+                val tmp = File(parentDir, "${metaFile.name}.${UUID.randomUUID()}.tmp")
+                try {
+                    FileOutputStream(tmp).use { fos ->
+                        fos.write(meta.toJson().toByteArray(Charsets.UTF_8))
+                        fos.flush()
+                        fos.fd.sync()
+                    }
+                    if (!tmp.renameTo(metaFile)) {
+                        FileOutputStream(metaFile).use { fos ->
+                            tmp.inputStream().use { input -> input.copyTo(fos) }
+                            fos.flush()
+                            fos.fd.sync()
+                        }
+                        tmp.delete()
+                    }
+                    // Fsync parent directory so the atomic rename entry survives power loss on F2FS/ext4 (#369).
+                    if (parentDir != null && parentDir.isDirectory) {
+                        try {
+                            java.nio.channels.FileChannel.open(
+                                parentDir.toPath(),
+                                java.nio.file.StandardOpenOption.READ,
+                            ).use { ch -> ch.force(true) }
+                        } catch (_: UnsupportedOperationException) {
+                            // Host filesystems that disallow directory FileChannel open (e.g. Windows NTFS)
+                        } catch (_: java.nio.file.AccessDeniedException) {
+                            // Host filesystems that disallow directory READ handle
+                        }
+                    }
+                } catch (t: Throwable) {
+                    runCatching { if (tmp.exists()) tmp.delete() }
+                    throw t
                 }
             }
         }

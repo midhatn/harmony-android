@@ -314,7 +314,8 @@ class HarmonyImageService : Service() {
                     return@launch
                 }
 
-                // Fail-closed Q4IM header & engine-lock check on every pack file before touching native memory
+                // Canonical path confinement across ALL pack weights, ref images, and output PNG slots.
+                val allowedDirs = listOf(cacheDir, noBackupFilesDir, File(filesDir, "media"))
                 val packPaths = listOf(ditPath, tePath, vaePath).filter { it.isNotBlank() }
                 if (packPaths.isEmpty()) {
                     sendResult(
@@ -327,6 +328,16 @@ class HarmonyImageService : Service() {
                     return@launch
                 }
                 for (path in packPaths) {
+                    if (!Flux2SnapbackCompositor.isSafeConfinedImageFile(path, allowedDirs)) {
+                        sendResult(
+                            replyTo,
+                            success = false,
+                            outPngPath = "",
+                            errorMsg = "Rejected image pack path outside confined app directories",
+                            elapsedMs = SystemClock.elapsedRealtime() - t0,
+                        )
+                        return@launch
+                    }
                     val f = File(path)
                     val check = HarmonyBinaryValidator.validateQ4ImgFile(f, requireCommercialLicense = false)
                     if (!check.valid) {
@@ -335,6 +346,30 @@ class HarmonyImageService : Service() {
                             success = false,
                             outPngPath = "",
                             errorMsg = check.errorMessage.ifBlank { "Invalid image pack: ${f.name}" },
+                            elapsedMs = SystemClock.elapsedRealtime() - t0,
+                        )
+                        return@launch
+                    }
+                }
+                for (slot in slots) {
+                    if (!isSafeConfinedOutputPath(slot.outPath, allowedDirs)) {
+                        sendResult(
+                            replyTo,
+                            success = false,
+                            outPngPath = "",
+                            errorMsg = "Rejected output PNG path outside confined app directories",
+                            elapsedMs = SystemClock.elapsedRealtime() - t0,
+                        )
+                        return@launch
+                    }
+                    if (slot.refPath.isNotBlank() &&
+                        !Flux2SnapbackCompositor.isSafeConfinedImageFile(slot.refPath, allowedDirs)
+                    ) {
+                        sendResult(
+                            replyTo,
+                            success = false,
+                            outPngPath = "",
+                            errorMsg = "Rejected reference image path outside confined app directories",
                             elapsedMs = SystemClock.elapsedRealtime() - t0,
                         )
                         return@launch
@@ -651,7 +686,8 @@ class HarmonyImageService : Service() {
                     return@launch
                 }
                 if (!Flux2SnapbackCompositor.isSafeConfinedImageFile(modelPath, allowedDirs) ||
-                    !Flux2SnapbackCompositor.isSafeConfinedImageFile(inPngPath, allowedDirs)
+                    !Flux2SnapbackCompositor.isSafeConfinedImageFile(inPngPath, allowedDirs) ||
+                    !isSafeConfinedOutputPath(outPngPath, allowedDirs)
                 ) {
                     sendResult(replyTo, false, "", "Rejected upscaler path outside confined app directories", SystemClock.elapsedRealtime() - t0)
                     return@launch
@@ -996,6 +1032,33 @@ class HarmonyImageService : Service() {
         const val KEY_CANCELLED = "cancelled"
         const val KEY_ERROR_MSG = "error_msg"
         const val KEY_ELAPSED_MS = "elapsed_ms"
+
+        /**
+         * Canonical output-path confinement check for `:image` generation and 4× upscaling.
+         * Ensures the target output file (even before creation or `mkdirs()`) resolves strictly
+         * inside one of [allowedDirs], blocking `..` traversal, NUL bytes, and parent symlinks
+         * escaping app-private storage.
+         */
+        internal fun isSafeConfinedOutputPath(
+            rawPath: String,
+            allowedDirs: List<File>,
+        ): Boolean {
+            val trimmed = rawPath.trim()
+            if (trimmed.isEmpty() || trimmed.contains('\u0000')) return false
+            val target = File(trimmed)
+            val canonicalTarget = runCatching { target.canonicalFile }.getOrNull() ?: return false
+            val targetPath = canonicalTarget.path
+            val allowedCanonicalPrefixes = allowedDirs.mapNotNull { dir ->
+                runCatching { dir.canonicalFile.path.trimEnd(File.separatorChar) + File.separator }.getOrNull()
+            }
+            if (allowedCanonicalPrefixes.isEmpty()) return false
+            if (allowedCanonicalPrefixes.none { prefix -> targetPath.startsWith(prefix) }) {
+                return false
+            }
+            // Reject if target itself already exists as a directory or symlink outside allowedDirs
+            if (target.exists() && target.isDirectory) return false
+            return true
+        }
 
         internal fun computeBatchProgress(
             slotSteps: List<Int>,

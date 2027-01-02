@@ -278,6 +278,8 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 
+private const val NARROW_SCREEN_WIDTH_DP: Int = 360
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun ChatScreen(
@@ -510,7 +512,7 @@ fun ChatScreen(
     // Intent-aware user-scroll-lock: synchronously detects first-pixel upward user drag via
     // NestedScrollConnection BEFORE any coroutine auto-scroll can yank the viewport back, and
     // paces streaming follow smoothly at 30 Hz (33 ms).
-    val canScrollForward by remember { derivedStateOf { listState.canScrollForward } }
+    val canScrollForward = listState.canScrollForward
     val scrollLockNestedConnection = remember(scrollLock, listState) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
@@ -2928,7 +2930,7 @@ private fun EmptyChatStarterView(
         },
     )
     val cols = adaptive.starterColumns.coerceIn(1, 4)
-    val isNarrowScreen = LocalConfiguration.current.screenWidthDp < 360
+    val isNarrowScreen = LocalConfiguration.current.screenWidthDp < NARROW_SCREEN_WIDTH_DP
 
     Column(
         modifier = Modifier
@@ -4294,7 +4296,7 @@ private fun UnifiedComposerBar(
                     .fillMaxWidth()
                     .padding(horizontal = 4.dp, vertical = 2.dp),
             ) {
-                val isNarrowComposer = LocalConfiguration.current.screenWidthDp < 360
+                val isNarrowComposer = LocalConfiguration.current.screenWidthDp < NARROW_SCREEN_WIDTH_DP
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.Top,
@@ -6576,7 +6578,7 @@ internal fun RenameConversationDialog(
     onConfirm: (String) -> Unit,
 ) {
     val strings = LocalAppStrings.current
-    var draft by remember(initialTitle) { mutableStateOf(initialTitle) }
+    var draft by rememberSaveable(initialTitle) { mutableStateOf(initialTitle) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(strings.renameDialogTitle) },

@@ -435,21 +435,22 @@ object HarmonyImageNative {
             return RC_EXCEPTION
         }
         nativeLoadError = null
-        return runGuardedNativeCall(allowResetDeferredClose = true) { ops ->
-            try {
-                ops.upscale(
-                    modelPath = modelPath,
-                    inPngPath = inPngPath,
-                    outPngPath = outPngPath,
-                    scaleFactor = scaleFactor,
-                )
-            } catch (t: UnsatisfiedLinkError) {
-                nativeLoadError = t.message ?: "nativeImageUpscale symbol unavailable"
-                RC_UNSUPPORTED_SYMBOL
-            } catch (t: Throwable) {
-                nativeLoadError = t.message ?: "nativeImageUpscale failed"
-                RC_EXCEPTION
-            }
+        // Stateless upscaler call: never touches `g_img_eng`, so run outside `allowResetDeferredClose`
+        // so any deferred `nativeImageClose()` on the FLUX.2 DiT/TE/VAE engine is never cancelled.
+        val ops = activeOps()
+        return try {
+            ops.upscale(
+                modelPath = modelPath,
+                inPngPath = inPngPath,
+                outPngPath = outPngPath,
+                scaleFactor = scaleFactor,
+            )
+        } catch (t: UnsatisfiedLinkError) {
+            nativeLoadError = t.message ?: "nativeImageUpscale symbol unavailable"
+            RC_UNSUPPORTED_SYMBOL
+        } catch (t: Throwable) {
+            nativeLoadError = t.message ?: "nativeImageUpscale failed"
+            RC_EXCEPTION
         }
     }
 
