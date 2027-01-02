@@ -441,15 +441,33 @@ def verify_package(
         report.failures.append(f"ENGINE_VERSION.json not found: {manifest_path}")
         return report
 
+    ev_meta = json.loads(manifest_path.read_text(encoding="utf-8"))
+    release_tag = str(ev_meta.get("engine_release_tag") or "").strip()
+    effective_v5_purge = enforce_v5_purge or (bool(release_tag) and not release_tag.startswith("v4."))
     engine_jni_pins, dsp_skel_pins, aar_pins, cmake_pins = _load_manifest_pins(manifest_path)
 
-    # Index any locally built CMake .so outputs for byte-exact cross-check
+    # Index locally built CMake .so outputs deterministically & fail closed on ambiguous multi-variant dirs
     cmake_built_by_name: Dict[str, pathlib.Path] = {}
+    cmake_sha_by_name: Dict[str, str] = {}
+    cmake_ambiguous_names: Set[str] = set()
+    cmake_dirs_supplied = len(cmake_lib_dirs) > 0
     for cdir in cmake_lib_dirs:
-        if cdir.is_dir():
-            for fp in cdir.rglob("*.so"):
-                if "arm64-v8a" in fp.parts:
+        if not cdir.is_dir():
+            report.failures.append(f"CMake reference directory not found: {cdir}")
+            continue
+        for fp in sorted(cdir.rglob("*.so"), key=lambda p: p.as_posix()):
+            if "arm64-v8a" in fp.parts:
+                fp_sha = sha256_bytes(fp.read_bytes())
+                if fp.name in cmake_built_by_name and cmake_sha_by_name[fp.name] != fp_sha:
+                    cmake_ambiguous_names.add(fp.name)
+                    report.failures.append(
+                        f"Ambiguous CMake build outputs for {fp.name} under {cdir} "
+                        f"({cmake_built_by_name[fp.name]} sha={cmake_sha_by_name[fp.name][:12]} vs "
+                        f"{fp} sha={fp_sha[:12]}); pass exact per-variant stripped_native_libs/<variant> dir"
+                    )
+                else:
                     cmake_built_by_name[fp.name] = fp
+                    cmake_sha_by_name[fp.name] = fp_sha
 
     seen_engine_jni: Set[str] = set()
     seen_dsp_skels: Set[str] = set()
@@ -462,19 +480,20 @@ def verify_package(
                 continue
             name = info.filename.replace("\\", "/")
             norm_rel = name[len("base/") :] if (pkg_type == "aab" and name.startswith("base/")) else name
+            norm_rel_lower = norm_rel.lower()
 
-            # License Firewall check on packaged assets
+            # License Firewall check on packaged assets (case-insensitive)
             for banned_suffix in BANNED_ASSET_SUFFIXES:
-                if norm_rel.endswith(banned_suffix):
+                if norm_rel_lower.endswith(banned_suffix.lower()):
                     report.failures.append(
                         f"LICENSE FIREWALL VIOLATION: banned asset packaged in {package_path.name}: {name}"
                     )
 
-            if enforce_v5_purge and norm_rel.endswith("/libharmony_reflex_engine.so"):
+            if effective_v5_purge and norm_rel_lower.endswith("/libharmony_reflex_engine.so"):
                 report.failures.append(
                     f"V5 PURGE VIOLATION: orphaned libharmony_reflex_engine.so packaged in {package_path.name}: {name}"
                 )
-            if enforce_v5_purge and norm_rel == "assets/waraqa/waraqa_v1_q8.q4ocr":
+            if effective_v5_purge and norm_rel_lower == "assets/waraqa/waraqa_v1_q8.q4ocr":
                 report.failures.append(
                     f"V5 PURGE VIOLATION: unbundled 12.87 MiB waraqa_v1_q8.q4ocr still packaged in {package_path.name}: {name}"
                 )
@@ -571,13 +590,19 @@ def verify_package(
                 elif fname in cmake_pins:
                     source_cat = "cmake_build"
                     seen_cmake_libs.add(fname)
-                    if fname in cmake_built_by_name:
-                        ref_data = cmake_built_by_name[fname].read_bytes()
-                        ref_sha = sha256_bytes(ref_data)
+                    if fname in cmake_ambiguous_names:
+                        pass  # already recorded fail-closed ambiguity error above
+                    elif fname in cmake_built_by_name:
+                        ref_sha = cmake_sha_by_name[fname]
                         if digest != ref_sha:
                             report.failures.append(
                                 f"{name}: CMake output SHA-256 mismatch vs {cmake_built_by_name[fname]}: expected {ref_sha}, got {digest}"
                             )
+                    elif cmake_dirs_supplied:
+                        report.failures.append(
+                            f"{name}: missing CMake reference build for {fname} under --cmake-lib-dir "
+                            f"{[str(d) for d in cmake_lib_dirs]}"
+                        )
                 else:
                     report.failures.append(
                         f"{name}: UNPINNED native .so not declared in ENGINE_VERSION.json (artifacts / aar_native_libs / cmake_native_libs) — sha256={digest}, size={len(data)} B"
@@ -1091,7 +1116,35 @@ def run_self_test() -> None:
         r = verify_package(apk_debug_no_aar, ev_req_cmake, require_all_required_engine=False)
         expect((not r.passed) and any("Missing required AAR native library" in f and "libLiteRt.so" in f for f in r.failures), f"16b. Missing required AAR in debug APK not caught: {r.failures}")
 
-    print("SELF_TEST_PASS: 16/16 packaged APK/AAB ELF, 16KB, DT_NEEDED, SHA-256 & License Firewall checks PASSED")
+        # 17. Case-variant banned license asset fails closed
+        apk_case_lic = make_pkg(
+            "case_lic.apk",
+            {
+                "lib/arm64-v8a/libharmony_engine.so": (eng_so, zipfile.ZIP_STORED),
+                "lib/arm64-v8a/libLiteRt.so": (litert_so, zipfile.ZIP_STORED),
+                "assets/hexagon/v81/libq4_dsp_skel.so": (dsp_v81, zipfile.ZIP_STORED),
+                "assets/licenses/bigscience_open_rail_m.txt": (b"rail", zipfile.ZIP_DEFLATED),
+            },
+        )
+        r = verify_package(apk_case_lic, ev_path)
+        expect((not r.passed) and any("LICENSE FIREWALL VIOLATION" in f for f in r.failures), f"17. Case-variant banned asset not caught: {r.failures}")
+
+        # 18. Empty --cmake-lib-dir fails closed instead of silently skipping libtilawa.so SHA-256
+        empty_cmake_dir = root / "empty_cmake"
+        empty_cmake_dir.mkdir(parents=True)
+        r = verify_package(good_apk, ev_path, cmake_lib_dirs=[empty_cmake_dir])
+        expect((not r.passed) and any("missing CMake reference build for libtilawa.so" in f for f in r.failures), f"18. Empty cmake-lib-dir silently skipped: {r.failures}")
+
+        # 19. Multi-variant ambiguous --cmake-lib-dir fails closed
+        amb_dir = root / "amb_cmake"
+        (amb_dir / "playRelease" / "arm64-v8a").mkdir(parents=True)
+        (amb_dir / "sideloadRelease" / "arm64-v8a").mkdir(parents=True)
+        (amb_dir / "playRelease" / "arm64-v8a" / "libtilawa.so").write_bytes(tilawa_so)
+        (amb_dir / "sideloadRelease" / "arm64-v8a" / "libtilawa.so").write_bytes(_build_synthetic_elf64_arm64(soname="libtilawa.so", needed=("libc.so",)))
+        r = verify_package(good_apk, ev_path, cmake_lib_dirs=[amb_dir])
+        expect((not r.passed) and any("Ambiguous CMake build outputs for libtilawa.so" in f for f in r.failures), f"19. Ambiguous multi-variant cmake-lib-dir not caught: {r.failures}")
+
+    print("SELF_TEST_PASS: 19/19 packaged APK/AAB ELF, 16KB, DT_NEEDED, SHA-256 & License Firewall checks PASSED")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

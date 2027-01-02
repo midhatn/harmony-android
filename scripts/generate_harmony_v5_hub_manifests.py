@@ -49,6 +49,7 @@ BANNED_FILENAME_SUBSTRINGS: tuple[str, ...] = (
     "supertonic3",
     "bigscience_open_rail",
     "yunet",
+    "audarai",
     "audar_tts",
     "silma_tts",
     "qwen3_asr",
@@ -58,6 +59,10 @@ BANNED_FILENAME_SUBSTRINGS: tuple[str, ...] = (
     "ming_bailing",
     "redimnet2-plus",
     "vb2+",
+    "realesrgan",
+    "basicsr",
+    "tiny-voca",
+    "tiny_voca",
 )
 
 REQUIRED_CORE_ROLES: Set[str] = {
@@ -366,7 +371,25 @@ def run_self_test() -> None:
     except ValueError as exc:
         assert "LICENSE FIREWALL VIOLATION" in str(exc)
 
-    print("SELF_TEST_PASS: 5/5 Harmony-v5 Manifest v2 & License Firewall checks PASSED")
+    # Refuse newly added v5.0 License Firewall substrings even if mislabeled Apache-2.0
+    for banned_path in (
+        "voice/audarai_arabic_tts_q8.q4aud",
+        "image/realesrgan_x4plus_q8.q4img",
+        "image/basicsr_upscaler.q4img",
+        "voice/tiny-voca_en_q8.q4aud",
+        "voice/tiny_voca_en_q8.q4aud",
+    ):
+        bad_sub = json.loads(json.dumps(base_spec))
+        bad_sub["files"].append(
+            {"id": "bad", "relative_path": banned_path, "role": "audio_pack", "pack": "voice", "size_bytes": 100, "sha256": sha, "license": "Apache-2.0"}
+        )
+        try:
+            build_manifests(bad_sub)
+            raise AssertionError(f"Expected banned path {banned_path} to fail")
+        except ValueError as exc:
+            assert "FIREWALL VIOLATION" in str(exc)
+
+    print("SELF_TEST_PASS: 10/10 Harmony-v5 Manifest v2 & License Firewall checks PASSED")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

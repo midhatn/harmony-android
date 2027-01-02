@@ -116,14 +116,16 @@ jobs:
           "$ZIPALIGN" -c -P 16 4 "$APK_SRC"
 
           READELF_BIN="$(ls -1d "$SDK_DIR"/ndk/*/toolchains/llvm/prebuilt/*/bin/llvm-readelf 2>/dev/null | sort -V | tail -n 1 || true)"
-          ELF_ARGS=(--manifest ENGINE_VERSION.json)
+          BASE_ELF_ARGS=(--manifest ENGINE_VERSION.json --enforce-v5-purge)
           if [[ -n "$READELF_BIN" && -x "$READELF_BIN" ]]; then
-            ELF_ARGS+=(--readelf "$READELF_BIN")
+            BASE_ELF_ARGS+=(--readelf "$READELF_BIN")
           fi
-          if [[ -d "app/build/intermediates/stripped_native_libs" ]]; then
-            ELF_ARGS+=(--cmake-lib-dir "app/build/intermediates/stripped_native_libs")
-          fi
-          python3 -B scripts/verify_packaged_apk_elf.py "${ELF_ARGS[@]}" "$APK_SRC" "$AAB_SRC"
+          SIDELOAD_STRIPPED="app/build/intermediates/stripped_native_libs/sideloadRelease"
+          PLAY_STRIPPED="app/build/intermediates/stripped_native_libs/playRelease"
+          test -d "$SIDELOAD_STRIPPED"
+          test -d "$PLAY_STRIPPED"
+          python3 -B scripts/verify_packaged_apk_elf.py "${BASE_ELF_ARGS[@]}" --cmake-lib-dir "$SIDELOAD_STRIPPED" "$APK_SRC"
+          python3 -B scripts/verify_packaged_apk_elf.py "${BASE_ELF_ARGS[@]}" --cmake-lib-dir "$PLAY_STRIPPED" "$AAB_SRC"
 
           cp "$APK_SRC" "dist/harmony-${RELEASE_TAG}-arm64-v8a-sideload.apk"
           cp "$AAB_SRC" "dist/harmony-${RELEASE_TAG}-play-release.aab"

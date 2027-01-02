@@ -25,7 +25,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 python3 - "$REPO_ROOT" "$MANIFEST" "$ENGINE_DIR" "$TAG" "$SKIP_SHA" <<'PY'
-import hashlib, json, re, shutil, sys, tempfile, urllib.request, zipfile
+import hashlib, json, os, re, shutil, sys, tempfile, urllib.request, zipfile
 from pathlib import Path
 
 repo_root = Path(sys.argv[1])
@@ -129,12 +129,20 @@ def verify_and_stage_symbols_zip(src: Path, expected_sha: str, required: bool) -
 
 raw_artifacts = manifest.get("artifacts", {})
 symbols_art = raw_artifacts.get("native_debug_symbols") or manifest.get("native_debug_symbols")
-arts = [v for k, v in raw_artifacts.items() if k != "native_debug_symbols"]
-# Day-One bare-metal Waraqa Arabic OCR engine + packed weights must come strictly from ENGINE_VERSION.json
-# (never hardcode stale fallback SHA-256 digests in build scripts).
+release_tag = str(manifest.get("engine_release_tag") or "").strip()
+enforce_v5_purge = (os.environ.get("HARMONY_ENFORCE_V5_PURGE", "").strip() == "1") or (
+    bool(release_tag) and not release_tag.startswith("v4.")
+)
+PURGED_V5_KEYS = {"reflex_jni_arm64", "waraqa_ocr_model"}
+arts = [
+    v
+    for k, v in raw_artifacts.items()
+    if k != "native_debug_symbols" and not (enforce_v5_purge and k in PURGED_V5_KEYS)
+]
+# Day-One bare-metal Waraqa Arabic OCR JNI engine must come strictly from ENGINE_VERSION.json
+# (waraqa_v1_q8.q4ocr weights are unbundled in v5.0 Core Pack; never hardcode stale SHA-256 digests).
 for req_key, req_filename in (
     ("ocr_jni_arm64", "libharmony_ocr_engine.so"),
-    ("waraqa_ocr_model", "waraqa_v1_q8.q4ocr"),
 ):
     req_art = raw_artifacts.get(req_key)
     if not isinstance(req_art, dict) or req_art.get("filename") != req_filename:

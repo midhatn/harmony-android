@@ -74,7 +74,6 @@ jobs:
               "jni_arm64",
               "img_jni_arm64",
               "ocr_jni_arm64",
-              "reflex_jni_arm64",
               "audio_jni_arm64",
               "av_video_jni_arm64",
               "dsp_v81",
@@ -82,7 +81,7 @@ jobs:
               "dsp_v85",
               "img_dsp_v81",
               "img_dsp_v79",
-              "waraqa_ocr_model",
+              "img_dsp_v85",
           )
           for k in required_keys:
               art = artifacts.get(k)
@@ -108,7 +107,6 @@ jobs:
               "cli_reference",
               "img_cli_reference",
               "ocr_cli_reference",
-              "reflex_cli_reference",
               "audio_cli_reference",
               "av_video_cli_reference",
           ):
@@ -164,8 +162,20 @@ jobs:
                       print(f"ERROR: cmake_native_libs '{k}' missing boolean 'required'", file=sys.stderr)
                       sys.exit(1)
 
+          if not str(ev.get("engine_release_tag", "")).strip().startswith("v4."):
+              for purged_key in ("reflex_jni_arm64", "waraqa_ocr_model"):
+                  if purged_key in artifacts:
+                      print(f"ERROR: Purged v4 artifact still present in v5 ENGINE_VERSION.json: {purged_key}", file=sys.stderr)
+                      sys.exit(1)
+              if "reflex_cli_reference" in ev:
+                  print("ERROR: Purged v4 reflex_cli_reference still present in v5 ENGINE_VERSION.json", file=sys.stderr)
+                  sys.exit(1)
+
           ev_asset_path = root / "app/src/main/assets/ENGINE_VERSION.json"
-          if ev_asset_path.is_file() and ev_asset_path.read_bytes() != ev_path.read_bytes():
+          if not ev_asset_path.is_file():
+              print("ERROR: Missing required app/src/main/assets/ENGINE_VERSION.json mirror", file=sys.stderr)
+              sys.exit(1)
+          if ev_asset_path.read_bytes() != ev_path.read_bytes():
               print("ERROR: app/src/main/assets/ENGINE_VERSION.json is out of sync with ENGINE_VERSION.json", file=sys.stderr)
               sys.exit(1)
 
