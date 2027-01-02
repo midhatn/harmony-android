@@ -2,6 +2,7 @@
 package com.harmony.qwen4.models
 
 import androidx.compose.runtime.Immutable
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -651,9 +652,38 @@ object ModelCatalog {
 
     fun isAllowedDownloadUrl(url: String): Boolean {
         if (!url.startsWith("https://")) return false
+        if (url.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }) return false
+        if (url.contains('\\') || url.contains('?') || url.contains('#')) return false
         val matchedPrefix = ALLOWED_HTTPS_PREFIXES.firstOrNull { url.startsWith(it) } ?: return false
         val rel = url.removePrefix(matchedPrefix)
-        if (rel.isBlank() || rel.contains("..") || rel.contains("://") || rel.startsWith("/")) {
+        val relLower = rel.lowercase(Locale.ROOT)
+        if (rel.isBlank() ||
+            rel.contains("..") ||
+            rel.contains("://") ||
+            rel.startsWith("/") ||
+            relLower.contains("%00") ||
+            relLower.contains("%2e") ||
+            relLower.contains("%2f") ||
+            relLower.contains("%5c") ||
+            relLower.contains("%252e") ||
+            relLower.contains("%252f") ||
+            relLower.contains("%255c")
+        ) {
+            return false
+        }
+        val parsed = url.toHttpUrlOrNull() ?: return false
+        if (parsed.scheme != "https" ||
+            parsed.username.isNotEmpty() ||
+            parsed.password.isNotEmpty() ||
+            parsed.encodedQuery != null ||
+            parsed.encodedFragment != null
+        ) {
+            return false
+        }
+        val canonical = parsed.toString()
+        if (!canonical.startsWith(matchedPrefix)) return false
+        val canonicalRel = canonical.removePrefix(matchedPrefix)
+        if (canonicalRel.isBlank() || canonicalRel.startsWith("/") || canonicalRel.contains("..")) {
             return false
         }
         return true

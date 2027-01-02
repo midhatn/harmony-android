@@ -1248,7 +1248,7 @@ class HarmonyEngineService : Service() {
         )
 
         val admitted = synchronized(lifecycleLock) {
-            if (imageHandoffInProgress) {
+            if (imageHandoffInProgress || startJob?.isActive == true) {
                 false
             } else {
                 stopping.set(false)
@@ -1263,7 +1263,7 @@ class HarmonyEngineService : Service() {
             }
         }
         if (!admitted) {
-            broadcastImageResult(jobId, success = false, outPngPath = "", errorMsg = "Another hardware-lease stage is already active")
+            broadcastImageResult(jobId, success = false, outPngPath = "", errorMsg = "Another hardware-lease stage or engine startup is already active")
             return
         }
 
@@ -1279,6 +1279,7 @@ class HarmonyEngineService : Service() {
             // NPU lease for a CPU-only fallback session (#223 item 10).
             val hadNpuLeaseBeforeSuspend = hadLiveEngine && (activeNpuLeaseToken != null)
             var usedNativeSuspend = false
+            var engineSuspendedOrTornDown = false
             var boundConnection: ServiceConnection? = null
             var boundBinder: IBinder? = null
             var boundDeathRecipient: IBinder.DeathRecipient? = null
@@ -1329,6 +1330,7 @@ class HarmonyEngineService : Service() {
                     lease.transitionTo(HardwareLeaseState.SUSPENDING)
                     recordProcessBreadcrumb("phase=SUSPENDING;incog=$isIncognito")
                     broadcastImageProgress(jobId, ImageHandoffPhase.SUSPENDING_ENGINE.wire, 0, steps)
+                    engineSuspendedOrTornDown = true
                     try {
                         val sRc = HarmonyNative.safeSuspendEngine(suspendStatePath, 8_000)
                         if (sRc == 0) {
@@ -1614,7 +1616,15 @@ class HarmonyEngineService : Service() {
                                 text = "Restoring conversation state…",
                                 progress = AgentNotificationProgress(currentStep = 0, totalSteps = 0, stageLabel = "Resuming", indeterminate = true),
                             )
-                            if (needsRebindAfterHandoff) {
+                            if (!engineSuspendedOrTornDown && !needsRebindAfterHandoff) {
+                                // Engine was never suspended or torn down (e.g., thermal pre-flight abort);
+                                // keep it running without spurious cold reboot and re-anchor monitor generation.
+                                updateNotificationIfChanged(
+                                    title = "$activeModelLabel • Ready",
+                                    text = "127.0.0.1:$activePort/v1",
+                                )
+                                startMonitorLoop(startedGeneration = generationFence.currentGeneration())
+                            } else if (needsRebindAfterHandoff) {
                                 if (usedNativeSuspend) {
                                     runCatching { HarmonyNative.safeStopServer() }
                                     closeActiveSafMountSession()
@@ -1630,10 +1640,8 @@ class HarmonyEngineService : Service() {
                                     npuLease = NdGuardNpuLease.shared,
                                 )
                                 if (!resumeLease.allowNativeResume) {
-                                    runCatching { HarmonyNative.safeStopServer() }
-                                    closeActiveSafMountSession()
                                     lastError = resumeLease.failureMessage
-                                    broadcastState(running = false, error = lastError)
+                                    stopEngineAndSelf(expectedGeneration = generationFence.currentGeneration())
                                 } else {
                                     if (resumeLease.token != null) {
                                         activeNpuLeaseToken = resumeLease.token
@@ -1693,6 +1701,9 @@ class HarmonyEngineService : Service() {
                             errorMsg = resultError,
                             elapsedMs = resultElapsedMs,
                         )
+                        if (attachedExternal && !stopping.get() && scope.isActive) {
+                            startMonitorLoop(startedGeneration = generationFence.currentGeneration())
+                        }
                         if (!hadLiveEngine && !HarmonyNative.safeIsRunning() && !attachedExternal) {
                             broadcastState(running = false)
                             releaseWakeLock()

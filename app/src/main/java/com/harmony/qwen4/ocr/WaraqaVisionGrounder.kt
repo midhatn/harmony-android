@@ -88,6 +88,13 @@ object WaraqaVisionGrounder {
                 skipReason = "ocr_unavailable_or_error",
             )
         }
+        if (pageResult.hasDegenerateOutput) {
+            return GroundingDecision(
+                triggered = false,
+                elapsedMs = pageResult.elapsedMs,
+                skipReason = "degenerate_ocr_output:${pageResult.degenerateWarnings.joinToString(",")}",
+            )
+        }
         val cleanText = pageResult.text.trim()
         if (pageResult.lines.isEmpty() || cleanText.isEmpty()) {
             return GroundingDecision(

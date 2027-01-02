@@ -22,6 +22,7 @@ import com.harmony.qwen4.quran.QuranTajweedByteSpan
 import com.harmony.qwen4.quran.TilawaPassage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
@@ -247,20 +248,37 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
                         val installed = offlineAudioOrchestrator.inspectPacks()
                         fullDuplexSession.setActiveTtsModelKind(installed.ttsModelKind)
                     }
-                    val decision = runCatching {
+                    val decision = try {
                         leaseScheduler.prepareForVoicePhase(
                             phase = VoiceTurnPhase.ASR_LISTENING,
                             threads = offlineAudioOrchestrator.configuredThreads,
                         )
-                    }.getOrNull()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        null
+                    }
                     val stateNow = fullDuplexSession.snapshot.value.state
                     if (stateNow == FullDuplexState.LISTENING || stateNow == FullDuplexState.USER_SPEAKING) {
-                        runCatching {
+                        try {
                             if (decision?.singleComponentOnly == true) {
                                 offlineAudioOrchestrator.getOrOpenAsrOnlySessionHandle()
                             } else {
                                 offlineAudioOrchestrator.getOrOpenSessionHandle()
                             }
+                        } catch (ce: CancellationException) {
+                            if (decision != null) {
+                                withContext(NonCancellable) {
+                                    runCatching { leaseScheduler.completeVoicePhase(decision) }
+                                }
+                            }
+                            throw ce
+                        } catch (_: Throwable) {
+                            // Best-effort warmup
+                        }
+                    } else if (decision != null) {
+                        withContext(NonCancellable) {
+                            runCatching { leaseScheduler.completeVoicePhase(decision) }
                         }
                     }
                 }
@@ -275,6 +293,7 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
         with(vm) {
             fullDuplexWarmupJob?.cancel()
             fullDuplexWarmupJob = null
+            activeSystemTtsFallbackEpoch.set(-1L)
             fullDuplexSession.stop()
             completeActiveFullDuplexTtsLease()
             // 8/12 GB RAM coexistence & zero Main-thread AudioRecord.join/munmap ANR (#154 [APK-9]).
@@ -326,12 +345,16 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
                 verbatim = false,
             )
             viewModelScope.launch(Dispatchers.IO) {
-                val voiceLease = runCatching {
+                val voiceLease = try {
                     leaseScheduler.prepareForVoicePhase(
                         phase = VoiceTurnPhase.ASR_LISTENING,
                         threads = offlineAudioOrchestrator.configuredThreads,
                     )
-                }.getOrNull()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
                 val transcript = try {
                     offlineAudioOrchestrator.withAsrHandle { handle ->
                         if (handle == 0L) {
@@ -350,14 +373,18 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
                             }
                         }
                     }
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (_: Throwable) {
                     null
                 } finally {
-                    if (!_ui.value.isLiveVoiceActive || voiceLease?.releaseVoiceAfterPhase == true) {
-                        runCatching { offlineAudioOrchestrator.releaseNativeWeightsOnly() }
-                    }
-                    if (voiceLease != null) {
-                        runCatching { leaseScheduler.completeVoicePhase(voiceLease) }
+                    withContext(NonCancellable) {
+                        if (!_ui.value.isLiveVoiceActive || voiceLease?.releaseVoiceAfterPhase == true) {
+                            runCatching { offlineAudioOrchestrator.releaseNativeWeightsOnly() }
+                        }
+                        if (voiceLease != null) {
+                            runCatching { leaseScheduler.completeVoicePhase(voiceLease) }
+                        }
                     }
                 }
                 withContext(Dispatchers.Main) {
@@ -767,12 +794,16 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
             val voicePreset = _ui.value.neuralVoicePreset
             neuralTtsJob = viewModelScope.launch(Dispatchers.IO) {
                 var fellBack = false
-                val voiceLease = runCatching {
+                val voiceLease = try {
                     leaseScheduler.prepareForVoicePhase(
                         phase = VoiceTurnPhase.TTS_SPEAKING,
                         threads = offlineAudioOrchestrator.configuredThreads,
                     )
-                }.getOrNull()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
                 try {
                     offlineAudioOrchestrator.speakOrFallback(
                         text = markdownText,
@@ -787,7 +818,9 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
                     )
                 } finally {
                     if (voiceLease != null) {
-                        runCatching { leaseScheduler.completeVoicePhase(voiceLease) }
+                        withContext(NonCancellable) {
+                            runCatching { leaseScheduler.completeVoicePhase(voiceLease) }
+                        }
                     }
                 }
                 if (!fellBack) {

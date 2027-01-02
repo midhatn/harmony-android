@@ -138,8 +138,14 @@ object StoragePreflight {
         "supertonic3_q8.q4aud",
         "supertonic3_q4.q4aud",
         "yunet_q8.q4aud",
+        "audar_tts_v1_flash_neucodec_q8.q4aud",
         "bigscience_open_rail_m.txt",
         "audarai_open_license_1_0.txt",
+    )
+
+    private val OPTIONAL_PACK_REPLACEMENT_ROLES: Map<String, ModelRole> = mapOf(
+        "cohere_2b_uniform_q4_decq8.q4aud" to ModelRole.AUDIO_PACK,
+        "vae_flux2_v8_bf16.q4img" to ModelRole.IMAGE_PACK,
     )
 
     /**
@@ -505,9 +511,15 @@ object StoragePreflight {
             }
         }
 
-        val supersededSet = LEGACY_V4_SUPERSEDED_CORE_FILENAMES +
-            LEGACY_NON_TRUNK_RETIRED_FILENAMES +
-            replacesLegacyFiles.map { it.lowercase(Locale.ROOT) }
+        val targetRoles = targetV5Artifacts.map { it.role }.toSet()
+        val supersededSet = (
+            LEGACY_V4_SUPERSEDED_CORE_FILENAMES +
+                LEGACY_NON_TRUNK_RETIRED_FILENAMES +
+                replacesLegacyFiles.map { it.lowercase(Locale.ROOT) }
+            ).filterNot { name ->
+                val requiredRole = OPTIONAL_PACK_REPLACEMENT_ROLES[name]
+                requiredRole != null && requiredRole !in targetRoles
+            }.toSet()
 
         val nonTrunkReclaim = mutableListOf<File>()
         val trunkReclaim = mutableListOf<File>()
@@ -637,8 +649,10 @@ object StoragePreflight {
                 protectedTargetLower += safeComp.lowercase(Locale.ROOT)
                 val cf = File(dirForRole(art.role), safeComp)
                 val cSizeOk = cf.isFile && (art.companionSizeBytes <= 0L || cf.length() == art.companionSizeBytes)
+                val cShaClean = art.companionSha256.trim().lowercase(Locale.ROOT)
                 val cShaOk = cSizeOk &&
-                    (art.companionSha256.isBlank() || verifyFileSha256(cf, art.companionSha256))
+                    SHA256_HEX_RE.matches(cShaClean) &&
+                    verifyFileSha256(cf, cShaClean)
                 if (art.required && !cShaOk) {
                     missingOrCorrupt += safeComp
                 }
@@ -656,11 +670,17 @@ object StoragePreflight {
             )
         }
 
+        val targetRoles = targetV5Artifacts.map { it.role }.toSet()
         val reclaimSet = (
-            LEGACY_V4_SUPERSEDED_CORE_FILENAMES +
-                LEGACY_NON_TRUNK_RETIRED_FILENAMES +
-                LEGACY_FORBIDDEN_LICENSE_BASENAMES +
-                replacesLegacyFiles.map { ModelCatalog.sanitizeFilename(it).lowercase(Locale.ROOT) }
+            (
+                LEGACY_V4_SUPERSEDED_CORE_FILENAMES +
+                    LEGACY_NON_TRUNK_RETIRED_FILENAMES +
+                    LEGACY_FORBIDDEN_LICENSE_BASENAMES +
+                    replacesLegacyFiles.map { ModelCatalog.sanitizeFilename(it).lowercase(Locale.ROOT) }
+                ).filterNot { name ->
+                    val requiredRole = OPTIONAL_PACK_REPLACEMENT_ROLES[name]
+                    requiredRole != null && requiredRole !in targetRoles
+                }.toSet()
             ) - protectedTargetLower
 
         val reclaimed = mutableListOf<String>()

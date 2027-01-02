@@ -210,6 +210,14 @@ interface FullDuplexTurnCallbacks {
     fun onAssistantPlaybackDrained(epoch: Long) {}
 
     /**
+     * Optional additive Harmony v5.0 callback invoked when all clauses of an assistant turn that
+     * fell back to Android native `TextToSpeech` have been enqueued so the host can call
+     * `OfflineTtsController.markStreamingTurnComplete()` and report drain via
+     * [FullDuplexVoiceSession.onExternalSystemTtsDrained].
+     */
+    fun onFallbackSystemTtsStreamDone(epoch: Long) {}
+
+    /**
      * Optional additive Harmony v5.0 callback delivering `500 ms` provisional streaming ASR
      * partial transcripts (`Cohere 2.0 Nano` / `TinyASR`) while the user utterance is transcribing.
      */
@@ -257,6 +265,7 @@ class FullDuplexVoiceSession(
     private val asrExecutor: ((() -> Unit) -> Unit)? = null,
     private val arabicPreDiacritizer: (String) -> String = TashkeelKitabPreDiacritizer::preDiacritizeForSpeech,
     private val smartTurnDispatcher: CoroutineDispatcher = ttsDispatcher,
+    private val deferListeningOnSystemTtsFallback: Boolean = false,
 ) {
     private sealed interface TtsQueueItem {
         val epoch: Long
@@ -300,6 +309,8 @@ class FullDuplexVoiceSession(
     private var tentativeSpeechFramesTotal = 0
     private var smartTurnHoldExtraFrames = 0
     private var streamDoneForEpoch: Long = -1L
+    private var externalSystemTtsPendingEpoch: Long = -1L
+    private var externalSystemTtsStreamDoneEpoch: Long = -1L
     private var spokenClausesCurrentTurn = StringBuilder()
 
     @Volatile
@@ -427,6 +438,8 @@ class FullDuplexVoiceSession(
         synchronized(lock) {
             turnEpoch.incrementAndGet()
             streamDoneForEpoch = -1L
+            externalSystemTtsPendingEpoch = -1L
+            externalSystemTtsStreamDoneEpoch = -1L
             drainPendingTtsQueueLocked()
             resetSmartTurnTrackingLocked()
             playbackSink.flushImmediately()
@@ -635,6 +648,8 @@ class FullDuplexVoiceSession(
                             // Stage 2: COMMITTED_BARGE_IN -> flush AudioTrack, bump epoch, abort Qwen4 & native TTS, capture utterance!
                             val newEpoch = turnEpoch.incrementAndGet()
                             streamDoneForEpoch = -1L
+                            externalSystemTtsPendingEpoch = -1L
+                            externalSystemTtsStreamDoneEpoch = -1L
                             val interrupted = buildInterruptedContextMarker(spokenClausesCurrentTurn.toString())
                             drainPendingTtsQueueLocked()
                             splitter.reset()
@@ -897,6 +912,31 @@ class FullDuplexVoiceSession(
     }
 
     /**
+     * Signals that Android native `TextToSpeech` finished speaking all fallback clauses for
+     * [epoch], allowing [FullDuplexState.THINKING_AND_SPEAKING] to safely reopen [FullDuplexState.LISTENING]
+     * without capturing speaker echo.
+     */
+    fun onExternalSystemTtsDrained(epoch: Long) {
+        var drainedToListening = false
+        synchronized(lock) {
+            if (externalSystemTtsPendingEpoch == epoch) {
+                externalSystemTtsPendingEpoch = -1L
+            }
+            if (epoch == turnEpoch.get() && externalSystemTtsStreamDoneEpoch == epoch) {
+                externalSystemTtsStreamDoneEpoch = -1L
+                streamDoneForEpoch = epoch
+                if (_snapshot.value.state == FullDuplexState.THINKING_AND_SPEAKING) {
+                    _snapshot.value = _snapshot.value.copy(state = FullDuplexState.LISTENING)
+                    drainedToListening = true
+                }
+            }
+        }
+        if (drainedToListening) {
+            callbacks.onAssistantPlaybackDrained(epoch)
+        }
+    }
+
+    /**
      * Immediately interrupts any queued or in-flight neural TTS synthesis (`<= 20 ms` stop via
      * [HarmonyAudioBackend.abortTts]), drains pending clauses, bumps epoch, and flushes playback.
      */
@@ -904,6 +944,8 @@ class FullDuplexVoiceSession(
         synchronized(lock) {
             turnEpoch.incrementAndGet()
             streamDoneForEpoch = -1L
+            externalSystemTtsPendingEpoch = -1L
+            externalSystemTtsStreamDoneEpoch = -1L
             drainPendingTtsQueueLocked()
             resetSmartTurnTrackingLocked()
             splitter.reset()
@@ -1157,16 +1199,26 @@ class FullDuplexVoiceSession(
                                 }
                             }
                             var drainedToListening = false
+                            var notifySystemTtsStreamDone = false
                             synchronized(lock) {
                                 if (item.epoch == turnEpoch.get()) {
-                                    streamDoneForEpoch = item.epoch
-                                    if (_snapshot.value.state == FullDuplexState.THINKING_AND_SPEAKING) {
-                                        _snapshot.value = _snapshot.value.copy(state = FullDuplexState.LISTENING)
-                                        drainedToListening = true
+                                    if (deferListeningOnSystemTtsFallback &&
+                                        externalSystemTtsPendingEpoch == item.epoch
+                                    ) {
+                                        externalSystemTtsStreamDoneEpoch = item.epoch
+                                        notifySystemTtsStreamDone = true
+                                    } else {
+                                        streamDoneForEpoch = item.epoch
+                                        if (_snapshot.value.state == FullDuplexState.THINKING_AND_SPEAKING) {
+                                            _snapshot.value = _snapshot.value.copy(state = FullDuplexState.LISTENING)
+                                            drainedToListening = true
+                                        }
                                     }
                                 }
                             }
-                            if (drainedToListening) {
+                            if (notifySystemTtsStreamDone) {
+                                callbacks.onFallbackSystemTtsStreamDone(item.epoch)
+                            } else if (drainedToListening) {
                                 callbacks.onAssistantPlaybackDrained(item.epoch)
                             }
                         }
@@ -1304,10 +1356,12 @@ class FullDuplexVoiceSession(
                 if (epoch == turnEpoch.get()) {
                     if (spokenClausesCurrentTurn.isNotEmpty()) spokenClausesCurrentTurn.append(' ')
                     spokenClausesCurrentTurn.append(quranSafeClause)
+                    if (deferListeningOnSystemTtsFallback) {
+                        externalSystemTtsPendingEpoch = epoch
+                    }
                 }
             }
-            val spokenForTts = runCatching { arabicPreDiacritizer(quranSafeClause) }.getOrDefault(quranSafeClause)
-            callbacks.onFallbackToSystemTts(epoch, spokenForTts)
+            callbacks.onFallbackToSystemTts(epoch, effectiveClause)
         }
     }
 

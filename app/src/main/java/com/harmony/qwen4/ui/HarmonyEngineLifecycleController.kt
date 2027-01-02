@@ -79,6 +79,9 @@ import com.harmony.qwen4.ui.HarmonyViewModel.Companion.shouldAutoWakeColdEngineO
  */
 internal class HarmonyEngineLifecycleController(private val vm: HarmonyViewModel) {
 
+    private var engineStartLaunchJob: kotlinx.coroutines.Job? = null
+    private val engineStartSeq = java.util.concurrent.atomic.AtomicLong(0L)
+
     /**
      * Reads PowerManager / battery / thermal Binder state strictly on `Dispatchers.IO` right
      * before dispatching a debounced `/api/prewarm` call — ZERO Main-thread Binder IPC per keystroke!
@@ -1311,14 +1314,18 @@ internal class HarmonyEngineLifecycleController(private val vm: HarmonyViewModel
                     )
                 }
             }
-            viewModelScope.launch(Dispatchers.IO) {
+            val myStartSeq = engineStartSeq.incrementAndGet()
+            engineStartLaunchJob?.cancel()
+            engineStartLaunchJob = viewModelScope.launch(Dispatchers.IO) {
                 // Release hybrid HMX OCR session before starting :engine so Hexagon VTCM is free (#154 [APK-2]).
                 runCatching { WaraqaOcrService.releaseHmxIfActive() }
+                if (userRequestedEngineStop.get() || engineStartSeq.get() != myStartSeq) return@launch
                 val cfg = repo.buildStartConfig(prefs)
                 val startIntent = HarmonyEngineService.buildStartIntent(appContext, cfg).apply {
                     putExtra(HarmonyEngineService.EXTRA_API_HUB_KEEP_AWAKE, prefs.apiHubKeepAwake)
                 }
                 withContext(Dispatchers.Main) {
+                    if (userRequestedEngineStop.get() || engineStartSeq.get() != myStartSeq) return@withContext
                     runCatching {
                         ContextCompat.startForegroundService(appContext, startIntent)
                         bindToEngineServiceIfNeeded()
@@ -1339,6 +1346,9 @@ internal class HarmonyEngineLifecycleController(private val vm: HarmonyViewModel
     internal fun stopEngine() {
         with(vm) {
             userRequestedEngineStop.set(true)
+            engineStartSeq.incrementAndGet()
+            engineStartLaunchJob?.cancel()
+            engineStartLaunchJob = null
             engineStartOrRunning.set(false)
             engineAutoRebindJob?.cancel()
             engineRebindPolicy.reset()

@@ -1404,11 +1404,11 @@ object WebResearchEngine {
             timeRange = freshness.tavilyTimeRange,
         )
         try {
-            client.newCall(req).execute().use { resp ->
+            executeCancellable(client, req) { resp ->
                 val code = resp.code
                 val cls = classifyTavilyHttpStatus(code)
                 if (cls.action != TavilyStatusAction.SUCCESS) {
-                    return@use TavilySearchResponse(
+                    return@executeCancellable TavilySearchResponse(
                         sources = emptyList(),
                         httpCode = code,
                         errorNotice = cls.userNotice,
@@ -1416,7 +1416,7 @@ object WebResearchEngine {
                 }
                 val bounded = readBoundedTextFromBodyWithStatus(resp.body, resp.header("Content-Type"), MAX_PAGE_BYTES)
                 if (bounded.truncated) {
-                    return@use TavilySearchResponse(
+                    return@executeCancellable TavilySearchResponse(
                         sources = emptyList(),
                         httpCode = code,
                         errorNotice = "Tavily response exceeded ${MAX_PAGE_BYTES / 1024} KiB limit (truncated) — falling back to DuckDuckGo",
@@ -1458,11 +1458,11 @@ object WebResearchEngine {
             chunksPerSource = chunksPerSource,
         )
         try {
-            client.newCall(req).execute().use { resp ->
+            executeCancellable(client, req) { resp ->
                 val code = resp.code
                 val cls = classifyTavilyHttpStatus(code)
                 if (cls.action != TavilyStatusAction.SUCCESS) {
-                    return@use TavilyExtractResponse(
+                    return@executeCancellable TavilyExtractResponse(
                         extracted = emptyMap(),
                         failedUrls = emptyMap(),
                         httpCode = code,
@@ -1471,7 +1471,7 @@ object WebResearchEngine {
                 }
                 val bounded = readBoundedTextFromBodyWithStatus(resp.body, resp.header("Content-Type"), MAX_PAGE_BYTES)
                 if (bounded.truncated) {
-                    return@use TavilyExtractResponse(
+                    return@executeCancellable TavilyExtractResponse(
                         extracted = emptyMap(),
                         failedUrls = emptyMap(),
                         httpCode = code,
@@ -1806,8 +1806,8 @@ object WebResearchEngine {
             .build()
 
         try {
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
+            executeCancellable(client, req) { resp ->
+                if (!resp.isSuccessful) return@executeCancellable null
                 val rawMd = readBoundedTextFromBody(resp.body, resp.header("Content-Type"), MAX_JINA_READER_BYTES)
                 val page = cleanJinaMarkdown(rawMd, maxChars = maxChars)
                 if (page.cleanText.isBlank()) null else page
@@ -1840,12 +1840,12 @@ object WebResearchEngine {
             .get()
             .build()
         try {
-            searxngClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use emptyList()
+            executeCancellable(searxngClient, req) { resp ->
+                if (!resp.isSuccessful) return@executeCancellable emptyList()
                 val bounded = readBoundedTextFromBodyWithStatus(resp.body, resp.header("Content-Type"), MAX_PAGE_BYTES)
                 if (bounded.truncated) {
                     runCatching { android.util.Log.w("WebResearchEngine", "SearXNG response exceeded ${MAX_PAGE_BYTES / 1024} KiB cap (truncated)") }
-                    return@use emptyList()
+                    return@executeCancellable emptyList()
                 }
                 deduplicateSources(parseSearxngJson(bounded.text, maxResults = maxResults), maxResults = maxResults)
             }
@@ -2631,7 +2631,23 @@ object WebResearchEngine {
         return out.toByteArray()
     }
 
-    private fun fetchBoundedText(url: String, bearerKey: String = ""): Pair<String, String>? {
+    private suspend fun <T> executeCancellable(
+        httpClient: OkHttpClient,
+        request: Request,
+        block: (okhttp3.Response) -> T,
+    ): T {
+        val call = httpClient.newCall(request)
+        val handle = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+        return try {
+            call.execute().use(block)
+        } finally {
+            handle?.dispose()
+        }
+    }
+
+    private suspend fun fetchBoundedText(url: String, bearerKey: String = ""): Pair<String, String>? {
         var currentUrl = url
         val initialHost = runCatching { URI(url).host?.lowercase() }.getOrNull()
         for (hop in 0..MAX_REDIRECT_HOPS) {
@@ -2646,16 +2662,16 @@ object WebResearchEngine {
                 reqBuilder.header("Authorization", "Bearer ${bearerKey.trim()}")
             }
             val stepResult = try {
-                client.newCall(reqBuilder.build()).execute().use { resp ->
+                executeCancellable(client, reqBuilder.build()) { resp ->
                     val code = resp.code
                     if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                         val nextUrl = resolveSafeRedirectUrl(currentUrl, resp.header("Location"))
-                        return@use Pair<String?, Pair<String, String>?>(nextUrl, null)
+                        return@executeCancellable Pair<String?, Pair<String, String>?>(nextUrl, null)
                     }
-                    if (!resp.isSuccessful) return@use Pair<String?, Pair<String, String>?>(null, null)
+                    if (!resp.isSuccessful) return@executeCancellable Pair<String?, Pair<String, String>?>(null, null)
                     val finalUrl = resp.request.url.toString()
-                    if (!isSafePublicHttpsUrl(finalUrl)) return@use Pair<String?, Pair<String, String>?>(null, null)
-                    val body = resp.body ?: return@use Pair<String?, Pair<String, String>?>(null, null)
+                    if (!isSafePublicHttpsUrl(finalUrl)) return@executeCancellable Pair<String?, Pair<String, String>?>(null, null)
+                    val body = resp.body ?: return@executeCancellable Pair<String?, Pair<String, String>?>(null, null)
                     val ctHeader = resp.header("Content-Type") ?: body.contentType()?.toString()
                     val ctLower = ctHeader.orEmpty().lowercase(Locale.ROOT)
                     val isHtmlLike = ctLower.isEmpty() || ctLower.contains("html") || ctLower.contains("xhtml")

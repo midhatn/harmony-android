@@ -1518,12 +1518,20 @@ internal class HarmonyCreativeMediaController(private val vm: HarmonyViewModel) 
             val snap = _ui.value
             val isAr = resolveIsArabic(snap.appLanguage)
             val strings = stringsForLanguage(isAr)
-            if (snap.upscalingImageRef != null || snap.isImageHandoffActive || pendingEphemeralBatch != null) {
+            if (snap.isGenerating ||
+                !leaseScheduler.isIdle ||
+                snap.upscalingImageRef != null ||
+                snap.isImageHandoffActive ||
+                pendingEphemeralBatch != null
+            ) {
                 onResult(false, if (isAr) "معالج الصور مشغول حالياً" else "Image Studio is currently busy")
                 return
             }
+            val launchEpoch = chatSessionEpoch.get()
             _ui.update { it.copy(upscalingImageRef = mediaRef) }
             viewModelScope.launch(Dispatchers.IO) {
+                runCatching { offlineAudioOrchestrator.releaseNativeSession() }
+                runCatching { com.harmony.qwen4.ocr.WaraqaOcrService.releaseHmxIfActive() }
                 val imageDir = ImageModelCatalog.imageModelsDir(appContext)
                 val upscalerFile = ImageModelCatalog.findInstalledUpscalerFile(imageDir, snap.flux2UpscalerChoice)
                 if (upscalerFile == null) {
@@ -1587,6 +1595,11 @@ internal class HarmonyCreativeMediaController(private val vm: HarmonyViewModel) 
                     val errMsg = resIntent?.getStringExtra(HarmonyEngineService.EXTRA_IMAGE_ERROR_MSG).orEmpty()
                     val outFile = outPath.takeIf { it.isNotBlank() }?.let { File(it) }
                     if (ok && outFile != null && outFile.isFile && outFile.length() > 8L) {
+                        if (chatSessionEpoch.get() != launchEpoch) {
+                            runCatching { outFile.delete() }
+                            runCatching { stagedOut.delete() }
+                            return@launch
+                        }
                         // Atomically replace target generated PNG in place and refresh card thumbnail
                         val tmpTarget = File(srcFile.parentFile, "${srcFile.name}.4x.tmp")
                         val replaced = runCatching {
@@ -1904,7 +1917,12 @@ internal class HarmonyCreativeMediaController(private val vm: HarmonyViewModel) 
             viewModelScope.launch(Dispatchers.IO) {
                 val targetFile = MediaCache.resolveFullFile(appContext, mediaRef) ?: return@launch
                 if (!targetFile.isFile) return@launch
-                val cleanBackup = File(appContext.cacheDir, "ar_clean_${targetFile.name}")
+                val cleanBackupDir = if (MediaCache.isIncognitoMediaRef(mediaRef)) {
+                    MediaCache.incognitoGenDir(appContext)
+                } else {
+                    appContext.cacheDir
+                }
+                val cleanBackup = File(cleanBackupDir, "ar_clean_${targetFile.name}")
                 if (cleanBackup.isFile) {
                     runCatching { cleanBackup.copyTo(targetFile, overwrite = true) }
                 }
@@ -2411,6 +2429,9 @@ internal class HarmonyCreativeMediaController(private val vm: HarmonyViewModel) 
                 val mockupRef = bb.generatedImageRefs.lastOrNull()
                 val mockupFile = mockupRef?.let { MediaCache.resolveFullFile(appContext, it) }
                 if (!leaseRes.success || mockupFile == null || !mockupFile.isFile) {
+                    if (mockupFile != null && mockupFile.isFile) {
+                        runCatching { mockupFile.delete() }
+                    }
                     val errDetail = leaseRes.errorMessage.ifBlank { bb.abortedReason }
                     if (chatSessionEpoch.get() == sessionEpoch) {
                         _ui.update {
@@ -2435,6 +2456,10 @@ internal class HarmonyCreativeMediaController(private val vm: HarmonyViewModel) 
 
                 val mockupBmp = runCatching { BitmapFactory.decodeFile(mockupFile.absolutePath) }.getOrNull()
                 if (mockupBmp == null || mockupBmp.width < PictureToCodeEngine.MIN_REAL_CANVAS_SIDE_PX || mockupBmp.height < PictureToCodeEngine.MIN_REAL_CANVAS_SIDE_PX) {
+                    if (mockupBmp != null && !mockupBmp.isRecycled) {
+                        runCatching { mockupBmp.recycle() }
+                    }
+                    runCatching { mockupFile.delete() }
                     if (chatSessionEpoch.get() == sessionEpoch) {
                         _ui.update {
                             it.copy(

@@ -402,9 +402,19 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         context = appContext,
         onStateChanged = { speakingId ->
             _ui.update { it.copy(speakingMessageId = speakingId) }
+            if (speakingId == null && _ui.value.isLiveVoiceActive) {
+                val fbEp = activeSystemTtsFallbackEpoch.getAndSet(-1L)
+                if (_ui.value.fullDuplexSnapshot.usingFullDuplex && fbEp > 0L) {
+                    fullDuplexSession.onExternalSystemTtsDrained(fbEp)
+                }
+            }
         },
         onAllSpoken = {
             if (_ui.value.isLiveVoiceActive) {
+                val fbEp = activeSystemTtsFallbackEpoch.getAndSet(-1L)
+                if (_ui.value.fullDuplexSnapshot.usingFullDuplex && fbEp > 0L) {
+                    fullDuplexSession.onExternalSystemTtsDrained(fbEp)
+                }
                 _ui.update { it.copy(liveSpeechDoneNonce = it.liveSpeechDoneNonce + 1) }
             }
         },
@@ -421,6 +431,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     internal var activeFullDuplexTurnEpoch: Long = 0L
 
+    internal val activeSystemTtsFallbackEpoch = AtomicLong(-1L)
+
     internal val activeFullDuplexTtsLease = AtomicReference<Pair<Long, VoiceLeaseDecision>?>(null)
 
     internal var fullDuplexWarmupJob: Job? = null
@@ -428,6 +440,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
     internal val fullDuplexSession: FullDuplexVoiceSession = FullDuplexVoiceSession(
         playbackSink = fullDuplexDriver,
         audioHandleLease = offlineAudioOrchestrator,
+        deferListeningOnSystemTtsFallback = true,
         asrExecutor = { task ->
             viewModelScope.launch(Dispatchers.IO) {
                 task()
@@ -435,6 +448,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         },
         callbacks = object : FullDuplexTurnCallbacks {
             override fun onBargeIn(newEpoch: Long, interruptedSnippet: String) {
+                activeSystemTtsFallbackEpoch.set(-1L)
                 completeActiveFullDuplexTtsLease()
                 viewModelScope.launch(Dispatchers.Main) {
                     ttsController.stop()
@@ -492,7 +506,18 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
             override fun onFallbackToSystemTts(epoch: Long, clauseText: String) {
                 if (epoch == fullDuplexSession.currentEpoch && _ui.value.isLiveVoiceActive) {
+                    if (activeSystemTtsFallbackEpoch.getAndSet(epoch) != epoch) {
+                        ttsController.beginStreamingTurn()
+                    }
                     ttsController.enqueueSentence(clauseText)
+                }
+            }
+
+            override fun onFallbackSystemTtsStreamDone(epoch: Long) {
+                if (epoch == fullDuplexSession.currentEpoch && activeSystemTtsFallbackEpoch.get() == epoch) {
+                    ttsController.markStreamingTurnComplete()
+                } else if (epoch == fullDuplexSession.currentEpoch) {
+                    fullDuplexSession.onExternalSystemTtsDrained(epoch)
                 }
             }
 
@@ -1171,6 +1196,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         regrowChurnGuard = memoryPressureController.regrowChurnGuard,
     )
 
+    private val npuStateSyncExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "harmony-npu-sync").apply { isDaemon = true }
+    }
+
     internal val stateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
@@ -1181,9 +1210,14 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                     if (!parsed.running && parsed.loadStage.isBlank()) {
                         unbindEngineServiceSafely()
                     }
-                    // Mirror :engine NDGuard single-owner lease & thermal state into :app so Waraqa OCR
-                    // and HtpLifecycleGuardService see live cross-process Hexagon ownership.
-                    NdGuardNpuLease.shared.syncFromStateBroadcastJson(json)
+                    // Mirror :engine NDGuard single-owner lease & thermal state into :app strictly off
+                    // the Main thread (FIFO-ordered) so secondary-tenant revoke callbacks (e.g. OCR HMX
+                    // JNI destroy) never stall the UI thread or risk ANR.
+                    runCatching {
+                        npuStateSyncExecutor.execute {
+                            runCatching { NdGuardNpuLease.shared.syncFromStateBroadcastJson(json) }
+                        }
+                    }
                     val curUi = _ui.value
                     val localEngineSessionActive = !parsed.attachedExternal &&
                         (parsed.running || parsed.loadStage.isNotBlank() || curUi.isImageHandoffActive)
@@ -1483,9 +1517,22 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             HarmonyNotificationCenter.cancelAllApprovalNotifications(appContext)
             memoryPressureController.onForegroundResumed()
             parallelOrchestrator.onScreenLockChanged(false)
-            _ui.update { it.copy(ignoringBatteryOpt = readBatteryOptIgnored()) }
+            val isAr = resolveIsArabic(_ui.value.appLanguage)
+            val freezeAssessment = com.harmony.qwen4.service.HarmonyStreamKeepAliveService
+                .onUiForegrounded(isArabic = isAr)
+            _ui.update { cur ->
+                cur.copy(
+                    ignoringBatteryOpt = readBatteryOptIgnored(),
+                    engineStatusBanner = if (freezeAssessment.likelyFrozen && freezeAssessment.guidanceMessage.isNotBlank()) {
+                        freezeAssessment.guidanceMessage
+                    } else {
+                        cur.engineStatusBanner
+                    },
+                )
+            }
             startTelemetryPolling()
         } else {
+            com.harmony.qwen4.service.HarmonyStreamKeepAliveService.onUiBackgrounded()
             val pendingReq = _ui.value.pendingMcpApproval
             if (pendingReq != null) {
                 HarmonyApprovalNotificationBus.peekTicket(pendingReq.requestId)?.let { ticket ->
@@ -1726,6 +1773,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         fullDuplexWarmupJob = null
         activeFullDuplexTtsLease.set(null)
         fullDuplexSession.stop()
+        runCatching { npuStateSyncExecutor.shutdownNow() }
         pollJob?.cancel()
         streamJob?.cancel()
         imagePreviewSeq.incrementAndGet()
@@ -1918,6 +1966,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             fullDuplexWarmupJob?.cancel()
             fullDuplexWarmupJob = null
             fullDuplexSession.stop()
+        runCatching { npuStateSyncExecutor.shutdownNow() }
             completeActiveFullDuplexTtsLease()
             viewModelScope.launch(Dispatchers.IO) {
                 runCatching { fullDuplexDriver.stopAndRelease() }
@@ -2898,6 +2947,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 fullDuplexWarmupJob?.cancel()
                 fullDuplexWarmupJob = null
                 fullDuplexSession.stop()
+        runCatching { npuStateSyncExecutor.shutdownNow() }
                 completeActiveFullDuplexTtsLease()
                 stopSpeaking()
             }
