@@ -2032,13 +2032,20 @@ class HarmonyEngineService : Service() {
                 val defaultEngram = defaultPaths.engramPath
                 val defaultDflash = defaultPaths.dflash2Path
                 val defaultVision = defaultPaths.visionPath
+                val resolvedModelPath = intent?.getStringExtra(EXTRA_MODEL_PATH)?.ifBlank { defaultModel } ?: defaultModel
+                val isV50Trunk = ModelCatalog.isV50GenerationFilename(File(resolvedModelPath).name)
                 val defaultLmHeadW2 = if (intent != null && intent.hasExtra(EXTRA_LM_HEAD_W2_PATH)) {
                     ""
                 } else {
-                    listOf(
-                        ModelCatalog.V8_LM_HEAD_OVERLAY_FILENAME,
-                        ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME,
-                    )
+                    val lmCandidates = if (isV50Trunk) {
+                        listOf(ModelCatalog.V50_LM_HEAD_OVERLAY_FILENAME)
+                    } else {
+                        listOf(
+                            ModelCatalog.V8_LM_HEAD_OVERLAY_FILENAME,
+                            ModelCatalog.V6B_LM_HEAD_OVERLAY_FILENAME,
+                        )
+                    }
+                    lmCandidates
                         .firstNotNullOfOrNull { name ->
                             File(baseDir, name).takeIf { ModelRepository.isOverlayReady(it) }?.absolutePath
                         }
@@ -2052,15 +2059,30 @@ class HarmonyEngineService : Service() {
                     .takeIf { it.isFile && it.length() > 0L }
                     ?.absolutePath
                     ?: ""
-                val defaultFrspecVocabPath = File(baseDir, ModelCatalog.V8_FRSPEC_VOCAB_FILENAME)
-                    .takeIf { it.isFile && it.length() > 0L }
-                    ?.absolutePath
-                    ?: ""
-                val defaultAceGspPath = File(baseDir, AceGspVerifier.FILENAME)
-                    .takeIf { it.isFile && it.length() == AceGspVerifier.EXPECTED_FILE_BYTES }
-                    ?.absolutePath
-                    ?: ""
-                val resolvedModelPath = intent?.getStringExtra(EXTRA_MODEL_PATH)?.ifBlank { defaultModel } ?: defaultModel
+                val defaultFrspecVocabPath = (if (isV50Trunk) {
+                    listOf(ModelCatalog.V50_FRSPEC_VOCAB_FILENAME, ModelCatalog.V8_FRSPEC_VOCAB_FILENAME)
+                } else {
+                    listOf(ModelCatalog.V8_FRSPEC_VOCAB_FILENAME)
+                }).firstNotNullOfOrNull { name ->
+                    File(baseDir, name).takeIf { it.isFile && it.length() > 0L }?.absolutePath
+                } ?: ""
+                val defaultAceGspRes = AceGspVerifier.locateVerifiedOfficialInDirs(
+                    dirs = listOf(baseDir),
+                    preferV50 = isV50Trunk,
+                    requireGenerationMatch = true,
+                )
+                val defaultAceGspPath = defaultAceGspRes.takeIf { it.verified }?.filePath.orEmpty()
+                val resolvedAceGspPath = if (intent != null && intent.hasExtra(EXTRA_ACE_GSP_PATH)) {
+                    intent.getStringExtra(EXTRA_ACE_GSP_PATH).orEmpty().trim()
+                } else {
+                    defaultAceGspPath
+                }
+                val resolvedAceGspExpectedSha = if (intent != null && intent.hasExtra(EXTRA_ACE_GSP_EXPECTED_SHA256)) {
+                    intent.getStringExtra(EXTRA_ACE_GSP_EXPECTED_SHA256).orEmpty().trim()
+                } else {
+                    AceGspVerifier.expectedSha256ForFilename(File(resolvedAceGspPath).name)
+                        ?: if (isV50Trunk) AceGspVerifier.V50_EXPECTED_SHA256 else AceGspVerifier.EXPECTED_SHA256
+                }
                 // PR #193 P2-1 polish: avoid Main-thread sibling file reads when caller already passed both extras;
                 // background buildV11EnvPlan() still performs fail-closed fallback discovery if empty.
                 val hasPermExtra = intent != null && intent.hasExtra(EXTRA_EXPERT_PERM_PATH)
@@ -2166,11 +2188,8 @@ class HarmonyEngineService : Service() {
                         EXTRA_ACE_COLD_MISS_SKIP,
                         HarmonyPreferences.DEFAULT_ACE_COLD_MISS_SKIP,
                     ) ?: HarmonyPreferences.DEFAULT_ACE_COLD_MISS_SKIP,
-                    aceGspPath = if (intent != null && intent.hasExtra(EXTRA_ACE_GSP_PATH)) {
-                        intent.getStringExtra(EXTRA_ACE_GSP_PATH).orEmpty().trim()
-                    } else {
-                        defaultAceGspPath
-                    },
+                    aceGspPath = resolvedAceGspPath,
+                    aceGspExpectedSha256 = resolvedAceGspExpectedSha,
                     voiceHexagonNpuOffloadEnabled = intent?.getBooleanExtra(
                         EXTRA_VOICE_NPU_OFFLOAD,
                         HarmonyPreferences.DEFAULT_VOICE_HEXAGON_NPU_OFFLOAD,
@@ -2357,6 +2376,7 @@ class HarmonyEngineService : Service() {
         const val EXTRA_MOE_CACHE_MODE = "extra_v41_moe_cache_mode"
         const val EXTRA_ACE_COLD_MISS_SKIP = "extra_v41_ace_cold_miss_skip"
         const val EXTRA_ACE_GSP_PATH = "extra_v41_ace_gsp_path"
+        const val EXTRA_ACE_GSP_EXPECTED_SHA256 = "extra_v50_ace_gsp_expected_sha256"
         const val EXTRA_VOICE_NPU_OFFLOAD = "extra_v41_voice_npu_offload"
         const val EXTRA_HORIZON_KV_REFRESH_MODE = "extra_v42_horizon_kv_refresh_mode"
         const val EXTRA_KV_AEAD_ENCRYPTION = "extra_v42_kv_aead_encryption"
@@ -2477,11 +2497,19 @@ class HarmonyEngineService : Service() {
             }
             val validExpertProfilePath = explicitProfilePath
                 ?: discoveredSidecars.expertProfilePath.takeIf { it.isNotEmpty() }
-            // v4.1 ACE Cold-Miss Skip (Watch-Your-Norms Eq. 4): fail-closed — ONLY export
-            // Q4_ACE_GSP_PATH & Q4_ACE_GSP_SHA256 when toggle is ON AND q4ac_v7_gsp.bin is verified!
+            // Harmony v5.0 / v4.1 ACE Cold-Miss Skip (Watch-Your-Norms Eq. 4): fail-closed — ONLY
+            // export Q4_ACE_GSP_PATH & Q4_ACE_GSP_SHA256 when toggle is ON AND the paired official
+            // Q4AC table (q4ac_v50_gsp.bin or q4ac_v7_gsp.bin) passes full CRC32 + SHA-256 verification!
+            val cleanAcePath = cfg.aceGspPath.trim()
             val expectedAceSha = cfg.aceGspExpectedSha256.trim().lowercase(java.util.Locale.ROOT)
-            val verifiedAcePath = if (cfg.aceColdMissSkipEnabled && cfg.aceGspPath.isNotBlank()) {
-                val cleanAcePath = cfg.aceGspPath.trim()
+                .ifEmpty {
+                    if (cleanAcePath.isNotEmpty()) {
+                        AceGspVerifier.expectedSha256ForFilename(File(cleanAcePath).name).orEmpty()
+                    } else {
+                        ""
+                    }
+                }
+            val verifiedAcePath = if (cfg.aceColdMissSkipEnabled && cleanAcePath.isNotEmpty()) {
                 if (AceGspVerifier.isVerifiedFile(File(cleanAcePath), expectedAceSha.ifEmpty { null })) {
                     cleanAcePath
                 } else {
@@ -2716,6 +2744,7 @@ class HarmonyEngineService : Service() {
                 putExtra(EXTRA_MOE_CACHE_MODE, cfg.moeCacheMode.wire)
                 putExtra(EXTRA_ACE_COLD_MISS_SKIP, cfg.aceColdMissSkipEnabled)
                 putExtra(EXTRA_ACE_GSP_PATH, cfg.aceGspPath)
+                putExtra(EXTRA_ACE_GSP_EXPECTED_SHA256, cfg.aceGspExpectedSha256)
                 putExtra(EXTRA_VOICE_NPU_OFFLOAD, cfg.voiceHexagonNpuOffloadEnabled)
                 putExtra(EXTRA_HORIZON_KV_REFRESH_MODE, cfg.horizonKvRefreshMode.wire)
                 putExtra(EXTRA_KV_AEAD_ENCRYPTION, cfg.kvAeadEncryptionEnabled)

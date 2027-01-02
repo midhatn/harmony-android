@@ -1082,11 +1082,6 @@ class ModelRepository(private val context: Context) {
             reasoningEffort = prefs.reasoningEffort,
             prefAutoEffortEnabled = prefs.v8AutoEffortEnabled,
         )
-        val verifiedAceGspPath = if (prefs.aceColdMissSkipEnabled) {
-            verifyAceGspArtifact(prefs.customExternalModelDir).takeIf { it.verified }?.filePath.orEmpty()
-        } else {
-            ""
-        }
         val localApiCfg = com.harmony.qwen4.data.LocalApiServerConfig(
             enabled = prefs.localApiServerEnabled,
             lanAccessEnabled = prefs.localApiLanAccess,
@@ -1101,6 +1096,12 @@ class ModelRepository(private val context: Context) {
                 fallbackModelsDir = modelsDir,
                 swiftOverlayEnabled = prefs.swiftOverlayEnabled,
             )
+            val customTrunkGen = ModelCatalog.detectGeneration(File(resolved.trunkPath).name)
+            val verifiedCustomAce = if (prefs.aceColdMissSkipEnabled) {
+                verifyAceGspArtifact(prefs.customExternalModelDir, trunkGeneration = customTrunkGen).takeIf { it.verified }
+            } else {
+                null
+            }
             return HarmonyEngineService.StartConfig(
                 modelPath = resolved.trunkPath,
                 engramPath = resolved.engramPath,
@@ -1130,7 +1131,8 @@ class ModelRepository(private val context: Context) {
                 v8NoiseGateEnabled = prefs.v8NoiseGateEnabled,
                 moeCacheMode = prefs.moeCacheMode,
                 aceColdMissSkipEnabled = prefs.aceColdMissSkipEnabled,
-                aceGspPath = verifiedAceGspPath,
+                aceGspPath = verifiedCustomAce?.filePath.orEmpty(),
+                aceGspExpectedSha256 = verifiedCustomAce?.sha256Hex.orEmpty(),
                 voiceHexagonNpuOffloadEnabled = prefs.voiceHexagonNpuOffloadEnabled,
                 horizonKvRefreshMode = prefs.horizonKvRefreshMode,
                 kvAeadEncryptionEnabled = prefs.kvAeadEncryptionEnabled,
@@ -1142,6 +1144,11 @@ class ModelRepository(private val context: Context) {
             selectedTrunkFilename = prefs.selectedModelFile,
             selectedEngramFilename = prefs.selectedEngramFile,
         )
+        val verifiedAce = if (prefs.aceColdMissSkipEnabled) {
+            verifyAceGspArtifact(prefs.customExternalModelDir, trunkGeneration = paired.trunkGeneration).takeIf { it.verified }
+        } else {
+            null
+        }
         val activeOverlayPath = if (prefs.swiftOverlayEnabled && paired.overlay != null && isOverlayReady(paired.overlay.file)) {
             paired.overlay.file.absolutePath
         } else {
@@ -1189,7 +1196,8 @@ class ModelRepository(private val context: Context) {
             expertProfilePath = activeExpertProfilePath,
             moeCacheMode = prefs.moeCacheMode,
             aceColdMissSkipEnabled = prefs.aceColdMissSkipEnabled,
-            aceGspPath = verifiedAceGspPath,
+            aceGspPath = verifiedAce?.filePath.orEmpty(),
+            aceGspExpectedSha256 = verifiedAce?.sha256Hex.orEmpty(),
             voiceHexagonNpuOffloadEnabled = prefs.voiceHexagonNpuOffloadEnabled,
             horizonKvRefreshMode = prefs.horizonKvRefreshMode,
             kvAeadEncryptionEnabled = prefs.kvAeadEncryptionEnabled,
@@ -1198,10 +1206,15 @@ class ModelRepository(private val context: Context) {
     }
 
     /**
-     * Fail-closed lookup & SHA-256 + CRC32 verification of the 20,736-byte `q4ac_v7_gsp.bin`
-     * ACE Cold-Miss Skip GSP table inside app-private `models/` (and optional external folder).
+     * Fail-closed lookup & SHA-256 + CRC32 verification of the 20,736-byte official `Q4AC` v1
+     * ACE Global Significance Prior table (`q4ac_v50_gsp.bin` for Harmony v5.0 trunks, or
+     * legacy `q4ac_v7_gsp.bin` for Harmony v4.1/V7 trunks) inside app-private `models/` (and
+     * optional external folder).
      */
-    fun verifyAceGspArtifact(customExternalDir: String = ""): AceGspVerifier.VerificationResult {
+    fun verifyAceGspArtifact(
+        customExternalDir: String = "",
+        trunkGeneration: ModelGeneration? = null,
+    ): AceGspVerifier.VerificationResult {
         val dirs = mutableListOf(modelsDir)
         val cleanExt = customExternalDir.trim()
         if (BuildConfig.ALLOW_SIDELOAD_EXTERNAL_STORAGE && cleanExt.isNotEmpty()) {
@@ -1210,18 +1223,49 @@ class ModelRepository(private val context: Context) {
                 dirs += File(cleanExt)
             }
         }
-        return AceGspVerifier.locateVerifiedInDirs(dirs)
+        return when (trunkGeneration) {
+            ModelGeneration.V50 -> AceGspVerifier.locateVerifiedOfficialInDirs(
+                dirs = dirs,
+                preferV50 = true,
+                requireGenerationMatch = true,
+            )
+            null -> AceGspVerifier.locateVerifiedOfficialInDirs(
+                dirs = dirs,
+                preferV50 = true,
+                requireGenerationMatch = false,
+            )
+            else -> AceGspVerifier.locateVerifiedOfficialInDirs(
+                dirs = dirs,
+                preferV50 = false,
+                requireGenerationMatch = true,
+            )
+        }
     }
 
     /**
-     * Imports a user-selected `q4ac_v7_gsp.bin` into app-private `models/` strictly after full
-     * `Q4AC` v1 header, CRC32, exact 20,736 B size, and SHA-256 verification.
+     * Imports a user-selected official `q4ac_v50_gsp.bin` or legacy `q4ac_v7_gsp.bin` into
+     * app-private `models/` strictly after full `Q4AC` v1 header, CRC32, exact 20,736 B size,
+     * and pinned SHA-256 verification.
      */
     fun importVerifiedAceGspBytes(bytes: ByteArray): AceGspVerifier.VerificationResult {
-        val dest = File(modelsDir, AceGspVerifier.FILENAME)
-        val check = AceGspVerifier.verifyBytes(bytes, filePath = dest.absolutePath)
+        val v50Check = AceGspVerifier.verifyBytes(
+            bytes = bytes,
+            expectedSha256 = AceGspVerifier.V50_EXPECTED_SHA256,
+            filePath = File(modelsDir, AceGspVerifier.V50_FILENAME).absolutePath,
+        )
+        val (targetName, expectedSha, check) = if (v50Check.verified) {
+            Triple(AceGspVerifier.V50_FILENAME, AceGspVerifier.V50_EXPECTED_SHA256, v50Check)
+        } else {
+            val v41Check = AceGspVerifier.verifyBytes(
+                bytes = bytes,
+                expectedSha256 = AceGspVerifier.EXPECTED_SHA256,
+                filePath = File(modelsDir, AceGspVerifier.FILENAME).absolutePath,
+            )
+            Triple(AceGspVerifier.FILENAME, AceGspVerifier.EXPECTED_SHA256, v41Check)
+        }
         if (!check.verified) return check
-        val tmp = File(modelsDir, "${AceGspVerifier.FILENAME}.import.tmp")
+        val dest = File(modelsDir, targetName)
+        val tmp = File(modelsDir, "$targetName.import.tmp")
         return runCatching {
             modelsDir.mkdirs()
             FileOutputStream(tmp).use { fos ->
@@ -1236,7 +1280,7 @@ class ModelRepository(private val context: Context) {
                     tmp.delete()
                 }
             }
-            AceGspVerifier.verifyFile(dest)
+            AceGspVerifier.verifyFile(dest, expectedSha256 = expectedSha)
         }.getOrElse {
             runCatching { tmp.delete() }
             AceGspVerifier.VerificationResult(verified = false, reason = "io_error")
@@ -1881,8 +1925,16 @@ class ModelRepository(private val context: Context) {
                 it.role == ModelRole.QURAN_DB && it.file.name.endsWith(".q4qr", ignoreCase = true)
             }
             val warmseed = complete.firstOrNull { it.role == ModelRole.WARMSEED }
-            val frspecVocab = complete.firstOrNull {
+            val frspecFiles = complete.filter {
                 it.role == ModelRole.PROFILE && it.file.name.endsWith(".q4vp", ignoreCase = true)
+            }
+            val frspecVocab = if (gen == ModelGeneration.V50) {
+                frspecFiles.firstOrNull { it.file.name.equals(ModelCatalog.V50_FRSPEC_VOCAB_FILENAME, ignoreCase = true) }
+                    ?: frspecFiles.firstOrNull { ModelCatalog.isV50GenerationFilename(it.file.name) }
+                    ?: frspecFiles.firstOrNull()
+            } else {
+                frspecFiles.firstOrNull { it.file.name.equals(ModelCatalog.V8_FRSPEC_VOCAB_FILENAME, ignoreCase = true) }
+                    ?: frspecFiles.firstOrNull()
             }
             val trunkStem = trunk?.file?.name
                 ?.removeSuffix(".q4rm")
@@ -1896,6 +1948,12 @@ class ModelRepository(private val context: Context) {
             } else {
                 null
             })
+                ?: (if (gen == ModelGeneration.V50) {
+                    permFiles.firstOrNull { it.file.name.equals(ModelCatalog.V50_EXPERT_PERM_FILENAME, ignoreCase = true) }
+                        ?: permFiles.firstOrNull { ModelCatalog.isV50GenerationFilename(it.file.name) }
+                } else {
+                    null
+                })
                 ?: (if (trunk != null && ModelCatalog.isV41GenerationFilename(trunk.file.name)) {
                     permFiles.firstOrNull { it.file.name.equals(ModelCatalog.V8_EXPERT_PERM_FILENAME, ignoreCase = true) }
                 } else {
@@ -1903,7 +1961,7 @@ class ModelRepository(private val context: Context) {
                 })
                 ?: permFiles.firstOrNull { it.file.name.equals("expert_perm_v7.q4ep", ignoreCase = true) }
                 ?: permFiles.firstOrNull { it.file.name.equals("expert_perm.q4ep", ignoreCase = true) }
-                ?: permFiles.firstOrNull()
+                ?: (if (gen == ModelGeneration.V50) null else permFiles.firstOrNull())
 
             val profileFiles = complete.filter {
                 it.role == ModelRole.PROFILE && it.file.name.endsWith(".q4p", ignoreCase = true)
@@ -1913,6 +1971,12 @@ class ModelRepository(private val context: Context) {
             } else {
                 null
             })
+                ?: (if (gen == ModelGeneration.V50) {
+                    profileFiles.firstOrNull { it.file.name.equals(ModelCatalog.V50_EXPERT_FREQ_FILENAME, ignoreCase = true) }
+                        ?: profileFiles.firstOrNull { ModelCatalog.isV50GenerationFilename(it.file.name) }
+                } else {
+                    null
+                })
                 ?: (if (trunk != null && ModelCatalog.isV41GenerationFilename(trunk.file.name)) {
                     profileFiles.firstOrNull { it.file.name.equals(ModelCatalog.V8_EXPERT_FREQ_FILENAME, ignoreCase = true) }
                 } else {
@@ -1921,7 +1985,7 @@ class ModelRepository(private val context: Context) {
                 ?: profileFiles.firstOrNull { it.file.name.equals("expert_freq_v7_40x256.q4p", ignoreCase = true) }
                 ?: profileFiles.firstOrNull { it.file.name.equals("expert_freq_40x256.q4p", ignoreCase = true) }
                 ?: profileFiles.firstOrNull { it.file.name.equals("expert_freq.q4p", ignoreCase = true) }
-                ?: profileFiles.firstOrNull()
+                ?: (if (gen == ModelGeneration.V50) null else profileFiles.firstOrNull())
 
             return PairedLocalArtifacts(
                 trunk = trunk,
