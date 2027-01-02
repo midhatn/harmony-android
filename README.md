@@ -99,10 +99,11 @@ Binary `.so` and `.q4*` blobs are **never committed to git** (`TRACKED_BINARIES 
 .\gradlew.bat :app:testPlayDebugUnitTest :app:testSideloadDebugUnitTest --no-daemon
 ```
 
-## Research & References
+## Open-Source & Research Acknowledgments
 
-Harmony's on-device systems architecture draws clean-room inspiration from peer-reviewed edge AI research (zero third-party code copied):
+Harmony's on-device systems architecture incorporates permissive open-source components and draws clean-room inspiration from peer-reviewed edge AI research:
 
+- **In-App Live Visible Browser Agent:** [`@page-agent/page-controller`](https://github.com/alibaba/page-agent) (`alibaba/page-agent`, `v1.12.4`, `MIT`), [`browser-use`](https://github.com/browser-use/browser-use) (`MIT`, upstream DOM dehydration & action-schema foundation), and [`ai-motion`](https://github.com/gaomeng1900/ai-motion) (`gaomeng1900/ai-motion`, `v0.4.8`, `MIT`) — bundled in Harmony's offline self-contained WebView controller (`app/src/main/assets/page_agent_controller.min.js`) for Play-safe visible in-app browsing with animated `SimulatorMask` overlays (`LiveBrowserCuaSheet.kt` / `LiveBrowserCuaController.kt`).
 - **NDGuard:** Shubham Gupta, Gagan Adithya Reddy, Aarav Muni, Pranav Gangwal, Aryama V Murthy, Priyesh Shukla. *NDGuard: Detecting and Fixing LLM Inference Nondeterminism on Edge NPUs.* [`arXiv:2612.40881`](https://arxiv.org/abs/2612.40881) (2026). [`https://github.com/Shub-amG-upta/ndguard`](https://github.com/Shub-amG-upta/ndguard) (`MIT`) — cited for Harmony's clean-room single-owner Hexagon NPU lease guard (`NdGuardNpuLease.kt`) and thermal/contention isolation.
 
 ## Community Acknowledgments
