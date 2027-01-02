@@ -588,11 +588,13 @@ class ForensicAuditP0FixesUnitTest {
             height = 2,
         )
         assertTrue(pageRes.isSuccess)
-        assertEquals(listOf(77L to true), appliedEvents)
+        // Handle init applies persisted toggle (true); recognizePageRgba enforces fail-closed native
+        // verbatim read (false) so C never strips Mushaf markers before Kotlin inspects them, then restores (true).
+        assertEquals(listOf(77L to true, 77L to false, 77L to true), appliedEvents)
 
         // Toggling live on an active handle calls nativeSetUthmaniNormalize immediately
         assertTrue(mgr.setUthmaniNormalize(false))
-        assertEquals(listOf(77L to true, 77L to false), appliedEvents)
+        assertEquals(listOf(77L to true, 77L to false, 77L to true, 77L to false), appliedEvents)
         mgr.close()
     }
 

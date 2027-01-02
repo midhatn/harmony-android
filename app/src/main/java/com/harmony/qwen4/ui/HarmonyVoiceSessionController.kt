@@ -26,6 +26,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -267,12 +268,24 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
                     } catch (_: Throwable) {
                         null
                     }
-                    val stateNow = fullDuplexSession.snapshot.value.state
-                    if (stateNow == FullDuplexState.LISTENING || stateNow == FullDuplexState.USER_SPEAKING) {
+                    fun isWarmupStillListening(): Boolean {
+                        val st = fullDuplexSession.snapshot.value.state
+                        return isActive && (st == FullDuplexState.LISTENING || st == FullDuplexState.USER_SPEAKING)
+                    }
+                    if (isWarmupStillListening()) {
                         if (decision != null) {
                             val previous = activeFullDuplexAsrLease.getAndSet(decision)
                             if (previous != null) {
                                 runCatching { leaseScheduler.completeVoicePhase(previous) }
+                            }
+                            // Close TOCTOU race if stop/send cancelled warmup between state check and getAndSet.
+                            if (!isWarmupStillListening()) {
+                                if (activeFullDuplexAsrLease.compareAndSet(decision, null)) {
+                                    withContext(NonCancellable) {
+                                        runCatching { leaseScheduler.completeVoicePhase(decision) }
+                                    }
+                                }
+                                return@launch
                             }
                         }
                         try {
@@ -290,6 +303,22 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
                             throw ce
                         } catch (_: Throwable) {
                             // Best-effort warmup
+                        }
+                        // Blocking getOrOpen*SessionHandle() does not throw CancellationException:
+                        // re-verify active/listening state on return so cancelled warmups never leak
+                        // activeFullDuplexAsrLease or a freshly reopened native audio session.
+                        if (!isWarmupStillListening()) {
+                            withContext(NonCancellable) {
+                                if (decision != null && activeFullDuplexAsrLease.compareAndSet(decision, null)) {
+                                    runCatching { leaseScheduler.completeVoicePhase(decision) }
+                                }
+                                val postState = fullDuplexSession.snapshot.value.state
+                                if (postState == FullDuplexState.IDLE ||
+                                    postState == FullDuplexState.FALLBACK_HALF_DUPLEX
+                                ) {
+                                    runCatching { offlineAudioOrchestrator.releaseNativeSession() }
+                                }
+                            }
                         }
                     } else if (decision != null) {
                         withContext(NonCancellable) {

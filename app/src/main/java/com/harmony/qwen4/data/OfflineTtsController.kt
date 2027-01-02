@@ -283,6 +283,7 @@ class SentenceSpeechQueue(
     private var quranQuoteDepth = 0
     private var quranQuoteOpenChar = '\uFD3F'
     private var quranQuoteCloseChar = '\uFD3E'
+    private var sawStandardOrnateOpen = false
     private var activeQuranTagClose: String? = null
     private var awaitingQuranOpenTagEnd = false
 
@@ -387,10 +388,12 @@ class SentenceSpeechQueue(
             quranQuoteDepth = 0
             quranQuoteOpenChar = '\uFD3F'
             quranQuoteCloseChar = '\uFD3E'
+            sawStandardOrnateOpen = false
             activeQuranTagClose = null
             awaitingQuranOpenTagEnd = false
             return flushed.joinToString(" ").trim()
         }
+        sawStandardOrnateOpen = false
         val wasPoetry = inPoetryFence
         inPoetryFence = false
         if (buf.isEmpty()) return flushed.joinToString(" ").trim()
@@ -416,6 +419,7 @@ class SentenceSpeechQueue(
         quranQuoteDepth = 0
         quranQuoteOpenChar = '\uFD3F'
         quranQuoteCloseChar = '\uFD3E'
+        sawStandardOrnateOpen = false
         activeQuranTagClose = null
         awaitingQuranOpenTagEnd = false
     }
@@ -486,10 +490,21 @@ class SentenceSpeechQueue(
         }
         if (earliestQuran == openOrnate) {
             val isStandard = cur[openOrnate] == '\uFD3F'
-            quranQuoteOpenChar = if (isStandard) '\uFD3F' else '\uFD3E'
-            quranQuoteCloseChar = if (isStandard) '\uFD3E' else '\uFD3F'
             buf.delete(0, openOrnate + 1)
-            quranQuoteDepth = 1
+            if (isStandard) {
+                sawStandardOrnateOpen = true
+                quranQuoteOpenChar = '\uFD3F'
+                quranQuoteCloseChar = '\uFD3E'
+                quranQuoteDepth = 1
+            } else if (sawStandardOrnateOpen) {
+                // Stray / double-closing ﴾ (U+FD3E) after a canonical ﴿...﴾ quote in the same turn:
+                // drop the stray delimiter instead of muting subsequent commentary.
+                quranQuoteDepth = 0
+            } else {
+                quranQuoteOpenChar = '\uFD3E'
+                quranQuoteCloseChar = '\uFD3F'
+                quranQuoteDepth = 1
+            }
         } else {
             val isVerify = earliestQuran == openVerify
             val tagClose = if (isVerify) "</quran_verification>" else "</quran_tajweed_analysis>"

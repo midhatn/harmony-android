@@ -278,11 +278,13 @@ class WaraqaOcrSessionManager(
                     error = initErr,
                 )
             }
-            // Enforce fail-closed Sacred Quran verbatim isolation in native layer as well
-            val allowNativeNorm = scriptPolicy == OcrScriptPolicy.ORDINARY_BOOK_IMLAI && !isVerifiedSacredQuran
-            val overrideNativeNorm = allowNativeNorm != uthmaniNormalizeEnabled
+            // Fail-closed Sacred Quran / Mushaf guard (B20): ALWAYS run native recognition with
+            // native Uthmani->Imla'i normalization OFF so raw Mushaf markers (U+06D6..U+06DE,
+            // U+06E9, ﴿..﴾) are NEVER stripped in C before Kotlin inspects the output. Ordinary
+            // books are normalized cleanly in a single pass via OrdinaryArabicScriptConverter.
+            val overrideNativeNorm = uthmaniNormalizeEnabled
             if (overrideNativeNorm) {
-                runCatching { backend.setUthmaniNormalize(handle, allowNativeNorm) }
+                runCatching { backend.setUthmaniNormalize(handle, false) }
             }
             val rawJson = try {
                 backend.recognizePageRgba(
@@ -303,33 +305,10 @@ class WaraqaOcrSessionManager(
                     runCatching { backend.setUthmaniNormalize(handle, uthmaniNormalizeEnabled) }
                 }
             }
-            var parsed = WaraqaNativeBridge.parseRecognitionJson(rawJson)
+            val parsed = WaraqaNativeBridge.parseRecognitionJson(rawJson)
             if (!parsed.isSuccess) return@synchronized parsed
-            // Fail-closed Sacred Quran / Mushaf guard (B20): if native Uthmani->Imla'i normalization
-            // was enabled and recognized output contains Sacred Quran / Mushaf markers, immediately
-            // re-run verbatim with native normalization OFF so Uthmani Quran text is NEVER mutated.
             val detectedSacredQuran = isVerifiedSacredQuran ||
                 OrdinaryArabicScriptConverter.isDetectedSacredQuranOrMushafText(parsed.text)
-            if (allowNativeNorm && detectedSacredQuran) {
-                runCatching { backend.setUthmaniNormalize(handle, false) }
-                try {
-                    val verbatimRaw = backend.recognizePageRgba(
-                        handle,
-                        preprocessed.rgbaBytes,
-                        preprocessed.width,
-                        preprocessed.height,
-                        autoOrient,
-                    )
-                    val verbatimParsed = WaraqaNativeBridge.parseRecognitionJson(verbatimRaw)
-                    if (verbatimParsed.isSuccess) {
-                        parsed = verbatimParsed
-                    }
-                } catch (_: Throwable) {
-                    // Preserve parsed result if verbatim retry fails unexpectedly
-                } finally {
-                    runCatching { backend.setUthmaniNormalize(handle, uthmaniNormalizeEnabled) }
-                }
-            }
             val normalizedText = OrdinaryArabicScriptConverter.convertIfPermitted(
                 text = parsed.text,
                 policy = scriptPolicy,

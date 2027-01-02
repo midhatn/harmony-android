@@ -32,6 +32,7 @@ class ClauseStreamSplitter(
     private var quranQuoteDepth: Int = 0
     private var quranQuoteOpenChar: Char = '\uFD3F'
     private var quranQuoteCloseChar: Char = '\uFD3E'
+    private var sawStandardOrnateOpen: Boolean = false
     private var activeQuranTagClose: String? = null
     private var awaitingQuranOpenTagEnd: Boolean = false
     private var emittedClauseCount: Int = 0
@@ -44,6 +45,7 @@ class ClauseStreamSplitter(
         quranQuoteDepth = 0
         quranQuoteOpenChar = '\uFD3F'
         quranQuoteCloseChar = '\uFD3E'
+        sawStandardOrnateOpen = false
         activeQuranTagClose = null
         awaitingQuranOpenTagEnd = false
         emittedClauseCount = 0
@@ -118,10 +120,12 @@ class ClauseStreamSplitter(
             quranQuoteDepth = 0
             quranQuoteOpenChar = '\uFD3F'
             quranQuoteCloseChar = '\uFD3E'
+            sawStandardOrnateOpen = false
             activeQuranTagClose = null
             awaitingQuranOpenTagEnd = false
             return clauses
         }
+        sawStandardOrnateOpen = false
         if (insidePoetryFence) {
             insidePoetryFence = false
             val remaining = buf.toString()
@@ -280,10 +284,21 @@ class ClauseStreamSplitter(
                 }
                 if (earliestQuran == openOrnate) {
                     val isStandard = cur[openOrnate] == '\uFD3F'
-                    quranQuoteOpenChar = if (isStandard) '\uFD3F' else '\uFD3E'
-                    quranQuoteCloseChar = if (isStandard) '\uFD3E' else '\uFD3F'
                     buf.delete(0, openOrnate + 1)
-                    quranQuoteDepth = 1
+                    if (isStandard) {
+                        sawStandardOrnateOpen = true
+                        quranQuoteOpenChar = '\uFD3F'
+                        quranQuoteCloseChar = '\uFD3E'
+                        quranQuoteDepth = 1
+                    } else if (sawStandardOrnateOpen) {
+                        // Stray / double-closing ﴾ (U+FD3E) after a canonical ﴿...﴾ quote in the
+                        // same turn: drop the stray delimiter instead of muting subsequent commentary.
+                        quranQuoteDepth = 0
+                    } else {
+                        quranQuoteOpenChar = '\uFD3E'
+                        quranQuoteCloseChar = '\uFD3F'
+                        quranQuoteDepth = 1
+                    }
                     continue
                 } else {
                     val closeTag = if (earliestQuran == openQuranVerify) "</quran_verification>" else "</quran_tajweed_analysis>"

@@ -80,6 +80,15 @@ class V50VoiceQuranWaraqaAvFixesUnitTest {
         val revJoined = revEmitted.joinToString(" ")
         assertFalse("Reversed-quote Quran verse must NEVER leak: $revJoined", revJoined.contains("فصل لربك"))
         assertTrue("Post-verse commentary after reversed pair must remain spoken: $revJoined", revJoined.contains("أقصر سورة"))
+
+        // Double/stray closing ﴾ (U+FD3E) after a canonical ﴿...﴾ quote must NOT mute rest of turn!
+        val straySplitter = ClauseStreamSplitter(softClauseMinChars = 20, hardClauseMaxChars = 80)
+        val strayEmitted = mutableListOf<String>()
+        strayEmitted += straySplitter.pushDelta("قال تعالى: \uFD3Fقل هو الله أحد\uFD3E\uFD3E وهذه سورة الإخلاص العظيمة.")
+        strayEmitted += straySplitter.flush()
+        val strayJoined = strayEmitted.joinToString(" ")
+        assertFalse("Canonical verse before stray ﴾ must stay suppressed: $strayJoined", strayJoined.contains("قل هو الله"))
+        assertTrue("Double/stray closing ﴾ must NOT mute subsequent commentary: $strayJoined", strayJoined.contains("سورة الإخلاص"))
     }
 
     @Test
@@ -107,6 +116,16 @@ class V50VoiceQuranWaraqaAvFixesUnitTest {
         val revJoined = revEmitted.joinToString(" ")
         assertFalse("Reversed-pair Quran lines must NEVER leak: $revJoined", revJoined.contains("من شر ما خلق"))
         assertTrue("Post-verse commentary after reversed pair must remain spoken: $revJoined", revJoined.contains("المعوذتين"))
+
+        // Double/stray closing ﴾ (U+FD3E) after a canonical ﴿...﴾ quote must NOT mute rest of turn!
+        val strayQueue = SentenceSpeechQueue()
+        val strayEmitted = mutableListOf<String>()
+        strayEmitted += strayQueue.pushDelta("آية كريمة: \uFD3Fقل هو الله أحد\uFD3E\uFD3E وهذه السورة مكية بالإجماع.")
+        val strayTail = strayQueue.flush()
+        if (strayTail.isNotBlank()) strayEmitted += strayTail
+        val strayJoined = strayEmitted.joinToString(" ")
+        assertFalse("Canonical verse before stray ﴾ must stay suppressed: $strayJoined", strayJoined.contains("قل هو الله"))
+        assertTrue("Double/stray closing ﴾ must NOT mute subsequent commentary: $strayJoined", strayJoined.contains("مكية بالإجماع"))
     }
 
     // =========================================================================
@@ -142,9 +161,11 @@ class V50VoiceQuranWaraqaAvFixesUnitTest {
         )
         assertTrue("Ordinary classical book text should still normalize Alif Wasla: $convertedOrdinary", convertedOrdinary.contains("الْكِتَابُ"))
 
-        // WaraqaOcrSessionManager with global setUthmaniNormalize(true): if native returns Sacred Quran,
-        // session immediately retries with native normalization OFF and returns exact verbatim Uthmani!
+        // WaraqaOcrSessionManager with global setUthmaniNormalize(true): native recognition MUST run
+        // with native normalization OFF (single pass, zero C stripping of U+06DB/U+06DD!) so mid-Surah
+        // Mushaf pages without Basmalah or ﴿﴾ NEVER lose their Waqf/Ayah markers or mutate to Imla'i.
         var nativeNormFlag = false
+        var recognizeCalls = 0
         val fakeBackend = object : WaraqaOcrBackend {
             override val isAvailable: Boolean = true
             override val unavailableReason: String = ""
@@ -154,11 +175,12 @@ class V50VoiceQuranWaraqaAvFixesUnitTest {
                 return true
             }
             override fun recognizePageRgba(handle: Long, rgbaBytes: ByteArray, width: Int, height: Int, autoOrient: Boolean): String {
+                recognizeCalls++
                 val txt = if (nativeNormFlag) {
-                    // Simulate native C mutating Uthmani while still containing Basmalah / Mushaf marker
-                    "بسم الله الرحمن الرحيم ذلك الكتاب لا ريب فيه"
+                    // Simulate native C q4_ocr_normalize_uthmani_to_imlai stripping ALL U+06DB / U+06DD markers!
+                    "ذلك الكتاب لا ريب فيه هدى للمتقين"
                 } else {
-                    "$basmalah $mushafAyah"
+                    mushafAyah
                 }
                 return """{"text":"$txt","lines":[{"text":"$txt","conf":0.99,"box":[0,0,10,10]}],"elapsed_ms":10.0,"backend":"arm64"}"""
             }
@@ -175,8 +197,9 @@ class V50VoiceQuranWaraqaAvFixesUnitTest {
             height = 2,
         )
         assertTrue(res.isSuccess)
-        assertEquals("Verbatim Uthmani Mushaf output must be preserved fail-closed", "$basmalah $mushafAyah", res.text)
-        assertTrue("Global toggle preference must be restored after verbatim retry", nativeNormFlag)
+        assertEquals("Single-pass raw native read must avoid 2x OCR latency", 1, recognizeCalls)
+        assertEquals("Non-Basmalah mid-Surah Mushaf page MUST remain 100% verbatim Uthmani", mushafAyah, res.text)
+        assertTrue("Global toggle preference must be restored after recognizePageRgba", nativeNormFlag)
         mgr.close()
     }
 
@@ -341,6 +364,7 @@ class V50VoiceQuranWaraqaAvFixesUnitTest {
     fun b21_b22_lifecycleVoiceOcrAndAvGuardsAreWiredInSource() {
         val voiceCtrlSrc = resolveAppFile("src/main/java/com/harmony/qwen4/ui/HarmonyVoiceSessionController.kt").readText()
         assertTrue("activeFullDuplexAsrLease must be completed cleanly", voiceCtrlSrc.contains("completeActiveFullDuplexAsrLease()"))
+        assertTrue("Warmup must re-verify isWarmupStillListening() across blocking handle open", voiceCtrlSrc.contains("fun isWarmupStillListening(): Boolean"))
         val photoFnStart = voiceCtrlSrc.indexOf("internal fun sendVoicePhotoMessage")
         val photoFnEnd = voiceCtrlSrc.indexOf("internal fun toggleSpeakMessage")
         val photoBody = voiceCtrlSrc.substring(photoFnStart, photoFnEnd)
