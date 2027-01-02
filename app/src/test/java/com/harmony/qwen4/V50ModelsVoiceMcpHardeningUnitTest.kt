@@ -219,7 +219,7 @@ class V50ModelsVoiceMcpHardeningUnitTest {
         // 1. Non-loopback LAN/public origin must NOT pivot OAuth endpoint to device loopback
         try {
             oauth.validateAdvertisedOAuthEndpoint(
-                originUrl = "https://192.168.1.42:8765",
+                originUrl = "https://10.1.2.42:8765",
                 candidateUrl = "http://127.0.0.1:8080/oauth/token",
                 networkTier = McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE,
             )
