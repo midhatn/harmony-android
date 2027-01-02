@@ -142,17 +142,31 @@ if (-not $SkipShaCheck -and (Test-Path $elfGateScript)) {
         Get-ChildItem (Join-Path $RepoRoot "app\build\outputs\bundle") -Recurse -Filter "*.aab" -ErrorAction SilentlyContinue
     ) | Sort-Object FullName | Select-Object -ExpandProperty FullName
     if ($pkgTargets.Count -gt 0) {
-        $elfArgs = @("-B", $elfGateScript, "--manifest", (Join-Path $RepoRoot "ENGINE_VERSION.json"))
-        if ($CpuUiOnly -or $DebugOnly) { $elfArgs += "--allow-missing-required" }
+        $baseElfArgs = @("-B", $elfGateScript, "--manifest", (Join-Path $RepoRoot "ENGINE_VERSION.json"), "--enforce-v5-purge")
+        if ($CpuUiOnly -or $DebugOnly) { $baseElfArgs += "--allow-missing-required" }
         $readelf = Get-ChildItem (Join-Path $sdkDir "ndk\*\toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-readelf.exe") -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
-        if ($readelf) { $elfArgs += @("--readelf", $readelf) }
-        $strippedDir = Join-Path $RepoRoot "app\build\intermediates\stripped_native_libs"
-        if (Test-Path $strippedDir) { $elfArgs += @("--cmake-lib-dir", $strippedDir) }
-        $elfArgs += $pkgTargets
+        if ($readelf) { $baseElfArgs += @("--readelf", $readelf) }
+        $outputsPrefix = (Join-Path $RepoRoot "app\build\outputs\")
         Write-Host "[build_apk] Running full-APK/AAB 16 KB ELF, DT_NEEDED & SHA-256 gate across $($pkgTargets.Count) artifact(s)..."
-        & $pythonCmd.Source @elfArgs
-        if ($LASTEXITCODE -ne 0) {
-            throw "Full-APK/AAB 16 KB ELF & SHA-256 gate FAILED (exit=$LASTEXITCODE)"
+        foreach ($pkg in $pkgTargets) {
+            $relPkg = ($pkg.Substring($outputsPrefix.Length) -replace "\\", "/")
+            $variantName = ""
+            if ($relPkg -match '^apk/([^/]+)/([^/]+)/') {
+                $flavor = $Matches[1]
+                $btype = $Matches[2]
+                $variantName = $flavor + $btype.Substring(0, 1).ToUpperInvariant() + $btype.Substring(1)
+            } elseif ($relPkg -match '^bundle/([^/]+)/') {
+                $variantName = $Matches[1]
+            }
+            $variantStrippedDir = if ($variantName) { Join-Path $RepoRoot ("app\build\intermediates\stripped_native_libs\" + $variantName) } else { "" }
+            if (-not $variantStrippedDir -or -not (Test-Path $variantStrippedDir)) {
+                throw "Missing per-variant stripped_native_libs directory for $pkg (resolved variant='$variantName')"
+            }
+            $pkgElfArgs = @($baseElfArgs) + @("--cmake-lib-dir", $variantStrippedDir, $pkg)
+            & $pythonCmd.Source @pkgElfArgs
+            if ($LASTEXITCODE -ne 0) {
+                throw "Full-APK/AAB 16 KB ELF & SHA-256 gate FAILED for $pkg (exit=$LASTEXITCODE)"
+            }
         }
     }
 }

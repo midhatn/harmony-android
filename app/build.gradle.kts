@@ -398,11 +398,29 @@ private fun verifyHarmonyPackagedArchive(
         }
     }
 
-    val cmakeBuiltByName = HashMap<String, File>()
-    if (cmakeStrippedDir != null && cmakeStrippedDir.isDirectory) {
-        cmakeStrippedDir.walkTopDown()
-            .filter { it.isFile && it.name.endsWith(".so") && it.parentFile?.name == "arm64-v8a" }
-            .forEach { cmakeBuiltByName[it.name] = it }
+    val cmakeBuiltByName = LinkedHashMap<String, File>()
+    val cmakeShaByName = HashMap<String, String>()
+    val cmakeAmbiguousNames = HashSet<String>()
+    val cmakeDirSupplied = cmakeStrippedDir != null
+    if (cmakeStrippedDir != null) {
+        if (!cmakeStrippedDir.isDirectory) {
+            failures += "CMake stripped native libs directory not found: ${cmakeStrippedDir.path}"
+        } else {
+            cmakeStrippedDir.walkTopDown()
+                .filter { it.isFile && it.name.endsWith(".so") && it.parentFile?.name == "arm64-v8a" }
+                .sortedBy { it.path.replace('\\', '/') }
+                .forEach { soFile ->
+                    val soSha = harmonySha256Hex(soFile)
+                    val prev = cmakeBuiltByName[soFile.name]
+                    if (prev != null && cmakeShaByName[soFile.name] != soSha) {
+                        cmakeAmbiguousNames += soFile.name
+                        failures += "Ambiguous CMake build outputs for ${soFile.name} under ${cmakeStrippedDir.path} (${prev.path} vs ${soFile.path}); pass exact per-variant stripped_native_libs/<variant> dir"
+                    } else {
+                        cmakeBuiltByName[soFile.name] = soFile
+                        cmakeShaByName[soFile.name] = soSha
+                    }
+                }
+        }
     }
 
     val isAab = archiveFile.name.endsWith(".aab", ignoreCase = true)
@@ -418,16 +436,17 @@ private fun verifyHarmonyPackagedArchive(
             if (entry.isDirectory) continue
             val rawName = entry.name.replace('\\', '/')
             val normRel = if (isAab && rawName.startsWith("base/")) rawName.removePrefix("base/") else rawName
+            val normRelLower = normRel.lowercase(Locale.ROOT)
 
             for (banned in HARMONY_BANNED_LICENSE_ASSETS) {
-                if (normRel.endsWith(banned)) {
+                if (normRelLower.endsWith(banned.lowercase(Locale.ROOT))) {
                     failures += "LICENSE FIREWALL VIOLATION: banned asset packaged in ${archiveFile.name}: $rawName"
                 }
             }
-            if (enforceV5Purge && normRel.endsWith("/libharmony_reflex_engine.so")) {
+            if (enforceV5Purge && normRelLower.endsWith("/libharmony_reflex_engine.so")) {
                 failures += "V5 PURGE VIOLATION: orphaned libharmony_reflex_engine.so packaged in ${archiveFile.name}: $rawName"
             }
-            if (enforceV5Purge && normRel == "assets/waraqa/waraqa_v1_q8.q4ocr") {
+            if (enforceV5Purge && normRelLower == "assets/waraqa/waraqa_v1_q8.q4ocr") {
                 failures += "V5 PURGE VIOLATION: unbundled waraqa_v1_q8.q4ocr still packaged in ${archiveFile.name}: $rawName"
             }
 
@@ -471,11 +490,15 @@ private fun verifyHarmonyPackagedArchive(
                         }
                         fname in cmakePins -> {
                             seenCmakeLibs += fname
-                            val refFile = cmakeBuiltByName[fname]
-                            if (refFile != null) {
-                                val refSha = harmonySha256Hex(refFile)
-                                if (digest != refSha) {
-                                    failures += "$rawName: CMake output SHA-256 mismatch vs ${refFile.path}: expected $refSha, got $digest"
+                            if (fname !in cmakeAmbiguousNames) {
+                                val refFile = cmakeBuiltByName[fname]
+                                if (refFile != null) {
+                                    val refSha = cmakeShaByName[fname] ?: harmonySha256Hex(refFile)
+                                    if (digest != refSha) {
+                                        failures += "$rawName: CMake output SHA-256 mismatch vs ${refFile.path}: expected $refSha, got $digest"
+                                    }
+                                } else if (cmakeDirSupplied) {
+                                    failures += "$rawName: missing CMake reference build for $fname under ${cmakeStrippedDir?.path}"
                                 }
                             }
                         }
@@ -803,7 +826,7 @@ androidComponents.onVariants { variant ->
     val apkOutputDir = layout.buildDirectory.dir("outputs/apk/$flavorName/$buildTypeName")
     val bundleOutputDir = layout.buildDirectory.dir("outputs/bundle/${variant.name}")
     val strippedNativeLibsDir = layout.buildDirectory.dir("intermediates/stripped_native_libs/${variant.name}")
-    val enforceV5PurgeProp = project.findProperty("harmony.enforceV5Purge")?.toString()?.equals("true", ignoreCase = true) == true
+    val enforceV5PurgeProp = project.findProperty("harmony.enforceV5Purge")?.toString()?.equals("false", ignoreCase = true) != true
     val rootManifestForVariant = File(rootProject.rootDir, "ENGINE_VERSION.json")
 
     val verifyApkNativeLibs = tasks.register("verify${cap}PackagedApkNativeLibs") {
@@ -894,7 +917,7 @@ val verifyPackagedNativeLibs = tasks.register("verifyPackagedNativeLibs") {
     val rootManifestFile = File(rootProject.rootDir, "ENGINE_VERSION.json")
     val outputsRootDir = layout.buildDirectory.dir("outputs")
     val strippedRootDir = layout.buildDirectory.dir("intermediates/stripped_native_libs")
-    val enforceV5PurgeProp = project.findProperty("harmony.enforceV5Purge")?.toString()?.equals("true", ignoreCase = true) == true
+    val enforceV5PurgeProp = project.findProperty("harmony.enforceV5Purge")?.toString()?.equals("false", ignoreCase = true) != true
     inputs.file(rootManifestFile).withPathSensitivity(PathSensitivity.RELATIVE)
     doLast {
         val outRoot = outputsRootDir.get().asFile
@@ -914,15 +937,28 @@ val verifyPackagedNativeLibs = tasks.register("verifyPackagedNativeLibs") {
         if (archives.isEmpty()) {
             throw GradleException("[verifyPackagedNativeLibs] No built APK or AAB archives found under ${outRoot.path}")
         }
+        val strippedRoot = strippedRootDir.get().asFile
         for (archive in archives) {
             val isReleaseArchive = archive.path.contains("release", ignoreCase = true)
             val requireEngine = explicitRequireAllStaged ?: isReleaseArchive
+            val relOut = archive.relativeTo(outRoot).path.replace('\\', '/')
+            val relParts = relOut.split('/')
+            val variantDirName = when {
+                relParts.size >= 4 && relParts[0] == "apk" -> {
+                    val flavor = relParts[1]
+                    val buildType = relParts[2]
+                    flavor + buildType.replaceFirstChar { it.uppercaseChar() }
+                }
+                relParts.size >= 3 && relParts[0] == "bundle" -> relParts[1]
+                else -> ""
+            }
+            val perVariantStrippedDir = if (variantDirName.isNotEmpty()) File(strippedRoot, variantDirName) else strippedRoot
             val summary = verifyHarmonyPackagedArchive(
                 archiveFile = archive,
                 manifestFile = rootManifestFile,
                 requireAllRequiredEngine = requireEngine,
                 explicitEnforceV5Purge = enforceV5PurgeProp,
-                cmakeStrippedDir = strippedRootDir.get().asFile,
+                cmakeStrippedDir = perVariantStrippedDir,
             )
             logger.lifecycle("[verifyPackagedNativeLibs] PASS: ${archive.name} - $summary")
         }

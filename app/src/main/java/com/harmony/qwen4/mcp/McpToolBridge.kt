@@ -394,7 +394,20 @@ class McpToolBridge(
                             }
                             if (stillNeedsRefresh && latest.refreshToken.isNotBlank() && latest.tokenEndpoint.isNotBlank()) {
                                 try {
-                                    val refreshed = oauthClient.refreshAccessToken(latest)
+                                    val freshServer = store.getServer(server.id) ?: server
+                                    val refreshCandidates = buildList {
+                                        if (freshServer.lastReachableEndpointUrl.isNotBlank()) {
+                                            add(freshServer.lastReachableEndpointUrl)
+                                        }
+                                        val activeUrl = client.resolveActiveEndpointUrl(freshServer.endpointUrl)
+                                        if (activeUrl.isNotBlank()) add(activeUrl)
+                                        if (freshServer.endpointUrl.isNotBlank()) add(freshServer.endpointUrl)
+                                        addAll(freshServer.fallbackEndpointUrls)
+                                    }
+                                    val refreshed = oauthClient.refreshAccessTokenWithFallback(
+                                        current = latest,
+                                        candidateEndpointUrls = refreshCandidates,
+                                    )
                                     store.saveOAuthTokens(server.id, refreshed)
                                     refreshed
                                 } catch (ce: CancellationException) {

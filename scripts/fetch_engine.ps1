@@ -151,12 +151,18 @@ if ($Manifest.artifacts.PSObject.Properties["native_debug_symbols"]) {
     $symbolsArt = $Manifest.native_debug_symbols
 }
 
-$entries = [System.Collections.ArrayList]@($Manifest.artifacts.PSObject.Properties | Where-Object { $_.Name -ne "native_debug_symbols" } | ForEach-Object { $_.Value })
-# Day-One bare-metal Waraqa Arabic OCR engine + packed weights must come strictly from ENGINE_VERSION.json
-# (never hardcode stale fallback SHA-256 digests in build scripts).
+$releaseTag = [string]$Manifest.engine_release_tag
+$enforceV5Purge = ($env:HARMONY_ENFORCE_V5_PURGE -eq "1") -or (-not [string]::IsNullOrWhiteSpace($releaseTag) -and -not $releaseTag.StartsWith("v4."))
+$purgedV5Keys = @("reflex_jni_arm64", "waraqa_ocr_model")
+$entries = [System.Collections.ArrayList]@(
+    $Manifest.artifacts.PSObject.Properties |
+        Where-Object { $_.Name -ne "native_debug_symbols" -and -not ($enforceV5Purge -and ($purgedV5Keys -contains $_.Name)) } |
+        ForEach-Object { $_.Value }
+)
+# Day-One bare-metal Waraqa Arabic OCR JNI engine must come strictly from ENGINE_VERSION.json
+# (waraqa_v1_q8.q4ocr weights are unbundled in v5.0 Core Pack; never hardcode stale SHA-256 digests).
 $requiredWaraqaEntries = @(
-    @{ Key = "ocr_jni_arm64"; Filename = "libharmony_ocr_engine.so" },
-    @{ Key = "waraqa_ocr_model"; Filename = "waraqa_v1_q8.q4ocr" }
+    @{ Key = "ocr_jni_arm64"; Filename = "libharmony_ocr_engine.so" }
 )
 foreach ($req in $requiredWaraqaEntries) {
     $prop = $Manifest.artifacts.PSObject.Properties[$req.Key]

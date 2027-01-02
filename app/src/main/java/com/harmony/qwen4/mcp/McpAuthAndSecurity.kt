@@ -984,6 +984,51 @@ class McpOAuthPkceClient(
         return buf.toString(Charsets.UTF_8.name())
     }
 
+    /**
+     * Validates an OAuth endpoint URL advertised via `.well-known` metadata or used for PIN/token
+     * exchange: enforces network-tier SSRF rules, rejects non-loopback cleartext `http://`
+     * (including RFC1918, `.local`, `.ts.net`, and carrier CGNAT), prevents spoofed LAN/Tailscale
+     * servers from exfiltrating Pairing PINs or refresh tokens to arbitrary public internet hosts,
+     * and enforces strict same-origin matching when [requireSameOrigin] is true (e.g. `pairing_endpoint`).
+     */
+    internal fun validateAdvertisedOAuthEndpoint(
+        originUrl: String,
+        candidateUrl: String,
+        networkTier: McpNetworkTier,
+        requireSameOrigin: Boolean = false,
+    ) {
+        McpNetworkSecurityGuard.validateUrlForNetworkTier(candidateUrl, networkTier)
+        McpPolicyFirewall.validateEndpointUrl(candidateUrl)?.let { err ->
+            throw IOException("Blocked unsafe OAuth endpoint: $err")
+        }
+        val parsed = candidateUrl.trim().toHttpUrlOrNull()
+            ?: throw IOException("Invalid OAuth endpoint URL: $candidateUrl")
+        if (requireSameOrigin && !McpNetworkSecurityGuard.isSameOriginUrl(originUrl, candidateUrl)) {
+            throw IOException(
+                "Blocked cross-origin OAuth endpoint '${parsed.host}' (must match origin of '$originUrl')",
+            )
+        }
+        if (networkTier == McpNetworkTier.PRIVATE_LAN_OR_TAILSCALE) {
+            val host = McpNetworkSecurityGuard.normalizeHostname(parsed.host)
+            if (!McpNetworkSecurityGuard.isPrivateOrTailscaleHostname(host)) {
+                throw IOException(
+                    "PRIVATE_LAN_OR_TAILSCALE OAuth discovery blocked public internet endpoint '$host'",
+                )
+            }
+            val isLiteralIpv4 = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(host)
+            if (isLiteralIpv4) {
+                val parts = host.split('.').mapNotNull { it.toIntOrNull() }
+                if (parts.size == 4 && parts[0] == 100 && parts[1] in 64..127 &&
+                    !McpNetworkSecurityGuard.isTailscaleVpnInterfaceActive()
+                ) {
+                    throw IOException(
+                        "Blocked OAuth endpoint on carrier CGNAT IP '$host' without active Tailscale VPN",
+                    )
+                }
+            }
+        }
+    }
+
     suspend fun discoverProtectedResource(
         mcpEndpointUrl: String,
         networkTier: McpNetworkTier = McpNetworkSecurityGuard.inferNetworkTierForEndpoint(mcpEndpointUrl),
@@ -1027,7 +1072,12 @@ class McpOAuthPkceClient(
                     for (i in 0 until arr.length()) {
                         val s = arr.optString(i, "").trim()
                         if (s.isNotEmpty()) {
-                            McpNetworkSecurityGuard.validateUrlForNetworkTier(s, networkTier)
+                            validateAdvertisedOAuthEndpoint(
+                                originUrl = mcpEndpointUrl,
+                                candidateUrl = s,
+                                networkTier = networkTier,
+                                requireSameOrigin = false,
+                            )
                             servers += s
                         }
                     }
@@ -1105,11 +1155,37 @@ class McpOAuthPkceClient(
                 val pairEp = obj.optString("pairing_endpoint", "").trim()
                 val issuer = obj.optString("issuer", authServerBaseUrl).ifBlank { authServerBaseUrl }
 
-                // Enforce network tier isolation on every advertised OAuth endpoint (anti-SSRF!)
-                McpNetworkSecurityGuard.validateUrlForNetworkTier(tokenEp, networkTier)
-                if (authEp.isNotEmpty()) McpNetworkSecurityGuard.validateUrlForNetworkTier(authEp, networkTier)
-                if (regEp.isNotEmpty()) McpNetworkSecurityGuard.validateUrlForNetworkTier(regEp, networkTier)
-                if (pairEp.isNotEmpty()) McpNetworkSecurityGuard.validateUrlForNetworkTier(pairEp, networkTier)
+                // Enforce network tier isolation, HTTPS-only non-loopback & same-origin PIN rules (anti-SSRF/exfil!)
+                validateAdvertisedOAuthEndpoint(
+                    originUrl = authServerBaseUrl,
+                    candidateUrl = tokenEp,
+                    networkTier = networkTier,
+                    requireSameOrigin = false,
+                )
+                if (authEp.isNotEmpty()) {
+                    validateAdvertisedOAuthEndpoint(
+                        originUrl = authServerBaseUrl,
+                        candidateUrl = authEp,
+                        networkTier = networkTier,
+                        requireSameOrigin = false,
+                    )
+                }
+                if (regEp.isNotEmpty()) {
+                    validateAdvertisedOAuthEndpoint(
+                        originUrl = authServerBaseUrl,
+                        candidateUrl = regEp,
+                        networkTier = networkTier,
+                        requireSameOrigin = false,
+                    )
+                }
+                if (pairEp.isNotEmpty()) {
+                    validateAdvertisedOAuthEndpoint(
+                        originUrl = authServerBaseUrl,
+                        candidateUrl = pairEp,
+                        networkTier = networkTier,
+                        requireSameOrigin = true,
+                    )
+                }
 
                 return@withContext McpAuthServerMetadata(
                     issuer = issuer,
@@ -1188,6 +1264,7 @@ class McpOAuthPkceClient(
             "${asm.issuer.ifBlank { authServerUrl }.trimEnd('/')}/oauth/pair"
         }
         val directBundle = tryDirectJsonPairExchange(
+            originUrl = authServerUrl,
             pairEndpoint = directPairUrl,
             pin = cleanPin,
             clientName = clientName,
@@ -1269,6 +1346,7 @@ class McpOAuthPkceClient(
      * on `404`/`405`/`415` so legacy PKCE FormBody servers fall back cleanly.
      */
     private fun tryDirectJsonPairExchange(
+        originUrl: String,
         pairEndpoint: String,
         pin: String,
         clientName: String,
@@ -1278,7 +1356,12 @@ class McpOAuthPkceClient(
         networkTier: McpNetworkTier,
     ): McpOAuthTokenBundle? {
         if (pairEndpoint.isBlank()) return null
-        McpNetworkSecurityGuard.validateUrlForNetworkTier(pairEndpoint, networkTier)
+        validateAdvertisedOAuthEndpoint(
+            originUrl = originUrl,
+            candidateUrl = pairEndpoint,
+            networkTier = networkTier,
+            requireSameOrigin = true,
+        )
         val bodyJson = JSONObject().apply {
             put("pin", pin)
             put("client_name", clientName.ifBlank { "Harmony Android" })
@@ -1322,7 +1405,12 @@ class McpOAuthPkceClient(
         if (current.refreshToken.isBlank() || current.tokenEndpoint.isBlank()) {
             throw IOException("Cannot refresh OAuth token: missing refresh_token or token_endpoint")
         }
-        McpNetworkSecurityGuard.validateUrlForNetworkTier(current.tokenEndpoint, networkTier)
+        validateAdvertisedOAuthEndpoint(
+            originUrl = current.tokenEndpoint,
+            candidateUrl = current.tokenEndpoint,
+            networkTier = networkTier,
+            requireSameOrigin = false,
+        )
         val form = FormBody.Builder()
             .add("grant_type", "refresh_token")
             .add("refresh_token", current.refreshToken)
@@ -1371,7 +1459,10 @@ class McpOAuthPkceClient(
             }
             val raw = readBoundedBody(r)
             if (!r.isSuccessful) {
-                throw IOException("OAuth token refresh failed (HTTP ${r.code}): ${raw.take(240)}")
+                throw McpProtocolException(
+                    message = "OAuth token refresh failed (HTTP ${r.code}): ${raw.take(240)}",
+                    httpStatus = r.code,
+                )
             }
             parseTokenResponse(
                 rawBody = raw,
@@ -1380,6 +1471,64 @@ class McpOAuthPkceClient(
                 fallbackRefreshToken = current.refreshToken,
             )
         }
+    }
+
+    /**
+     * Refreshes an OAuth 2.1 token bundle with seamless LAN↔Tailscale roaming failover:
+     * tries [current.tokenEndpoint] first; ONLY on transient reachability errors (never on HTTP
+     * `400`/`401`/`403`/`429` or TLS TOFU mismatch, so rotating refresh tokens are never burned
+     * across hosts), sequentially attempts `<base>/oauth/token` derived from [candidateEndpointUrls]
+     * and returns the updated [McpOAuthTokenBundle] carrying the reachable `tokenEndpoint`.
+     */
+    suspend fun refreshAccessTokenWithFallback(
+        current: McpOAuthTokenBundle,
+        candidateEndpointUrls: List<String>,
+    ): McpOAuthTokenBundle {
+        val tried = LinkedHashSet<String>()
+        val initialEndpoint = current.tokenEndpoint.trim()
+        if (initialEndpoint.isNotEmpty()) {
+            tried += initialEndpoint.trimEnd('/').lowercase(Locale.ROOT)
+        }
+        val firstError: Throwable = try {
+            return refreshAccessToken(current)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            if (McpEndpointRoamer.isDefinitivePairingHostError(t) ||
+                McpEndpointRoamer.isDefinitiveAbortError(t) ||
+                !McpEndpointRoamer.isTransientReachabilityFailure(t)
+            ) {
+                throw t
+            }
+            t
+        }
+
+        val tokenPath = initialEndpoint.toHttpUrlOrNull()?.encodedPath
+            ?.takeIf { it.isNotBlank() && it != "/" }
+            ?: "/oauth/token"
+
+        var lastErr: Throwable = firstError
+        for (rawCandidate in candidateEndpointUrls) {
+            val cleanCand = rawCandidate.trim()
+            if (cleanCand.isEmpty()) continue
+            if (McpPolicyFirewall.validateEndpointUrl(cleanCand) != null) continue
+            val altTokenUrl = "${McpPcControlClient.deriveControlBaseUrl(cleanCand)}$tokenPath"
+            val normKey = altTokenUrl.trimEnd('/').lowercase(Locale.ROOT)
+            if (!tried.add(normKey)) continue
+            try {
+                return refreshAccessToken(current.copy(tokenEndpoint = altTokenUrl))
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (McpEndpointRoamer.isDefinitivePairingHostError(t) ||
+                    McpEndpointRoamer.isDefinitiveAbortError(t)
+                ) {
+                    throw t
+                }
+                lastErr = t
+            }
+        }
+        throw lastErr
     }
 
     private fun requestAuthorizationCodeWithPin(
@@ -1879,10 +2028,12 @@ class McpTofuTlsPinStore(
     companion object {
         private const val PIN_KEY_PREFIX = "tls_tofu_pin_"
         private val HEX_64_RE = Regex("^[0-9a-f]{64}$")
+        private val BASE64URL_SHA256_RE = Regex("^[A-Za-z0-9_-]{43}={0,2}$")
 
         fun normalizeSha256Hex(raw: String?): String? {
             if (raw.isNullOrBlank()) return null
-            val cleaned = raw.trim()
+            val trimmed = raw.trim()
+            val cleaned = trimmed
                 .lowercase(Locale.ROOT)
                 .removePrefix("sha256:")
                 .removePrefix("sha-256:")
@@ -1890,7 +2041,18 @@ class McpTofuTlsPinStore(
                 .replace(":", "")
                 .replace(" ", "")
                 .replace("-", "")
-            return cleaned.takeIf { HEX_64_RE.matches(it) }
+            if (HEX_64_RE.matches(cleaned)) return cleaned
+            // Backward-compatible Base64URL 32-byte SHA-256 decoding (harmony_mcp `fp=` format)
+            val b64Candidate = when {
+                trimmed.startsWith("sha256:", ignoreCase = true) -> trimmed.substring(7).trim()
+                trimmed.startsWith("sha-256:", ignoreCase = true) -> trimmed.substring(8).trim()
+                trimmed.startsWith("sha256_", ignoreCase = true) -> trimmed.substring(7).trim()
+                else -> trimmed
+            }
+            if (!BASE64URL_SHA256_RE.matches(b64Candidate)) return null
+            val decoded = runCatching { Base64.getUrlDecoder().decode(b64Candidate) }.getOrNull() ?: return null
+            if (decoded.size != 32) return null
+            return decoded.joinToString("") { String.format(Locale.ROOT, "%02x", it.toInt() and 0xFF) }
         }
 
         fun normalizeHostPort(host: String, port: Int): String =

@@ -94,20 +94,35 @@ fi
 
 if [[ "${SKIP_SHA:-0}" != "1" && -f "$REPO_ROOT/scripts/verify_packaged_apk_elf.py" ]]; then
   READELF_BIN="$(ls -1d "$SDK_DIR"/ndk/*/toolchains/llvm/prebuilt/*/bin/llvm-readelf 2>/dev/null | sort -V | tail -n 1 || true)"
-  ELF_ARGS=(--manifest "$REPO_ROOT/ENGINE_VERSION.json")
+  ELF_ARGS=(--manifest "$REPO_ROOT/ENGINE_VERSION.json" --enforce-v5-purge)
   if [[ "$CPU_UI_ONLY" == "1" || "$DEBUG_ONLY" == "1" ]]; then
     ELF_ARGS+=(--allow-missing-required)
   fi
   if [[ -n "$READELF_BIN" && -x "$READELF_BIN" ]]; then
     ELF_ARGS+=(--readelf "$READELF_BIN")
   fi
-  if [[ -d "$REPO_ROOT/app/build/intermediates/stripped_native_libs" ]]; then
-    ELF_ARGS+=(--cmake-lib-dir "$REPO_ROOT/app/build/intermediates/stripped_native_libs")
-  fi
   mapfile -t PKG_LIST < <(find "$REPO_ROOT/app/build/outputs/apk" "$REPO_ROOT/app/build/outputs/bundle" \( -name '*.apk' -o -name '*.aab' \) ! -name '*-androidTest.apk' 2>/dev/null | sort)
   if [[ "${#PKG_LIST[@]}" -gt 0 ]]; then
     echo "[build_apk] Running full-APK/AAB 16 KB ELF, DT_NEEDED & SHA-256 gate across ${#PKG_LIST[@]} artifact(s)..."
-    python3 -B "$REPO_ROOT/scripts/verify_packaged_apk_elf.py" "${ELF_ARGS[@]}" "${PKG_LIST[@]}"
+    for pkg in "${PKG_LIST[@]}"; do
+      PKG_ELF_ARGS=("${ELF_ARGS[@]}")
+      REL_PKG="${pkg#"$REPO_ROOT/app/build/outputs/"}"
+      VARIANT_NAME=""
+      if [[ "$REL_PKG" == apk/*/*/* ]]; then
+        FLAVOR="${REL_PKG#apk/}"; FLAVOR="${FLAVOR%%/*}"
+        BTYPE="${REL_PKG#apk/"$FLAVOR"/}"; BTYPE="${BTYPE%%/*}"
+        VARIANT_NAME="${FLAVOR}${BTYPE^}"
+      elif [[ "$REL_PKG" == bundle/*/* ]]; then
+        VARIANT_NAME="${REL_PKG#bundle/}"; VARIANT_NAME="${VARIANT_NAME%%/*}"
+      fi
+      if [[ -n "$VARIANT_NAME" && -d "$REPO_ROOT/app/build/intermediates/stripped_native_libs/$VARIANT_NAME" ]]; then
+        PKG_ELF_ARGS+=(--cmake-lib-dir "$REPO_ROOT/app/build/intermediates/stripped_native_libs/$VARIANT_NAME")
+      else
+        echo "[build_apk] ERROR: Missing per-variant stripped_native_libs dir for $pkg (resolved variant='$VARIANT_NAME')" >&2
+        exit 1
+      fi
+      python3 -B "$REPO_ROOT/scripts/verify_packaged_apk_elf.py" "${PKG_ELF_ARGS[@]}" "$pkg"
+    done
   fi
 fi
 

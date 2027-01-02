@@ -35,11 +35,68 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+
+internal data class PendingOAuthPkceSession(
+    val authorizationEndpoint: String,
+    val clientIdUrl: String,
+    val codeVerifier: String,
+    val stateNonce: String,
+    val resource: String,
+    val redirectUri: String,
+    val createdAtMs: Long,
+)
 
 /**
  * Streamable-HTTP MCP client store, OAuth PKCE/PIN pairing, LAN mDNS discovery, PC-control supervisor, and tool approvals.
  */
 internal class HarmonyMcpClientController(private val vm: HarmonyViewModel) {
+
+    private val pendingOAuthPkceSessions = ConcurrentHashMap<String, PendingOAuthPkceSession>()
+
+    internal fun recordPendingOAuthPkceSession(
+        session: PendingOAuthPkceSession,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        pruneExpiredOAuthSessions(nowMs)
+        while (pendingOAuthPkceSessions.size >= MAX_PENDING_OAUTH_SESSIONS) {
+            val oldestKey = pendingOAuthPkceSessions.entries.minByOrNull { it.value.createdAtMs }?.key ?: break
+            pendingOAuthPkceSessions.remove(oldestKey)
+        }
+        pendingOAuthPkceSessions[session.stateNonce] = session
+    }
+
+    internal fun consumePendingOAuthPkceSession(
+        returnedState: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): PendingOAuthPkceSession? {
+        pruneExpiredOAuthSessions(nowMs)
+        val cleanState = returnedState.trim()
+        if (cleanState.isEmpty()) return null
+        val targetBytes = cleanState.toByteArray(Charsets.UTF_8)
+        val matchedKey = pendingOAuthPkceSessions.keys.firstOrNull { key ->
+            MessageDigest.isEqual(key.toByteArray(Charsets.UTF_8), targetBytes)
+        } ?: return null
+        val session = pendingOAuthPkceSessions.remove(matchedKey) ?: return null
+        if (nowMs - session.createdAtMs > PENDING_OAUTH_SESSION_TTL_MS) return null
+        return session
+    }
+
+    private fun pruneExpiredOAuthSessions(nowMs: Long) {
+        val it = pendingOAuthPkceSessions.entries.iterator()
+        while (it.hasNext()) {
+            val entry = it.next()
+            if (nowMs - entry.value.createdAtMs > PENDING_OAUTH_SESSION_TTL_MS) {
+                it.remove()
+            }
+        }
+    }
+
+    companion object {
+        internal const val MAX_PENDING_OAUTH_SESSIONS = 8
+        internal const val PENDING_OAUTH_SESSION_TTL_MS = 10 * 60_000L
+    }
 
     internal fun addMcpDevicePreset(
         kind: McpDevicePresetKind,
@@ -292,19 +349,28 @@ internal class HarmonyMcpClientController(private val vm: HarmonyViewModel) {
     internal fun addDiscoveredLanMcpService(svc: DiscoveredMcpLanService): McpServerConfig {
         return with(vm) {
             val id = McpServerStore.sanitizeServerId(svc.handle)
+            val existing = mcpServerStore.getServer(id)
             val fallbackUrls = McpServerConfig.sanitizeFallbackUrls(
                 primaryEndpointUrl = svc.endpointUrl,
-                candidates = listOfNotNull(svc.tailscaleUrl.takeIf { it.isNotBlank() }),
+                candidates = listOfNotNull(svc.tailscaleUrl.takeIf { it.isNotBlank() }) +
+                    existing?.fallbackEndpointUrls.orEmpty(),
             )
             val cfg = McpServerConfig(
                 id = id,
                 handle = svc.handle,
                 name = svc.displayName,
                 endpointUrl = svc.endpointUrl,
-                enabled = true,
-                presetKind = McpServerConfig.PRESET_GEMINI_PC_MCP,
-                authMode = McpAuthMode.OAUTH_PKCE_PIN,
-                policyProfile = McpPolicyProfile.BALANCED,
+                enabled = existing?.enabled ?: true,
+                presetKind = existing?.presetKind ?: McpServerConfig.PRESET_GEMINI_PC_MCP,
+                authMode = existing?.authMode ?: McpAuthMode.OAUTH_PKCE_PIN,
+                policyProfile = existing?.policyProfile ?: McpPolicyProfile.BALANCED,
+                alwaysAllowedTools = existing?.alwaysAllowedTools ?: emptySet(),
+                discoveredTools = existing?.discoveredTools ?: emptyList(),
+                pinnedToolHashes = existing?.pinnedToolHashes ?: emptyMap(),
+                quarantinedTools = existing?.quarantinedTools ?: emptySet(),
+                customHeaderKeys = existing?.customHeaderKeys ?: emptySet(),
+                lastConnectedAtMs = existing?.lastConnectedAtMs ?: 0L,
+                poisonedOnDiscovery = existing?.poisonedOnDiscovery ?: false,
                 fallbackEndpointUrls = fallbackUrls,
                 discoveredServiceName = svc.serviceName,
             )
@@ -416,8 +482,18 @@ internal class HarmonyMcpClientController(private val vm: HarmonyViewModel) {
     ) {
         with(vm) {
             val currentlyPaused = _ui.value.pcControlStates[serverId]?.paused == true
-            val action = if (currentlyPaused) McpPcControlClient.ACTION_RESUME else McpPcControlClient.ACTION_PAUSE
-            dispatchPcControlAction(serverId, action, onResult)
+            if (currentlyPaused) {
+                // harmony_mcp intentionally blocks remote resume (HTTP 403) so Bearer clients can
+                // never disarm the host Emergency Kill-Switch; instruct user to resume locally.
+                val msg = if (resolveIsArabic(_ui.value.appLanguage)) {
+                    "مفتاح الإيقاف نشط على الحاسوب — استأنف من شريط مهام الحاسوب أو لوحة /ui المحلية."
+                } else {
+                    "Host kill-switch is paused — resume from the PC tray or local /ui dashboard."
+                }
+                onResult(false, msg)
+                return
+            }
+            dispatchPcControlAction(serverId, McpPcControlClient.ACTION_PAUSE, onResult)
         }
     }
 
@@ -712,6 +788,7 @@ internal class HarmonyMcpClientController(private val vm: HarmonyViewModel) {
             if (!cimd.isValid()) return false
             val pkce = McpOAuthPkceClient.generatePkcePair()
             val stateNonce = McpOAuthPkceClient.generateStateNonce()
+            val redirectUri = cimd.redirectUris.firstOrNull().orEmpty().ifBlank { McpCimdClientMetadata.DEFAULT_APP_REDIRECT_URI }
             val url = runCatching {
                 cimd.buildAuthorizationUrl(
                     authorizationEndpoint = authorizationEndpoint,
@@ -719,9 +796,25 @@ internal class HarmonyMcpClientController(private val vm: HarmonyViewModel) {
                     stateNonce = stateNonce,
                     resource = resource,
                     scope = scope,
+                    redirectUri = redirectUri,
                 )
             }.getOrNull() ?: return false
-            return McpCustomTabsLauncher.launch(appContext, url)
+            recordPendingOAuthPkceSession(
+                PendingOAuthPkceSession(
+                    authorizationEndpoint = authorizationEndpoint.trim(),
+                    clientIdUrl = cimdClientIdUrl.trim(),
+                    codeVerifier = pkce.codeVerifier,
+                    stateNonce = stateNonce,
+                    resource = resource.trim(),
+                    redirectUri = redirectUri,
+                    createdAtMs = System.currentTimeMillis(),
+                ),
+            )
+            val launched = McpCustomTabsLauncher.launch(appContext, url)
+            if (!launched) {
+                pendingOAuthPkceSessions.remove(stateNonce)
+            }
+            return launched
         }
     }
 

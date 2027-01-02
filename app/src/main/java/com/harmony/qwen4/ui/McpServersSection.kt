@@ -1157,17 +1157,18 @@ private fun McpServerEntryCard(
                             }
                             OutlinedButton(
                                 onClick = onTogglePcPause,
+                                enabled = !isPaused,
                                 shape = RoundedCornerShape(10.dp),
                             ) {
                                 Icon(
-                                    imageVector = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                                    imageVector = Icons.Default.Pause,
                                     contentDescription = null,
                                     modifier = Modifier.size(15.dp),
                                 )
                                 Spacer(Modifier.width(4.dp))
                                 Text(
                                     if (isPaused) {
-                                        if (isArabic) "استئناف" else "Resume"
+                                        if (isArabic) "متوقف (من الحاسوب)" else "Paused (Host)"
                                     } else {
                                         if (isArabic) "إيقاف مؤقت" else "Pause"
                                     },
@@ -1175,6 +1176,19 @@ private fun McpServerEntryCard(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
+                        }
+                        if (isPaused) {
+                            Text(
+                                text = if (isArabic) {
+                                    "مفتاح الإيقاف نشط — استأنف التشغيل من شريط مهام الحاسوب أو لوحة /ui المحلية."
+                                } else {
+                                    "Host kill-switch active — resume from the PC tray or local /ui dashboard."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                         Button(
                             onClick = onEmergencyStop,
