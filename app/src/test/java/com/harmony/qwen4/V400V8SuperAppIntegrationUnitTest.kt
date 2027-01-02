@@ -550,8 +550,8 @@ class V400V8SuperAppIntegrationUnitTest {
     @Test
     fun v400ReleaseVersionNoticeAttributionsAndBilingualStringsAreComplete() {
         val gradle = resolveAppFile("build.gradle.kts").readText()
-        assertTrue("app/build.gradle.kts must set versionCode = 23", gradle.contains("versionCode = 23"))
-        assertTrue("app/build.gradle.kts must set versionName = \"4.2.2\"", gradle.contains("versionName = \"4.2.2\""))
+        assertTrue("app/build.gradle.kts must set versionCode = 24", gradle.contains("versionCode = 24"))
+        assertTrue("app/build.gradle.kts must set versionName = \"5.0.0\"", gradle.contains("versionName = \"5.0.0\""))
 
         val notice = resolveRepoFile("NOTICE").readText(Charsets.UTF_8)
         for (requiredNotice in listOf(

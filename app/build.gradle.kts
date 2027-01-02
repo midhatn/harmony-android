@@ -635,8 +635,8 @@ android {
         applicationId = "com.harmony.qwen4"
         minSdk = 31
         targetSdk = 36
-        versionCode = 23
-        versionName = "4.2.2"
+        versionCode = 24
+        versionName = "5.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -658,7 +658,7 @@ android {
         buildConfigField(
             "String",
             "HF_BASE_URL",
-            "\"https://huggingface.co/MidhatN/Harmony-v4/resolve/main/\"",
+            "\"https://huggingface.co/MidhatN/Harmony-v5/resolve/main/\"",
         )
     }
 

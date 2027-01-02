@@ -50,7 +50,7 @@ import com.harmony.qwen4.ui.HarmonyViewModel.Companion.isAudioPackFilename
 internal class HarmonyDownloadStorageController(private val vm: HarmonyViewModel) {
 
     @Volatile
-    private var activeV5CorePackSpec: HarmonyCorePackSpec? = null
+    private var activeV5CorePackSpec: HarmonyCorePackSpec? = HarmonyPackCatalog.V50_CORE_PACK
 
     private fun resolveEffectiveCorePackSpec(): HarmonyCorePackSpec =
         activeV5CorePackSpec?.takeIf { it.isLiveDownloadable } ?: HarmonyPackCatalog.CORE_PACK

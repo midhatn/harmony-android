@@ -301,6 +301,11 @@ object ModelCatalog {
     const val V50_EXPERT_FREQ_SIZE_BYTES = 123_136L
     const val V50_EXPERT_FREQ_SHA256 = "9fd9b0c35e5e13e91fb6229249e52d46428aca3ecf8a849f805b4de40d8e760e"
 
+    const val V50_DFLASH2_FILENAME = "dflash2_harmony_v50_ar_w4q8.q4d"
+    const val V50_DFLASH2_RELPATH = "core/dflash2_harmony_v50_ar_w4q8.q4d"
+    const val V50_DFLASH2_SIZE_BYTES = 275_714_048L
+    const val V50_DFLASH2_SHA256 = "3f678913a7f31d29aa7469317a0c476d1f11ff93cc839b17fd9b9d598eece6a7"
+
     const val V50_LM_HEAD_OVERLAY_FILENAME = "lm_head_2bit_fwht128_v50.q4sc"
     const val V50_LM_HEAD_OVERLAY_RELPATH = "core/lm_head_2bit_fwht128_v50.q4sc"
     const val V50_LM_HEAD_OVERLAY_SIZE_BYTES = 127_636_480L
@@ -393,6 +398,22 @@ object ModelCatalog {
             V8_PLE_WARMSEED_SIZE_BYTES +
             V8_QURAN_DB_SIZE_BYTES +
             V8_FRSPEC_VOCAB_SIZE_BYTES
+
+    const val V50_CORE_TOTAL_BYTES: Long =
+        V50_TRUNK_SIZE_BYTES +
+            V50_EXPERT_PERM_SIZE_BYTES +
+            V50_EXPERT_FREQ_SIZE_BYTES +
+            TOKENIZER_SIZE_BYTES +
+            ENGRAM_Q4_SIZE_BYTES +
+            V50_DFLASH2_SIZE_BYTES +
+            V50_LM_HEAD_OVERLAY_SIZE_BYTES +
+            V50_LM_HEAD_COMPANION_SIZE_BYTES +
+            V50_ACE_GSP_SIZE_BYTES +
+            VISION_SIZE_BYTES +
+            OCR_WARAQA_TURATH_H96_SIZE_BYTES +
+            V8_PLE_WARMSEED_SIZE_BYTES +
+            V8_QURAN_DB_SIZE_BYTES +
+            V50_FRSPEC_VOCAB_SIZE_BYTES
 
     fun formatApproxGib(bytes: Long): String {
         val gib = bytes.coerceAtLeast(0L) / (1024.0 * 1024.0 * 1024.0)
@@ -537,6 +558,7 @@ object ModelCatalog {
             ?: File(baseDir, ENGRAM_Q4_FILENAME).absolutePath
 
         val dflashCandidates = listOf(
+            V50_DFLASH2_FILENAME,
             V8_DFLASH2_FILENAME,
             V7_DFLASH2_FILENAME,
             V6B_DFLASH2_FILENAME,

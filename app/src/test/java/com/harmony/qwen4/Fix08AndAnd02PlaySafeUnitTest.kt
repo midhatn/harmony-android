@@ -174,12 +174,12 @@ class Fix08AndAnd02PlaySafeUnitTest {
         assertTrue(Modifier.isStatic(mInitEx.modifiers) && Modifier.isNative(mInitEx.modifiers))
         assertEquals(Long::class.javaPrimitiveType, mInitEx.returnType)
 
-        // Always verify pinned v4.2.2 (80d322e) libharmony_ocr_engine.so entry in git-tracked assets/ENGINE_VERSION.json
+        // Always verify pinned v5.0.0 (36deff0) libharmony_ocr_engine.so entry in git-tracked assets/ENGINE_VERSION.json
         val evJson = org.json.JSONObject(resolveAppFile("src/main/assets/ENGINE_VERSION.json").readText())
         val ocrArt = evJson.getJSONObject("artifacts").getJSONObject("ocr_jni_arm64")
-        assertEquals(716_528L, ocrArt.getLong("size_bytes"))
+        assertEquals(426_808L, ocrArt.getLong("size_bytes"))
         assertEquals(
-            "e78ac6a04c69f8f015aa7bd9aba888898207dcc6c9b3d68fccb494252dbc2db6",
+            "60c20075816a23e945481d248239f09ac2d7befd3daa1f875b4832550e67dcbe",
             ocrArt.getString("sha256"),
         )
 
@@ -187,9 +187,9 @@ class Fix08AndAnd02PlaySafeUnitTest {
         // verify the exact staged libharmony_ocr_engine.so SHA-256 & 16 KB ELF64 PT_LOAD alignment.
         val soFile = resolveOptionalAppFile("src/main/jniLibs/arm64-v8a/libharmony_ocr_engine.so")
         if (soFile != null && soFile.isFile) {
-            assertEquals(716_528L, soFile.length())
+            assertEquals(426_808L, soFile.length())
             assertEquals(
-                "e78ac6a04c69f8f015aa7bd9aba888898207dcc6c9b3d68fccb494252dbc2db6",
+                "60c20075816a23e945481d248239f09ac2d7befd3daa1f875b4832550e67dcbe",
                 sha256Hex(soFile),
             )
             val bytes = soFile.readBytes()
