@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.harmony.qwen4.ui
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.http.SslError
 import android.os.Build
@@ -17,6 +19,8 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import java.io.ByteArrayInputStream
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
@@ -25,6 +29,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -38,15 +43,20 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.PlayArrow
@@ -69,6 +79,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -78,8 +89,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -90,25 +104,49 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.harmony.qwen4.agent.LiveBrowserActionResult
 import com.harmony.qwen4.agent.LiveBrowserCuaController
 import com.harmony.qwen4.agent.LiveBrowserCuaMode
 import com.harmony.qwen4.agent.LiveBrowserCuaPhase
+import com.harmony.qwen4.agent.LiveBrowserCuaVoiceController
 import com.harmony.qwen4.agent.LiveBrowserElementInfo
+import com.harmony.qwen4.agent.LiveBrowserNarrationSpeaker
 import com.harmony.qwen4.agent.LiveBrowserPageDriver
 import com.harmony.qwen4.agent.LiveBrowserPageState
 import com.harmony.qwen4.agent.LiveBrowserUrlPolicy
+import com.harmony.qwen4.agent.LiveBrowserVoiceCaptureSink
+import com.harmony.qwen4.agent.LiveBrowserVoicePhase
 import com.harmony.qwen4.agent.Norm1000Box
 import com.harmony.qwen4.agent.WebViewCuaSecurity
+import com.harmony.qwen4.data.AndroidFullDuplexAudioDriver
+import com.harmony.qwen4.data.AppLanguage
+import com.harmony.qwen4.data.AsrHotwordPolicy
+import com.harmony.qwen4.data.FullDuplexState
+import com.harmony.qwen4.data.FullDuplexTurnCallbacks
+import com.harmony.qwen4.data.FullDuplexVoiceSession
+import com.harmony.qwen4.data.OfflineTtsController
+import com.harmony.qwen4.data.WebSearchProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -205,6 +243,7 @@ class AndroidVisibleWebViewDriver(
     private val onLocationChanged: (url: String, title: String?) -> Unit,
     private val onBlockedUrl: (String) -> Unit,
     private val onRenderCrash: () -> Unit,
+    private val allowedSearxngBaseUrl: String? = null,
 ) : LiveBrowserPageDriver {
 
     val jsBridge: LiveBrowserCuaJsBridge = LiveBrowserCuaJsBridge()
@@ -277,7 +316,7 @@ class AndroidVisibleWebViewDriver(
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val targetUrl = request?.url?.toString()?.trim().orEmpty()
                 if (targetUrl.isEmpty()) return true
-                if (!LiveBrowserUrlPolicy.isAllowedMainFrameUrl(targetUrl)) {
+                if (!LiveBrowserUrlPolicy.isAllowedMainFrameUrl(targetUrl, allowedSearxngBaseUrl)) {
                     onBlockedUrl(targetUrl)
                     return true
                 }
@@ -291,9 +330,9 @@ class AndroidVisibleWebViewDriver(
                 val reqUrl = request?.url?.toString()?.trim().orEmpty()
                 if (reqUrl.isEmpty()) return super.shouldInterceptRequest(view, request)
                 val allowed = if (request?.isForMainFrame == true) {
-                    LiveBrowserUrlPolicy.isAllowedMainFrameUrl(reqUrl)
+                    LiveBrowserUrlPolicy.isAllowedMainFrameUrl(reqUrl, allowedSearxngBaseUrl)
                 } else {
-                    LiveBrowserUrlPolicy.isAllowedSubresourceUrl(reqUrl)
+                    LiveBrowserUrlPolicy.isAllowedSubresourceUrl(reqUrl, allowedSearxngBaseUrl)
                 }
                 if (!allowed) {
                     return WebResourceResponse(
@@ -407,7 +446,7 @@ class AndroidVisibleWebViewDriver(
     }
 
     override suspend fun navigate(url: String): LiveBrowserActionResult {
-        if (!LiveBrowserUrlPolicy.isAllowedMainFrameUrl(url)) {
+        if (!LiveBrowserUrlPolicy.isAllowedMainFrameUrl(url, allowedSearxngBaseUrl)) {
             onBlockedUrl(url)
             return LiveBrowserActionResult(success = false, message = "Blocked non-HTTPS or unsafe URL.")
         }
@@ -665,8 +704,261 @@ class AndroidVisibleWebViewDriver(
 }
 
 /**
+ * Android native offline `TextToSpeech` narration speaker strictly routed through
+ * [OfflineTtsController] so 100% Sacred Quran TTS bypass (`filterSacredQuranForSpeech`) and
+ * offline-only voice selection are guaranteed on every spoken step and final summary.
+ */
+private class AndroidOfflineTtsNarrationSpeaker(
+    context: Context,
+    private val speechRateProvider: () -> Float,
+) : LiveBrowserNarrationSpeaker {
+
+    private val onFinishedRef = AtomicReference<(() -> Unit)?>(null)
+    private val tts = OfflineTtsController(
+        context = context.applicationContext,
+        onStateChanged = {},
+        onAllSpoken = {
+            onFinishedRef.getAndSet(null)?.invoke()
+        },
+    )
+
+    override fun speak(utteranceKey: String, safeText: String, onFinished: () -> Unit) {
+        if (OfflineTtsController.prepareTextForSpeech(safeText).isBlank()) {
+            onFinished()
+            return
+        }
+        onFinishedRef.set(onFinished)
+        tts.setSpeechRate(speechRateProvider())
+        tts.speak(utteranceKey, safeText)
+    }
+
+    override fun stop() {
+        onFinishedRef.set(null)
+        tts.stop()
+    }
+
+    fun shutdown() {
+        onFinishedRef.set(null)
+        tts.shutdown()
+    }
+}
+
+/**
+ * Android hands-free voice capture sink backed by Harmony's already-shipped on-device
+ * `Cohere 2.0 Nano` (`OfflineAudioOrchestrator`), `Smart Turn v3.2` EOT, and hardware AEC
+ * (`AndroidFullDuplexAudioDriver` + `FullDuplexVoiceSession`). Uses zero new permissions
+ * (`RECORD_AUDIO` already in Play manifest) and releases `AudioRecord` + `.q4aud` handles cleanly
+ * off the Main thread on `stopListening()` / `ON_STOP` / `onDispose`.
+ */
+private class AndroidLiveBrowserVoiceCaptureSink(
+    private val context: Context,
+    private val vm: HarmonyViewModel,
+    private val isArabicProvider: () -> Boolean,
+) : LiveBrowserVoiceCaptureSink {
+
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val audioDriver = AndroidFullDuplexAudioDriver(context.applicationContext)
+    private val active = AtomicBoolean(false)
+    private val activeNarrationEpoch = AtomicLong(0L)
+    private val partialCbRef = AtomicReference<((String) -> Unit)?>(null)
+    private val finalCbRef = AtomicReference<((String, String) -> Unit)?>(null)
+    private val bargeInCbRef = AtomicReference<(() -> Unit)?>(null)
+
+    private var startupJob: Job? = null
+    private var vadCollectJob: Job? = null
+
+    private val fdSession = FullDuplexVoiceSession(
+        playbackSink = audioDriver,
+        audioHandleLease = vm.offlineAudioOrchestrator,
+        asrExecutor = { task ->
+            ioScope.launch { task() }
+        },
+        callbacks = object : FullDuplexTurnCallbacks {
+            override fun onBargeIn(newEpoch: Long, interruptedSnippet: String) {
+                activeNarrationEpoch.set(0L)
+                bargeInCbRef.get()?.invoke()
+            }
+
+            override fun onPartialUserTranscript(epoch: Long, partialText: String) {
+                if (active.get()) {
+                    partialCbRef.get()?.invoke(partialText)
+                }
+            }
+
+            override fun onUtteranceTranscribed(epoch: Long, transcript: String, language: String) {
+                if (!active.get()) return
+                val heardAr = language.equals("ar", ignoreCase = true) ||
+                    OfflineTtsController.containsArabicScript(transcript)
+                updateLangHint(heardAr)
+                finalCbRef.get()?.invoke(transcript, language)
+            }
+
+            override fun onFallbackToSystemTts(epoch: Long, clauseText: String) {
+                // CUA narration uses AndroidOfflineTtsNarrationSpeaker directly; unused here.
+            }
+        },
+    )
+
+    private fun updateLangHint(lastTurnWasArabic: Boolean) {
+        val hint = vm.offlineAudioOrchestrator.buildConfiguredAsrLangHint(
+            explicitLangHint = "auto",
+            isArabicUi = vm.ui.value.appLanguage == AppLanguage.ARABIC || isArabicProvider(),
+            lastTurnWasArabic = lastTurnWasArabic,
+            verbatim = false,
+            partialIntervalMs = AsrHotwordPolicy.DEFAULT_PARTIAL_INTERVAL_MS,
+        )
+        fdSession.setLanguageHint(hint)
+    }
+
+    override fun startListening(
+        onPartial: (String) -> Unit,
+        onFinal: (transcript: String, language: String) -> Unit,
+        onVadLevel: (Float) -> Unit,
+        onBargeIn: () -> Unit,
+        onError: (String) -> Unit,
+    ): Boolean {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!granted) return false
+        if (!active.compareAndSet(false, true)) return true
+
+        partialCbRef.set(onPartial)
+        finalCbRef.set(onFinal)
+        bargeInCbRef.set(onBargeIn)
+        updateLangHint(isArabicProvider())
+        val mediaFriendly = vm.ui.value.mediaFriendlyMicMode
+        fdSession.setMediaFriendlyMicMode(mediaFriendly)
+
+        startupJob?.cancel()
+        vadCollectJob?.cancel()
+        startupJob = ioScope.launch {
+            try {
+                // Ensure LiveVoiceDialog's AudioRecord is fully released before acquiring mic HAL.
+                vm.stopFullDuplexLiveVoice()
+                runCatching { vm.fullDuplexDriver.stopAndRelease() }
+                if (!active.get()) return@launch
+
+                val started = audioDriver.startForegroundCapture(
+                    mediaFriendlyMode = mediaFriendly,
+                    onCaptureError = { code ->
+                        if (active.get()) {
+                            onError("Mic capture interrupted ($code)")
+                        }
+                    },
+                ) { frame ->
+                    if (active.get()) {
+                        fdSession.processMicFrame(frame, FullDuplexVoiceSession.CAPTURE_SAMPLE_RATE)
+                    }
+                }
+                if (!started || !active.get()) {
+                    runCatching { audioDriver.stopAndRelease() }
+                    if (active.compareAndSet(true, false)) {
+                        onError("Could not start microphone capture")
+                    }
+                    return@launch
+                }
+
+                fdSession.startFullDuplex(
+                    aecActive = audioDriver.isAecEnabled,
+                    noiseSuppressorActive = audioDriver.isNoiseSuppressorEnabled,
+                    playbackSampleRateHz = audioDriver.activeSampleRateHz,
+                    isHeadsetRoute = audioDriver.isHeadsetRoute,
+                )
+
+                // Warm Cohere 2.0 Nano ASR + Smart Turn v3.2 handles off-main so first utterance is crisp.
+                runCatching { vm.offlineAudioOrchestrator.getOrOpenAsrOnlySessionHandle() }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                runCatching { audioDriver.stopAndRelease() }
+                if (active.compareAndSet(true, false)) {
+                    onError(t.message?.take(80) ?: "Voice startup error")
+                }
+            }
+        }
+
+        vadCollectJob = ioScope.launch {
+            try {
+                fdSession.snapshot.collect { snap ->
+                    if (active.get()) {
+                        onVadLevel(snap.vadProbability)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            }
+        }
+        return true
+    }
+
+    override fun notifyNarrationSpeaking(speaking: Boolean) {
+        if (!active.get()) return
+        if (speaking) {
+            // Raises VAD barge-in threshold to 0.72f + two-stage reversible barge-in so TTS output
+            // does not loop back into ASR while genuine spoken "Stop"/"Pause" still barges in cleanly.
+            activeNarrationEpoch.set(fdSession.beginAssistantTurn())
+        } else {
+            val snapState = fdSession.snapshot.value.state
+            val prevEp = activeNarrationEpoch.getAndSet(0L)
+            if (snapState == FullDuplexState.THINKING_AND_SPEAKING) {
+                val ep = if (prevEp != 0L) prevEp else fdSession.currentEpoch
+                fdSession.onAssistantStreamDone(ep)
+            } else if (snapState == FullDuplexState.TRANSCRIBING) {
+                val ep = fdSession.beginAssistantTurn()
+                fdSession.onAssistantStreamDone(ep)
+            }
+        }
+    }
+
+    override fun stopListening() {
+        active.set(false)
+        activeNarrationEpoch.set(0L)
+        partialCbRef.set(null)
+        finalCbRef.set(null)
+        bargeInCbRef.set(null)
+        startupJob?.cancel()
+        startupJob = null
+        vadCollectJob?.cancel()
+        vadCollectJob = null
+        fdSession.stop()
+        ioScope.launch {
+            runCatching { audioDriver.stopAndRelease() }
+            if (!vm.ui.value.isLiveVoiceActive) {
+                runCatching { vm.offlineAudioOrchestrator.releaseNativeSession() }
+            }
+        }
+    }
+
+    fun shutdownScope() {
+        active.set(false)
+        activeNarrationEpoch.set(0L)
+        partialCbRef.set(null)
+        finalCbRef.set(null)
+        bargeInCbRef.set(null)
+        startupJob?.cancel()
+        startupJob = null
+        vadCollectJob?.cancel()
+        vadCollectJob = null
+        fdSession.stop()
+        ioScope.launch {
+            try {
+                runCatching { audioDriver.stopAndRelease() }
+                if (!vm.ui.value.isLiveVoiceActive) {
+                    runCatching { vm.offlineAudioOrchestrator.releaseNativeSession() }
+                }
+            } finally {
+                ioScope.cancel()
+            }
+        }
+    }
+}
+
+/**
  * Full-screen visible In-App Browser CUA Dialog powered by Harmony's local `Qwen4-35B` engine
- * and bundled `@page-agent/page-controller` (`MIT`).
+ * and bundled `@page-agent/page-controller` (`MIT`), with optional hands-free on-device voice
+ * steering (`Cohere 2.0 Nano` + `Smart Turn v3.2`) and bilingual `OfflineTtsController` narration.
  *
  * Uses a full-screen [Dialog] (`usePlatformDefaultWidth = false`) rather than a swipe-dismissible
  * bottom sheet so vertical touch scrolling inside the live [WebView] never conflicts with sheet drag.
@@ -677,17 +969,37 @@ fun LiveBrowserCuaDialog(
     vm: HarmonyViewModel,
     onToast: (String) -> Unit,
     onDismiss: () -> Unit,
+    autoStartVoice: Boolean = false,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val strings = LocalAppStrings.current
     val isArabic = strings.isArabic
     val scope = rememberCoroutineScope()
+    val vmState by vm.ui.collectAsState()
+
+    val dismissImeKeyboard: () -> Unit = {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+    }
+
+    val searchProvider = vmState.webSearchProvider
+    val searxngUrl = vmState.searxngUrl
+    val allowedSearxngBase = remember(searchProvider, searxngUrl) {
+        if (searchProvider == WebSearchProvider.SEARXNG) {
+            LiveBrowserUrlPolicy.normalizeSearxngBaseUrl(searxngUrl)
+        } else {
+            null
+        }
+    }
 
     var goalInput by remember { mutableStateOf(initialGoal.trim()) }
     var loadProgress by remember { mutableIntStateOf(0) }
     val controllerRef = remember { AtomicReference<LiveBrowserCuaController?>(null) }
 
-    val driver = remember(context) {
+    val driver = remember(context, allowedSearxngBase) {
         AndroidVisibleWebViewDriver(
             context = context,
             onProgressChanged = { loadProgress = it },
@@ -713,22 +1025,135 @@ fun LiveBrowserCuaDialog(
                     },
                 )
             },
+            allowedSearxngBaseUrl = allowedSearxngBase,
         )
     }
 
-    val controller = remember(driver) {
+    val controller = remember(driver, searchProvider, searxngUrl, isArabic) {
         LiveBrowserCuaController(
             scope = scope,
             driver = driver,
             completeLlm = { messages -> vm.runLiveBrowserCuaCompletion(messages) },
             maxSteps = LiveBrowserCuaController.DEFAULT_MAX_STEPS,
+            searchProvider = searchProvider,
+            searxngUrl = searxngUrl,
+            preferArabic = isArabic,
         ).also { controllerRef.set(it) }
     }
 
-    val uiState by controller.state.collectAsState()
+    val narrationSpeaker = remember(context) {
+        AndroidOfflineTtsNarrationSpeaker(
+            context = context,
+            speechRateProvider = { vm.ui.value.ttsSpeechRate },
+        )
+    }
 
-    DisposableEffect(driver, controller) {
+    val voiceCaptureSink = remember(context, vm) {
+        AndroidLiveBrowserVoiceCaptureSink(
+            context = context,
+            vm = vm,
+            isArabicProvider = { isArabic },
+        )
+    }
+
+    val voiceController = remember(controller, voiceCaptureSink, narrationSpeaker) {
+        LiveBrowserCuaVoiceController(
+            scope = scope,
+            cuaController = controller,
+            captureSink = voiceCaptureSink,
+            narrationSpeaker = narrationSpeaker,
+            isArabicProvider = { isArabic },
+            onGoalSteered = { newGoal -> goalInput = newGoal },
+        )
+    }
+
+    val uiState by controller.state.collectAsState()
+    val voiceState by voiceController.voiceState.collectAsState()
+
+    val hostActivity = remember(context) { context.findHostActivity() }
+    val hasRecordAudioPermission: () -> Boolean = {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    }
+    val shouldShowRecordAudioRationale: () -> Boolean = {
+        hostActivity?.let {
+            ActivityCompat.shouldShowRequestPermissionRationale(it, Manifest.permission.RECORD_AUDIO)
+        } ?: false
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        vm.markRecordAudioPermissionRequested()
+        if (granted) {
+            voiceController.enableHandsFreeVoice()
+        } else {
+            onToast(strings.liveBrowserVoiceMicNeededToast)
+        }
+    }
+
+    val requestEnableHandsFreeVoice: () -> Unit = {
+        when (
+            RuntimePermissionPolicy.resolveAction(
+                isGranted = hasRecordAudioPermission(),
+                wasRequestedBefore = vm.ui.value.recordAudioPermissionRequested,
+                shouldShowRationale = shouldShowRecordAudioRationale(),
+            )
+        ) {
+            PermissionRequestAction.ALREADY_GRANTED -> {
+                if (!voiceController.enableHandsFreeVoice()) {
+                    onToast(strings.liveBrowserVoiceMicNeededToast)
+                }
+            }
+            PermissionRequestAction.SHOW_PERMANENT_DENIAL_SETTINGS_DIALOG -> {
+                onToast(strings.liveBrowserVoiceMicDeniedToast)
+            }
+            PermissionRequestAction.REQUEST_SYSTEM_PROMPT -> {
+                vm.markRecordAudioPermissionRequested()
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+    }
+
+    // Auto-start hands-free voice + browsing task when launched from Live Voice mode.
+    LaunchedEffect(autoStartVoice, initialGoal) {
+        if (autoStartVoice) {
+            val cleanInitial = initialGoal.trim()
+            if (cleanInitial.isNotEmpty() && controller.state.value.phase == LiveBrowserCuaPhase.IDLE) {
+                goalInput = cleanInitial
+                dismissImeKeyboard()
+                controller.startTask(cleanInitial, mode = controller.state.value.mode)
+            }
+            requestEnableHandsFreeVoice()
+        }
+    }
+
+    // Auto-dismiss soft keyboard when starting a run or finishing a task so full viewport is visible (#4396/#4398).
+    LaunchedEffect(uiState.phase) {
+        if (uiState.phase == LiveBrowserCuaPhase.LOADING_PAGE ||
+            uiState.phase == LiveBrowserCuaPhase.COMPLETED
+        ) {
+            dismissImeKeyboard()
+        }
+    }
+
+    // Strict Google Play foreground-only mic boundary: stop voice capture immediately on ON_STOP.
+    DisposableEffect(lifecycleOwner, voiceController) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                voiceController.disableHandsFreeVoice()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    DisposableEffect(driver, controller, voiceController, voiceCaptureSink, narrationSpeaker) {
+        onDispose {
+            voiceController.dispose()
+            voiceCaptureSink.shutdownScope()
+            narrationSpeaker.shutdown()
             controller.disposeSession()
             driver.destroyWebViewAndWipeStorage()
         }
@@ -736,6 +1161,7 @@ fun LiveBrowserCuaDialog(
 
     Dialog(
         onDismissRequest = {
+            voiceController.disableHandsFreeVoice()
             controller.stop()
             onDismiss()
         },
@@ -814,8 +1240,86 @@ fun LiveBrowserCuaDialog(
                         )
                     }
 
+                    // Header Hands-Free Voice Mic Pill (1-tap toggle, Cohere 2.0 Nano + Smart Turn v3.2)
+                    Surface(
+                        onClick = {
+                            dismissImeKeyboard()
+                            if (voiceState.handsFreeEnabled) {
+                                voiceController.disableHandsFreeVoice()
+                            } else {
+                                requestEnableHandsFreeVoice()
+                            }
+                        },
+                        shape = RoundedCornerShape(20.dp),
+                        color = if (voiceState.handsFreeEnabled) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f)
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            if (voiceState.handsFreeEnabled) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.outlineVariant
+                            },
+                        ),
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (voiceState.handsFreeEnabled) {
+                                    Icons.Default.GraphicEq
+                                } else {
+                                    Icons.Default.Mic
+                                },
+                                contentDescription = if (voiceState.handsFreeEnabled) {
+                                    strings.liveBrowserVoicePillOn
+                                } else {
+                                    strings.liveBrowserVoicePillOff
+                                },
+                                modifier = Modifier.size(18.dp),
+                                tint = if (voiceState.handsFreeEnabled) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        }
+                    }
+
+                    if (voiceState.handsFreeEnabled) {
+                        IconButton(
+                            onClick = { voiceController.toggleNarrationMuted() },
+                            modifier = Modifier.size(48.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (voiceState.narrationMuted) {
+                                    Icons.AutoMirrored.Filled.VolumeOff
+                                } else {
+                                    Icons.AutoMirrored.Filled.VolumeUp
+                                },
+                                contentDescription = if (voiceState.narrationMuted) {
+                                    strings.liveBrowserVoiceUnmuteDesc
+                                } else {
+                                    strings.liveBrowserVoiceMuteDesc
+                                },
+                                tint = if (voiceState.narrationMuted) {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                },
+                            )
+                        }
+                    }
+
                     IconButton(
                         onClick = {
+                            voiceController.disableHandsFreeVoice()
                             controller.stop()
                             onDismiss()
                         },
@@ -853,6 +1357,7 @@ fun LiveBrowserCuaDialog(
                             onGo = {
                                 val g = goalInput.trim()
                                 if (g.isNotEmpty()) {
+                                    dismissImeKeyboard()
                                     controller.startTask(g, mode = uiState.mode)
                                 }
                             },
@@ -863,6 +1368,7 @@ fun LiveBrowserCuaDialog(
                         onClick = {
                             val g = goalInput.trim()
                             if (g.isNotEmpty()) {
+                                dismissImeKeyboard()
                                 controller.startTask(g, mode = uiState.mode)
                             }
                         },
@@ -880,21 +1386,21 @@ fun LiveBrowserCuaDialog(
                     }
                 }
 
-                // 3. Mode Toggle + Live Status + Physical-LTR Take Over / Resume / Stop Strip
+                // 3. Mode Toggle + Compact Physical-LTR Take Over / Resume / Stop Strip
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                        .padding(horizontal = 10.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     FilterChip(
                         selected = uiState.mode == LiveBrowserCuaMode.AUTONOMOUS,
                         onClick = { controller.setMode(LiveBrowserCuaMode.AUTONOMOUS) },
                         label = { Text(strings.liveBrowserModeAuto, maxLines = 1) },
                         leadingIcon = if (uiState.mode == LiveBrowserCuaMode.AUTONOMOUS) {
-                            { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                            { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(15.dp)) }
                         } else {
                             null
                         },
@@ -904,7 +1410,7 @@ fun LiveBrowserCuaDialog(
                         onClick = { controller.setMode(LiveBrowserCuaMode.GUIDE_ONLY) },
                         label = { Text(strings.liveBrowserModeGuide, maxLines = 1) },
                         leadingIcon = {
-                            Icon(Icons.Default.TouchApp, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Icon(Icons.Default.TouchApp, contentDescription = null, modifier = Modifier.size(15.dp))
                         },
                     )
 
@@ -917,8 +1423,9 @@ fun LiveBrowserCuaDialog(
                                 OutlinedButton(
                                     onClick = { controller.pauseForTakeOver() },
                                     modifier = Modifier.heightIn(min = 48.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                 ) {
-                                    Icon(Icons.Default.PanTool, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.Default.PanTool, contentDescription = null, modifier = Modifier.size(15.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text(strings.liveBrowserTakeOverBtn, maxLines = 1)
                                 }
@@ -927,25 +1434,87 @@ fun LiveBrowserCuaDialog(
                                 Button(
                                     onClick = { controller.resumeFromTakeOver() },
                                     modifier = Modifier.heightIn(min = 48.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                 ) {
-                                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(15.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text(strings.liveBrowserResumeBtn, maxLines = 1)
                                 }
                             }
                             if (uiState.isRunning) {
                                 OutlinedButton(
-                                    onClick = { controller.stop() },
+                                    onClick = {
+                                        voiceController.disableHandsFreeVoice()
+                                        controller.stop()
+                                    },
                                     modifier = Modifier.heightIn(min = 48.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                     colors = ButtonDefaults.outlinedButtonColors(
                                         contentColor = MaterialTheme.colorScheme.error,
                                     ),
                                 ) {
-                                    Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(15.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text(strings.liveBrowserStopBtn, maxLines = 1)
                                 }
                             }
+                        }
+                    }
+                }
+
+                // Hands-Free Live Waveform & Listening Strip
+                AnimatedVisibility(visible = voiceState.handsFreeEnabled) {
+                    val voiceStatusLabel = when (voiceState.phase) {
+                        LiveBrowserVoicePhase.SPEAKING_NARRATION -> strings.liveBrowserVoiceSpeaking
+                        LiveBrowserVoicePhase.USER_SPEAKING -> {
+                            val heard = voiceState.lastHeardText.take(48)
+                            if (heard.isNotBlank()) "${strings.liveBrowserVoiceHeardPrefix}$heard" else strings.liveBrowserVoiceListening
+                        }
+                        else -> {
+                            val fb = if (isArabic) voiceState.lastCommandFeedbackAr else voiceState.lastCommandFeedbackEn
+                            fb.ifBlank { strings.liveBrowserVoiceHintBanner }
+                        }
+                    }
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 2.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            // Compact 4-bar live VAD waveform indicator
+                            val level = voiceState.vadLevel.coerceIn(0f, 1f)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                val scales = listOf(0.55f, 1.0f, 0.8f, 0.45f)
+                                scales.forEach { mult ->
+                                    val barDp = (6f + (12f * level * mult)).coerceIn(5f, 18f).dp
+                                    Box(
+                                        modifier = Modifier
+                                            .width(3.dp)
+                                            .height(barDp)
+                                            .clip(CircleShape)
+                                            .background(MaterialTheme.colorScheme.primary),
+                                    )
+                                }
+                            }
+                            Text(
+                                text = voiceStatusLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
                         }
                     }
                 }
@@ -1155,6 +1724,7 @@ fun LiveBrowserCuaDialog(
                             strings = strings,
                             onSelectStarter = { starter ->
                                 goalInput = starter
+                                dismissImeKeyboard()
                                 controller.startTask(starter, mode = uiState.mode)
                             },
                         )

@@ -1970,7 +1970,10 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
 
     fun setLiveVoiceActive(active: Boolean) = voiceSessionController.setLiveVoiceActive(active)
 
-    fun sendVoiceMessage(spokenText: String) = voiceSessionController.sendVoiceMessage(spokenText)
+    fun sendVoiceMessage(spokenText: String) {
+        if (tryLaunchLiveBrowserFromVoice(spokenText)) return
+        voiceSessionController.sendVoiceMessage(spokenText)
+    }
 
     fun sendVoicePhotoMessage(file: File) = voiceSessionController.sendVoicePhotoMessage(file)
 
@@ -2864,6 +2867,52 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         maxRiskTier: TaskRiskTier = TaskRiskTier.READ_ONLY,
         executionMode: CuaExecutionMode = parallelOrchestrator.cuaExecutionMode,
     ): String = chatGenerationController.launchParallelWebCua(title, url, userPrompt, maxRiskTier, executionMode)
+
+    fun openLiveBrowserCua(
+        initialGoal: String = "",
+        autoStartVoice: Boolean = false,
+    ) {
+        val st = _ui.value
+        if (st.isIncognito || !st.webResearchConsentAccepted) return
+        if (autoStartVoice && st.showLiveVoice) {
+            stopFullDuplexLiveVoice()
+            stopSpeaking()
+        }
+        _ui.update {
+            it.copy(
+                showLiveVoice = if (autoStartVoice) false else it.showLiveVoice,
+                isLiveVoiceActive = if (autoStartVoice) false else it.isLiveVoiceActive,
+                showLiveBrowserCua = true,
+                liveBrowserInitialGoal = initialGoal.trim(),
+                liveBrowserAutoStartVoice = autoStartVoice,
+            )
+        }
+    }
+
+    fun closeLiveBrowserCua() {
+        _ui.update {
+            it.copy(
+                showLiveBrowserCua = false,
+                liveBrowserInitialGoal = "",
+                liveBrowserAutoStartVoice = false,
+            )
+        }
+    }
+
+    internal fun tryLaunchLiveBrowserFromVoice(spokenText: String): Boolean {
+        val st = _ui.value
+        if (!com.harmony.qwen4.agent.LiveBrowserVoiceTriggerDetector.canLaunchLiveBrowserFromVoice(
+                isIncognito = st.isIncognito,
+                webResearchConsentAccepted = st.webResearchConsentAccepted,
+            )
+        ) {
+            return false
+        }
+        val detectedGoal = com.harmony.qwen4.agent.LiveBrowserVoiceTriggerDetector
+            .detectBrowseWebsiteRequest(spokenText) ?: return false
+        openLiveBrowserCua(initialGoal = detectedGoal, autoStartVoice = true)
+        return true
+    }
 
     suspend fun runLiveBrowserCuaCompletion(messages: List<WireChatMessage>): String =
         chatGenerationController.runLiveBrowserCuaCompletion(messages)

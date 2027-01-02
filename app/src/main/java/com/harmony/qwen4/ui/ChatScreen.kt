@@ -322,7 +322,6 @@ fun ChatScreen(
     var showAnswerStyleSheet by rememberSaveable { mutableStateOf(false) }
     var showAttachSheet by rememberSaveable { mutableStateOf(false) }
     var showCreativeStudioSheet by rememberSaveable { mutableStateOf(false) }
-    var showLiveBrowserCua by rememberSaveable { mutableStateOf(false) }
     var pendingCameraPath by rememberSaveable { mutableStateOf<String?>(null) }
     var dismissedStatusBanner by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedTopBannerKindName by rememberSaveable { mutableStateOf<String?>(null) }
@@ -1851,7 +1850,10 @@ fun ChatScreen(
                         onToast(strings.liveBrowserIncognitoBlockedToast)
                     } else {
                         requireWebResearchConsent {
-                            showLiveBrowserCua = true
+                            vm.openLiveBrowserCua(
+                                initialGoal = state.composerText,
+                                autoStartVoice = false,
+                            )
                         }
                     }
                 },
@@ -1860,12 +1862,13 @@ fun ChatScreen(
     }
 
     // Visible In-App Live Browser CUA powered by local Qwen4-35B + @page-agent/page-controller (MIT)
-    if (showLiveBrowserCua) {
+    if (state.showLiveBrowserCua) {
         LiveBrowserCuaDialog(
-            initialGoal = state.composerText,
+            initialGoal = state.liveBrowserInitialGoal,
+            autoStartVoice = state.liveBrowserAutoStartVoice,
             vm = vm,
             onToast = onToast,
-            onDismiss = { showLiveBrowserCua = false },
+            onDismiss = { vm.closeLiveBrowserCua() },
         )
     }
 

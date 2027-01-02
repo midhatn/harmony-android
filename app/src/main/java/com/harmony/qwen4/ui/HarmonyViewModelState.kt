@@ -449,6 +449,9 @@ data class HarmonyUiState(
     val liveVoiceInitialHifzMode: Boolean = false,
     val hifzInitialPassage: TilawaPassage? = null,
     val lastMushafPassage: TilawaPassage? = null,
+    val showLiveBrowserCua: Boolean = false,
+    val liveBrowserInitialGoal: String = "",
+    val liveBrowserAutoStartVoice: Boolean = false,
     // On-device Self-Improving Memory & Rules + Temporary/Incognito Chat
     val memoryEnabled: Boolean = HarmonyPreferences.DEFAULT_MEMORY_ENABLED,
     val memoryAutoLearn: Boolean = HarmonyPreferences.DEFAULT_MEMORY_AUTO_LEARN,
