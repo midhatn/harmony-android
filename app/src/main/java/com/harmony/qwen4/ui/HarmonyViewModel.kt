@@ -1772,6 +1772,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
         fullDuplexWarmupJob?.cancel()
         fullDuplexWarmupJob = null
         activeFullDuplexTtsLease.set(null)
+        activeSystemTtsFallbackEpoch.set(-1L)
         fullDuplexSession.stop()
         runCatching { npuStateSyncExecutor.shutdownNow() }
         pollJob?.cancel()
@@ -1965,8 +1966,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             // Preserve shared offlineAudioOrchestrator session while Live Browser CUA voice owns it.
             fullDuplexWarmupJob?.cancel()
             fullDuplexWarmupJob = null
+            activeSystemTtsFallbackEpoch.set(-1L)
             fullDuplexSession.stop()
-        runCatching { npuStateSyncExecutor.shutdownNow() }
             completeActiveFullDuplexTtsLease()
             viewModelScope.launch(Dispatchers.IO) {
                 runCatching { fullDuplexDriver.stopAndRelease() }
@@ -2946,8 +2947,8 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
             if (st.showLiveVoice) {
                 fullDuplexWarmupJob?.cancel()
                 fullDuplexWarmupJob = null
+                activeSystemTtsFallbackEpoch.set(-1L)
                 fullDuplexSession.stop()
-        runCatching { npuStateSyncExecutor.shutdownNow() }
                 completeActiveFullDuplexTtsLease()
                 stopSpeaking()
             }
