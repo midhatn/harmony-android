@@ -846,13 +846,23 @@ object MediaCache {
         return runCatching { Base64.decode(dataUri.substring(comma + 1), Base64.DEFAULT) }.getOrNull()
     }
 
+    internal fun computeBoundedSampleSize(longestEdgePx: Int, maxDim: Int): Int {
+        val safeLongest = longestEdgePx.coerceAtLeast(1)
+        val safeMax = maxDim.coerceAtLeast(1)
+        var sample = 1
+        // Guarantee decoded longest edge <= maxDim so thumbnails never overshoot by 2x (~4x LRU RAM, #350).
+        while (safeLongest / sample > safeMax && sample < 64) {
+            sample *= 2
+        }
+        return sample
+    }
+
     private fun decodeSampledBytes(bytes: ByteArray, maxDim: Int, useRgb565: Boolean): Bitmap? {
         val orientation = MediaEncoder.readExifOrientationFromBytes(bytes)
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         val longest = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
-        var sample = 1
-        while (longest / (sample * 2) >= maxDim) sample *= 2
+        val sample = computeBoundedSampleSize(longest, maxDim)
         val opts = BitmapFactory.Options().apply {
             inSampleSize = sample
             inPreferredConfig = if (useRgb565) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
@@ -870,8 +880,7 @@ object MediaCache {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
         val longest = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
-        var sample = 1
-        while (longest / (sample * 2) >= maxDim) sample *= 2
+        val sample = computeBoundedSampleSize(longest, maxDim)
         val opts = BitmapFactory.Options().apply {
             inSampleSize = sample
             inPreferredConfig = if (useRgb565) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888

@@ -90,14 +90,17 @@ class ModelRepository(private val context: Context) {
     val modelsDir: File
         get() = File(context.noBackupFilesDir, "models").apply { mkdirs() }
 
+    private val customModelsMigrated = java.util.concurrent.atomic.AtomicBoolean(false)
+
     /**
      * Stores BYOM custom weight packs under `noBackupFilesDir/custom_models/` so Android 12+
      * D2D `<device-transfer>` never attempts to migrate multi-GB weights. Performs a one-time
-     * best-effort move of any legacy `filesDir/custom_models/` subdirectories.
+     * best-effort move of any legacy `filesDir/custom_models/` subdirectories (#367: zero repeated
+     * filesystem I/O on subsequent accesses).
      */
-    val customModelsRootDir: File
-        get() {
-            val target = File(context.noBackupFilesDir, "custom_models").apply { mkdirs() }
+    val customModelsRootDir: File by lazy {
+        val target = File(context.noBackupFilesDir, "custom_models").apply { mkdirs() }
+        if (customModelsMigrated.compareAndSet(false, true)) {
             val legacy = File(context.filesDir, "custom_models")
             if (legacy.isDirectory) {
                 legacy.listFiles()?.forEach { child ->
@@ -110,8 +113,9 @@ class ModelRepository(private val context: Context) {
                     runCatching { legacy.delete() }
                 }
             }
-            return target
         }
+        target
+    }
 
     /**
      * Android 16 background-safe `.q4state` v2 SSD prefix tree cache directory

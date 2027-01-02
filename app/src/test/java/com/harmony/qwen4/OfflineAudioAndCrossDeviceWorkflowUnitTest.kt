@@ -320,7 +320,7 @@ class OfflineAudioAndCrossDeviceWorkflowUnitTest {
             assertTrue(asrRes.ok)
             assertEquals("اجتماع الفريق غداً الساعة 10 صباحاً", asrRes.transcript)
             assertEquals("ar", asrRes.language)
-            assertEquals(listOf("auto:ar,verbatim"), capturedLangHints)
+            assertEquals(listOf("auto:ar,verbatim;timestamps=1"), capturedLangHints)
             assertFalse("releaseAfterTranscribe must immediately unmap audio weights for 0 MB idle RAM", orch.hasActiveNativeSession)
             assertEquals(1, closeCalls.get())
 

@@ -394,7 +394,6 @@ class OfflineAudioOrchestrator(
 
     fun setAsrWordTimestampsEnabled(enabled: Boolean) {
         asrWordTimestampsEnabled = enabled
-        envSetter(AsrHotwordPolicy.ENV_ASR_WORD_TIMESTAMPS, if (enabled) "1" else "0")
     }
 
     fun setAsrHotwords(
@@ -426,19 +425,13 @@ class OfflineAudioOrchestrator(
             lastTurnWasArabic = lastTurnWasArabic,
             verbatim = verbatim,
         )
-        return if (asrHotwords.isNotEmpty() || partialIntervalMs > 0) {
-            AsrHotwordPolicy.buildEnhancedAsrLangHint(
-                baseLangHint = base,
-                wordTimestampsEnabled = asrWordTimestampsEnabled,
-                partialIntervalMs = partialIntervalMs,
-                hotwords = asrHotwords,
-                hotwordScore = asrHotwordScore,
-            )
-        } else if (!asrWordTimestampsEnabled) {
-            "$base;timestamps=0"
-        } else {
-            base
-        }
+        return AsrHotwordPolicy.buildEnhancedAsrLangHint(
+            baseLangHint = base,
+            wordTimestampsEnabled = asrWordTimestampsEnabled,
+            partialIntervalMs = partialIntervalMs,
+            hotwords = asrHotwords,
+            hotwordScore = asrHotwordScore,
+        )
     }
 
     private val voiceNpuLeaseLock = Any()
@@ -1332,7 +1325,9 @@ class OfflineAudioOrchestrator(
                 languageHint = resolvedLanguage,
                 verbatim = verbatim,
             )
-            val resolvedSegments = if (parsed.segments.isNotEmpty()) {
+            val resolvedSegments = if (!asrWordTimestampsEnabled) {
+                emptyList()
+            } else if (parsed.segments.isNotEmpty()) {
                 if (verbatim) {
                     parsed.segments
                 } else {
@@ -1467,6 +1462,26 @@ class OfflineAudioOrchestrator(
         releaseNativeWeightsOnly()
     }
 
+    /**
+     * Releases native `.q4aud` weight handles and awaits full quiescence of any in-flight ASR/TTS
+     * borrows (`retiringEntries.isEmpty()`) up to [timeoutMs] before callers unlink files on disk.
+     */
+    fun quiesceAndReleaseNativeSession(timeoutMs: Long = DEFAULT_QUIESCE_TIMEOUT_MS): Boolean {
+        releaseNativeSession()
+        val deadlineNs = System.nanoTime() + timeoutMs.coerceAtLeast(50L) * 1_000_000L
+        lock.lock()
+        try {
+            while (activeEntry != null || retiringEntries.isNotEmpty()) {
+                val remNs = deadlineNs - System.nanoTime()
+                if (remNs <= 0L) return false
+                runCatching { retiredCondition.awaitNanos(minOf(remNs, 25_000_000L)) }
+            }
+            return true
+        } finally {
+            lock.unlock()
+        }
+    }
+
     fun close() {
         releaseNativeSession()
     }
@@ -1498,12 +1513,12 @@ class OfflineAudioOrchestrator(
 
         /**
          * Adaptive ARM64 CPU voice thread count (`GAP-A02`): reserves 2 cores for UI/AudioRecord/
-         * Qwen4 orchestration and scales cleanly in `[4, 6]` (`6T` on 8-core Snapdragon SM8850,
-         * matching certified `RTF 0.85–0.93` warm Audar-TTS performance).
+         * Qwen4 orchestration and scales cleanly in `[1, 6]` (`6T` on 8-core Snapdragon SM8850,
+         * `2T` on 4-core devices, `1T` on 2-core devices — honoring the 2-core reserve contract).
          */
         fun defaultAdaptiveAudioThreads(
             availableProcessors: Int = Runtime.getRuntime().availableProcessors(),
-        ): Int = (availableProcessors - 2).coerceIn(4, 6)
+        ): Int = (availableProcessors - 2).coerceIn(1, 6)
 
         private val activeTrackRef = AtomicReference<AudioTrack?>(null)
         private val playbackCancelled = AtomicBoolean(false)
@@ -1520,7 +1535,15 @@ class OfflineAudioOrchestrator(
             if (!file.isFile || file.length() < 44L) return false
             val head = ByteArray(minOf(file.length(), 4096L).toInt())
             val read = runCatching {
-                FileInputStream(file).use { it.read(head) }
+                FileInputStream(file).use { stream ->
+                    var offset = 0
+                    while (offset < head.size) {
+                        val n = stream.read(head, offset, head.size - offset)
+                        if (n <= 0) break
+                        offset += n
+                    }
+                    offset
+                }
             }.getOrDefault(0)
             if (read < 44) return false
             if (String(head, 0, 4, Charsets.US_ASCII) != "RIFF") return false

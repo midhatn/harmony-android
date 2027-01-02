@@ -359,7 +359,7 @@ internal class HarmonyChatGenerationController(private val vm: HarmonyViewModel)
                         }
                         val out = StringBuilder()
                         val ep = EndpointConfig(mode = EndpointMode.LOCAL_NPU, localPort = st.port, apiKey = effectiveLocalServiceApiKey(st))
-                        runCatching {
+                        try {
                             withTimeoutOrNull(45_000L) {
                                 api.streamChatCompletion(
                                     endpoint = ep,
@@ -376,19 +376,26 @@ internal class HarmonyChatGenerationController(private val vm: HarmonyViewModel)
                                     if (ev is ChatStreamEvent.ContentDelta) out.append(ev.text)
                                 }
                             }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            throw IllegalStateException("On-device summarization failed: ${t.message ?: "engine error"}", t)
                         }
                         val generated = out.toString()
                             .replace(Regex("(?is)<think>.*?</think>"), "")
                             .trim()
                         if (generated.isNotBlank()) return generated
                     }
+                    if (clean.isBlank()) {
+                        throw IllegalStateException("Workflow input is empty and local Qwen4 engine is unavailable.")
+                    }
                     return when (template) {
                         CrossDeviceWorkflowTemplate.SCAN_AND_SEND_TO_PC ->
-                            "# Scanned Document Summary\n\n$clean"
+                            "# Scanned Document\n\n$clean"
                         CrossDeviceWorkflowTemplate.VOICE_NOTE_TO_ACTION_PLAN ->
-                            "# Action Plan\n\n- Review transcript: ${clean.take(280)}\n- Next step: Confirm & sync tasks"
+                            "# Voice Note Transcript\n\n$clean"
                         CrossDeviceWorkflowTemplate.DEEP_LOCAL_RESEARCH_TO_DESKTOP ->
-                            "# Local Research Brief\n\n$clean"
+                            "# Local Research Notes\n\n$clean"
                     }
                 }
 
@@ -2555,7 +2562,6 @@ internal class HarmonyChatGenerationController(private val vm: HarmonyViewModel)
                         } else {
                             null
                         },
-                        v8NoiseGate = if (endpoint.mode == EndpointMode.LOCAL_NPU) state.v8NoiseGateEnabled else null,
                     ).collect { ev ->
                         val now = SystemClock.elapsedRealtime()
                         when (ev) {
@@ -2591,7 +2597,12 @@ internal class HarmonyChatGenerationController(private val vm: HarmonyViewModel)
                                 val split = thinkTracker.onContentDelta(ev.text, now)
                                 if (split.contentDelta.isNotEmpty() && _ui.value.isLiveVoiceActive) {
                                     if (_ui.value.fullDuplexSnapshot.usingFullDuplex) {
+                                        val curVoiceUi = _ui.value
+                                        val hasNativeNeuralTts = curVoiceUi.neuralVoiceTtsEnabled &&
+                                            curVoiceUi.audioTtsPackInstalled &&
+                                            curVoiceUi.audioNativeEngineLoaded
                                         if (!voiceTtsTurnLeasePrepared &&
+                                            hasNativeNeuralTts &&
                                             endpoint.mode == EndpointMode.LOCAL_NPU &&
                                             activeFullDuplexTurnEpoch == fullDuplexSession.currentEpoch
                                         ) {
@@ -2713,6 +2724,15 @@ internal class HarmonyChatGenerationController(private val vm: HarmonyViewModel)
                                 streamFailureDetail = ev.message.trim()
                                 if (ev.interrupted) {
                                     streamInterrupted = true
+                                }
+                                // Consume X-Harmony-Engine-Epoch on failed responses to detect local :engine restarts (#314).
+                                if (endpoint.mode == EndpointMode.LOCAL_NPU && ev.engineEpoch > 0L) {
+                                    val prevEpoch = _ui.value.telemetry.ownerEpoch
+                                    if (prevEpoch > 0L && ev.engineEpoch != prevEpoch) {
+                                        _ui.update { cur ->
+                                            cur.copy(telemetry = cur.telemetry.copy(ownerEpoch = ev.engineEpoch))
+                                        }
+                                    }
                                 }
                                 val tail = thinkTracker.flushTail(now)
                                 val existingContent = coalescer.currentContentString()
@@ -3001,7 +3021,12 @@ internal class HarmonyChatGenerationController(private val vm: HarmonyViewModel)
                                             val split = thinkTracker.onContentDelta(ev.text, now2)
                                             if (split.contentDelta.isNotEmpty() && _ui.value.isLiveVoiceActive) {
                                                 if (_ui.value.fullDuplexSnapshot.usingFullDuplex) {
+                                                    val curVoiceUi2 = _ui.value
+                                                    val hasNativeNeuralTts2 = curVoiceUi2.neuralVoiceTtsEnabled &&
+                                                        curVoiceUi2.audioTtsPackInstalled &&
+                                                        curVoiceUi2.audioNativeEngineLoaded
                                                     if (!voiceTtsTurnLeasePrepared &&
+                                                        hasNativeNeuralTts2 &&
                                                         endpoint.mode == EndpointMode.LOCAL_NPU &&
                                                         activeFullDuplexTurnEpoch == fullDuplexSession.currentEpoch
                                                     ) {
@@ -3108,6 +3133,14 @@ internal class HarmonyChatGenerationController(private val vm: HarmonyViewModel)
                                             streamEncounteredError = true
                                             streamFailureDetail = ev.message.trim()
                                             if (ev.interrupted) streamInterrupted = true
+                                            if (endpoint.mode == EndpointMode.LOCAL_NPU && ev.engineEpoch > 0L) {
+                                                val prevEpoch = _ui.value.telemetry.ownerEpoch
+                                                if (prevEpoch > 0L && ev.engineEpoch != prevEpoch) {
+                                                    _ui.update { cur ->
+                                                        cur.copy(telemetry = cur.telemetry.copy(ownerEpoch = ev.engineEpoch))
+                                                    }
+                                                }
+                                            }
                                             val tail2 = thinkTracker.flushTail(now2)
                                             val hasPartial2 = coalescer.currentContentString().isNotBlank() || tail2.contentDelta.isNotBlank()
                                             val extra2 = if (hasPartial2) "" else "\n\n[MCP follow-up error: ${ev.message}]"
@@ -3215,19 +3248,27 @@ internal class HarmonyChatGenerationController(private val vm: HarmonyViewModel)
                     if (tail.contentDelta.isNotEmpty()) {
                         if (_ui.value.isLiveVoiceActive) {
                             if (_ui.value.fullDuplexSnapshot.usingFullDuplex) {
+                                val curVoiceUiTail = _ui.value
+                                val hasNativeNeuralTtsTail = curVoiceUiTail.neuralVoiceTtsEnabled &&
+                                    curVoiceUiTail.audioTtsPackInstalled &&
+                                    curVoiceUiTail.audioNativeEngineLoaded
                                 if (isActive &&
                                     !voiceTtsTurnLeasePrepared &&
+                                    hasNativeNeuralTtsTail &&
                                     endpoint.mode == EndpointMode.LOCAL_NPU &&
                                     activeFullDuplexTurnEpoch == fullDuplexSession.currentEpoch
                                 ) {
                                     voiceTtsTurnLeasePrepared = true
-                                    runCatching {
-                                        leaseScheduler.prepareForVoicePhase(
+                                    try {
+                                        val ttsLease = leaseScheduler.prepareForVoicePhase(
                                             phase = VoiceTurnPhase.TTS_SPEAKING,
                                             threads = offlineAudioOrchestrator.configuredThreads,
                                         )
-                                    }.getOrNull()?.let { ttsLease ->
                                         activeFullDuplexTtsLease.set(activeFullDuplexTurnEpoch to ttsLease)
+                                    } catch (ce: CancellationException) {
+                                        throw ce
+                                    } catch (_: Throwable) {
+                                        // Best-effort lease prep on tail flush
                                     }
                                 }
                                 fullDuplexSession.onAssistantTokenDelta(activeFullDuplexTurnEpoch, tail.contentDelta)

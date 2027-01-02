@@ -251,10 +251,10 @@ class ForensicAuditP0FixesUnitTest {
 
     @Test
     fun gapA02Adaptive6ThreadAudioAndNonEvictingLeaseTelemetry() {
-        // SM8850 (8 cores) -> 6T, 6 cores -> 4T, 4 cores -> 4T, 12 cores -> 6T
+        // SM8850 (8 cores) -> 6T, 6 cores -> 4T, 4 cores -> 2T (reserves 2 cores, #348), 12 cores -> 6T
         assertEquals(6, OfflineAudioOrchestrator.defaultAdaptiveAudioThreads(8))
         assertEquals(4, OfflineAudioOrchestrator.defaultAdaptiveAudioThreads(6))
-        assertEquals(4, OfflineAudioOrchestrator.defaultAdaptiveAudioThreads(4))
+        assertEquals(2, OfflineAudioOrchestrator.defaultAdaptiveAudioThreads(4))
         assertEquals(6, OfflineAudioOrchestrator.defaultAdaptiveAudioThreads(12))
 
         val audioDir = tempFolder.newFolder("audio_models_gap_a02")
@@ -642,9 +642,9 @@ class ForensicAuditP0FixesUnitTest {
         assertFalse(AudioModelCatalog.V5_COHERE_NANO_FILENAME in names)
         assertFalse(AudioModelCatalog.V4_COHERE_2B_FILENAME in names)
         assertTrue(AudioModelCatalog.ALL_KNOWN_PACKS.all { AudioModelCatalog.isPlayCommercialAllowed(it) })
-        assertTrue(HarmonyPreferences.DEFAULT_NEURAL_VOICE_TTS_ENABLED)
+        assertFalse(HarmonyPreferences.DEFAULT_NEURAL_VOICE_TTS_ENABLED)
         assertFalse(com.harmony.qwen4.ui.HarmonyUiState().onboardingIncludeImagePack)
-        assertTrue(com.harmony.qwen4.ui.HarmonyUiState().neuralVoiceTtsEnabled)
+        assertFalse(com.harmony.qwen4.ui.HarmonyUiState().neuralVoiceTtsEnabled)
 
         // Role typing & mergeBuiltInDayOneDefaults resilience against older minimal manifests
         assertEquals(ModelRole.AUDIO_PACK, ModelRole.fromWire("", AudioModelCatalog.V5_COHERE_NANO_FILENAME))

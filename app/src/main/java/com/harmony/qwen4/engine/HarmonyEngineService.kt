@@ -2375,10 +2375,7 @@ class HarmonyEngineService : Service() {
         const val ENV_STATE_CACHE_MAX_MB = "HARMONY_STATE_CACHE_MAX_MB"
         const val ENV_PREFILL_MODE = "HARMONY_PREFILL_MODE"
         const val ENV_K_SUPER = "HARMONY_K_SUPER"
-        const val ENV_V8_REFLEX_FASTPATH = "HARMONY_V8_REFLEX_FASTPATH"
         const val ENV_V8_AUTO_EFFORT = "HARMONY_V8_AUTO_EFFORT"
-        const val ENV_V8_NOISE_GATE = "HARMONY_V8_NOISE_GATE"
-        const val ENV_NOTES_DB = "HARMONY_NOTES_DB"
         const val ENV_QURAN_DB = "HARMONY_QURAN_DB"
         const val ENV_ENGRAM_WARMSEED = "HARMONY_ENGRAM_WARMSEED"
         const val ENV_FRSPEC_VOCAB = "HARMONY_FRSPEC_VOCAB"
@@ -2522,7 +2519,6 @@ class HarmonyEngineService : Service() {
                 ENV_PREFILL_MODE to prefillModeVal,
                 ENV_K_SUPER to kSuperVal,
                 ENV_V8_AUTO_EFFORT to if (cfg.v8AutoEffortEnabled) "1" else "0",
-                ENV_V8_NOISE_GATE to if (cfg.v8NoiseGateEnabled) "1" else "0",
                 ENV_QURAN_DB to validQuranDbPath,
                 ENV_ENGRAM_WARMSEED to validWarmseedPath,
                 ENV_FRSPEC_VOCAB to validFrspecVocabPath,
@@ -2629,15 +2625,12 @@ class HarmonyEngineService : Service() {
 
         /**
          * Equivalent Harmony v5.0 native CLI flags (`src/cli_main.c`):
-         * `--auto-effort`, `--v8-noise-gate`.
+         * `--auto-effort`.
          */
         fun buildV8CliFlagsPreview(cfg: StartConfig): List<String> {
             val flags = mutableListOf<String>()
             if (cfg.v8AutoEffortEnabled) {
                 flags += "--auto-effort"
-            }
-            if (cfg.v8NoiseGateEnabled) {
-                flags += "--v8-noise-gate"
             }
             return flags
         }
@@ -2678,7 +2671,6 @@ class HarmonyEngineService : Service() {
                         "Q4_GPU_PASS_B=$gpuPassB, prefill=${plan[ENV_PREFILL_MODE] ?: "single"}, " +
                         "k_super=${plan[ENV_K_SUPER] ?: "off"}, " +
                         "v8_auto_effort=${plan[ENV_V8_AUTO_EFFORT]}, " +
-                        "v8_noise_gate=${plan[ENV_V8_NOISE_GATE]}, " +
                         "cecar=${plan[ENV_CECAR_MODE] ?: "off"}, " +
                         "ace_gsp=${if (plan[ENV_ACE_GSP_PATH] != null) File(plan[ENV_ACE_GSP_PATH]!!).name else "off"}, " +
                         "voice_npu=${plan[ENV_VOICE_NPU_OFFLOAD] ?: "off"}",

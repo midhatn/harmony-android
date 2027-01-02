@@ -29,6 +29,8 @@ class ClauseStreamSplitter(
     private var insideThinkBlock: Boolean = false
     private var insideCodeFence: Boolean = false
     private var insidePoetryFence: Boolean = false
+    private var quranQuoteDepth: Int = 0
+    private var activeQuranTagClose: String? = null
     private var emittedClauseCount: Int = 0
 
     fun reset() {
@@ -36,6 +38,8 @@ class ClauseStreamSplitter(
         insideThinkBlock = false
         insideCodeFence = false
         insidePoetryFence = false
+        quranQuoteDepth = 0
+        activeQuranTagClose = null
         emittedClauseCount = 0
     }
 
@@ -45,7 +49,7 @@ class ClauseStreamSplitter(
         val clauses = mutableListOf<String>()
         while (true) {
             stripClosedReasoningAndCodeBlocks(clauses)
-            if (insideThinkBlock || insideCodeFence) return clauses
+            if (insideThinkBlock || insideCodeFence || quranQuoteDepth > 0 || activeQuranTagClose != null) return clauses
 
             if (insidePoetryFence) {
                 val closeIdx = buf.indexOf("```")
@@ -99,12 +103,14 @@ class ClauseStreamSplitter(
     fun flush(): List<String> {
         val clauses = mutableListOf<String>()
         stripClosedReasoningAndCodeBlocks(clauses)
-        // Never leak unclosed <think> reasoning or unclosed fenced code tails into TTS!
-        if (insideThinkBlock || insideCodeFence) {
+        // Never leak unclosed <think> reasoning, unclosed fenced code tails, or unclosed Sacred Quran quotes into TTS!
+        if (insideThinkBlock || insideCodeFence || quranQuoteDepth > 0 || activeQuranTagClose != null) {
             buf.clear()
             insideThinkBlock = false
             insideCodeFence = false
             insidePoetryFence = false
+            quranQuoteDepth = 0
+            activeQuranTagClose = null
             return clauses
         }
         if (insidePoetryFence) {
@@ -137,7 +143,19 @@ class ClauseStreamSplitter(
     }
 
     private fun emitCleanedChunks(raw: String, out: MutableList<String>) {
-        val cleaned = cleanClausePreservingTashkeel(raw)
+        // Fast-path skip when no Arabic script, ornate Quran quote, or <quran tag is present so
+        // English streaming voice deltas stay < 0.1 ms without triggering OfflineTtsController init.
+        val needsQuranFilter = hasArabicScript(raw) ||
+            raw.indexOf('\uFD3E') >= 0 ||
+            raw.indexOf('\uFD3F') >= 0 ||
+            raw.contains("<quran", ignoreCase = true)
+        val quranSafe = if (needsQuranFilter) {
+            OfflineTtsController.filterSacredQuranForSpeech(raw)
+        } else {
+            raw
+        }
+        if (quranSafe.isBlank()) return
+        val cleaned = cleanClausePreservingTashkeel(quranSafe)
         if (cleaned.isEmpty()) return
         if (cleaned.length <= hardClauseMaxChars) {
             out += cleaned
@@ -193,8 +211,72 @@ class ClauseStreamSplitter(
             if (insidePoetryFence) {
                 return
             }
-            val openThink = cur.indexOf("<think>", ignoreCase = true)
+            if (activeQuranTagClose != null) {
+                val closeTag = activeQuranTagClose!!
+                val closeIdx = cur.indexOf(closeTag, ignoreCase = true)
+                if (closeIdx >= 0) {
+                    buf.delete(0, closeIdx + closeTag.length)
+                    activeQuranTagClose = null
+                    continue
+                }
+                val keepTail = (closeTag.length - 1).coerceAtLeast(1)
+                if (buf.length > keepTail) {
+                    buf.delete(0, buf.length - keepTail)
+                }
+                return
+            }
+            if (quranQuoteDepth > 0) {
+                var i = 0
+                while (i < buf.length && quranQuoteDepth > 0) {
+                    when (buf[i]) {
+                        '\uFD3E' -> quranQuoteDepth++
+                        '\uFD3F' -> quranQuoteDepth = (quranQuoteDepth - 1).coerceAtLeast(0)
+                    }
+                    i++
+                }
+                if (i > 0) {
+                    buf.delete(0, i)
+                }
+                if (quranQuoteDepth > 0) return
+                continue
+            }
+            val firstLt = cur.indexOf('<')
+            val openThink = if (firstLt >= 0) cur.indexOf("<think>", startIndex = firstLt, ignoreCase = true) else -1
             val openFence = cur.indexOf("```")
+            val openOrnate = cur.indexOf('\uFD3E')
+            val openQuranVerify = if (firstLt >= 0) cur.indexOf("<quran_verification", startIndex = firstLt, ignoreCase = true) else -1
+            val openQuranTajweed = if (firstLt >= 0) cur.indexOf("<quran_tajweed_analysis", startIndex = firstLt, ignoreCase = true) else -1
+            var earliestQuran = openOrnate
+            if (openQuranVerify >= 0 && (earliestQuran < 0 || openQuranVerify < earliestQuran)) {
+                earliestQuran = openQuranVerify
+            }
+            if (openQuranTajweed >= 0 && (earliestQuran < 0 || openQuranTajweed < earliestQuran)) {
+                earliestQuran = openQuranTajweed
+            }
+            if (earliestQuran >= 0 &&
+                (openThink < 0 || earliestQuran < openThink) &&
+                (openFence < 0 || earliestQuran < openFence)
+            ) {
+                val before = cur.substring(0, earliestQuran)
+                if (before.isNotBlank()) {
+                    emitCleanedChunks(before, outClauses)
+                }
+                if (earliestQuran == openOrnate) {
+                    buf.delete(0, openOrnate + 1)
+                    quranQuoteDepth = 1
+                    continue
+                } else {
+                    val closeTag = if (earliestQuran == openQuranVerify) "</quran_verification>" else "</quran_tajweed_analysis>"
+                    val openEnd = cur.indexOf('>', startIndex = earliestQuran)
+                    if (openEnd < 0) {
+                        if (earliestQuran > 0) buf.delete(0, earliestQuran)
+                        return
+                    }
+                    buf.delete(0, openEnd + 1)
+                    activeQuranTagClose = closeTag
+                    continue
+                }
+            }
             if (openThink >= 0 && (openFence < 0 || openThink < openFence)) {
                 val closeThink = cur.indexOf("</think>", startIndex = openThink + 7, ignoreCase = true)
                 if (closeThink >= 0) {
@@ -338,12 +420,16 @@ class ClauseStreamSplitter(
     private fun computeSafeScanEnd(sb: StringBuilder): Int {
         val len = sb.length
         if (len == 0) return 0
-        // Hold back trailing partial `<think>`, ```` ``` ````, or `[expr` tag prefix tokens
-        val tail = sb.substring(maxOf(0, len - 18))
+        // Hold back trailing partial `<think>`, `<quran_verification`, `<quran_tajweed_analysis`,
+        // ```` ``` ````, or `[expr` tag prefix tokens
+        val tail = sb.substring(maxOf(0, len - 26))
         val lt = tail.lastIndexOf('<')
         if (lt >= 0) {
             val suffix = tail.substring(lt).lowercase()
-            if ("<think>".startsWith(suffix)) {
+            if ("<think>".startsWith(suffix) ||
+                "<quran_verification".startsWith(suffix) ||
+                "<quran_tajweed_analysis".startsWith(suffix)
+            ) {
                 return maxOf(0, len - (tail.length - lt))
             }
         }
@@ -383,6 +469,15 @@ class ClauseStreamSplitter(
         private val MD_INLINE_STYLE_RE = Regex("""(\*\*|__|~~|`)""")
         private val BRACKET_TAG_RE = Regex("""\[[^\[\]]+]""")
         private val MULTI_SPACE_RE = Regex("""\s+""")
+
+        /**
+         * Pre-initializes regex tables and [MultilingualSentenceSplitter] during session setup so
+         * the very first streaming `onAssistantTokenDelta` stays sub-millisecond on Main thread.
+         */
+        internal fun warmUp() {
+            MultilingualSentenceSplitter.isHardSentenceTerminator('.')
+            cleanClausePreservingTashkeel("ok.")
+        }
 
         /**
          * Keeps at most ONE valid single-token `Audar-TTS-V1-Flash` expression tag per clause

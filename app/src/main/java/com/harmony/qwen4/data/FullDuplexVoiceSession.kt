@@ -397,6 +397,7 @@ class FullDuplexVoiceSession(
             resetSmartTurnTrackingLocked()
             streamDoneForEpoch = -1L
             splitter.reset()
+            ClauseStreamSplitter.warmUp()
             spokenClausesCurrentTurn.clear()
             drainPendingTtsQueueLocked()
             ensureTtsWorkerLocked()

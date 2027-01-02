@@ -744,12 +744,19 @@ internal class HarmonyVoiceSessionController(private val vm: HarmonyViewModel) {
 
     internal fun toggleSpeakMessage(messageId: String, markdownText: String) {
         with(vm) {
-            val currentSpeaking = _ui.value.speakingMessageId
+            val cur = _ui.value
+            val currentSpeaking = cur.speakingMessageId
             if (currentSpeaking == messageId) {
                 stopSpeaking()
                 return
             }
-            if (!_ui.value.neuralVoiceTtsEnabled) {
+            // Only allocate a native neural-TTS voice lease when a real neural TTS pack is installed
+            // and enabled; in Harmony v5.0 Android native TextToSpeech handles Read Aloud directly
+            // with 0 Qwen4 shrink and 0 double-diacritization overhead.
+            val canUseNeuralTts = cur.neuralVoiceTtsEnabled &&
+                cur.audioTtsPackInstalled &&
+                cur.audioNativeEngineLoaded
+            if (!canUseNeuralTts) {
                 ttsController.speak(messageId, markdownText)
                 return
             }

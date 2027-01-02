@@ -208,11 +208,6 @@ data class Flux2StudioConfig(
             ENV_IMG_VAE_TILE_PX to effTilePx,
             ImagePreviewAndUpscalePolicy.ENV_IMG_TAEF2_PATH to cleanTaef2,
             ImagePreviewAndUpscalePolicy.ENV_IMG_UPSCALE_PATH to cleanUpscaler,
-            ImagePreviewAndUpscalePolicy.ENV_IMG_UPSCALE_FACTOR to if (cleanUpscaler != null) {
-                ImagePreviewAndUpscalePolicy.UPSCALE_FACTOR_4X.toString()
-            } else {
-                null
-            },
         )
     }
 

@@ -95,8 +95,8 @@ class V41RealWorldStorageStreamUnitTest {
         val storeSrc = resolveAppFile("src/main/java/com/harmony/qwen4/data/ChatHistoryStore.kt").readText()
         assertTrue(storeSrc.contains("generated_media_json TEXT NOT NULL DEFAULT ''"))
         assertTrue(storeSrc.contains("if (oldVersion < 7)"))
-        assertTrue(storeSrc.contains("SELECT generated_media_json FROM messages WHERE generated_media_json != ''"))
-        assertTrue(storeSrc.contains("refs += decodeGeneratedMediaJson(raw).generatedImageRefs"))
+        assertTrue(storeSrc.contains("SELECT media_refs_json, generated_media_json FROM messages"))
+        assertTrue(storeSrc.contains("refs += decodedGen.generatedImageRefs"))
 
         val vmSrc = ViewModelTestSourceHelper.readCombinedViewModelSourceFromCwd()
         val toStoredSection = vmSrc.substringAfter("internal fun ChatMessage.toStoredMessage(")

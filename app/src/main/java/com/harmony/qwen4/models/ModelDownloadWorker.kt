@@ -409,9 +409,19 @@ class ModelDownloadWorker(
             return transientMarkers.any { lower.contains(it) }
         }
 
+        private val notifIdSeq = java.util.concurrent.atomic.AtomicInteger(5200)
+        private val notifIdsByKey = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
         fun notifIdFor(filename: String, profileId: String = ""): Int {
             val key = if (profileId.isNotBlank()) "${profileId}_$filename" else filename
-            return (key.hashCode() and 0x7FFF) + 5200
+            return notifIdsByKey.computeIfAbsent(key) {
+                // Monotonic per-key allocation prevents 15-bit hash collisions cancelling another download's notification (#366).
+                val next = notifIdSeq.getAndIncrement()
+                if (next >= 38_000) {
+                    notifIdSeq.compareAndSet(next + 1, 5200)
+                }
+                next
+            }
         }
 
         fun isOfficialDestSubdir(customDestRel: String): Boolean =
@@ -425,7 +435,7 @@ class ModelDownloadWorker(
          */
         fun isAutoRemoveSidecarNotification(filename: String, sizeBytes: Long = 0L): Boolean {
             val lower = filename.trim().lowercase()
-            return lower.endsWith(".json") || (sizeBytes in 1L..SMALL_COMPANION_MAX_BYTES && lower.endsWith(".json"))
+            return lower.endsWith(".json") && (sizeBytes <= 0L || sizeBytes <= SMALL_COMPANION_MAX_BYTES)
         }
 
         fun uidtEndNotificationPolicyFor(filename: String, sizeBytes: Long = 0L): Int =

@@ -224,14 +224,14 @@ class V50Pr3TinyAsrTaef2UpscaleUnitTest {
         assertEquals(1, effective.count { it == "البقرة" })
         assertTrue(effective.size <= AsrHotwordPolicy.MAX_HOTWORDS)
 
-        // Encoded langHint carries timestamps=1, partial_ms=500, hotwords=..., hw_score=3.0
+        // Encoded langHint carries timestamps=1, hw_score=3.0 BEFORE hotwords=... (zero unread partial_ms)
         val hint = AsrHotwordPolicy.buildEnhancedAsrLangHint(
             baseLangHint = "ar",
             wordTimestampsEnabled = true,
             hotwords = listOf("الفاتحة", "تجويد"),
             partialIntervalMs = 500,
         )
-        assertEquals("ar;timestamps=1;partial_ms=500;hotwords=الفاتحة,تجويد;hw_score=3.0", hint)
+        assertEquals("ar;timestamps=1;hw_score=3.0;hotwords=الفاتحة,تجويد", hint)
     }
 
     @Test
@@ -476,7 +476,6 @@ class V50Pr3TinyAsrTaef2UpscaleUnitTest {
         val envPlan = cfg.buildRuntimeEnvPlan()
         assertEquals(cfg.taef2PreviewPath, envPlan[ImagePreviewAndUpscalePolicy.ENV_IMG_TAEF2_PATH])
         assertEquals(cfg.upscalerModelPath, envPlan[ImagePreviewAndUpscalePolicy.ENV_IMG_UPSCALE_PATH])
-        assertEquals("4", envPlan[ImagePreviewAndUpscalePolicy.ENV_IMG_UPSCALE_FACTOR])
 
         val badCfg = Flux2StudioConfig(upscaleFactor = 3)
         assertNotNull("Invalid upscaleFactor must fail closed", badCfg.validate())

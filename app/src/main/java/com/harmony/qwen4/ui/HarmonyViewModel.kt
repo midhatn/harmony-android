@@ -922,11 +922,7 @@ class HarmonyViewModel(application: Application) : AndroidViewModel(application)
                 apiKey = effKey,
             )
             val stageThinkingBudget = 0
-            val stageReasoningEffort = if (stageThinkingBudget == 0) {
-                ThinkingMode.FAST.wireEffort
-            } else {
-                ThinkingMode.THINK.wireEffort
-            }
+            val stageReasoningEffort = ThinkingMode.FAST.wireEffort
             api.streamChatCompletion(
                 endpoint = endpoint,
                 model = st.telemetry.modelProfile.ifBlank { "qwen4-35b-a3b" },

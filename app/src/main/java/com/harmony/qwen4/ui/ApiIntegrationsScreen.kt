@@ -563,9 +563,9 @@ fun DeveloperOptionsScreen(
     val strings = LocalAppStrings.current
     val isDark = LocalHarmonyDarkTheme.current
     val scope = rememberCoroutineScope()
-    var portInput by remember(state.port) { mutableStateOf(state.port.toString()) }
-    var customUrlInput by remember(state.customEndpointUrl) { mutableStateOf(state.customEndpointUrl) }
-    var customKeyInput by remember(state.customEndpointApiKey) { mutableStateOf(state.customEndpointApiKey) }
+    var portInput by rememberSaveable(state.port) { mutableStateOf(state.port.toString()) }
+    var customUrlInput by rememberSaveable(state.customEndpointUrl) { mutableStateOf(state.customEndpointUrl) }
+    var customKeyInput by rememberSaveable(state.customEndpointApiKey) { mutableStateOf(state.customEndpointApiKey) }
     // Preserve trailing spaces while user types into Custom Instructions without preference trim fighting cursor
     var customInstrInput by rememberSaveable { mutableStateOf(state.customInstructions) }
     LaunchedEffect(state.customInstructions) {
@@ -573,7 +573,7 @@ fun DeveloperOptionsScreen(
             customInstrInput = state.customInstructions
         }
     }
-    var searxngUrlInput by remember(state.searxngUrl) { mutableStateOf(state.searxngUrl) }
+    var searxngUrlInput by rememberSaveable(state.searxngUrl) { mutableStateOf(state.searxngUrl) }
     var tavilyKeyInput by remember { mutableStateOf("") }
     var showAdvancedSearchProviders by rememberSaveable { mutableStateOf(false) }
     var showWebConsentDialog by rememberSaveable { mutableStateOf(false) }
@@ -1144,139 +1144,132 @@ fun DeveloperOptionsScreen(
                             }
                         }
 
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        // Hide legacy neural-TTS toggle & persona chips when no neural TTS pack is installed
+                        // (Harmony v5.0 uses Android native offline TextToSpeech with 100% Sacred Quran bypass).
+                        if (state.audioTtsPackInstalled && state.audioNativeEngineLoaded) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-                        // Offline Neural Voice (SILMA TTS v1 + Vocos 24 kHz via zero-permission AudioTrack)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .toggleable(
-                                    value = state.neuralVoiceTtsEnabled,
-                                    role = Role.Switch,
-                                    onValueChange = { enabled ->
-                                        vm.setNeuralVoiceTtsEnabled(enabled)
-                                        onToast(
-                                            if (enabled) strings.audioWorkflow.neuralVoiceTitle
-                                            else strings.audioWorkflow.neuralVoiceFallbackBadge,
-                                        )
-                                    },
-                                ),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(
+                            Row(
                                 modifier = Modifier
-                                    .weight(1f)
-                                    .padding(end = 8.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .toggleable(
+                                        value = state.neuralVoiceTtsEnabled,
+                                        role = Role.Switch,
+                                        onValueChange = { enabled ->
+                                            vm.setNeuralVoiceTtsEnabled(enabled)
+                                            onToast(
+                                                if (enabled) strings.audioWorkflow.neuralVoiceTitle
+                                                else strings.audioWorkflow.neuralVoiceFallbackBadge,
+                                            )
+                                        },
+                                    ),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(
-                                    text = strings.audioWorkflow.neuralVoiceTitle,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                                Surface(
-                                    color = if (state.audioTtsPackInstalled && state.audioNativeEngineLoaded) {
-                                        MaterialTheme.colorScheme.primaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.surfaceVariant
-                                    },
-                                    shape = RoundedCornerShape(50),
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
                                     Text(
-                                        text = if (state.audioTtsPackInstalled && state.audioNativeEngineLoaded) {
-                                            strings.audioWorkflow.neuralVoicePackReadyBadge
-                                        } else {
-                                            strings.audioWorkflow.neuralVoiceFallbackBadge
-                                        },
+                                        text = strings.audioWorkflow.neuralVoiceTitle,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.primaryContainer,
+                                        shape = RoundedCornerShape(50),
+                                    ) {
+                                        Text(
+                                            text = strings.audioWorkflow.neuralVoicePackReadyBadge,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                    Text(
+                                        text = strings.audioWorkflow.neuralVoiceSubtitle,
                                         style = MaterialTheme.typography.labelSmall,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
-                                Text(
-                                    text = strings.audioWorkflow.neuralVoiceSubtitle,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                Switch(
+                                    checked = state.neuralVoiceTtsEnabled,
+                                    onCheckedChange = null,
                                 )
                             }
-                            Switch(
-                                checked = state.neuralVoiceTtsEnabled,
-                                onCheckedChange = null,
-                            )
-                        }
 
-                        // Clean Android native offline TTS quality selector (optional cadence preset)
-                        if (showLegacyOdeSettings) {
+                            if (showLegacyOdeSettings) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = strings.audioWorkflow.voiceQualityLabel,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    FlowRow(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        listOf(
+                                            TtsVoiceQualityMode.CONVERSATIONAL_10 to strings.audioWorkflow.voiceQualityConversational,
+                                            TtsVoiceQualityMode.STUDIO_16 to strings.audioWorkflow.voiceQualityStudio,
+                                        ).forEach { (mode, label) ->
+                                            FilterChip(
+                                                selected = state.ttsVoiceQualityMode == mode,
+                                                onClick = {
+                                                    vm.setTtsVoiceQualityMode(mode)
+                                                    onToast(label)
+                                                },
+                                                label = {
+                                                    Text(
+                                                        label,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(
-                                    text = strings.audioWorkflow.voiceQualityLabel,
+                                    text = strings.audioWorkflow.voicePresetLabel,
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = strings.audioWorkflow.voicePresetSyntheticCaption,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                                 FlowRow(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    listOf(
-                                        TtsVoiceQualityMode.CONVERSATIONAL_10 to strings.audioWorkflow.voiceQualityConversational,
-                                        TtsVoiceQualityMode.STUDIO_16 to strings.audioWorkflow.voiceQualityStudio,
-                                    ).forEach { (mode, label) ->
+                                    NeuralVoicePreset.entries.forEach { preset ->
+                                        val label = "${preset.displayLabel(strings.isArabic)} · ${preset.displayPersona(strings.isArabic)}"
                                         FilterChip(
-                                            selected = state.ttsVoiceQualityMode == mode,
+                                            selected = state.neuralVoicePreset == preset,
                                             onClick = {
-                                                vm.setTtsVoiceQualityMode(mode)
+                                                vm.setNeuralVoicePreset(preset)
                                                 onToast(label)
                                             },
                                             label = {
-                                            Text(
-                                                label,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        },
+                                                Text(
+                                                    text = preset.displayLabel(strings.isArabic),
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                )
+                                            },
                                         )
                                     }
-                                }
-                            }
-                        }
-
-                        // Voice cadence preset (retained for clean UI preference continuity)
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = strings.audioWorkflow.voicePresetLabel,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            Text(
-                                text = strings.audioWorkflow.voicePresetSyntheticCaption,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            FlowRow(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                NeuralVoicePreset.entries.forEach { preset ->
-                                    val label = "${preset.displayLabel(strings.isArabic)} · ${preset.displayPersona(strings.isArabic)}"
-                                    FilterChip(
-                                        selected = state.neuralVoicePreset == preset,
-                                        onClick = {
-                                            vm.setNeuralVoicePreset(preset)
-                                            onToast(label)
-                                        },
-                                        label = {
-                                            Text(
-                                                text = preset.displayLabel(strings.isArabic),
-                                                maxLines = 1,
-                                                softWrap = false,
-                                            )
-                                        },
-                                    )
                                 }
                             }
                         }
@@ -3303,37 +3296,6 @@ fun DeveloperOptionsScreen(
                                 }
                                 Switch(
                                     checked = state.v8AutoEffortEnabled,
-                                    onCheckedChange = null,
-                                )
-                            }
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .toggleable(
-                                        value = state.v8NoiseGateEnabled,
-                                        role = Role.Switch,
-                                        onValueChange = { enabled ->
-                                            vm.setV8NoiseGateEnabled(enabled)
-                                            onToast(strings.devToggleStateToast(strings.devV8NoiseGateTitle, enabled))
-                                        },
-                                    ),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = strings.devV8NoiseGateTitle,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    Text(
-                                        text = strings.devV8NoiseGateSubtitle,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                Switch(
-                                    checked = state.v8NoiseGateEnabled,
                                     onCheckedChange = null,
                                 )
                             }

@@ -1421,21 +1421,24 @@ class ChatHistoryStore(context: Context) :
     fun listAllReferencedMediaRefs(): Set<String> {
         val db = readableDatabase
         val refs = HashSet<String>()
-        db.rawQuery("SELECT media_refs_json FROM messages WHERE media_refs_json != '[]'", null).use { c ->
+        db.rawQuery(
+            "SELECT media_refs_json, generated_media_json FROM messages " +
+                "WHERE media_refs_json != '[]' OR generated_media_json != ''",
+            null,
+        ).use { c ->
             while (c.moveToNext()) {
-                val raw = c.getString(0) ?: continue
-                val decoded = decodeStringListJsonOrNull(raw)
-                    ?: throw IllegalStateException("Corrupt media_refs_json row detected; aborting media GC fail-closed")
-                refs += decoded
-            }
-        }
-        db.rawQuery("SELECT generated_media_json FROM messages WHERE generated_media_json != ''", null).use { c ->
-            while (c.moveToNext()) {
-                val raw = c.getString(0) ?: continue
-                if (decodeGeneratedMediaJsonOrNull(raw) == null) {
-                    throw IllegalStateException("Corrupt generated_media_json row detected; aborting media GC fail-closed")
+                val rawMedia = c.getString(0)
+                if (!rawMedia.isNullOrEmpty() && rawMedia != "[]") {
+                    val decoded = decodeStringListJsonOrNull(rawMedia)
+                        ?: throw IllegalStateException("Corrupt media_refs_json row detected; aborting media GC fail-closed")
+                    refs += decoded
                 }
-                refs += decodeGeneratedMediaJson(raw).generatedImageRefs
+                val rawGen = c.getString(1)
+                if (!rawGen.isNullOrEmpty()) {
+                    val decodedGen = decodeGeneratedMediaJsonOrNull(rawGen)
+                        ?: throw IllegalStateException("Corrupt generated_media_json row detected; aborting media GC fail-closed")
+                    refs += decodedGen.generatedImageRefs
+                }
             }
         }
         return refs

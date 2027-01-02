@@ -280,6 +280,8 @@ class SentenceSpeechQueue(
     private val buf = StringBuilder()
     private var inCodeFence = false
     private var inPoetryFence = false
+    private var quranQuoteDepth = 0
+    private var activeQuranTagClose: String? = null
 
     fun pushDelta(delta: String): List<String> {
         if (delta.isEmpty()) return emptyList()
@@ -287,6 +289,10 @@ class SentenceSpeechQueue(
         val emitted = mutableListOf<String>()
 
         while (true) {
+            if (stripActiveOrInlineQuranSpans(emitted)) {
+                if (quranQuoteDepth > 0 || activeQuranTagClose != null) break
+                continue
+            }
             if (inCodeFence) {
                 val closeIdx = buf.indexOf("```")
                 if (closeIdx < 0) {
@@ -304,8 +310,9 @@ class SentenceSpeechQueue(
             }
 
             val fenceIdx = buf.indexOf("```")
-            val splitIdx = findSplitIndex(buf, inPoetryFence)
-            if (fenceIdx >= 0 && (splitIdx < 0 || fenceIdx < splitIdx)) {
+            val safeEnd = computeSafeScanEnd(buf)
+            val splitIdx = findSplitIndex(buf, inPoetryFence, safeEnd)
+            if (fenceIdx >= 0 && fenceIdx < safeEnd && (splitIdx < 0 || fenceIdx < splitIdx)) {
                 val newlineAfterFence = buf.indexOf("\n", startIndex = fenceIdx + 3)
                 if (inPoetryFence) {
                     val beforeClose = buf.substring(0, fenceIdx)
@@ -354,7 +361,9 @@ class SentenceSpeechQueue(
             val cleaned = if (inPoetryFence) {
                 OfflineTtsController.formatFencedPoetryLineForSpeech(rawChunk)
             } else {
-                OfflineTtsController.stripMarkdownForSpeech(rawChunk).trim()
+                OfflineTtsController.stripMarkdownForSpeech(
+                    OfflineTtsController.filterSacredQuranForSpeech(rawChunk),
+                ).trim()
             }
             if (cleaned.isNotBlank() && OfflineTtsController.hasSpokenText(cleaned)) {
                 emitted += cleaned
@@ -364,32 +373,135 @@ class SentenceSpeechQueue(
     }
 
     fun flush(): String {
-        if (inCodeFence) {
+        val flushed = mutableListOf<String>()
+        while (stripActiveOrInlineQuranSpans(flushed)) {
+            if (quranQuoteDepth > 0 || activeQuranTagClose != null) break
+        }
+        if (inCodeFence || quranQuoteDepth > 0 || activeQuranTagClose != null) {
             buf.clear()
             inCodeFence = false
-            return ""
+            inPoetryFence = false
+            quranQuoteDepth = 0
+            activeQuranTagClose = null
+            return flushed.joinToString(" ").trim()
         }
         val wasPoetry = inPoetryFence
         inPoetryFence = false
-        if (buf.isEmpty()) return ""
+        if (buf.isEmpty()) return flushed.joinToString(" ").trim()
         val remaining = buf.toString()
         buf.clear()
         val cleaned = if (wasPoetry) {
             OfflineTtsController.formatFencedPoetryLineForSpeech(remaining)
         } else {
-            OfflineTtsController.stripMarkdownForSpeech(remaining).trim()
+            OfflineTtsController.stripMarkdownForSpeech(
+                OfflineTtsController.filterSacredQuranForSpeech(remaining),
+            ).trim()
         }
-        return if (OfflineTtsController.hasSpokenText(cleaned)) cleaned else ""
+        if (cleaned.isNotBlank() && OfflineTtsController.hasSpokenText(cleaned)) {
+            flushed += cleaned
+        }
+        return flushed.joinToString(" ").trim()
     }
 
     fun reset() {
         buf.clear()
         inCodeFence = false
         inPoetryFence = false
+        quranQuoteDepth = 0
+        activeQuranTagClose = null
     }
 
-    private fun findSplitIndex(sb: StringBuilder, inPoetryFence: Boolean = false): Int {
+    /**
+     * Enforces 100% Sacred Quran TTS bypass across streaming delta boundaries by tracking open
+     * ornate Quran quotes (`﴿` U+FD3E .. `﴾` U+FD3F) and `<quran_verification>` /
+     * `<quran_tajweed_analysis>` spans before any clause can be emitted.
+     */
+    private fun stripActiveOrInlineQuranSpans(emitted: MutableList<String>): Boolean {
+        if (activeQuranTagClose != null) {
+            val closeTag = activeQuranTagClose!!
+            val cur = buf.toString()
+            val closeIdx = cur.indexOf(closeTag, ignoreCase = true)
+            if (closeIdx >= 0) {
+                buf.delete(0, closeIdx + closeTag.length)
+                activeQuranTagClose = null
+                return true
+            }
+            val keepTail = (closeTag.length - 1).coerceAtLeast(1)
+            if (buf.length > keepTail) {
+                buf.delete(0, buf.length - keepTail)
+            }
+            return true
+        }
+        if (quranQuoteDepth > 0) {
+            var i = 0
+            while (i < buf.length && quranQuoteDepth > 0) {
+                when (buf[i]) {
+                    '\uFD3E' -> quranQuoteDepth++
+                    '\uFD3F' -> quranQuoteDepth = (quranQuoteDepth - 1).coerceAtLeast(0)
+                }
+                i++
+            }
+            if (i > 0) {
+                buf.delete(0, i)
+            }
+            return true
+        }
+        if (inCodeFence || inPoetryFence) return false
+
+        val cur = buf.toString()
+        val openOrnate = cur.indexOf('\uFD3E')
+        val openVerify = cur.indexOf("<quran_verification", ignoreCase = true)
+        val openTajweed = cur.indexOf("<quran_tajweed_analysis", ignoreCase = true)
+        val earliestTag = listOf(openVerify, openTajweed).filter { it >= 0 }.minOrNull() ?: -1
+        val earliestQuran = listOf(openOrnate, earliestTag).filter { it >= 0 }.minOrNull() ?: -1
+        if (earliestQuran < 0) return false
+
+        // Do not consume past a code fence that appears strictly before the Quran marker.
+        val fenceIdx = cur.indexOf("```")
+        if (fenceIdx >= 0 && fenceIdx < earliestQuran) return false
+
+        val prefix = cur.substring(0, earliestQuran)
+        if (prefix.isNotBlank()) {
+            val cleanedPrefix = OfflineTtsController.stripMarkdownForSpeech(
+                OfflineTtsController.filterSacredQuranForSpeech(prefix),
+            ).trim()
+            if (cleanedPrefix.isNotBlank() && OfflineTtsController.hasSpokenText(cleanedPrefix)) {
+                emitted += cleanedPrefix
+            }
+        }
+        if (earliestQuran == openOrnate) {
+            buf.delete(0, openOrnate + 1)
+            quranQuoteDepth = 1
+        } else {
+            val isVerify = earliestQuran == openVerify
+            val tagClose = if (isVerify) "</quran_verification>" else "</quran_tajweed_analysis>"
+            val openEnd = cur.indexOf('>', startIndex = earliestQuran)
+            if (openEnd < 0) {
+                // Keep opening tag prefix intact until '>' arrives on next delta
+                if (earliestQuran > 0) buf.delete(0, earliestQuran)
+                return false
+            }
+            buf.delete(0, openEnd + 1)
+            activeQuranTagClose = tagClose
+        }
+        return true
+    }
+
+    private fun computeSafeScanEnd(sb: StringBuilder): Int {
         val len = sb.length
+        if (len == 0) return 0
+        val lastLt = sb.lastIndexOf("<")
+        if (lastLt >= 0 && len - lastLt <= 26) {
+            val tail = sb.substring(lastLt).lowercase()
+            if ("<quran_verification".startsWith(tail) || "<quran_tajweed_analysis".startsWith(tail)) {
+                return lastLt
+            }
+        }
+        return len
+    }
+
+    private fun findSplitIndex(sb: StringBuilder, inPoetryFence: Boolean = false, maxEnd: Int = sb.length): Int {
+        val len = minOf(sb.length, maxEnd)
         for (i in 0 until len) {
             val ch = sb[i]
             if (ch == '\n') {

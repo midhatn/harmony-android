@@ -37,11 +37,10 @@ object ImagePreviewAndUpscalePolicy {
     const val DEFAULT_UPSCALE_TILE_PX: Int = 256
     const val DEFAULT_UPSCALE_OVERLAP_PX: Int = 16
 
-    // Zero-JNI-ABI-break `:image` runtime env vars (synced 1:1 with src_img/q4_img_runtime.c)
+    // Zero-JNI-ABI-break `:image` runtime env vars (synced 1:1 with src_img/q4_img_runtime.c;
+    // upscale scale factor and tiling are self-described inside the `.q4img` pack header)
     const val ENV_IMG_TAEF2_PATH: String = "HARMONY_IMG_TAEF2_PATH"
     const val ENV_IMG_UPSCALE_PATH: String = "HARMONY_IMG_UPSCALE_PATH"
-    const val ENV_IMG_UPSCALE_FACTOR: String = "HARMONY_IMG_UPSCALE_FACTOR"
-    const val ENV_IMG_UPSCALE_TILE_PX: String = "HARMONY_IMG_UPSCALE_TILE_PX"
 
     /**
      * Validates an upscale request fail-closed so oversized inputs cannot OOM mobile `:image`.

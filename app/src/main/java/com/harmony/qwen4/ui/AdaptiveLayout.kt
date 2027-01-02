@@ -93,14 +93,15 @@ fun rememberHarmonyAdaptiveSpec(): HarmonyAdaptiveSpec {
     val config = LocalConfiguration.current
     val density = LocalDensity.current
     val context = LocalContext.current
-    val activity = remember(context) { context.findActivityOrNull() }
+    // Resolve dynamically (without caching a stale null ContextWrapper before Activity attachment, #341).
+    val activity = context.findActivityOrNull()
 
     var isTabletop by remember { mutableStateOf(false) }
     var hasSeparatingHinge by remember { mutableStateOf(false) }
 
     LaunchedEffect(activity) {
         if (activity == null) return@LaunchedEffect
-        runCatching {
+        try {
             WindowInfoTracker.getOrCreate(activity)
                 .windowLayoutInfo(activity)
                 .collect { info ->
@@ -111,6 +112,10 @@ fun rememberHarmonyAdaptiveSpec(): HarmonyAdaptiveSpec {
                     }
                     hasSeparatingHinge = folding.any { it.isSeparating }
                 }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            // WindowInfoTracker unavailable on headless/non-foldable contexts
         }
     }
 

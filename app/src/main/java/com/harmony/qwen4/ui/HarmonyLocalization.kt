@@ -856,21 +856,12 @@ data class AppStrings(
     fun consentCopy(type: FeatureConsentType): Quadruple<String, String, String, String> = when (type) {
         FeatureConsentType.CAMERA -> Quadruple(consentCameraTitle, consentCameraBody, consentCameraConfirm, consentNotNow)
         FeatureConsentType.VOICE -> Quadruple(consentVoiceTitle, consentVoiceBody, consentVoiceConfirm, consentNotNow)
-        FeatureConsentType.FULL_DUPLEX_MIC -> if (isArabic) {
-            Quadruple(
-                "تفعيل الميكروفون المحلي للمقاطعة الفورية؟",
-                "100% على جهازك — صوتك لا يغادر هذا الهاتف أبداً. تستخدم هارموني الميكروفون فقط أثناء فتح شاشة الصوت الحي في الواجهة الأمامية لتمكين المقاطعة الفورية وعزل الصدى العتادي، وتُحرره فوراً عند المغادرة أو الإغلاق. دون أي تسجيل في الخلفية أو رفع سحابي. عند الرفض، يعمل الصوت الحي تلقائياً بوضع الضغط للتحدث بدون صلاحية ميكروفون.",
-                "السماح بالميكروفون المحلي",
-                "استخدام الضغط للتحدث",
-            )
-        } else {
-            Quadruple(
-                type.title,
-                type.disclosure,
-                type.positiveLabel,
-                type.negativeLabel,
-            )
-        }
+        FeatureConsentType.FULL_DUPLEX_MIC -> Quadruple(
+            consentFullDuplexMicTitle,
+            consentFullDuplexMicBody,
+            consentFullDuplexMicConfirm,
+            consentFullDuplexMicDecline,
+        )
         FeatureConsentType.WEB_RESEARCH -> Quadruple(consentWebTitle, consentWebBody, consentWebConfirm, consentStayOffline)
     }
 
@@ -3798,4 +3789,29 @@ val AppStrings.liveBrowserIncognitoBlockedToast: String get() = if (isArabic) {
     "متصفح الوكيل المباشر معطّل في وضع المحادثة المؤقتة."
 } else {
     "Live Web Agent is disabled in Temporary Chat."
+}
+
+// Unified AppStrings entries for FULL_DUPLEX_MIC consent copy (#344)
+val AppStrings.consentFullDuplexMicTitle: String get() = if (isArabic) {
+    "تفعيل الميكروفون المحلي للمقاطعة الفورية؟"
+} else {
+    FeatureConsentType.FULL_DUPLEX_MIC.title
+}
+
+val AppStrings.consentFullDuplexMicBody: String get() = if (isArabic) {
+    "100% على جهازك — صوتك لا يغادر هذا الهاتف أبداً. تستخدم هارموني الميكروفون فقط أثناء فتح شاشة الصوت الحي في الواجهة الأمامية لتمكين المقاطعة الفورية وعزل الصدى العتادي، وتُحرره فوراً عند المغادرة أو الإغلاق. دون أي تسجيل في الخلفية أو رفع سحابي. عند الرفض، يعمل الصوت الحي تلقائياً بوضع الضغط للتحدث بدون صلاحية ميكروفون."
+} else {
+    FeatureConsentType.FULL_DUPLEX_MIC.disclosure
+}
+
+val AppStrings.consentFullDuplexMicConfirm: String get() = if (isArabic) {
+    "السماح بالميكروفون المحلي"
+} else {
+    FeatureConsentType.FULL_DUPLEX_MIC.positiveLabel
+}
+
+val AppStrings.consentFullDuplexMicDecline: String get() = if (isArabic) {
+    "استخدام الضغط للتحدث"
+} else {
+    FeatureConsentType.FULL_DUPLEX_MIC.negativeLabel
 }

@@ -450,7 +450,8 @@ class SimplifiedThreePackUxUnitTest {
         assertTrue(vmSrc.contains("HarmonyPackCatalog.resolvePackArtifacts(HarmonyPackId.CORE_AI, effectiveCatalog)"))
         assertTrue(vmSrc.contains("HarmonyPackCatalog.packTransferFilenames(packId, cur.catalog)"))
         assertTrue(vmSrc.contains("HarmonyPackCatalog.isImageGenerationSupportedForRam(cur.hardwareCompatibility.totalRamBytes)"))
-        assertTrue(vmSrc.contains("!storage.hasRoomFor(pendingBytes)"))
+        assertTrue(vmSrc.contains("storage.hasRoomFor(pendingBytes)"))
+        assertTrue(vmSrc.contains("repo.planV4ToV5Upgrade("))
 
         // 6. JSON null fields never turn into literal "null" strings in parseCorePackManifestJson (#1923)
         val nullFieldsJson = subdirV7Json

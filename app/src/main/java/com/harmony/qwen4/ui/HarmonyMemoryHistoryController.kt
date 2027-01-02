@@ -1331,7 +1331,7 @@ internal class HarmonyMemoryHistoryController(private val vm: HarmonyViewModel) 
             val lastCompTok = allLoadedMessages.lastOrNull { it.completionTokens > 0 }?.completionTokens ?: 0
             viewModelScope.launch(Dispatchers.IO) {
                 if (isIncognitoOverride) return@launch
-                runCatching {
+                try {
                     val writeTurnToDb: suspend () -> Unit = {
                         // Persist any raw image dataUris into content-addressed disk storage -> store lightweight filenames in SQLite
                         val storedBatch = touchedMessages.map { m ->
@@ -1379,6 +1379,10 @@ internal class HarmonyMemoryHistoryController(private val vm: HarmonyViewModel) 
                     }
                     val refreshed = historyStore.listConversations(_ui.value.historySearchQuery)
                     _ui.update { it.copy(conversations = refreshed) }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    // Best-effort incremental persistence
                 }
             }
         }
@@ -1401,7 +1405,7 @@ internal class HarmonyMemoryHistoryController(private val vm: HarmonyViewModel) 
             val lastCompTok = messages.lastOrNull { it.completionTokens > 0 }?.completionTokens ?: 0
             viewModelScope.launch(Dispatchers.IO) {
                 if (isIncognitoOverride) return@launch
-                runCatching {
+                try {
                     val writeConvToDb: suspend () -> Unit = {
                         historyStore.upsertConversationActivity(
                             id = convId,
@@ -1426,6 +1430,10 @@ internal class HarmonyMemoryHistoryController(private val vm: HarmonyViewModel) 
                     }
                     val refreshed = historyStore.listConversations(_ui.value.historySearchQuery)
                     _ui.update { it.copy(conversations = refreshed) }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    // Best-effort conversation persistence
                 }
             }
         }
@@ -1488,7 +1496,7 @@ internal class HarmonyMemoryHistoryController(private val vm: HarmonyViewModel) 
                     apiKey = effectiveLocalServiceApiKey(cur),
                 )
                 val outBuf = StringBuilder()
-                runCatching {
+                try {
                     api.streamChatCompletion(
                         endpoint = endpoint,
                         model = cur.telemetry.modelProfile.ifBlank { "qwen4-35b-a3b" },
@@ -1500,6 +1508,10 @@ internal class HarmonyMemoryHistoryController(private val vm: HarmonyViewModel) 
                     ).collect { ev ->
                         if (ev is ChatStreamEvent.ContentDelta) outBuf.append(ev.text)
                     }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    // Best-effort idle reflection
                 }
                 if (!isActive || _ui.value.isIncognito || !_ui.value.memoryEnabled) return@launch
                 turnsSinceLastReflection = 0

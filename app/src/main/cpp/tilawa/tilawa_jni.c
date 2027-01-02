@@ -13,8 +13,10 @@
 // which speak modified UTF-8. No JNI call runs with a Java exception pending: js_host moves any into JS before returning,
 // and eval/call drain the job queue (where jobs can call js_host) before throwing into Java.
 #include <jni.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,26 +36,106 @@ static jclass string_class, bytes_class, objects_class, buffer_class, runtime_cl
 static jobject utf8; // StandardCharsets.UTF_8
 static jmethodID host_method, to_string_method, get_bytes_method, new_string_method, new_runtime_method;
 
+static void clear_global_refs(JNIEnv *env) {
+    if (string_class) { (*env)->DeleteGlobalRef(env, string_class); string_class = NULL; }
+    if (bytes_class) { (*env)->DeleteGlobalRef(env, bytes_class); bytes_class = NULL; }
+    if (objects_class) { (*env)->DeleteGlobalRef(env, objects_class); objects_class = NULL; }
+    if (buffer_class) { (*env)->DeleteGlobalRef(env, buffer_class); buffer_class = NULL; }
+    if (runtime_class) { (*env)->DeleteGlobalRef(env, runtime_class); runtime_class = NULL; }
+    if (utf8) { (*env)->DeleteGlobalRef(env, utf8); utf8 = NULL; }
+}
+
+static jclass find_global_class(JNIEnv *env, const char *name) {
+    jclass local = (*env)->FindClass(env, name);
+    if (!local || (*env)->ExceptionCheck(env)) {
+        if (local) (*env)->DeleteLocalRef(env, local);
+        return NULL;
+    }
+    jclass global = (jclass) (*env)->NewGlobalRef(env, local);
+    (*env)->DeleteLocalRef(env, local);
+    if (!global || (*env)->ExceptionCheck(env)) {
+        if (global) (*env)->DeleteGlobalRef(env, global);
+        return NULL;
+    }
+    return global;
+}
+
 JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
-    JNIEnv *env;
-    if ((*vm)->GetEnv(vm, (void **) &env, JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
-    string_class = (*env)->NewGlobalRef(env, (*env)->FindClass(env, "java/lang/String"));
-    bytes_class = (*env)->NewGlobalRef(env, (*env)->FindClass(env, "[B"));
-    objects_class = (*env)->NewGlobalRef(env, (*env)->FindClass(env, "[Ljava/lang/Object;"));
-    buffer_class = (*env)->NewGlobalRef(env, (*env)->FindClass(env, "java/nio/ByteBuffer"));
-    runtime_class = (*env)->NewGlobalRef(env, (*env)->FindClass(env, "java/lang/RuntimeException"));
+    (void) reserved;
+    JNIEnv *env = NULL;
+    if ((*vm)->GetEnv(vm, (void **) &env, JNI_VERSION_1_6) != JNI_OK || !env) return JNI_ERR;
+
+    string_class = find_global_class(env, "java/lang/String");
+    bytes_class = find_global_class(env, "[B");
+    objects_class = find_global_class(env, "[Ljava/lang/Object;");
+    buffer_class = find_global_class(env, "java/nio/ByteBuffer");
+    runtime_class = find_global_class(env, "java/lang/RuntimeException");
+    if (!string_class || !bytes_class || !objects_class || !buffer_class || !runtime_class) {
+        clear_global_refs(env);
+        return JNI_ERR;
+    }
+
     jclass charsets = (*env)->FindClass(env, "java/nio/charset/StandardCharsets");
-    utf8 = (*env)->NewGlobalRef(env, (*env)->GetStaticObjectField(env, charsets, (*env)->GetStaticFieldID(env, charsets, "UTF_8", "Ljava/nio/charset/Charset;")));
+    if (!charsets || (*env)->ExceptionCheck(env)) {
+        if (charsets) (*env)->DeleteLocalRef(env, charsets);
+        clear_global_refs(env);
+        return JNI_ERR;
+    }
+    jfieldID utf8_field = (*env)->GetStaticFieldID(env, charsets, "UTF_8", "Ljava/nio/charset/Charset;");
+    jobject utf8_local = (utf8_field && !(*env)->ExceptionCheck(env))
+        ? (*env)->GetStaticObjectField(env, charsets, utf8_field)
+        : NULL;
+    (*env)->DeleteLocalRef(env, charsets);
+    if (!utf8_local || (*env)->ExceptionCheck(env)) {
+        if (utf8_local) (*env)->DeleteLocalRef(env, utf8_local);
+        clear_global_refs(env);
+        return JNI_ERR;
+    }
+    utf8 = (*env)->NewGlobalRef(env, utf8_local);
+    (*env)->DeleteLocalRef(env, utf8_local);
+
     get_bytes_method = (*env)->GetMethodID(env, string_class, "getBytes", "(Ljava/nio/charset/Charset;)[B");
     new_string_method = (*env)->GetMethodID(env, string_class, "<init>", "([BLjava/nio/charset/Charset;)V");
     new_runtime_method = (*env)->GetMethodID(env, runtime_class, "<init>", "(Ljava/lang/String;)V");
+
     jclass quickjs = (*env)->FindClass(env, "com/harmony/qwen4/quran/TilawaQuickJs");
+    if (!quickjs || (*env)->ExceptionCheck(env)) {
+        if (quickjs) (*env)->DeleteLocalRef(env, quickjs);
+        clear_global_refs(env);
+        return JNI_ERR;
+    }
     host_method = (*env)->GetMethodID(env, quickjs, "host", "(Ljava/lang/String;Ljava/lang/String;[Ljava/nio/ByteBuffer;)Ljava/lang/Object;");
-    to_string_method = (*env)->GetMethodID(env, (*env)->FindClass(env, "java/lang/Object"), "toString", "()Ljava/lang/String;");
-    return host_method && new_runtime_method && utf8 ? JNI_VERSION_1_6 : JNI_ERR;
+    (*env)->DeleteLocalRef(env, quickjs);
+
+    jclass object_class = (*env)->FindClass(env, "java/lang/Object");
+    if (!object_class || (*env)->ExceptionCheck(env)) {
+        if (object_class) (*env)->DeleteLocalRef(env, object_class);
+        clear_global_refs(env);
+        return JNI_ERR;
+    }
+    to_string_method = (*env)->GetMethodID(env, object_class, "toString", "()Ljava/lang/String;");
+    (*env)->DeleteLocalRef(env, object_class);
+
+    if (!utf8 || !get_bytes_method || !new_string_method || !new_runtime_method ||
+        !host_method || !to_string_method || (*env)->ExceptionCheck(env)) {
+        clear_global_refs(env);
+        return JNI_ERR;
+    }
+    return JNI_VERSION_1_6;
 }
 
-static void free_buffer(JSRuntime *rt, void *opaque, void *ptr) { free(ptr); }
+JNIEXPORT void JNI_OnUnload(JavaVM *vm, void *reserved) {
+    (void) reserved;
+    JNIEnv *env = NULL;
+    if ((*vm)->GetEnv(vm, (void **) &env, JNI_VERSION_1_6) != JNI_OK || !env) return;
+    clear_global_refs(env);
+}
+
+static void free_buffer(JSRuntime *rt, void *opaque, void *ptr) {
+    (void) rt;
+    (void) opaque;
+    free(ptr);
+}
 
 /* Native C Kaldi 80-dim log-mel fbank (bit-exact match to fbank.ts: 16 kHz, 25 ms Povey, 10 ms hop,
  * preemph 0.97, high_freq=-400). Runs inside QuickJS C binding with zero JNI hop (~250x faster than JS FFT). */
@@ -170,6 +252,7 @@ static void fb_fft(double *re, double *im) {
 }
 
 static JSValue js_fbank(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void) this_val;
     if (argc < 3) return JS_ThrowTypeError(ctx, "__fbank(buffer, byteOffset, byteLength)");
     size_t ab_len = 0;
     uint8_t *raw = JS_GetArrayBuffer(ctx, &ab_len, argv[0]);
@@ -217,12 +300,22 @@ static JSValue js_fbank(JSContext *ctx, JSValueConst this_val, int argc, JSValue
     return v;
 }
 
+static JSValue rethrow(JSContext *ctx, JNIEnv *env);
+
 /** A byte[] as a JS string of its UTF-8 text or, with `buffer`, an ArrayBuffer of a copy of it. */
 static JSValue js_bytes(JSContext *ctx, JNIEnv *env, jbyteArray a, int buffer) {
+    if (!a) return JS_ThrowTypeError(ctx, "null byte[] passed to QuickJS bridge");
     jsize n = (*env)->GetArrayLength(env, a);
+    if (n < 0) return JS_ThrowRangeError(ctx, "negative byte[] length");
     uint8_t *p = malloc(n ? (size_t) n : 1);
     if (!p) return JS_ThrowOutOfMemory(ctx);
-    (*env)->GetByteArrayRegion(env, a, 0, n, (jbyte *) p);
+    if (n > 0) {
+        (*env)->GetByteArrayRegion(env, a, 0, n, (jbyte *) p);
+        if ((*env)->ExceptionCheck(env)) {
+            free(p);
+            return rethrow(ctx, env);
+        }
+    }
     JSValue v = buffer ? JS_NewArrayBuffer(ctx, p, (size_t) n, free_buffer, NULL, 0) : JS_NewStringLen(ctx, (const char *) p, (size_t) n);
     if (!buffer || JS_IsException(v)) free(p);
     return v;
@@ -230,11 +323,21 @@ static JSValue js_bytes(JSContext *ctx, JNIEnv *env, jbyteArray a, int buffer) {
 
 /** A float[] as an ArrayBuffer of a copy of its floats. */
 static JSValue js_floats(JSContext *ctx, JNIEnv *env, jfloatArray a) {
+    if (!a) return JS_ThrowTypeError(ctx, "null float[] passed to QuickJS bridge");
     jsize n = (*env)->GetArrayLength(env, a);
-    jfloat *p = malloc(n ? (size_t) n * sizeof(jfloat) : 1);
+    if (n < 0) return JS_ThrowRangeError(ctx, "negative float[] length");
+    size_t count = (size_t) n;
+    if (count > SIZE_MAX / sizeof(jfloat)) return JS_ThrowOutOfMemory(ctx);
+    jfloat *p = malloc(count ? count * sizeof(jfloat) : 1);
     if (!p) return JS_ThrowOutOfMemory(ctx);
-    (*env)->GetFloatArrayRegion(env, a, 0, n, p);
-    JSValue v = JS_NewArrayBuffer(ctx, (uint8_t *) p, (size_t) n * sizeof(jfloat), free_buffer, NULL, 0);
+    if (n > 0) {
+        (*env)->GetFloatArrayRegion(env, a, 0, n, p);
+        if ((*env)->ExceptionCheck(env)) {
+            free(p);
+            return rethrow(ctx, env);
+        }
+    }
+    JSValue v = JS_NewArrayBuffer(ctx, (uint8_t *) p, count * sizeof(jfloat), free_buffer, NULL, 0);
     if (JS_IsException(v)) free(p);
     return v;
 }
@@ -243,11 +346,11 @@ static JSValue js_floats(JSContext *ctx, JNIEnv *env, jfloatArray a) {
 static JSValue rethrow(JSContext *ctx, JNIEnv *env) {
     jthrowable t = (*env)->ExceptionOccurred(env);
     (*env)->ExceptionClear(env);
-    jstring s = (*env)->CallObjectMethod(env, t, to_string_method);
-    jbyteArray bytes = s ? (*env)->CallObjectMethod(env, s, get_bytes_method, utf8) : NULL;
+    jstring s = t ? (*env)->CallObjectMethod(env, t, to_string_method) : NULL;
+    jbyteArray bytes = (s && !(*env)->ExceptionCheck(env)) ? (*env)->CallObjectMethod(env, s, get_bytes_method, utf8) : NULL;
     (*env)->ExceptionClear(env); // toString() or getBytes() threw: the message falls back
     JSValue m = bytes ? js_bytes(ctx, env, bytes, 0) : JS_NewString(ctx, "host error");
-    (*env)->DeleteLocalRef(env, t);
+    if (t) (*env)->DeleteLocalRef(env, t);
     if (s) (*env)->DeleteLocalRef(env, s);
     if (bytes) (*env)->DeleteLocalRef(env, bytes);
     if (JS_IsException(m)) return m;
@@ -267,8 +370,12 @@ static JSValue failed(JSContext *ctx, JNIEnv *env) {
 
 /** A Java string as a JS string. JS_EXCEPTION on failure, with no Java exception pending. */
 static JSValue js_string(JSContext *ctx, JNIEnv *env, jstring s) {
+    if (!s) return JS_ThrowTypeError(ctx, "null String passed to QuickJS bridge");
     jbyteArray bytes = (*env)->CallObjectMethod(env, s, get_bytes_method, utf8);
-    if (!bytes) return failed(ctx, env);
+    if (!bytes || (*env)->ExceptionCheck(env)) {
+        if (bytes) (*env)->DeleteLocalRef(env, bytes);
+        return failed(ctx, env);
+    }
     JSValue v = js_bytes(ctx, env, bytes, 0);
     (*env)->DeleteLocalRef(env, bytes);
     return v;
@@ -276,11 +383,28 @@ static JSValue js_string(JSContext *ctx, JNIEnv *env, jstring s) {
 
 /** UTF-8 text as a Java string. NULL, with a Java exception pending, on failure. */
 static jstring java_text(JNIEnv *env, const char *s, size_t n) {
+    if (n > (size_t) INT32_MAX) {
+        (*env)->ThrowNew(env, runtime_class, "UTF-8 string exceeds maximum JNI array length");
+        return NULL;
+    }
     jbyteArray bytes = (*env)->NewByteArray(env, (jsize) n);
-    if (!bytes) return NULL;
-    (*env)->SetByteArrayRegion(env, bytes, 0, (jsize) n, (const jbyte *) s);
+    if (!bytes || (*env)->ExceptionCheck(env)) {
+        if (bytes) (*env)->DeleteLocalRef(env, bytes);
+        return NULL;
+    }
+    if (n > 0) {
+        (*env)->SetByteArrayRegion(env, bytes, 0, (jsize) n, (const jbyte *) s);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->DeleteLocalRef(env, bytes);
+            return NULL;
+        }
+    }
     jstring out = (*env)->NewObject(env, string_class, new_string_method, bytes, utf8);
     (*env)->DeleteLocalRef(env, bytes);
+    if ((*env)->ExceptionCheck(env)) {
+        if (out) (*env)->DeleteLocalRef(env, out);
+        return NULL;
+    }
     return out;
 }
 
@@ -297,16 +421,22 @@ static jstring java_string(JSContext *ctx, JNIEnv *env, JSValueConst v) {
 /** A host result as a JS value. JS_EXCEPTION on failure, with no Java exception pending. */
 static JSValue js_value(JSContext *ctx, JNIEnv *env, jobject o, int nested) {
     if (!o) return JS_UNDEFINED;
-    if ((*env)->IsInstanceOf(env, o, string_class)) return js_string(ctx, env, o);
-    if ((*env)->IsInstanceOf(env, o, bytes_class)) return js_bytes(ctx, env, o, nested);
+    if ((*env)->IsInstanceOf(env, o, string_class)) return js_string(ctx, env, (jstring) o);
+    if ((*env)->IsInstanceOf(env, o, bytes_class)) return js_bytes(ctx, env, (jbyteArray) o, nested);
     if ((*env)->IsInstanceOf(env, o, objects_class)) {
         JSValue a = JS_NewArray(ctx);
-        jsize n = (*env)->GetArrayLength(env, o);
+        if (JS_IsException(a)) return a;
+        jsize n = (*env)->GetArrayLength(env, (jobjectArray) o);
         for (jsize i = 0; i < n && !JS_IsException(a); i++) {
-            jobject e = (*env)->GetObjectArrayElement(env, o, i);
+            jobject e = (*env)->GetObjectArrayElement(env, (jobjectArray) o, i);
+            if ((*env)->ExceptionCheck(env)) {
+                if (e) (*env)->DeleteLocalRef(env, e);
+                JS_FreeValue(ctx, a);
+                return rethrow(ctx, env);
+            }
             JSValue v = js_value(ctx, env, e, 1);
-            (*env)->DeleteLocalRef(env, e);
-            if (JS_IsException(v) || JS_SetPropertyUint32(ctx, a, i, v) < 0) {
+            if (e) (*env)->DeleteLocalRef(env, e);
+            if (JS_IsException(v) || JS_SetPropertyUint32(ctx, a, (uint32_t) i, v) < 0) {
                 JS_FreeValue(ctx, a);
                 a = JS_EXCEPTION;
             }
@@ -330,10 +460,11 @@ static JSValue host_call(JSContext *ctx, JNIEnv *env, jobject self, int argc, JS
         int bad = JS_ToUint32(ctx, &n, length);
         JS_FreeValue(ctx, length);
         if (bad) return JS_EXCEPTION;
+        if (n > (uint32_t) INT32_MAX) return JS_ThrowRangeError(ctx, "__host buffer array exceeds JNI jsize limit");
         if (!(buffers = (*env)->NewObjectArray(env, (jsize) n, buffer_class, NULL))) return failed(ctx, env);
         for (uint32_t i = 0; i < n; i++) {
             JSValue ab = JS_GetPropertyUint32(ctx, argv[2], i);
-            size_t size;
+            size_t size = 0;
             uint8_t *p = JS_GetArrayBuffer(ctx, &size, ab); // owned by ab's array, which argv keeps alive
             JS_FreeValue(ctx, ab);
             if (!p) return JS_EXCEPTION;
@@ -341,6 +472,7 @@ static JSValue host_call(JSContext *ctx, JNIEnv *env, jobject self, int argc, JS
             if (!bb) return failed(ctx, env);
             (*env)->SetObjectArrayElement(env, buffers, (jsize) i, bb);
             (*env)->DeleteLocalRef(env, bb);
+            if ((*env)->ExceptionCheck(env)) return rethrow(ctx, env);
         }
     }
     jobject r = (*env)->CallObjectMethod(env, self, host_method, op, arg, buffers);
@@ -349,6 +481,7 @@ static JSValue host_call(JSContext *ctx, JNIEnv *env, jobject self, int argc, JS
 }
 
 static JSValue js_host(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void) this_val;
     Bridge *b = JS_GetContextOpaque(ctx);
     JNIEnv *env = b->env;
     if ((*env)->PushLocalFrame(env, 16) < 0) {
@@ -367,7 +500,10 @@ static void throw_java(JNIEnv *env, JSContext *ctx, JSValue e) {
     const char *m = JS_ToCStringLen(ctx, &mn, e);
     const char *s = JS_IsUndefined(stack) || JS_IsException(stack) ? NULL : JS_ToCStringLen(ctx, &sn, stack);
     JS_FreeValue(ctx, JS_GetException(ctx)); // from a value that wouldn't convert
-    char *text = malloc(mn + sn + 2);
+    char *text = NULL;
+    if (mn <= SIZE_MAX - 2u && sn <= (SIZE_MAX - 2u - mn)) {
+        text = malloc(mn + sn + 2u);
+    }
     jstring message = NULL;
     if (text) {
         size_t n = 0;
@@ -380,7 +516,7 @@ static void throw_java(JNIEnv *env, JSContext *ctx, JSValue e) {
     if (message) {
         jthrowable t = (*env)->NewObject(env, runtime_class, new_runtime_method, message);
         if (t) (*env)->Throw(env, t);
-        (*env)->DeleteLocalRef(env, t);
+        if (t) (*env)->DeleteLocalRef(env, t);
         (*env)->DeleteLocalRef(env, message);
     } else if (!(*env)->ExceptionCheck(env)) {
         (*env)->ThrowNew(env, runtime_class, "JavaScript error (out of memory)");
@@ -476,23 +612,42 @@ JNIEXPORT jlong JNICALL Java_com_harmony_qwen4_quran_TilawaQuickJs_create(JNIEnv
 }
 
 JNIEXPORT void JNICALL Java_com_harmony_qwen4_quran_TilawaQuickJs_eval(JNIEnv *env, jobject self, jlong ptr, jbyteArray code, jstring name) {
+    (void) self;
     Bridge *b = enter(env, ptr);
     if (!b) {
         (*env)->ThrowNew(env, runtime_class, "TilawaQuickJs runtime is closed");
         return;
     }
+    if (!code || !name) {
+        (*env)->ThrowNew(env, runtime_class, "TilawaQuickJs.eval requires non-null code and name");
+        return;
+    }
     JSContext *ctx = b->ctx;
     jsize n = (*env)->GetArrayLength(env, code);
-    char *src = malloc((size_t) n + 1); // JS_Eval wants a terminating NUL
+    if (n < 0) {
+        (*env)->ThrowNew(env, runtime_class, "TilawaQuickJs.eval received negative code length");
+        return;
+    }
+    char *src = malloc((size_t) n + 1u); // JS_Eval wants a terminating NUL
     JSValue file = js_string(ctx, env, name);
     const char *f = JS_IsException(file) ? NULL : JS_ToCString(ctx, file);
     JSValue r = JS_EXCEPTION;
-    if (!src) JS_ThrowOutOfMemory(ctx);
-    else if (f) {
-        (*env)->GetByteArrayRegion(env, code, 0, n, (jbyte *) src);
-        src[n] = 0;
-        r = JS_Eval(ctx, src, (size_t) n, f, JS_EVAL_TYPE_GLOBAL);
-        if (!JS_IsException(r)) JS_FreeValue(ctx, r), r = JS_UNDEFINED; // eval returns nothing to Kotlin
+    if (!src) {
+        JS_ThrowOutOfMemory(ctx);
+    } else if (f) {
+        if (n > 0) {
+            (*env)->GetByteArrayRegion(env, code, 0, n, (jbyte *) src);
+        }
+        if ((*env)->ExceptionCheck(env)) {
+            r = rethrow(ctx, env);
+        } else {
+            src[n] = 0;
+            r = JS_Eval(ctx, src, (size_t) n, f, JS_EVAL_TYPE_GLOBAL);
+            if (!JS_IsException(r)) {
+                JS_FreeValue(ctx, r);
+                r = JS_UNDEFINED; // eval returns nothing to Kotlin
+            }
+        }
     }
     free(src);
     if (f) JS_FreeCString(ctx, f);
@@ -501,9 +656,14 @@ JNIEXPORT void JNICALL Java_com_harmony_qwen4_quran_TilawaQuickJs_eval(JNIEnv *e
 }
 
 JNIEXPORT jstring JNICALL Java_com_harmony_qwen4_quran_TilawaQuickJs_call(JNIEnv *env, jobject self, jlong ptr, jstring fn, jstring arg, jfloatArray pcm) {
+    (void) self;
     Bridge *b = enter(env, ptr);
     if (!b) {
         (*env)->ThrowNew(env, runtime_class, "TilawaQuickJs runtime is closed");
+        return NULL;
+    }
+    if (!fn || !arg) {
+        (*env)->ThrowNew(env, runtime_class, "TilawaQuickJs.call requires non-null fn and arg");
         return NULL;
     }
     JSContext *ctx = b->ctx;
@@ -526,6 +686,7 @@ JNIEXPORT jstring JNICALL Java_com_harmony_qwen4_quran_TilawaQuickJs_call(JNIEnv
 }
 
 JNIEXPORT void JNICALL Java_com_harmony_qwen4_quran_TilawaQuickJs_free(JNIEnv *env, jobject self, jlong ptr) {
+    (void) self;
     Bridge *b = enter(env, ptr);
     if (!b) return;
     JS_FreeContext(b->ctx);

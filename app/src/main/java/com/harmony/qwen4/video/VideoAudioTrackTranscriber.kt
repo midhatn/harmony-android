@@ -892,9 +892,15 @@ object VideoAudioTrackTranscriber {
         inputSampleRateHz: Int,
         targetSampleRateHz: Int = TARGET_SAMPLE_RATE_HZ,
     ): FloatArray {
+        require(inputSampleRateHz in 8_000..96_000) {
+            "Unsupported input sample rate: $inputSampleRateHz Hz (expected 8000..96000 Hz)"
+        }
+        require(targetSampleRateHz in 8_000..48_000) {
+            "Unsupported target sample rate: $targetSampleRateHz Hz (expected 8000..48000 Hz)"
+        }
         if (monoSamples.isEmpty()) return FloatArray(0)
-        val srcRate = inputSampleRateHz.coerceIn(8_000, 96_000)
-        val dstRate = targetSampleRateHz.coerceIn(8_000, 48_000)
+        val srcRate = inputSampleRateHz
+        val dstRate = targetSampleRateHz
         if (srcRate == dstRate) return monoSamples
         val outLen = ((monoSamples.size.toLong() * dstRate.toLong()) / srcRate.toLong()).toInt().coerceAtLeast(1)
         val out = FloatArray(outLen)
@@ -919,7 +925,10 @@ object VideoAudioTrackTranscriber {
         inputSampleRateHz: Int,
         inputChannels: Int,
     ): FloatArray {
-        val ch = inputChannels.coerceIn(1, 8)
+        require(inputChannels in 1..8) {
+            "Unsupported input channel count: $inputChannels (expected 1..8)"
+        }
+        val ch = inputChannels
         if (interleavedSamples.isEmpty()) return FloatArray(0)
         val mono = if (ch == 1) {
             interleavedSamples
