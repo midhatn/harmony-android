@@ -57,7 +57,6 @@ object ApiHubConfig {
 
     const val DEFAULT_PORT: Int = HarmonyPreferences.DEFAULT_PORT
     const val DEFAULT_MCP_PORT: Int = DEFAULT_PORT + 1
-    const val LOCAL_MCP_HANDLE: String = "@me"
     const val DEFAULT_MODEL_ID: String = "qwen4-35b-a3b"
     const val BEARER_TOKEN_PREFIX: String = "hrm_"
     const val EPHEMERAL_TOKEN_BYTES: Int = 16 // 128 bits -> 32 hex chars (+ 4-char prefix = 36 chars >= 24 min)
@@ -450,39 +449,9 @@ object ApiHubConfig {
         put("type", "harmony-api-v1")
         put("mode", if (endpoint.mode == ApiHubBindMode.LOCAL_LAN) "lan" else "usb")
         put("base_url", endpoint.baseUrl)
-        put("mcp_url", endpoint.mcpEndpointUrl)
-        put("mcp_handle", LOCAL_MCP_HANDLE)
         put("model", endpoint.modelId)
         if (endpoint.authRequired && endpoint.bearerToken.isNotBlank()) {
             put("api_key", endpoint.bearerToken)
         }
     }.toString()
-
-    /**
-     * Copy-ready Streamable-HTTP MCP client config JSON exposing Harmony's local `/mcp` server
-     * (`harmony_chat`, `harmony_ocr_arabic`, `harmony_generate_image`, `harmony_status`).
-     */
-    fun buildMcpClientSnippet(endpoint: ApiHubEndpoint, mcpPortOverride: Int? = null): String {
-        val mPort = (mcpPortOverride ?: endpoint.mcpPort).coerceIn(1024, 65535)
-        val url = "http://${endpoint.advertiseHost}:$mPort/mcp"
-        val headers = JSONObject()
-        if (endpoint.authRequired || endpoint.bearerToken.isNotBlank()) {
-            val tok = endpoint.bearerToken.ifBlank { "harmony-local" }
-            headers.put("Authorization", "Bearer $tok")
-        }
-        return JSONObject().apply {
-            put(
-                "mcpServers",
-                JSONObject().put(
-                    "me",
-                    JSONObject().apply {
-                        put("handle", LOCAL_MCP_HANDLE)
-                        put("type", "streamable-http")
-                        put("url", url)
-                        if (headers.length() > 0) put("headers", headers)
-                    },
-                ),
-            )
-        }.toString(2)
-    }
 }

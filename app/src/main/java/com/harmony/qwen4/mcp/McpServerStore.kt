@@ -859,7 +859,7 @@ object McpConfigImporter {
             val id = McpServerStore.sanitizeServerId(handle)
 
             if (handle.equals(McpServerStore.LOCAL_PHONE_HANDLE, ignoreCase = true)) {
-                errors += "Entry '$key': handle '${McpServerStore.LOCAL_PHONE_HANDLE}' is reserved for Harmony's local on-device MCP server."
+                errors += "Entry '$key': handle '${McpServerStore.LOCAL_PHONE_HANDLE}' is reserved for Harmony's built-in on-device tools."
                 continue
             }
             if (!seenIds.add(id)) {

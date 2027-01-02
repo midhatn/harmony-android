@@ -89,15 +89,6 @@
     <string name="hybrid_vision_ocr_title">دمج الرؤية مع ورقة للقراءة العربية</string>
     <string name="hybrid_vision_ocr_subtitle">يعزّز صور النصوص العربية تلقائياً بقراءة ورقة دون إنترنت مع رؤية Qwen4 (يتخطى الصور غير العربية تلقائياً).</string>
     <string name="hybrid_vision_ocr_pill">رؤية + ورقة \u2066OCR\u2069 (\u2066%1$s\u2069)</string>
-    <string name="api_hub_mcp_title">خادم \u2066MCP\u2069 المحلي (\u2066@me\u2069 · \u2066/mcp\u2069)</string>
-    <string name="api_hub_mcp_subtitle">توفير هذا الهاتف (\u2066@me\u2069) عبر بروتوكول \u2066MCP\u2069: محادثة هارموني وقراءة ورقة العربية وتوليد الصور وحالة المحرك.</string>
-    <string name="api_hub_mcp_running">خادم MCP يعمل</string>
-    <string name="api_hub_mcp_stopped">خادم MCP متوقف</string>
-    <string name="api_hub_mcp_start">تشغيل خادم \u2066/mcp\u2069</string>
-    <string name="api_hub_mcp_stop">إيقاف خادم \u2066/mcp\u2069</string>
-    <string name="api_hub_mcp_endpoint_label">رابط MCP Streamable HTTP</string>
-    <string name="api_hub_mcp_copy_config">نسخ إعداد عميل MCP</string>
-    <string name="api_hub_mcp_tools_label">الأدوات المتاحة (11): \u2066harmony_chat\u2069 · \u2066harmony_ocr_arabic\u2069 · \u2066harmony_generate_image\u2069 · \u2066harmony_status\u2069 · و7 أدوات هاتف محلية \u2066@me\u2069</string>
     <string name="multi_agent_panel_title">الوكلاء المتوازون</string>
     <string name="multi_agent_stop_all">إيقاف الكل</string>
     <string name="multi_agent_paused_locked">متوقف مؤقتاً أثناء قفل الشاشة</string>
@@ -105,7 +96,7 @@
     <string name="tile_harmony_active_agents">%1$d نشط</string>
     <string name="tile_harmony_ready">جاهز</string>
     <string name="saf_workspace_title">مجلد مساحة العمل المحلي (اختياري)</string>
-    <string name="saf_workspace_subtitle">اختر مجلداً محلياً واحداً عبر مدير ملفات أندرويد لوكلاء هارموني وخادم \u2066@me MCP\u2069 دون أي أذونات تخزين.</string>
+    <string name="saf_workspace_subtitle">اختر مجلداً محلياً واحداً عبر مدير ملفات أندرويد لوكلاء هارموني والأدوات المحلية دون أي أذونات تخزين.</string>
     <string name="saf_workspace_pick_btn">اختيار مجلد</string>
     <string name="saf_workspace_change_btn">تغيير المجلد</string>
     <string name="saf_workspace_clear_btn">فصل المجلد</string>

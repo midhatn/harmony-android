@@ -999,8 +999,7 @@ class McpClientAndServerV110UnitTest {
 
     @Test
     fun zeroNewPermissionsZeroExternalDepsAndBilingualMcpStringsVerified() {
-        // 1. Short @handle device presets (@me, @pc, @mac, @server, custom @notes/@home/@git)
-        assertEquals("@me", ApiHubConfig.LOCAL_MCP_HANDLE)
+        // 1. Short @handle device presets (@pc, @mac, @server, custom @notes/@home/@git) & internal built-in handle guard
         assertEquals("@me", McpServerStore.LOCAL_PHONE_HANDLE)
         val preset = McpServerStore.createWindowsPcGeminiMcpPreset(host = "my-pc.ts.net", useHttps = true)
         assertEquals("@pc", preset.handle)
@@ -1014,12 +1013,15 @@ class McpClientAndServerV110UnitTest {
         assertEquals("@home", McpServerStore.normalizeHandle("@Home"))
         assertEquals("@git", McpServerStore.normalizeHandle("  @git  "))
 
-        // 2. ApiHub MCP client snippet generation uses @me handle
-        val ep = ApiHubConfig.buildEndpoint(ApiHubBindMode.USB_LOOPBACK, 8080, "", "", "qwen4-35b-a3b")
-        val snippet = JSONObject(ApiHubConfig.buildMcpClientSnippet(ep, 8081))
-        val meObj = snippet.getJSONObject("mcpServers").getJSONObject("me")
-        assertEquals("@me", meObj.getString("handle"))
-        assertEquals("http://127.0.0.1:8081/mcp", meObj.getString("url"))
+        // 2. Removed in-app @me MCP server residue stays 100% purged from EN/AR strings & system prompt
+        val enXml = resolveAppFile("src/main/res/values/strings.xml").readText()
+        val arXml = resolveAppFile("src/main/res/values-ar/strings.xml").readText()
+        assertFalse("Orphaned api_hub_mcp_* strings must stay purged (EN)", enXml.contains("api_hub_mcp_"))
+        assertFalse("Orphaned api_hub_mcp_* strings must stay purged (AR)", arXml.contains("api_hub_mcp_"))
+        assertFalse("saf_workspace_subtitle must not advertise removed @me MCP (EN)", enXml.contains("@me MCP"))
+        assertFalse("saf_workspace_subtitle must not advertise removed @me MCP (AR)", arXml.contains("@me MCP"))
+        val bridgeSrc = resolveAppFile("src/main/java/com/harmony/qwen4/mcp/McpToolBridge.kt").readText()
+        assertFalse("McpToolBridge system prompt must not inject removed local @me server identity", bridgeSrc.contains("This phone is "))
 
         // 3. EN & AR MCP localization completeness
         val en = stringsForLanguage(isArabic = false).mcp
